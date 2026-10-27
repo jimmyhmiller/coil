@@ -8,7 +8,7 @@
 #   * two providers for one input is an error, not last-wins;
 #   * an error raised inside a provider names the file and the reader;
 #   * a precompiled provider artifact is reused, invalidated and checked
-#     (scripts/tests/provider-artifacts.py).
+#     (`scripts/dev.sh provider-artifacts`).
 #
 # Usage: scripts/tests/fast/readers.sh      (compiler from $COIL, else `coil`)
 set -uo pipefail
@@ -82,7 +82,7 @@ case "$rc|$out" in
 esac
 
 # ---- a precompiled provider -------------------------------------------------------
-if out=$(python3 scripts/tests/provider-artifacts.py "$COIL" 2>&1); then
+if out=$(scripts/dev.sh provider-artifacts --compiler "$COIL" 2>&1); then
   printf '%s\n' "$out" | grep '^ok'
 else
   bad "provider artifacts" "$out"

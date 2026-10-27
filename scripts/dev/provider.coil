@@ -1,6 +1,285 @@
-;;; Not ported yet.
+;;; A precompiled reader provider: built once, reused, invalidated, never trusted
+;;; when damaged.
+;;;
+;;; - `build-provider` publishes one artifact directory (an image and its metadata),
+;;;   and publishing again with nothing changed leaves it byte- and time-identical;
+;;; - a program builds against the artifact with `--reader-artifact` and runs;
+;;; - an edit to the provider's source is noticed even when its mtime is restored, and
+;;;   reverting the edit makes the artifact usable again;
+;;; - a damaged image is refused, both when used and when publishing over it.
+;;;
+;;; The checks run in order and stop at the first that fails: each needs what the
+;;; one before it built.
 (module dev.provider)
+(import "coil.alloc" :as alloc)
 (import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :as str)
+(import "coil.fs" :as fs)
+(import "coil.slice" :use [subslice sort])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "dev.proc" :as proc :use [cat cat3 num heap])
+
+;; ---- file times ------------------------------------------------------------------
+
+(extern stat :cc (cc/C) [(ptr i8) (ptr u8)] (-> i32))
+(extern utimensat :cc (cc/C) [i32 (ptr i8) (ptr u8) i32] (-> i32))
+
+;;; Where `st_atim` sits in `struct stat`; `st_mtim` follows it. Darwin's is the
+;;; 64-bit-inode layout plain `stat` fills on arm64; Linux's is the same on x86_64
+;;; and aarch64.
+(defn stat-atime-offset [] (-> Code)
+  (match (target-os)
+    (Darwin [] `32)
+    (Linux [] `72)
+    (_ (primitive/error "dev.provider reads file times only on Darwin and Linux"))))
+
+(defn stat-mtime-offset [] (-> Code)
+  (match (target-os)
+    (Darwin [] `48)
+    (Linux [] `88)
+    (_ (primitive/error "dev.provider reads file times only on Darwin and Linux"))))
+
+;;; `AT_FDCWD`: relative paths are resolved from the working directory.
+(defn at-fdcwd [] (-> Code)
+  (match (target-os)
+    (Darwin [] `-2)
+    (Linux [] `-100)
+    (_ (primitive/error "dev.provider sets file times only on Darwin and Linux"))))
+
+;;; `struct stat` is 144 bytes on both; this leaves room.
+(const STAT-SIZE 256)
+
+;;; A file's access and modification times, to the nanosecond.
+(defstruct Times
+  [(atime-sec i64) (atime-nsec i64)
+   (mtime-sec i64) (mtime-nsec i64)])
+
+(defn bytes [(n i64)] (-> (slice u8))
+  (match (alloc/alloc [u8] (heap) n)
+    (Some [b] b)
+    (None [] (panic "out of memory"))))
+
+(defn word [(base (ptr u8)) (offset i64)] (-> i64)
+  (load (cast (ptr i64) (primitive/index base offset))))
+
+(defn times [(path (slice u8))] (-> Times)
+  (let [buf (bytes STAT-SIZE)
+        base (data buf)]
+    (when (!= (stat (str/to-cstr (heap) path) base) 0)
+      (panic "could not stat {}" path))
+    (Times :atime-sec (word base (stat-atime-offset))
+           :atime-nsec (word base (+ (stat-atime-offset) 8))
+           :mtime-sec (word base (stat-mtime-offset))
+           :mtime-nsec (word base (+ (stat-mtime-offset) 8)))))
+
+;;; Give PATH the times T, as `os.utime(path, ns=…)` does.
+(defn set-times! [(path (slice u8)) (t Times)] (-> i64)
+  (let [buf (bytes 32)
+        base (data buf)]
+    (store! (cast (ptr i64) (primitive/index base 0)) (.atime-sec t))
+    (store! (cast (ptr i64) (primitive/index base 8)) (.atime-nsec t))
+    (store! (cast (ptr i64) (primitive/index base 16)) (.mtime-sec t))
+    (store! (cast (ptr i64) (primitive/index base 24)) (.mtime-nsec t))
+    (when (!= (utimensat (at-fdcwd) (str/to-cstr (heap) path) base 0) 0)
+      (panic "could not set the times of {}" path))
+    0))
+
+;; ---- files and directories -------------------------------------------------------
+
+(defn read-bytes [(path (slice u8))] (-> (slice u8))
+  (match (fs/read-file (heap) path)
+    (Ok [b] b)
+    (Err [_] (panic "could not read {}" path))))
+
+;;; Every name in DIR, hidden ones too, sorted.
+(defn entries [(dir (slice u8))] (-> (ArrayList (slice u8)))
+  (match (fs/Directory::list (heap) dir)
+    (Err [_] (panic "could not list {}" dir))
+    (Ok [names]
+      (sort (slice::new (.data names) (len names)) (fnptr-of proc/name-cmp))
+      names)))
+
+(defn joined [(names (ArrayList (slice u8)))] (-> (slice u8))
+  (let [(mut out) "["]
+    (for [i 0 (len names)]
+      (set! out (cat3 (load out) (if (= i 0) "" ", ") (get names i))))
+    (cat (load out) "]")))
+
+(defn names-are? [(names (ArrayList (slice u8))) (want (slice (slice u8)))] (-> bool)
+  (and (= (len names) (len want))
+       (block :same
+         (for [i 0 (len want)]
+           (unless (= (get names i) (get want i)) (return-from :same false)))
+         true)))
+
+(defn basename [(path (slice u8))] (-> (slice u8))
+  (let [(mut at) (len path)]
+    (loop (if (and (> (load at) 0) (!= (get path (- (load at) 1)) #\/))
+              (set! at (- (load at) 1))
+              (break)))
+    (subslice path (load at) (len path))))
+
+;;; One file of an artifact as it was published.
+(defstruct Published [(name (slice u8)) (contents (slice u8)) (times Times)])
+
+(defn snapshot [(dir (slice u8))] (-> (ArrayList Published))
+  (let [(mut out) (ArrayList::new [Published] (heap))]
+    (for name (iter (entries dir))
+      (let [path (cat3 dir "/" name)]
+        (push! (mut out) (Published :name name :contents (read-bytes path) :times (times path)))))
+    out))
+
+(defn same-snapshot? [(a (ArrayList Published)) (b (ArrayList Published))] (-> bool)
+  (and (= (len a) (len b))
+       (block :same
+         (for [i 0 (len a)]
+           (let [x (get a i)
+                 y (get b i)]
+             (unless (and (= (.name x) (.name y))
+                          (= (.contents x) (.contents y))
+                          (= (.mtime-sec (.times x)) (.mtime-sec (.times y)))
+                          (= (.mtime-nsec (.times x)) (.mtime-nsec (.times y))))
+               (return-from :same false))))
+         true)))
+
+(defn image-name [] (-> Code)
+  (match (target-os)
+    (Darwin [] `"image.dylib")
+    (_ `"image.so")))
+
+;; ---- commands --------------------------------------------------------------------
+
+;;; What a command did, judged: its standard output when it exited WANT (and said
+;;; what it had to), otherwise why not.
+(defstruct Step [(passed bool) (stdout (slice u8)) (problem (slice u8))])
+
+(defn command-line [(argv (ArrayList (slice u8)))] (-> (slice u8))
+  (let [(mut out) ""]
+    (for [i 0 (len argv)]
+      (set! out (cat3 (load out) (if (= i 0) "" " ") (get argv i))))
+    (load out)))
+
+;;; Run ARGV (program first) from the root and judge it: it must exit WANT and, when
+;;; NEEDLE is not "", say NEEDLE on either stream.
+(defn step [(argv (ArrayList (slice u8))) (want i64) (needle (slice u8))] (-> Step)
+  (let [args (subslice (slice::new (.data argv) (len argv)) 1 (len argv))
+        out (proc/run (get argv 0) args "" 120)
+        text (cat (.stdout out) (.stderr out))
+        said (cat (command-line argv) ": ")]
+    (cond (> (len (.failure out)) 0)
+            (Step :passed false :stdout "" :problem (cat3 said (.failure out) (cat "\n" text)))
+          (!= (.code out) want)
+            (Step :passed false :stdout ""
+                  :problem (cat3 said (cat3 "exit " (num (.code out)) ", want ")
+                                 (cat3 (num want) "\n" text)))
+          (and (> (len needle) 0) (not (proc/contains? text needle)))
+            (Step :passed false :stdout ""
+                  :problem (cat3 said (cat3 "output lacks '" needle "'\n") text))
+          :else (Step :passed true :stdout (.stdout out) :problem ""))))
+
+;;; The last line of TEXT, with surrounding whitespace dropped, or "" if it has none.
+(defn last-line [(text (slice u8))] (-> (slice u8))
+  (let [trimmed (str/trim text)
+        lines (str/split (heap) trimmed "\n")]
+    (if (= (len trimmed) 0) "" (get lines (- (len lines) 1)))))
+
+(defn argv-of [(words (slice (slice u8)))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] (heap))]
+    (for [i 0 (len words)] (push! (mut out) (get words i)))
+    out))
+
+(defn with [(argv (ArrayList (slice u8))) (more (slice (slice u8)))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] (heap))]
+    (for a (iter argv) (push! (mut out) a))
+    (for [i 0 (len more)] (push! (mut out) (get more i)))
+    out))
+
+;; ---- the checks ------------------------------------------------------------------
 
 (defn run [(compiler (slice u8)) (args (ArrayList (slice u8)))] (-> i64)
-  (panic "scripts/dev: this command is not ported from Python yet"))
+  (when (> (len args) 0) (panic "provider-artifacts takes no arguments, only --compiler"))
+  (let [start (proc/failures)
+        work (proc/scratch "provider-artifact")
+        output (cat work "/artifacts")
+        provider (cat work "/provider.coil")
+        source (cat work "/source.input")
+        image (image-name)]
+    (proc/mkdir! output)
+    (proc/write! provider (read-bytes "tests/readers/provider_artifact.coil"))
+    (proc/write! source "a guest input\n")
+    (proc/set-env! "COIL_NAMESPACE_ROOTS" work)
+    (proc/unset-env! "COIL_MODULE_MAP")
+    (proc/unset-env! "COIL_READERS")
+    (proc/unset-env! "COIL_META_INTERP")
+    (proc/unset-env! "COIL_META_ARENA")
+    (let [publish (argv-of [compiler "build-provider" "rd.artifact" "read-source" "-o" output "-O0" "--meta-opt=2"])]
+      (block :checks
+        ;; build-provider publishes one artifact, and again leaves it untouched
+        (let [name "build-provider publishes one artifact, and again leaves it untouched"
+              first (step publish 0 "")]
+          (unless (.passed first) (proc/fail! name (.problem first)) (return-from :checks 0))
+          (let [artifact (last-line (.stdout first))]
+            (when (= (len artifact) 0)
+              (proc/fail! name "build-provider printed no artifact")
+              (return-from :checks 0))
+            (let [held (entries artifact)]
+              (unless (names-are? held [image "metadata"])
+                (proc/fail! name (cat "the artifact holds " (joined held)))
+                (return-from :checks 0)))
+            (let [published (snapshot artifact)
+                  again (step publish 0 "")]
+              (unless (.passed again) (proc/fail! name (.problem again)) (return-from :checks 0))
+              (unless (and (= (last-line (.stdout again)) artifact)
+                           (same-snapshot? (snapshot artifact) published)
+                           (names-are? (entries output) [(basename artifact)]))
+                (proc/fail! name "publishing an unchanged provider again changed the artifact")
+                (return-from :checks 0))
+              (proc/ok! name)
+
+              ;; a program builds against the artifact and runs
+              (let [name "a program builds against the artifact and runs"
+                    binary (cat work "/program")
+                    build (argv-of [compiler "build" source "--reader-artifact" artifact
+                                    "-O0" "--meta-opt=2" "-o" binary])
+                    built (step build 0 "")]
+                (unless (.passed built) (proc/fail! name (.problem built)) (return-from :checks 0))
+                (let [ran (step (argv-of [binary]) 42 "")]
+                  (unless (.passed ran) (proc/fail! name (.problem ran)) (return-from :checks 0)))
+                (proc/ok! name)
+
+                ;; an edit to the provider invalidates the artifact even with its mtime restored
+                (let [name "an edit to the provider invalidates the artifact even with its mtime restored"
+                      original (read-bytes provider)
+                      stamp (times provider)]
+                  (proc/write! provider (cat original "\n; content change\n"))
+                  (set-times! provider stamp)
+                  (let [edited (step build 1 "changed dependency")]
+                    (unless (.passed edited) (proc/fail! name (.problem edited)) (return-from :checks 0)))
+                  (proc/write! provider original)
+                  (set-times! provider stamp)
+                  (let [reverted (step build 0 "")]
+                    (unless (.passed reverted) (proc/fail! name (.problem reverted)) (return-from :checks 0)))
+                  (proc/ok! name))
+
+                ;; a damaged image is refused when used and when publishing over it
+                (let [name "a damaged image is refused when used and when publishing over it"
+                      first-image (get published 0)]
+                  (unless (= (.name first-image) image)
+                    (panic "the snapshot's first file is {}, not {}" (.name first-image) image))
+                  (proc/write! (cat3 artifact "/" image) (cat (.contents first-image) "corrupt"))
+                  (let [used (step build 1 "image digest mismatch")]
+                    (unless (.passed used) (proc/fail! name (.problem used)) (return-from :checks 0)))
+                  (let [republished (step publish 1 "image digest mismatch")]
+                    (unless (.passed republished)
+                      (proc/fail! name (.problem republished))
+                      (return-from :checks 0)))
+                  (let [left (entries output)]
+                    (unless (names-are? left [(basename artifact)])
+                      (proc/fail! name (cat "a refused publication left staging files behind: " (joined left)))
+                      (return-from :checks 0)))
+                  (proc/ok! name))))))
+        0))
+    (let [failed (- (proc/failures) start)]
+      (println "provider artifacts: {}" (if (= failed 0) "PASS" "FAIL"))
+      failed)))
