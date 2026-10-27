@@ -1,0 +1,244 @@
+;;; Running commands and saying what happened, for the repository's build and test
+;;; tool. Every check prints one line, `ok   NAME` or `FAIL NAME`, and a failure
+;;; counts against the run (`failures`).
+(module dev.proc)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :as str :use [StrBuf])
+(import "coil.subprocess" :as sp)
+(import "coil.time" :as time)
+(import "coil.os" :as os)
+(import "coil.fs" :as fs)
+(import "coil.temp" :as temp)
+(import "coil.cancellation" :as cancellation)
+(import "coil.slice" :use [subslice sort])
+(import "coil.var" :use [var-static])
+(import "coil.cc" :as cc)
+
+;;; What a command did: its two streams and exit code, or why it has none.
+(defstruct Output
+  [(stdout (slice u8))
+   (stderr (slice u8))
+   (code i64)
+   ; "" when the command ran to completion; otherwise what went wrong
+   (failure (slice u8))])
+
+(def failure-count (var-static i64 0))
+
+;;; How many checks have failed so far.
+(defn failures [] (-> i64) (get failure-count))
+
+(defn heap [] (-> (dyn alloc/Allocator)) (malloc-allocator))
+
+;;; X followed by Y.
+(defn cat [(x (slice u8)) (y (slice u8))] (-> (slice u8))
+  (match (str/concat (heap) x y)
+    (Some [joined] joined)
+    (None [] (panic "out of memory"))))
+
+(defn cat3 [(x (slice u8)) (y (slice u8)) (z (slice u8))] (-> (slice u8))
+  (cat (cat x y) z))
+
+(defn num [(n i64)] (-> (slice u8))
+  (let [(mut b) (StrBuf::new (heap))]
+    (str/format! (mut b) "{}" n)
+    (str b)))
+
+;;; Does TEXT contain NEEDLE?
+(defn contains? [(text (slice u8)) (needle (slice u8))] (-> bool)
+  (match (find text needle)
+    (Some [_] true)
+    (None [] false)))
+
+;;; Run PROGRAM with ARGS (not including the program itself) in CWD ("" for this
+;;; directory), with no standard input, for at most SECONDS.
+(defn run [(program (slice u8)) (args (slice (slice u8))) (cwd (slice u8)) (seconds i64)]
+  (-> Output)
+  (let [(mut result) (zeroed sp/RunResult)
+        deadline (match (time/monotonic-now)
+                   (Err [_] (panic "no monotonic clock"))
+                   (Ok [now] (match (time/Duration::seconds seconds)
+                               (Err [_] (panic "a bad deadline"))
+                               (Ok [d] (match (time/Instant::add now d)
+                                         (Err [_] (panic "a bad deadline"))
+                                         (Ok [at] at))))))
+        grace (match (time/Duration::millis 500) (Ok [d] d) (Err [_] (panic "a bad grace period")))
+        options (sp/RunOptions::new program args cwd (* 256 1048576) (* 256 1048576)
+                                    (Some deadline)
+                                    (cast (ptr cancellation/Cancellation) 0)
+                                    grace)]
+    (match (sp/run (heap) (mut result) options)
+      (Err [_] (Output :stdout "" :stderr "" :code -1
+                       :failure (cat "could not run " program)))
+      (Ok [_]
+        (Output :stdout (.stdout result)
+                :stderr (.stderr result)
+                :code (match (.status result)
+                        (sp/Exited [code] code)
+                        (sp/Signaled [signal] (+ 128 signal)))
+                :failure (if (.timed-out result)
+                             (cat3 "did not finish in " (num seconds) "s")
+                             ""))))))
+
+;;; Run ARGV (program first) and its standard error into its standard output, as one
+;;; stream in the order it was written.
+(defn run-merged [(argv (slice (slice u8))) (cwd (slice u8)) (seconds i64)] (-> Output)
+  (let [(mut args) (ArrayList::new [(slice u8)] (heap))]
+    (push! (mut args) "-c")
+    (push! (mut args) "exec \"$0\" \"$@\" 2>&1")
+    (for [i 0 (len argv)] (push! (mut args) (get argv i)))
+    (run "/bin/sh" (slice::new (.data args) (len args)) cwd seconds)))
+
+;;; The value of the environment variable NAME, or "".
+(defn env [(name (slice u8))] (-> (slice u8))
+  (let [value (os/getenv (str/to-cstr (heap) name))]
+    (if (= (cast i64 value) 0) "" (str/from-cstr value))))
+
+(defn set-env! [(name (slice u8)) (value (slice u8))] (-> i64)
+  (os/setenv (str/to-cstr (heap) name) (str/to-cstr (heap) value) 1)
+  0)
+
+(defn unset-env! [(name (slice u8))] (-> i64)
+  (os/unsetenv (str/to-cstr (heap) name))
+  0)
+
+(defn ok! [(name (slice u8))] (-> i64)
+  (println "ok   {}" name)
+  0)
+
+;;; Record a failed check named NAME, with DETAIL indented under it.
+(defn fail! [(name (slice u8)) (detail (slice u8))] (-> i64)
+  (set failure-count (+ (get failure-count) 1))
+  (println "FAIL {}" name)
+  (when (> (len detail) 0)
+    (for line (iter (str/split (heap) (tail detail 3000) "\n"))
+      (println "     {}" line))
+    0)
+  0)
+
+;;; At most the last N bytes of TEXT.
+(defn tail [(text (slice u8)) (n i64)] (-> (slice u8))
+  (if (> (len text) n) (subslice text (- (len text) n) (len text)) text))
+
+;;; Both streams of OUT, and why it did not finish if it did not.
+(defn shown [(out Output)] (-> (slice u8))
+  (cat3 (.failure out) (.stdout out) (.stderr out)))
+
+;;; NAME passes when OUT ran to completion with exit code WANT.
+(defn expect-exit! [(name (slice u8)) (out Output) (want i64)] (-> bool)
+  (if (and (= (len (.failure out)) 0) (= (.code out) want))
+      (do (ok! name) true)
+      (do (fail! name (cat3 (cat3 "exit " (num (.code out)) ", want ")
+                            (num want)
+                            (cat "\n" (shown out))))
+          false)))
+
+;;; NAME passes when TEXT contains every one of NEEDLES.
+(defn expect-text! [(name (slice u8)) (text (slice u8)) (needles (slice (slice u8)))] (-> bool)
+  (let [(mut missing) ""]
+    (for [i 0 (len needles)]
+      (unless (contains? text (get needles i))
+        (set! missing (cat3 (load missing) "\n  lacks: " (get needles i)))
+        0))
+    (if (= (len missing) 0)
+        (do (ok! name) true)
+        (do (fail! name (cat (load missing) (cat "\n" (tail text 2000)))) false))))
+
+;;; A fresh directory for this run's scratch files, removed when the tool exits.
+(defn scratch [(name (slice u8))] (-> (slice u8))
+  (match (temp/path name)
+    (Err [_] (panic "no temporary directory"))
+    (Ok [path]
+      (match (fs/create-dir (heap) path 448)
+        (Err [_] (panic "could not create {}" path))
+        (Ok [_] path)))))
+
+;;; The whole file at PATH, or "" when it cannot be read.
+(defn read [(path (slice u8))] (-> (slice u8))
+  (match (fs/read-file (heap) path) (Ok [bytes] bytes) (Err [_] "")))
+
+(defn write! [(path (slice u8)) (bytes (slice u8))] (-> i64)
+  (match (fs/write-file (heap) path bytes)
+    (Ok [_] 0)
+    (Err [_] (panic "could not write {}" path))))
+
+(defn file? [(path (slice u8))] (-> bool)
+  (match (fs/exists? (heap) path) (Ok [yes] yes) (Err [_] false)))
+
+(defn name-cmp [(x (slice u8)) (y (slice u8))] (-> i64) (str/cmp x y))
+
+;;; The names in directory DIR ending in SUFFIX, sorted; hidden names are left out.
+(defn list-dir [(dir (slice u8)) (suffix (slice u8))] (-> (ArrayList (slice u8)))
+  (let [(mut names) (ArrayList::new [(slice u8)] (heap))]
+    (match (fs/Directory::open (heap) dir)
+      (Err [_] 0)
+      (Ok [d]
+        (let [(mut handle) d]
+          (loop
+            (match (fs/Directory::next! (mut handle))
+              (Ok [(Some [entry])]
+                (let [name (.name entry)
+                      n (len name)
+                      k (len suffix)]
+                  (when (and (> n 0) (!= (get name 0) #\.)
+                             (>= n k) (= (subslice name (- n k) n) suffix))
+                    (push! (mut names) (cat name ""))
+                    0)))
+              (_ (break))))
+          (fs/Directory::close! (mut handle))
+          0)))
+    (sort (slice::new (.data names) (len names)) (fnptr-of name-cmp))
+    names))
+
+;;; NAME without the SUFFIX it ends with.
+(defn stem [(name (slice u8)) (suffix (slice u8))] (-> (slice u8))
+  (subslice name 0 (- (len name) (len suffix))))
+
+;;; The first line where WANT and GOT differ, said for a person.
+(defn first-difference [(want (slice u8)) (got (slice u8))] (-> (slice u8))
+  (let [w (str/split (heap) want "\n")
+        g (str/split (heap) got "\n")
+        n (if (< (len w) (len g)) (len w) (len g))]
+    (block :found
+      (for [i 0 n]
+        (unless (= (get w i) (get g i))
+          (return-from :found
+            (cat3 (cat3 "line " (num (+ i 1)) ": expected ")
+                  (cat3 "'" (get w i) "', got '")
+                  (cat (get g i) "'")))))
+      (cat3 (cat3 "expected " (num (len w)) " lines, got ") (num (len g)) ""))))
+
+;;; TEXT with every occurrence of FROM replaced by TO.
+(defn replace-all [(text (slice u8)) (from (slice u8)) (to (slice u8))] (-> (slice u8))
+  (let [(mut b) (StrBuf::new (heap))
+        (mut rest) text]
+    (loop
+      (match (find (load rest) from)
+        (None [] (do (push-str! (mut b) (load rest)) (break)))
+        (Some [at] (do (push-str! (mut b) (subslice (load rest) 0 at))
+                       (push-str! (mut b) to)
+                       (set! rest (subslice (load rest) (+ at (len from)) (len (load rest))))))))
+    (str b)))
+
+;;; This process's working directory.
+(defn cwd [] (-> (slice u8))
+  (let [buf (alloc/alloc [u8] (heap) 4096)]
+    (match buf
+      (None [] (panic "out of memory"))
+      (Some [bytes]
+        (let [p (os/getcwd (cast (ptr i8) (data bytes)) 4096)]
+          (when (= (cast i64 p) 0) (panic "no working directory"))
+          (str/from-cstr p))))))
+
+(defn mkdir! [(path (slice u8))] (-> i64)
+  (match (fs/create-dir (heap) path 493)
+    (Ok [_] 0)
+    (Err [_] (if (file? path) 0 (panic "could not create {}" path)))))
+
+(extern symlink :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+
+;;; Make LINK a symbolic link to TARGET.
+(defn symlink! [(target (slice u8)) (link (slice u8))] (-> i64)
+  (when (!= (symlink (str/to-cstr (heap) target) (str/to-cstr (heap) link)) 0)
+    (panic "could not link {} to {}" link target))
+  0)
