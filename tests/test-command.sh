@@ -15,5 +15,18 @@ for t in "$here"/tests/testfiles/*.coil; do
   if [ $r = $o ] && cmp -s "$tmp/ref.kept" "$tmp/ours.kept"; then echo "ok   $name"; pass=$((pass+1));
   else echo "FAIL $name: exit $o (reference $r)"; diff "$tmp/ref.kept" "$tmp/ours.kept" | head -6; fail=$((fail+1)); fi
 done
+# The runner's options, before or after the file, spaced or inline.
+while read -r line; do
+  read -r -a argv <<< "$line"
+  (cd "$here/tests/testfiles" && timeout 300 coil test "${argv[@]}" > "$tmp/ref.out" 2>&1); r=$?
+  (cd "$here/tests/testfiles" && timeout 300 "$rewrite" test "${argv[@]}" > "$tmp/ours.out" 2>&1); o=$?
+  if [ $r = $o ] && cmp -s "$tmp/ref.out" "$tmp/ours.out"; then echo "ok   test $line"; pass=$((pass+1));
+  else echo "FAIL test $line: exit $o (reference $r)"; diff "$tmp/ref.out" "$tmp/ours.out" | head -6; fail=$((fail+1)); fi
+done <<'CASES'
+--filter clamp clamp_test.coil
+clamp_test.coil --filter=another
+--list clamp_test.coil
+clamp_test.coil --filter keeps
+CASES
 echo "$pass passed, $fail failed"
 [ $fail = 0 ]
