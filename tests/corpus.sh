@@ -19,7 +19,9 @@ for t in "$corpus"/*.coil; do
     if ! $rewrite build "$t" -o "$tmp/$name-$backend" --backend $backend >"$tmp/build.log" 2>&1; then
       fail=$((fail+1)); echo "FAIL $name/$backend: build: $(head -2 "$tmp/build.log" | tr '\n' ' ')"; continue
     fi
-    (cd "$corpus" && "$tmp/$name-$backend" >"$tmp/out" 2>/dev/null); got=$?
+    # Arguments the corpus list gives a program, after `--`.
+    args=$(sed -n "s/^$name\.coil.* -- //p" "$corpus/corpus.txt" | head -1)
+    (cd "$corpus" && "$tmp/$name-$backend" $args >"$tmp/out" 2>/dev/null); got=$?
     if [ "$got" != "$want_exit" ]; then
       fail=$((fail+1)); echo "FAIL $name/$backend: exit $got, want $want_exit"; continue
     fi
