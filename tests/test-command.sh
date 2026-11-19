@@ -1,0 +1,19 @@
+#!/bin/bash
+# `rewrite test FILE` against `coil test FILE`: each file of tests/testfiles,
+# whose tests pass, fail and crash, prints the same and exits the same. A
+# panic's stack frames (addresses and symbols of each binary) are left out.
+here=$(cd "$(dirname "$0")/.." && pwd)
+rewrite="${REWRITE:-$here/build/debug/rewrite}"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+pass=0; fail=0
+for t in "$here"/tests/testfiles/*.coil; do
+  name=$(basename "$t" .coil)
+  (cd "$(dirname "$t")" && timeout 300 coil test "$(basename "$t")" > "$tmp/ref.out" 2>&1); r=$?
+  (cd "$(dirname "$t")" && timeout 300 "$rewrite" test "$(basename "$t")" > "$tmp/ours.out" 2>&1); o=$?
+  for f in ref ours; do grep -Ev '^[0-9]+ +[^ ]+ +0x[0-9a-f]+ ' "$tmp/$f.out" > "$tmp/$f.kept"; done
+  if [ $r = $o ] && cmp -s "$tmp/ref.kept" "$tmp/ours.kept"; then echo "ok   $name"; pass=$((pass+1));
+  else echo "FAIL $name: exit $o (reference $r)"; diff "$tmp/ref.kept" "$tmp/ours.kept" | head -6; fail=$((fail+1)); fi
+done
+echo "$pass passed, $fail failed"
+[ $fail = 0 ]
