@@ -145,8 +145,8 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 
 ## Next
 
-1. The out-of-range-literal column: report at the form that imposed the type (see Known divergences).
-2. More real projects. The others nearby fail with the reference too (removed stdlib names), so look further afield. A `test` command (deftest/defprop) would let the projects' own test suites run.
-3. Move the remaining checking out of `check.loom` into `.judge`/`.logic`: calls, quasiquote templates. Write the elaboration walk as rewrite rules; give `wide.loom` and lowering a language.
+1. Keep draining `check.loom` into rules. `calls.logic` now decides what a call is and which method a call by name reaches. Next: arguments (named and positional, packs), construction, and the literal rules. Write the elaboration walk (`elaborate.loom`) as rewrite rules, and give lowering a language.
+2. An out-of-range literal's column: report it at the form that imposed the type (see Known divergences).
+3. `rewrite test` options: suite names, `--list`, `--jobs`. Also `cimport :link`, and `:phase (phase/BeforeExpand)`.
 4. Static move checking as a dataflow relation.
-5. transform registrations; x86-64/ELF; git dependencies.
+5. x86-64/ELF; git dependencies.
