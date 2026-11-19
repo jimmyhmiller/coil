@@ -19,6 +19,7 @@ use rewrite.primitive-table as table;
 use native.cir as cir;
 use native.cir-ops as cop;
 use rewrite.inline-ir as inline;
+use rewrite.machine as machine;
 
 // What lowering produces: functions and data under symbols, numbered in
 // the order they were first named.
@@ -36,7 +37,9 @@ record Unit {
   entry_symbols: Map[Text, bool],
 }
 
-record Lowered { symbol: i64, body: cir::Func, name: Text, results: List[i64] }
+// A function as the backends take it: its CIR, or for machine code, its
+// parameters alone and the bytes it is (and whether a return follows them).
+record Lowered { symbol: i64, body: cir::Func, name: Text, results: List[i64], machine: Text, returns: bool }
 // Data under a symbol; eight bytes at each of `pointers` hold the address
 // of the symbol beside it in `pointees`.
 record Datum { symbol: i64, bytes: Text, align: i64, writable: bool, pointers: List[i64], pointees: List[i64] }
@@ -139,6 +142,19 @@ fn lower_function(u: Unit, c: Compiler, func: Func) {
                 sret: none(), result: func.result };
   let entry = cir::new_block!(f);
   cir::set_block!(f, entry);
+  // Machine code: its parameters as C passes them, for a backend that
+  // declares them, and its bytes.
+  match func.machine {
+    Some(code) => {
+      for p in func.params { receive_param(lx, p, false); }
+      cir::unreachable!(f);
+      cir::finish!(f);
+      u.funcs.push(Lowered { symbol: id as i64, body: f, name: func.symbol, results: result_cir_types(func.result),
+                             machine: bytes_text(code.bytes), returns: not is_never(func.result) });
+      return;
+    }
+    None => {}
+  }
   let rclass = if is_void(func.result) or is_never(func.result) { Empty } else { classify(func.result) };
   match rclass {
     Indirect => { lx.sret = cir::arg_flagged!(f, cop::T_I64, true, cir::AF_ADDRESS as u32); }
@@ -167,7 +183,8 @@ fn lower_function(u: Unit, c: Compiler, func: Func) {
     None => fail "lowering {func.name}, which was never checked",
   }
   cir::finish!(f);
-  u.funcs.push(Lowered { symbol: id as i64, body: f, name: func.symbol, results: result_cir_types(func.result) });
+  u.funcs.push(Lowered { symbol: id as i64, body: f, name: func.symbol, results: result_cir_types(func.result),
+                         machine: "", returns: true });
 }
 
 // The CIR types of the registers a function's result comes back in, for
@@ -481,7 +498,14 @@ fn lower(lx: Lx, e: Expr) -> u32 {
       for p in func.params { types.push(p.ty); }
       for i in len(func.params)..len(args) { types.push(args[i].ty); }
       match lower_args(lx, args) {
-        Some(values) => emit_call(lx, symbol_id(lx.u, func.symbol), none(), values, types, len(func.params), e.ty, func.kind == "defn"),
+        Some(values) => match pinned_convention(lx.c, func.cc) {
+          Some(conv) => shim_call(lx, func, conv, values, types, e.ty),
+          None => {
+            // A call that returns twice keeps this frame for the later return.
+            if func.kind == "extern" and returns_twice?(func.symbol) { lx.f.returns_twice = true; }
+            emit_call(lx, symbol_id(lx.u, func.symbol), none(), values, types, len(func.params), e.ty, coil_callee?(func))
+          }
+        },
         None => none(),
       }
     }
@@ -1418,7 +1442,7 @@ fn address_symbol(u: Unit, func: Func) -> u32 {
 }
 
 fn needs_entry?(func: Func) -> bool {
-  if func.kind != "defn" { return false; }
+  if not coil_callee?(func) { return false; }
   var any = false;
   for p in func.params { match coil_class(p.ty) { ByAddress => { any = true; } _ => {} } }
   any
@@ -1466,7 +1490,8 @@ fn lower_entry_as(u: Unit, c: Compiler, func: Func, name: Text) {
   let v = emit_call(lx, symbol_id(u, func.symbol), none(), values, types, len(values), func.result, true);
   if not cir::terminated?(f) { return_value(lx, v); }
   cir::finish!(f);
-  u.funcs.push(Lowered { symbol: id as i64, body: f, name: name, results: result_cir_types(func.result) });
+  u.funcs.push(Lowered { symbol: id as i64, body: f, name: name, results: result_cir_types(func.result),
+                         machine: "", returns: true });
 }
 
 // What a function pointer of type T to FUNC is: the function itself when T
@@ -1484,4 +1509,53 @@ fn pointer_symbol(u: Unit, func: Func, t: Type) -> u32 {
     }
     _ => address_symbol(u, func),
   }
+}
+
+// ---- machine code and pinned conventions ----------------------------------------
+
+// A function Coil's own convention reaches: one with a Coil body. Externs
+// and machine code take what C passes.
+fn coil_callee?(func: Func) -> bool {
+  if func.kind != "defn" { return false; }
+  match func.machine { Some(_) => false, None => true }
+}
+
+fn returns_twice?(symbol: Text) -> bool {
+  match machine::returns_twice(symbol) { Some(_) => true, None => false }
+}
+
+fn bytes_text(bytes: List[i64]) -> Text {
+  let b = loom::text_builder();
+  for x in bytes { loom::add_byte(b, x as u8); }
+  b.finish_text()
+}
+
+fn register_of(lx: Lx, name: Text) -> i64 {
+  match machine::register_number(lx.c.target_arch, name) {
+    Some(n) => n,
+    None => fail "lowering: {name} is not a register of {lx.c.target_arch} (the convention was checked)",
+  }
+}
+
+// A call under a defcc convention: each argument in the register it pins,
+// the result from its :ret register, and its :clobber changed. A machine-code
+// callee its callers inline is its bytes in place of the call.
+fn shim_call(lx: Lx, func: Func, conv: Convention, values: List[u32], types: List[Type], result: Type) -> u32 {
+  let f = lx.f;
+  for i in 0..len(values) { if values[i] == none() and is_never(types[i]) { return none(); } }
+  let regs = List[u32]();
+  for i in 0..len(values) { regs.push(register_of(lx, conv.params[i]) as u32); }
+  let returns = not is_void(result) and not is_never(result);
+  let ret = if returns { register_of(lx, conv.ret) } else { 255 };
+  let mask = match machine::clobber_mask(conv, lx.c.target_arch) { Some(m) => m, None => 0 };
+  let inlined = match func.machine { Some(code) => if func.inline == "Always" { Some(code) } else { None }, None => None };
+  let call = match inlined {
+    Some(code) => cir::shimcall!(f, none(), values.items, regs.items, ret as u32, mask as u64, bytes_text(code.bytes),
+                                 if returns { cop::T_I64 } else { cop::T_VOID }),
+    None => cir::shimcall!(f, symbol_id(lx.u, func.symbol), values.items, regs.items, ret as u32, mask as u64, "",
+                           if returns { cop::T_I64 } else { cop::T_VOID }),
+  };
+  if is_never(result) { cir::unreachable!(f); dead_block(lx); return none(); }
+  if not returns { return none(); }
+  canon(lx, call, result)
 }

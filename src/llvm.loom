@@ -11,6 +11,7 @@ use declarative.cir.ops as ops;
 use native.cir as cir;
 use native.cir-ops as cop;
 use coil.str as str;
+use rewrite.machine as machine;
 
 // Function bodies go to `out`; declarations of what they use from outside
 // go to `top`, which comes first.
@@ -126,6 +127,18 @@ fn print_function(p: Printer, lowered: Lowered) {
     if k > 0 { params.add_text(", "); }
     let a = view::arg(f, k);
     params.add_text("{param_type(view::arg_flags(f, k), view::ty(f, a))} %p{a}");
+  }
+  // Machine code is a naked function: no prologue, its bytes, then a return
+  // unless it never returns. The assembler carries the bytes.
+  if lowered.machine != "" {
+    p.out.add_text("define {results_type(lowered.results)} @{global_name(name)}({params.finish_text()}) naked noinline \{\n");
+    p.out.add_text("entry:\n");
+    let text = byte_directives(lowered.machine);
+    let body = if lowered.returns { "{text}\\0A\\09ret" } else { text };
+    emit(p, "call void asm sideeffect \"{body}\", \"\"()");
+    emit(p, "unreachable");
+    p.out.add_text("}\n\n");
+    return;
   }
   p.out.add_text("define {results_type(lowered.results)} @{global_name(name)}({params.finish_text()}) \{\n");
   p.out.add_text("entry:\n");
@@ -329,6 +342,8 @@ fn print_inst(p: Printer, v: i64) {
     }
   } else if op == ops::CALL {
     print_call(p, v);
+  } else if op == ops::SHIMCALL {
+    print_shim_call(p, v);
   } else if op == ops::RET {
     let n = view::nops(f, v);
     if n == 0 { emit(p, "ret void"); }
@@ -625,7 +640,9 @@ fn print_call(p: Printer, v: i64) {
     if not p.declared.has?(name) {
       p.declared.put(name, true);
       let params = if variadic { "{fixed_text}, ..." } else { fixed_text };
-      p.top.add_text("declare {rtype} @{global_name(name)}({params})\n");
+      // The setjmp family: its callers keep their frames for the second return.
+      let twice = match machine::returns_twice(name) { Some(_) => " returns_twice", None => "" };
+      p.top.add_text("declare {rtype} @{global_name(name)}({params}){twice}\n");
     }
   }
   let arg_text = args.finish_text();
@@ -664,4 +681,95 @@ fn float_intrinsic(p: Printer, v: i64, name: Text, arity: i64) {
   }
   emit(p, "%v{v} = call {ty} @llvm.{name}.{suffix}({args.finish_text()})");
   declare_intrinsic(p, "declare {ty} @llvm.{name}.{suffix}({types.finish_text()})");
+}
+
+// ---- calls that follow no convention --------------------------------------------
+
+// Bytes as assembler directives, for an asm string.
+fn byte_directives(bytes: Text) -> Text {
+  let b = loom::text_builder();
+  for i in 0..len(bytes) {
+    if i > 0 { b.add_text("\\0A\\09"); }
+    b.add_text(".byte 0x{hex2(bytes[i] as i64)}");
+  }
+  b.finish_text()
+}
+
+fn register_name(n: i64) -> Text { "x{n}" }
+
+fn has_register?(regs: List[i64], r: i64) -> bool {
+  var found = false;
+  for x in regs { if x == r { found = true; } }
+  found
+}
+
+// SHIMCALL: inline assembly whose operands are pinned to the convention's
+// registers. Its bytes, or a call of the symbol, which also changes the link
+// register and the registers a linker veneer may use. A register an argument
+// is in that the call changes is an output too, as LLVM requires; the frame
+// pointer, which LLVM keeps, is saved around the call when it is changed.
+fn print_shim_call(p: Printer, v: i64) {
+  let f = p.f;
+  let n = view::nops(f, v);
+  let symbol = view::imm(f, v);
+  let mask = view::imm2(f, v);
+  let ret = view::aux(f, v);
+  let returns = view::ty(f, v) != cop::T_VOID and ret != 255;
+  let changed = List[i64]();
+  for r in 0..64 { if ((mask >> r) & 1) != 0 { changed.push(r); } }
+  if symbol >= 0 {
+    for r in [30, 16, 17] { if not has_register?(changed, r) { changed.push(r); } }
+  }
+  let outputs = List[i64]();
+  if returns { outputs.push(ret); }
+  let params = List[i64]();
+  for i in 0..n { params.push(view::pinned_register(f, v, i)); }
+  for r in params { if has_register?(changed, r) and not has_register?(outputs, r) { outputs.push(r); } }
+  let parts = List[Text]();
+  for r in outputs { parts.push("=\{{register_name(r)}}"); }
+  for r in params { parts.push("\{{register_name(r)}}"); }
+  for r in changed { if not has_register?(outputs, r) and r != 29 { parts.push("~\{{register_name(r)}}"); } }
+  parts.push("~\{cc}");
+  parts.push("~\{memory}");
+  let constraints = loom::text_builder();
+  for i in 0..len(parts) { if i > 0 { constraints.add_text(","); } constraints.add_text(parts[i]); }
+  var body = "";
+  if symbol < 0 {
+    let bytes = loom::text_builder();
+    for k in 0..view::inline_count(f, v) { loom::add_byte(bytes, view::inline_byte(f, v, k) as u8); }
+    body = byte_directives(bytes.finish_text());
+  } else {
+    body = "bl \\22_{asm_symbol(p.u.names[symbol])}\\22";
+  }
+  if has_register?(changed, 29) {
+    body = "stp x29, xzr, [sp, #-16]!\\0A{body}\\0Aldp x29, xzr, [sp], #16";
+  }
+  let args = loom::text_builder();
+  for i in 0..n {
+    if i > 0 { args.add_text(", "); }
+    args.add_text("i64 {ref(p, view::operand(f, v, i))}");
+  }
+  let asm = "asm sideeffect \"{body}\", \"{constraints.finish_text()}\"({args.finish_text()})";
+  let nout = len(outputs);
+  if nout == 0 { emit(p, "call void {asm}"); return; }
+  if nout == 1 {
+    if returns { emit(p, "%v{v} = call i64 {asm}"); } else { emit(p, "call i64 {asm}"); }
+    return;
+  }
+  let agg = loom::text_builder();
+  agg.add_text("\{");
+  for i in 0..nout { if i > 0 { agg.add_text(", "); } agg.add_text("i64"); }
+  agg.add_text("}");
+  let agg_type = agg.finish_text();
+  let t = tmp(p);
+  emit(p, "{t} = call {agg_type} {asm}");
+  if returns { emit(p, "%v{v} = extractvalue {agg_type} {t}, 0"); }
+}
+
+// A symbol as inline assembly names it: each $ doubled, since a lone one
+// introduces an operand.
+fn asm_symbol(name: Text) -> Text {
+  let b = loom::text_builder();
+  for ch in name { if ch == '$' { b.add_text("$$"); } loom::add_byte(b, ch); }
+  b.finish_text()
 }
