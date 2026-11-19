@@ -84,10 +84,9 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - **lith** (13k lines, a terminal app on AppKit and Ghostty): builds and links, including its `[native-dependencies]` provider. It's a GUI, so it hasn't been run.
 - **Compatibility evidence:**
   - Corpus: **all 9 programs pass on both backends (18/18 runs)**: ownership, sums_match, memory, control_collections, types_traits, ffi_abi, machine_code, numerics, comptime.
-  - `tests/diag.sh`: of the reference's 32 diagnostic programs, 28 get the same first error, and none is accepted. The other 3 differ:
-    - static move checking (use after move) isn't done
-    - names: the reference doesn't find the support modules when run this way
-    - a SIMD generic's constant parameter of the wrong type
+  - `tests/diag.sh`: of the reference's 32 diagnostic programs, 30 get the same first error; none is accepted. The other 2 are names (the reference doesn't find the support modules when run this way) and a SIMD generic's constant parameter.
+  - `tests/diag-all.sh`: every error of those programs, one function at a time. 96 of 124 are the same. The rest are mostly wording, plus these checks ours lacks: struct parameter bounds at instantiation, associated-type mismatches, ambiguous impls, machine-code placement, and `bare-break` and `void-value` in types.coil.
+  - `check` checks every module of the program's own, and every generic body once as itself (`check_generic_body`): a parameter's trait methods are those its bounds give it (`traits.logic: bounded`), and a call through a bound is an `EBoundCall`, which is never lowered.
   - `tests/real-projects.sh`: 13/13, nine real projects and the test suites of four. `rewrite test` and `coil test` print the same for each suite:
     - term-rewriting: 172 tests
     - lith: 24
