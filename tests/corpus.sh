@@ -1,0 +1,33 @@
+#!/bin/sh
+# Run the reference compiler's runtime corpus (../coil/tests/corpus) through the
+# rewrite, natively and through LLVM, comparing stdout and exit status with
+# the reference outputs recorded there.
+# Usage: tests/corpus.sh [NAME-SUBSTRING]
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+corpus="$root/../coil/tests/corpus"
+rewrite="$root/build/debug/rewrite"
+filter=${1:-}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+pass=0; fail=0
+for t in "$corpus"/*.coil; do
+  name=$(basename "$t" .coil)
+  case "$name" in *"$filter"*) ;; *) continue ;; esac
+  want_out="$corpus/reference/$name.stdout"
+  want_exit=$(cat "$corpus/reference/$name.exit" 2>/dev/null || echo 0)
+  for backend in native llvm; do
+    if ! $rewrite build "$t" -o "$tmp/$name-$backend" --backend $backend >"$tmp/build.log" 2>&1; then
+      fail=$((fail+1)); echo "FAIL $name/$backend: build: $(head -2 "$tmp/build.log" | tr '\n' ' ')"; continue
+    fi
+    (cd "$corpus" && "$tmp/$name-$backend" >"$tmp/out" 2>/dev/null); got=$?
+    if [ "$got" != "$want_exit" ]; then
+      fail=$((fail+1)); echo "FAIL $name/$backend: exit $got, want $want_exit"; continue
+    fi
+    if ! cmp -s "$tmp/out" "$want_out"; then
+      fail=$((fail+1)); echo "FAIL $name/$backend: stdout differs"; diff "$tmp/out" "$want_out" | head -5; continue
+    fi
+    pass=$((pass+1)); echo "ok   $name/$backend"
+  done
+done
+echo "$pass passed, $fail failed"
+[ $fail = 0 ]
