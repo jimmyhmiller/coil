@@ -39,6 +39,7 @@ tests/corpus.sh [name]     # ../coil/tests/corpus: stdout and exit status vs the
 tests/examples.sh [name] [--backend llvm]   # ../coil/src/examples, built by both compilers and compared
 tests/projects.sh          # tests/projects/*: Coil.toml projects (readers, modules), both compilers
 tests/selfhost.sh [--quick]   # the compiler builds itself twice; the objects must match
+tests/real-projects.sh [name]  # nine real projects next to this one, built by both compilers, outputs compared (about 4.5 min)
 REWRITE=path               # any test script, run with another build of the compiler
 REWRITE_DUMP_READER=suffix # print what a reader made of a file
 build/debug/rewrite build FILE -o OUT [--backend native|llvm]   # also: run, check, emit-obj, emit-llvm
@@ -68,8 +69,9 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - **lith** (13k lines, a terminal app on AppKit and Ghostty): builds and links, including its `[native-dependencies]` provider. It's a GUI, so it hasn't been run.
 - **Compatibility evidence:**
   - Corpus: **all 9 programs pass on both backends (18/18 runs)**: ownership, sums_match, memory, control_collections, types_traits, ffi_abi, machine_code, numerics, comptime.
+  - `tests/real-projects.sh`: 9/9 real projects.
   - `tests/projects.sh`: 3/3, including `[native-dependencies]` with a provider that builds an archive.
-  - `tests/run.sh`: 68/68, each compared with the reference natively and through LLVM. That includes build errors, with their source positions and messages.
+  - `tests/run.sh`: 69/69, each compared with the reference natively and through LLVM. That includes build errors, with their source positions and messages.
   - `tests/examples.sh`: the reference repo's 47 example programs; **44/45 that the reference builds pass**, natively and through LLVM. The one left, `jit_sdk`, embeds the reference compiler's own JIT (`coil.compiler.jit_api`).
 - **Explicit "not implemented yet" errors that remain:**
   - `transform`, `transform-once`, and checker `:phase`
