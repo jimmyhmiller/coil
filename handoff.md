@@ -45,15 +45,21 @@ build/debug/rewrite build FILE -o OUT [--backend native|llvm]   # also: run, che
 REWRITE_TRACE=1            # prints each function as it is lowered
 ```
 
-## Status (2026-11-19, evening)
+## Status (2026-11-19, night)
 
+- **Native code generation:**
+  - Default `-O2` and above: objects go through the declarative backend's `Module`, the boundary the reference compiler uses (`declarative-finish!` in its `codegen_native.coil`).
+    - Every function enters the module with its `:inline` policy, and the backend's adapter does the inlining.
+    - Code is compiled in waves from the roots (main, export-c entries, trampoline bodies, functions data names), so a private function whose calls were all inlined is left out.
+    - Up to 8 threads; the object is the same for any count.
+  - `-O0`/`-O1`: the quick direct plan, per function. The backend's module refuses levels below 2.
 - **Self-hosting:** the compiler builds itself.
-  - `tests/selfhost.sh`: stage 2 (built by the reference-built compiler) builds stage 3, and their objects are byte-identical, a fixpoint. Each stage takes about 10 s.
-  - Stage 2 passes all 46 differential tests and all 18 corpus runs.
+  - `tests/selfhost.sh`: stage 2 (built by the reference-built compiler) builds stage 3, and their objects are byte-identical, a fixpoint.
+  - Stage 2 passes all 52 differential tests and all 18 corpus runs.
   - This exercises the whole pipeline: project mode (`Coil.toml` through `coil.project`, path dependencies), reader metaprograms for every DSL here and for the declarative backend's 14 languages, lang-kit, and the backend itself.
 - **Compatibility evidence:**
   - Corpus: **all 9 programs pass on both backends (18/18 runs)**: ownership, sums_match, memory, control_collections, types_traits, ffi_abi, machine_code, numerics, comptime.
-  - `tests/run.sh`: 46/46, each compared with the reference natively and through LLVM. That includes build errors, with their source positions and messages.
+  - `tests/run.sh`: 52/52, each compared with the reference natively and through LLVM. That includes build errors, with their source positions and messages.
   - `tests/examples.sh`: the reference repo's 47 example programs; **44/45 that the reference builds pass**, natively and through LLVM. The one left, `jit_sdk`, embeds the reference compiler's own JIT (`coil.compiler.jit_api`).
 - **Explicit "not implemented yet" errors that remain:**
   - `transform`, `transform-once`, and checker `:phase`
@@ -62,7 +68,8 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - generic element indexing decides "bare type parameter" by instance type arguments
   - `Callable::call` on a function pointer is checked as `call-ptr`
   - static move checking (use after move) is not done; runtime drops are right
-  - an out-of-range literal's error differs in wording and column
+  - An out-of-range literal's error has the reference's wording but not always its column. The reference reports it at the form whose value is converted (a function's whole body, an ascription's `(:` form). We report it at the literal, because the expected type is pushed down through `do`/`let`/`if`/`block` tails.
+  - For the same reason, a body whose tail call returns the wrong type is reported as `expected T, found U` at that call. The reference says `function 'f': body has type U but the declared return type is T`; we say that only when the mismatch is found at the body itself.
 
 ## Measurements (2026-11-19; kept apart from status)
 
@@ -79,7 +86,21 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   | numerics | 0.26 s | 0.32 s | 0.96 s |
   | comptime | 11.7 s | 0.50 s | 1.14 s |
 
-- **Generated code**, a Collatz plus ArrayList benchmark: reference 1.43 s, rewrite native 2.71 s (the backend's quick direct plan), rewrite LLVM 0.51 s.
+- **Generated code**, a Collatz plus ArrayList benchmark (best of 3):
+  - reference: 1.32 s
+  - rewrite native `-O2` (the backend's module): 1.37 s
+  - rewrite native `-O1` (quick direct plan): 1.46 s
+  - rewrite LLVM: 0.42 s
+- **The compiler compiling itself** (`build .` at the default `-O2`):
+
+  | compiler built by | time |
+  |---|---|
+  | reference (stage 1) | 14.1 s |
+  | itself, `-O1` | 19.8 s |
+  | itself, `-O2` | 9.3 s |
+  | itself, LLVM | 11.0 s |
+
+  For comparison, `coil build` of this project (the reference compiling the rewrite) takes 10.8 s.
 
 ## Where things are
 
@@ -92,7 +113,7 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 
 ## Next
 
-1. Performance of native output: the quick direct a64 plan is 1.9x slower than the reference. Use the declarative backend's optimizing pipeline where the reference does. The compiler compiling itself is a good benchmark.
+1. The out-of-range-literal column: report at the form that imposed the type (see Known divergences).
 2. More real projects: the larger Coil projects next to this one (see the projects list in the pad).
 3. Move the remaining checking out of `check.loom` into `.judge`/`.logic`: calls, quasiquote templates. Write the elaboration walk as rewrite rules; give `wide.loom` and lowering a language.
 4. Static move checking as a dataflow relation.

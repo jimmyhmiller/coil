@@ -8,6 +8,10 @@ use declarative.a64-direct.plans as dplans;
 use declarative.a64.target as isa;
 use declarative.a64.macho as macho;
 use native.cir as cir;
+use native.asm as asm;
+use coil.thread as thread;
+use rewrite.host *;
+use declarative.machine-a64 as machine;
 
 fn native_image(u: Unit) -> Result[Ptr[val image::Image]] {
   let im = loom::box(image::create(loom::heap()));
@@ -68,8 +72,10 @@ fn native_image(u: Unit) -> Result[Ptr[val image::Image]] {
   Ok(im)
 }
 
-fn native_object(u: Unit) -> Result[Text] {
-  let im = try native_image(u);
+fn native_object(u: Unit, level: i64) -> Result[Text] {
+  // Below -O2 the backend compiles each function by the quick direct plan,
+  // which takes no module.
+  let im = if level >= 2 { try module_image(u, level) } else { try native_image(u) };
   let bytes = macho::write(loom::deref(im), loom::heap());
   Ok(loom::array_slice(bytes))
 }
@@ -105,4 +111,143 @@ fn trampoline_code(t: Trampoline, code: List[u8], at: List[i64], symbols: List[i
 
 fn put_word32(code: List[u8], w: i64) {
   for k in 0..4 { code.push(((w >> (k * 8)) & 255) as u8); }
+}
+
+// ---- objects -----------------------------------------------------------------------
+
+// The program's functions through the declarative backend as the reference
+// compiler gives them to it: each in the backend's module, with what it asks
+// of inlining, so the backend's adapter puts calls in place under its own
+// budget and picks the plan for LEVEL. What must be there (the unit's roots
+// and what data names) is compiled first, then what that code refers to,
+// wave by wave: a private function each of whose calls was put in place is
+// never compiled, and is not in the object. Machine code and trampolines are
+// written as they are. The adapter asks an assembler which symbols are this
+// object's, to call those directly: it is given one naming every symbol of
+// the unit, those the unit defines as defined, under the same numbers.
+fn module_image(u: Unit, level: i64) -> Result[Ptr[val image::Image]] {
+  let defined = Map[i64, bool]();
+  for lowered in u.funcs { defined.put(lowered.symbol, true); }
+  for d in u.data { defined.put(d.symbol, true); }
+  let ta = loom::box(`asm/Asm::new`());
+  for s in 0..len(u.names) {
+    if defined.has?(s) { asm::sym_add_def!(ta, u.names[s], asm::SEC_TEXT, 0, 0, 1 as u8); }
+    else { asm::sym_add_undef!(ta, u.names[s], 1 as u8); }
+  }
+  // The functions the backend compiles, by symbol.
+  let compiled_here = Map[i64, bool]();
+  for lowered in u.funcs {
+    if lowered.machine == "" and is_none_trampoline(lowered) { compiled_here.put(lowered.symbol, true); }
+  }
+  // What must be there whoever calls it.
+  let needed = Map[i64, bool]();
+  for r in u.roots { needed.put(r, true); }
+  for d in u.data { for t in d.pointees { needed.put(t, true); } }
+  let module = loom::box(machine::module_create());
+  for lowered in u.funcs {
+    if compiled_here.has?(lowered.symbol) {
+      machine::module_add!(module, lowered.body, lowered.symbol as u32, lowered.inline == "Never",
+                           lowered.inline == "Always", not needed.has?(lowered.symbol));
+    }
+  }
+  machine::module_count!(module);
+  // Wave by wave, from what is needed.
+  let reached = Map[i64, bool]();
+  let order = List[i64]();
+  for lowered in u.funcs {
+    if compiled_here.has?(lowered.symbol) and needed.has?(lowered.symbol) and not reached.has?(lowered.symbol) {
+      reached.put(lowered.symbol, true);
+      order.push(lowered.symbol);
+    }
+  }
+  // Machine code and trampolines are there whatever happens; what they call
+  // is needed.
+  for lowered in u.funcs {
+    match lowered.trampoline {
+      Some(t) => if compiled_here.has?(t.impl) and not reached.has?(t.impl) { reached.put(t.impl, true); order.push(t.impl); },
+      None => {}
+    }
+  }
+  var cursor = 0;
+  let wave = List[u32]();
+  let refs = List[u32]();
+  while cursor < len(order) {
+    let upto = len(order);
+    wave.truncate(0);
+    for k in cursor..upto { wave.push(order[k] as u32); }
+    machine::compile_wave!(module, ta, level as i32, compile_threads(), loom::array_slice(loom::deref(wave.items)));
+    while cursor < upto {
+      let symbol = order[cursor];
+      cursor += 1;
+      refs.truncate(0);
+      machine::references!(module, symbol as u32, refs.items);
+      for named in refs {
+        let s = named as i64;
+        if compiled_here.has?(s) and not reached.has?(s) { reached.put(s, true); order.push(s); }
+      }
+    }
+  }
+  // The image: each function the backend compiled, then machine code and
+  // trampolines, then the data.
+  let im = loom::box(image::create(loom::heap()));
+  for name in u.names { image::symbol!(im, name); }
+  for symbol in order {
+    let c = module.compiled[symbol];
+    let at = List[i64]();
+    let symbols = List[i64]();
+    let ops = List[i64]();
+    for i in 0..len(c.reloc_at) {
+      at.push(c.reloc_at[i]);
+      let named = c.reloc_symbol[i];
+      symbols.push(if named >= machine::RUNTIME { image::symbol!(im, machine::routine_name(named - machine::RUNTIME)) } else { named });
+      ops.push(reloc_op(c.reloc_kind[i]));
+    }
+    image::add_function!(im, symbol, c.code, loom::deref(at.items), loom::deref(symbols.items), loom::deref(ops.items), isa::ALIGN);
+  }
+  for lowered in u.funcs {
+    match lowered.trampoline {
+      Some(t) => {
+        let code = List[u8]();
+        let at = List[i64]();
+        let symbols = List[i64]();
+        let ops = List[i64]();
+        trampoline_code(t, code, at, symbols, ops);
+        image::add_function!(im, lowered.symbol, loom::deref(code.items), loom::deref(at.items),
+                             loom::deref(symbols.items), loom::deref(ops.items), isa::ALIGN);
+      }
+      None => if lowered.machine != "" {
+        let code = List[u8]();
+        for b in lowered.machine { code.push(b); }
+        if lowered.returns { for b in isa_return() { code.push(b); } }
+        image::add_function!(im, lowered.symbol, loom::deref(code.items), loom::deref(List[i64]().items),
+                             loom::deref(List[i64]().items), loom::deref(List[i64]().items), isa::ALIGN);
+      },
+    }
+  }
+  for d in u.data {
+    let base = image::add_data!(im, d.symbol, d.bytes, d.align);
+    for i in 0..len(d.pointers) { image::add_pointer!(im, base + d.pointers[i], d.pointees[i]); }
+  }
+  Ok(im)
+}
+
+fn is_none_trampoline(l: Lowered) -> bool { match l.trampoline { Some(_) => false, None => true } }
+
+// How many threads compile a wave, as the reference compiler has it: one
+// under COIL_NATIVE_SERIAL, else the processors, at most eight
+// (DECLARATIVE_THREADS, read by the backend, overrides it). The object is
+// the same for every count.
+fn compile_threads() -> i64 {
+  match env("COIL_NATIVE_SERIAL") { Some(_) => return 1, None => {} }
+  let n = match thread::available_parallelism() { Ok(k) => k as i64, Err(_) => 1 };
+  if n < 1 { 1 } else if n > 8 { 8 } else { n }
+}
+
+fn reloc_op(kind: i64) -> i64 {
+  if kind == asm::R_BRANCH26 { return isa::BL; }
+  if kind == asm::R_PAGE21 { return isa::ADRP; }
+  if kind == asm::R_PAGEOFF12 { return isa::ADD_SYMBOL; }
+  if kind == asm::R_GOT_PAGE21 { return isa::ADRP_GOT; }
+  if kind == asm::R_GOT_PAGEOFF12 { return isa::LDR_GOT; }
+  fail "the optimizing backend gave a relocation of kind {kind}, which the image does not carry"
 }
