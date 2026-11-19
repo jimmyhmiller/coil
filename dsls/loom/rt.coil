@@ -8,6 +8,7 @@
 (import "coil.hashmap" :use [HashMap])
 (import "coil.str" :as str :use [StrBuf])
 (import "coil.slice" :as slice)
+(import "coil.mem" :as mem)
 (import "coil.reader" :as rd :use [Sexp SexpKind Diag])
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
@@ -26,12 +27,58 @@
 (defn same? [T] [(a (ptr T)) (b (ptr T))] (-> bool)
   (= (primitive/cast i64 a) (primitive/cast i64 b)))
 
+;;; ---- syntax scratch ----------------------------------------------------------
+;;; While a metaprogram builds syntax (process-wide word 3 is set), the syntax
+;;; goes in the scratch of the expansion it runs in: word 4 is the address of
+;;; the compiler's (size align) -> pointer for it. What the metaprogram
+;;; returns is promoted out (promote-syntax) and the scratch freed at once,
+;;; so scratch is never freed piece by piece.
+(defstruct SyntaxScratch [])
+
+(defn syntax-scratch-state [] (-> (ptr SyntaxScratch)) (primitive/alloc-static SyntaxScratch))
+
+(defn scratch-allocate [(bytes i64) (align i64)] (-> (ptr i8))
+  (let [f (primitive/cast (fnptr (cc/C) [i64 i64] (ptr i8)) (primitive/cast (ptr i8) (word 4)))]
+    (primitive/call-ptr f bytes align)))
+
+(impl alloc/Allocator SyntaxScratch
+  (allocate [(self (ptr SyntaxScratch)) (request (ref alloc/AllocRequest))] (-> (Option (ptr i8)))
+    (let [p (scratch-allocate (load (field request bytes)) (load (field request align)))]
+      (if (= (primitive/cast i64 p) 0) (None) (Some p))))
+  (resize [(self (ptr SyntaxScratch)) (memory (ptr i8)) (old (ref alloc/AllocRequest)) (new (ref alloc/AllocRequest))] (-> bool)
+    false)
+  (remap [(self (ptr SyntaxScratch)) (memory (ptr i8)) (old (ref alloc/AllocRequest)) (new (ref alloc/AllocRequest))]
+         (-> (Option (ptr i8)))
+    (let [n (load (field new bytes))
+          o (load (field old bytes))
+          p (scratch-allocate n (load (field new align)))]
+      (if (= (primitive/cast i64 p) 0)
+          (None)
+          (do (mem/copy [u8] (primitive/cast (ptr u8) p) (primitive/cast (ptr u8) memory) (if (< o n) o n)) (Some p)))))
+  (deallocate [(self (ptr SyntaxScratch)) (memory (ptr i8)) (request (ref alloc/AllocRequest))] (-> i64)
+    0))
+
+;;; V boxed where syntax being built goes.
+(defn box-in-syntax-heap [T] [(v T)] (-> (ptr T)) (alloc/box! (syntax-heap) T v))
+
+;;; Where syntax being built goes: the running expansion's scratch while a
+;;; metaprogram builds it, else the heap.
+(defn syntax-heap [] (-> (dyn Allocator))
+  (if (> (word 3) 0)
+      (primitive/make-dyn alloc/Allocator (syntax-scratch-state))
+      (heap)))
+
 ;;; ---- lists -----------------------------------------------------------------
 ;;; A list is shared: every copy of the handle sees the same elements.
 (defstruct List [T] [(items (ptr (ArrayList T)))])
 
 (defn new-list [T] [] (-> (List T))
   (List :items (alloc/box! (heap) (ArrayList T) (ArrayList::new [T] (heap)))))
+
+;;; A list for building syntax: in the running expansion's scratch while a
+;;; metaprogram builds it.
+(defn new-syntax-list [] (-> (List (ptr Sexp)))
+  (List :items (alloc/box! (syntax-heap) (ArrayList (ptr Sexp)) (ArrayList::new [(ptr Sexp)] (syntax-heap)))))
 
 (impl [T] Len (List T)
   (len [(xs (List T))] (-> i64) (len (load (.items xs)))))
@@ -194,7 +241,7 @@
   (let [node (if (null? at)
                  (rd/mk-sexp kind -1 -1)
                  (rd/mk-sexp-src kind at))]
-    (box node)))
+    (alloc/box! (syntax-heap) Sexp node)))
 
 ;;; A node built by the compiler, placed where AT is, so what is reported about
 ;;; it points at the source it stands for.
@@ -210,7 +257,7 @@
         (set! (.lo node) (.lo at))
         (set! (.hi node) (.hi at))
         (set! (.source node) (.source at))
-        (box node))))
+        (alloc/box! (syntax-heap) Sexp node))))
 
 (defn make-symbol [(name (slice u8)) (at (ptr Sexp))] (-> (ptr Sexp))
   (located (rd/KSym name) at))
@@ -220,10 +267,85 @@
 (defn make-string [(t (slice u8)) (at (ptr Sexp))] (-> (ptr Sexp)) (located (rd/KStr t) at))
 
 (defn make-sequence [(items (List (ptr Sexp))) (vector bool) (at (ptr Sexp))] (-> (ptr Sexp))
-  (let [(mut out) (ArrayList::new [Sexp] (heap))]
+  ;; Exactly as long as it is: syntax lives as long as the compiler does.
+  (let [(mut out) (ArrayList::new [Sexp] (syntax-heap))]
+    (reserve! (mut out) (len (load (.items items))))
     (for item (slice (load (.items items))) (push! (mut out) (load item)))
-    (let [boxed (alloc/box! (heap) (ArrayList Sexp) (load out))]
+    (let [boxed (alloc/box! (syntax-heap) (ArrayList Sexp) (load out))]
       (located (if vector (rd/KVec boxed) (rd/KList boxed)) at))))
+
+;;; ITEMS's elements as a list or vector placed where AT is, sharing ITEMS's
+;;; storage when it has its own: a syntax node's items never change once it
+;;; is made. None when ITEMS is a view of another list's.
+(defn share-sequence [(items (ptr Sexp)) (vector bool) (at (ptr Sexp))] (-> (Option (ptr Sexp)))
+  (match (.kind items)
+    (rd/KList [xs] (Some (located (if vector (rd/KVec xs) (rd/KList xs)) at)))
+    (rd/KVec [xs] (Some (located (if vector (rd/KVec xs) (rd/KList xs)) at)))
+    (_ (None))))
+
+;;; ---- promoting what a metaprogram returns ----------------------------------------
+;;; A metaprogram's scratch memory lasts until it returns; what it returns is
+;;; promoted into the compiler's: every node, item array and text of the
+;;; syntax that lies in one of the N scratch ranges [lo, hi) at RANGES (2N
+;;; words) is copied to the heap. Syntax outside them is fixed up in place.
+
+(defn in-scratch? [(address i64) (ranges (ptr i64)) (n i64)] (-> bool)
+  (let [(mut found) false]
+    (for i (range 0 n)
+      (when (and (>= address (load (primitive/index ranges (* 2 i))))
+                 (< address (load (primitive/index ranges (+ (* 2 i) 1)))))
+        (set! found true)))
+    found))
+
+(defn promote-text [(t (slice u8)) (ranges (ptr i64)) (n i64)] (-> (slice u8))
+  (if (and (> (len t) 0) (in-scratch? (primitive/cast i64 (data t)) ranges n))
+      (concat t "")
+      t))
+
+;;; ITEMS's elements, in the heap when ITEMS or its storage is scratch.
+(defn promote-items [(xs (ptr (ArrayList Sexp))) (ranges (ptr i64)) (n i64)] (-> (ptr (ArrayList Sexp)))
+  (if (or (in-scratch? (primitive/cast i64 xs) ranges n)
+          (in-scratch? (primitive/cast i64 (.data xs)) ranges n))
+      (let [(mut out) (ArrayList::new [Sexp] (heap))]
+        (reserve! (mut out) (len (load xs)))
+        (for i (range 0 (len (load xs))) (push! (mut out) (get (load xs) i)))
+        (let [boxed (alloc/box! (heap) (ArrayList Sexp) (load out))]
+          (for i (range 0 (len (load boxed))) (promote-node! (elem boxed i) ranges n))
+          boxed))
+      (do (for i (range 0 (len (load xs))) (promote-node! (elem xs i) ranges n))
+          xs)))
+
+;;; A view or a joined list, laid out as a plain list in the heap.
+(defn flatten-items [(node (ptr Sexp)) (ranges (ptr i64)) (n i64)] (-> (ptr (ArrayList Sexp)))
+  (let [(mut out) (ArrayList::new [Sexp] (heap))
+        count (rd/sexp-count node)]
+    (reserve! (mut out) count)
+    (for i (range 0 count) (push! (mut out) (load (rd/sexp-nth node i))))
+    (let [boxed (alloc/box! (heap) (ArrayList Sexp) (load out))]
+      (for i (range 0 (len (load boxed))) (promote-node! (elem boxed i) ranges n))
+      boxed)))
+
+;;; NODE's own pointers fixed up in place.
+(defn promote-node! [(node (ptr Sexp)) (ranges (ptr i64)) (n i64)] (-> void)
+  (match (.kind node)
+    (rd/KSym [s] (set! (.kind node) (rd/KSym (promote-text s ranges n))))
+    (rd/KKw [s] (set! (.kind node) (rd/KKw (promote-text s ranges n))))
+    (rd/KStr [s] (set! (.kind node) (rd/KStr (promote-text s ranges n))))
+    (rd/KCStr [s] (set! (.kind node) (rd/KCStr (promote-text s ranges n))))
+    (rd/KList [xs] (set! (.kind node) (rd/KList (promote-items xs ranges n))))
+    (rd/KVec [xs] (set! (.kind node) (rd/KVec (promote-items xs ranges n))))
+    (rd/KView [_] (set! (.kind node) (rd/KList (flatten-items node ranges n))))
+    (rd/KSeg [_] (set! (.kind node) (rd/KList (flatten-items node ranges n))))
+    (_ 0))
+  0)
+
+;;; S promoted: a copy when S itself is scratch.
+(defn promote-syntax [(s (ptr Sexp)) (ranges (ptr i64)) (n i64)] (-> (ptr Sexp))
+  (if (null? s)
+      s
+      (let [out (if (in-scratch? (primitive/cast i64 s) ranges n) (box (load s)) s)]
+        (promote-node! out ranges n)
+        out)))
 
 ;;; The source text of a node, as Coil prints it.
 (defn syntax-text [(s (ptr Sexp))] (-> (slice u8))
