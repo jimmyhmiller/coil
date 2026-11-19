@@ -64,12 +64,12 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - **coil-factory** (84k lines, agent orchestration with an HTTP client on the bundled libcurl): builds; `--version`, `--help` and `agent guide` print what the reference's build prints. The rest of its commands start daemons and agents, so they haven't been run.
   - **async-rust-debugger** (a Rust async debugger on LLDB, C++ bindings, many `cimport`s): builds. Its JSON protocol (`async_capabilities`, `open`, `modules`) answers as the reference's build does. LLDB lists modules in an order that varies between runs, so the answers are the same as sets.
   - **ai-markdown** (a native macOS app): builds, `cimport`s of system headers included; it's a GUI, so it hasn't been run.
-  - **coil-stogir-declarative** (the declarative backend's own fuzzer): builds; 600 fuzzed programs compile and run with output identical to the reference's build. It's 1.8x slower (3.0 s vs 1.65 s), a gap to look into.
+  - **coil-stogir-declarative** (the declarative backend's own fuzzer): builds; 600 fuzzed programs compile and run with output identical to the reference's build. Ours runs in 0.70 s native and 0.36 s through LLVM; the reference's build takes 1.43 s.
   - **lith** (13k lines, a terminal app on AppKit and Ghostty): builds and links, including its `[native-dependencies]` provider. It's a GUI, so it hasn't been run.
 - **Compatibility evidence:**
   - Corpus: **all 9 programs pass on both backends (18/18 runs)**: ownership, sums_match, memory, control_collections, types_traits, ffi_abi, machine_code, numerics, comptime.
   - `tests/projects.sh`: 3/3, including `[native-dependencies]` with a provider that builds an archive.
-  - `tests/run.sh`: 66/66, each compared with the reference natively and through LLVM. That includes build errors, with their source positions and messages.
+  - `tests/run.sh`: 68/68, each compared with the reference natively and through LLVM. That includes build errors, with their source positions and messages.
   - `tests/examples.sh`: the reference repo's 47 example programs; **44/45 that the reference builds pass**, natively and through LLVM. The one left, `jit_sdk`, embeds the reference compiler's own JIT (`coil.compiler.jit_api`).
 - **Explicit "not implemented yet" errors that remain:**
   - `transform`, `transform-once`, and checker `:phase`
@@ -109,9 +109,10 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   | compiler built by | time |
   |---|---|
   | reference (stage 1) | 14.1 s |
-  | itself, `-O1` | 19.8 s |
-  | itself, `-O2` | 9.3 s |
-  | itself, LLVM | 11.0 s |
+  | itself, `-O2` | 7.0 s |
+  | itself, LLVM | 6.8 s |
+
+  An aggregate given to a Coil function is passed where it lies, as the reference passes it: the callee cannot write a by-value parameter, and the checker rejects writes to one, as the reference does. Copying each one had made our code about 2x slower. C callees and calls through function pointers still get a copy.
 
   For comparison, `coil build` of this project (the reference compiling the rewrite) takes 10.8 s.
 
