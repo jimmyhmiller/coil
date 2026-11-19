@@ -40,20 +40,37 @@ build/debug/rewrite build FILE -o OUT [--backend native|llvm]   # also: run, che
 REWRITE_TRACE=1            # prints each function as it is lowered
 ```
 
-## Status (2026-11-19, later)
+## Status (2026-11-19, evening)
 
-- `tests/run.sh`: 43/43. Each program's exit status and stdout are compared with the reference, natively and through LLVM. `;; build-error:` covers checks that run only on build, including their source positions.
-- Corpus: **ownership, sums_match, memory, control_collections, types_traits, ffi_abi and machine_code pass** on both backends (14/18 runs).
-  - numerics: everything but SIMD passes (128-bit integers are done). SIMD is in progress: `vec`/`mask` types and their layout are in; the vector operations are next, as a lanes language (`dsls/lanes`, `src/vectors.lanes`), plus `<N x T>` in inline IR.
-  - comptime: whole-program `checker` registrations need per-node answers (type, declaration, alias, scope, macro provenance) and about a dozen reflection host primitives.
-- Explicit "not implemented yet" errors:
-  - `transform`, `transform-once`, `checker`
-  - a Coil body under a `:shim` convention (the reference uses a trampoline); function pointers to pinned-convention functions
-  - comptime in a generic body (`code-specialized-value`), custom struct options
-- Known divergences, each noted where it is in the code:
+- **Compatibility evidence:**
+  - Corpus: **all 9 programs pass on both backends (18/18 runs)**: ownership, sums_match, memory, control_collections, types_traits, ffi_abi, machine_code, numerics, comptime.
+  - `tests/run.sh`: 46/46, each compared with the reference natively and through LLVM. That includes build errors, with their source positions and messages.
+- **Explicit "not implemented yet" errors that remain:**
+  - `transform`, `transform-once`, and checker `:phase`
+  - a Coil body under a `:shim` convention (the reference uses a trampoline)
+  - function pointers to pinned-convention functions
+- **Known divergences**, each noted where it is in the code:
   - generic element indexing decides "bare type parameter" by instance type arguments
-  - `Callable::call` on a function pointer is checked as `call-ptr`, standing in for the prelude's pack impl
+  - `Callable::call` on a function pointer is checked as `call-ptr`
   - static move checking (use after move) is not done; runtime drops are right
+  - an out-of-range literal's error differs in wording and column
+
+## Measurements (2026-11-19; kept apart from status)
+
+- **Authored code:**
+  - The rewrite's `src` is 14.7k lines: Loom 13.1k, logic 0.7k, judge 0.5k, prims 0.26k, lanes 0.2k.
+  - The language compilers in `dsls/` are 3.9k, of which the vendored lang-kit is 1.3k.
+  - The reference compiler is 197k (`../coil/src/compiler`), which also covers wasm, the CLI, lint, fmt and the test runner.
+  - Both use the same declarative backend (29.5k).
+- **Compile time** (debug build of the rewrite, which is what `coil build` makes; the reference's is cached):
+
+  | program | reference | rewrite native | rewrite LLVM |
+  |---|---|---|---|
+  | types_traits | 0.26 s | 0.34 s | 0.75 s |
+  | numerics | 0.26 s | 0.32 s | 0.96 s |
+  | comptime | 11.7 s | 0.50 s | 1.14 s |
+
+- **Generated code**, a Collatz plus ArrayList benchmark: reference 1.43 s, rewrite native 2.71 s (the backend's quick direct plan), rewrite LLVM 0.51 s.
 
 ## Where things are
 
@@ -66,8 +83,8 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 
 ## Next
 
-1. SIMD: the lanes language and table, vector lowering, `<N x T>` inline IR. Then numerics passes.
-2. Comptime checkers: record per-node answers while checking; the reflection host primitives.
-3. Move the remaining checking out of `check.loom` into `.judge`/`.logic`: calls, quasiquote templates. Write the elaboration walk as rewrite rules.
+1. Performance of native output: the quick direct a64 plan is 1.9x slower than the reference. Use the declarative backend's optimizing pipeline where the reference does.
+2. Real projects and self-hosting: build the reference compiler's sources and other Coil projects with the rewrite.
+3. Move the remaining checking out of `check.loom` into `.judge`/`.logic`: calls, quasiquote templates. Write the elaboration walk as rewrite rules; give `wide.loom` and lowering a language.
 4. Static move checking as a dataflow relation.
-5. A lowering language for `lower.loom`; self-hosting; x86-64/ELF.
+5. transform registrations; x86-64/ELF.
