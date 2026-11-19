@@ -1,0 +1,47 @@
+#!/bin/sh
+# Differential tests. Each tests/programs/NAME.coil starts with comment lines:
+#   ;; expect: N          the program exits with status N
+#   ;; error: TEXT        checking fails with a diagnostic containing TEXT
+#   ;; flags: ...         extra flags for the rewrite compiler
+# The reference compiler (`coil`) must agree with the expectation; the rewrite
+# must match it with the native backend and, for `expect`, the LLVM backend.
+# Usage: tests/run.sh [-q] [NAME-SUBSTRING]
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+rewrite="$root/build/debug/rewrite"
+quiet=0
+if [ "${1:-}" = "-q" ]; then quiet=1; shift; fi
+filter=${1:-}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+pass=0; fail=0; failed=""
+for t in "$root"/tests/programs/*.coil; do
+  name=$(basename "$t" .coil)
+  case "$name" in *"$filter"*) ;; *) continue ;; esac
+  expect=$(sed -n 's/^;; expect: //p' "$t" | head -1)
+  error=$(sed -n 's/^;; error: //p' "$t" | head -1)
+  flags=$(sed -n 's/^;; flags: //p' "$t" | head -1)
+  ok=1; why=""
+  if [ -n "$expect" ]; then
+    coil build "$t" -o "$tmp/ref" >"$tmp/ref.log" 2>&1 && "$tmp/ref" >/dev/null 2>&1; got=$?
+    [ "$got" = "$expect" ] || { ok=0; why="reference exited $got"; }
+    for backend in native llvm; do
+      [ $ok = 1 ] || break
+      if $rewrite build "$t" -o "$tmp/$backend" --backend $backend $flags >"$tmp/$backend.log" 2>&1; then
+        "$tmp/$backend" >/dev/null 2>&1; got=$?
+        [ "$got" = "$expect" ] || { ok=0; why="$backend exited $got"; }
+      else
+        ok=0; why="$backend failed to build: $(head -3 "$tmp/$backend.log" | tr '\n' ' ')"
+      fi
+    done
+  elif [ -n "$error" ]; then
+    if coil check "$t" >"$tmp/ref.log" 2>&1; then ok=0; why="reference accepted it"; fi
+    if $rewrite check "$t" $flags >"$tmp/rw.log" 2>&1; then ok=0; why="rewrite accepted it";
+    elif ! grep -qF -- "$error" "$tmp/rw.log"; then ok=0; why="rewrite said: $(head -1 "$tmp/rw.log")"; fi
+  else
+    ok=0; why="no expectation"
+  fi
+  if [ $ok = 1 ]; then pass=$((pass+1)); [ $quiet = 1 ] || echo "ok   $name";
+  else fail=$((fail+1)); failed="$failed $name"; echo "FAIL $name: $why"; fi
+done
+echo "$pass passed, $fail failed"
+[ $fail = 0 ]

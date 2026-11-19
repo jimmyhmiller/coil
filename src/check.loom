@@ -189,10 +189,33 @@ fn diverges(items: List[Expr]) -> bool {
 fn coerce(e: Expr, want: Type) -> Result[Expr] {
   if same_type(e.ty, want) or is_never(e.ty) { return Ok(e); }
   if is_void(want) { return Ok(e); }
+  // A mutable borrow serves where a pointer or a shared borrow is wanted.
+  match e.ty {
+    TRef(m, inner) => match want {
+      TPtr(w) => if same_type(inner, w) { return Ok(expr(e.kind, want, e.at)); },
+      TRef(false, w) => if same_type(inner, w) { return Ok(expr(e.kind, want, e.at)); },
+      _ => {}
+    },
+    _ => {}
+  }
   reject "expected {type_text(want)}, found {type_text(e.ty)}" at e.at;
 }
 
 fn check_as(fx: Fx, s: Syntax, want: Type) -> Result[Expr] {
+  // A (mut x) local given where a pointer to its type is wanted is its address.
+  if loom::syntax_symbol?(s) {
+    if let Some(l) = find_local(fx, loom::syntax_name(s)) {
+      if l.mutable and not same_type(l.ty, want) {
+        let pointee = match want { TPtr(t) => Some(t), TRef(_, t) => Some(t), _ => None };
+        if let Some(t) = pointee {
+          if same_type(t, l.ty) {
+            l.addressed = true;
+            return Ok(expr(EAddr(l), want, s));
+          }
+        }
+      }
+    }
+  }
   let e = try check(fx, s, Some(want));
   coerce(e, want)
 }
@@ -279,6 +302,7 @@ fn check_symbol(fx: Fx, s: Syntax, name: Text, want: Option[Type]) -> Result[Exp
       for p in f.params { ps.push(p.ty); }
       Ok(expr(EFnAddr(f), TFn(f.cc, ps, f.result, f.variadic), s))
     }
+    Some(DVariant(v)) => construct_variant(fx, s, v, List[Syntax](), want),
     Some(_) => reject "{name} is not a value" at s,
     None => reject "unknown name {name}" at s,
   }
@@ -286,8 +310,17 @@ fn check_symbol(fx: Fx, s: Syntax, name: Text, want: Option[Type]) -> Result[Exp
 
 fn check_form(fx: Fx, s: Syntax, want: Option[Type]) -> Result[Expr] {
   let head = loom::syntax_nth(s, 0);
+  // The reader reads the ascription head `:` as a keyword with no name.
+  if loom::syntax_keyword_is?(head, "") {
+    if let Some(e) = try check_special(fx, s, ":", want) { return Ok(e); }
+  }
   if loom::syntax_symbol?(head) {
     let name = loom::syntax_name(head);
+    if len(name) > 1 and name[0] == '.' and name[1] != '.' {
+      if loom::syntax_count(s) != 2 { reject "expected (.field value)" at s; }
+      let base = try check(fx, loom::syntax_nth(s, 1), None);
+      return member(fx, base, loom::slice_text(name, 1, len(name)), head);
+    }
     if not has_local(fx, name) {
       if let Some(e) = try check_special(fx, s, name, want) { return Ok(e); }
     }
@@ -313,14 +346,27 @@ fn check_special(fx: Fx, s: Syntax, name: Text, want: Option[Type]) -> Result[Op
     "break" => Ok(Some(try check_break(fx, s))),
     "continue" => Ok(Some(try check_continue(fx, s))),
     "block*" => Ok(Some(try check_block(fx, s, want))),
-    ":" => {
+    "match" => Ok(Some(try check_match(fx, s, want))),
+    "mut" => {
       match s {
-        #(: $value $ty) => {
-          let t = try resolve_type(fx.c, fx.m, fx.tparams, ty);
-          Ok(Some(try check_as(fx, value, t)))
+        #(mut $name) => {
+          if not loom::syntax_symbol?(name) { reject "(mut x) borrows a local" at name; }
+          match find_local(fx, loom::syntax_name(name)) {
+            Some(l) => {
+              if not l.mutable { reject "cannot borrow {l.name} mutably: it is not (mut {l.name})" at name; }
+              l.addressed = true;
+              Ok(Some(expr(EAddr(l), TRef(true, l.ty), s)))
+            }
+            None => reject "unknown local {loom::syntax_name(name)}" at name,
+          }
         }
-        _ => reject "expected (: value Type)" at s,
+        _ => reject "expected (mut name)" at s,
       }
+    }
+    ":" => {
+      if loom::syntax_count(s) != 3 { reject "expected (: value Type)" at s; }
+      let t = try resolve_type(fx.c, fx.m, fx.tparams, loom::syntax_nth(s, 2));
+      Ok(Some(try check_as(fx, loom::syntax_nth(s, 1), t)))
     }
     _ => Ok(None),
   }
@@ -414,7 +460,10 @@ fn check_set(fx: Fx, s: Syntax) -> Result[Expr] {
           None => reject "unknown local {loom::syntax_name(place)}" at place,
         }
       } else {
-        reject "this place cannot be assigned yet" at place
+        let target = try check(fx, place, None);
+        if not place?(target) { reject "this is not a place that can be assigned" at place; }
+        let v = try check_as(fx, value, target.ty);
+        Ok(expr(EAssign(target, v), TVoid, s))
       }
     }
     _ => reject "expected (set! place value)" at s,
@@ -495,6 +544,8 @@ fn check_call(fx: Fx, s: Syntax, want: Option[Type]) -> Result[Expr] {
         if f.kind == "primitive" { return check_primitive(fx, s, f.opcode, args, want); }
         return check_direct_call(fx, s, f, args);
       }
+      Some(DStruct(def)) => return construct_struct(fx, s, def, args, want),
+      Some(DVariant(v)) => return construct_variant(fx, s, v, args, want),
       Some(_) => reject "{name} cannot be called" at head,
       None => reject "call to undefined function {name}" at head,
     }
@@ -573,6 +624,17 @@ fn check_primitive(fx: Fx, s: Syntax, op: Text, args: List[Syntax], want: Option
         // The first member of the group that is not a literal decides.
         var decided = false;
         var ty = TVoid;
+        // A (mut x) local given where a pointer is wanted is its address.
+        if kind == "pointer" and loom::syntax_symbol?(operands[i]) {
+          if let Some(l) = find_local(fx, loom::syntax_name(operands[i])) {
+            if l.mutable and not is_pointer(l.ty) {
+              l.addressed = true;
+              checked.set_at(i, expr(EAddr(l), TPtr(l.ty), operands[i]));
+              decided = true;
+              ty = TPtr(l.ty);
+            }
+          }
+        }
         for j in i..n {
           if not decided and (j == i or same_as(rule.operands[j], i)) and not loom::syntax_int?(operands[j]) {
             let e = try check(fx, operands[j], group_want);
@@ -652,4 +714,261 @@ fn kind_admits(kind: Text, t: Type) -> bool {
     "code" => match t { TCode => true, _ => false },
     _ => true,
   }
+}
+
+// ---- aggregates ----------------------------------------------------------------
+
+// A field of a struct value, or of the struct a pointer points at.
+fn member(fx: Fx, base: Expr, name: Text, at: Syntax) -> Result[Expr] {
+  var value = base;
+  match base.ty {
+    TPtr(inner) => { value = expr(ELoad(base), inner, base.at); }
+    TRef(_, inner) => { value = expr(ELoad(base), inner, base.at); }
+    _ => {}
+  }
+  match value.ty {
+    TStruct(def, args) => {
+      let layout = struct_layout(def, args);
+      for i in 0..len(def.fields) {
+        let f = def.fields[i];
+        if f.name == name {
+          return Ok(expr(EMember(value, layout.offsets[i]), subst(f.ty, def.tparams, args), at));
+        }
+      }
+      reject "{type_text(value.ty)} has no field {name}" at at;
+    }
+    _ => reject "{type_text(value.ty)} has no fields" at at,
+  }
+}
+
+// Whether an expression names storage: a local, a member of a place, or
+// what a pointer points at.
+fn place?(e: Expr) -> bool {
+  match e.kind {
+    ELocal(l) => { l.addressed = true; true }
+    EMember(base, _) => match base.kind {
+      ELoad(_) => true,
+      _ => place?(base),
+    },
+    ELoad(_) => true,
+    _ => false,
+  }
+}
+
+// Arguments to a constructor: :name value pairs, or values in field order.
+fn field_arguments(fx: Fx, s: Syntax, fields: List[Field], args: List[Syntax]) -> Result[List[Syntax]] {
+  let out = List[Syntax]();
+  if len(args) > 0 and loom::syntax_keyword?(args[0]) {
+    for f in fields { out.push(loom::null_syntax()); }
+    if len(args) % 2 != 0 { reject "named arguments come in :name value pairs" at s; }
+    var i = 0;
+    while i < len(args) {
+      if not loom::syntax_keyword?(args[i]) { reject "expected a :field name" at args[i]; }
+      let name = loom::syntax_keyword_name(args[i]);
+      var found = -1;
+      for k in 0..len(fields) { if fields[k].name == name { found = k; } }
+      if found < 0 { reject "no field :{name}" at args[i]; }
+      if not loom::null?(out[found]) { reject "the field :{name} is given twice" at args[i]; }
+      out.set_at(found, args[i + 1]);
+      i += 2;
+    }
+    for k in 0..len(fields) {
+      if loom::null?(out[k]) { reject "constructor is missing field :{fields[k].name}" at s; }
+    }
+  } else {
+    if len(args) != len(fields) { reject "expected {len(fields)} fields, found {len(args)}" at s; }
+    for a in args { out.push(a); }
+  }
+  Ok(out)
+}
+
+// The type arguments of a generic aggregate: from what the context wants when
+// that is an instance of it, otherwise inferred from the field values.
+fn construct_args(fx: Fx, s: Syntax, tparams: List[Text], fields: List[Field], values: List[Syntax],
+                  wanted: Option[List[Type]]) -> Result[List[Expr]] {
+  let bound = Map[Text, Type]();
+  match wanted {
+    Some(args) => { for i in 0..len(tparams) { bound.put(tparams[i], args[i]); } }
+    None => {}
+  }
+  let checked = List[Expr]();
+  for i in 0..len(fields) {
+    let ft = fields[i].ty;
+    let known = subst_bound(ft, bound);
+    let e = if open?(known) { try check(fx, values[i], None) } else { try check_as(fx, values[i], known) };
+    if open?(known) and not unify(ft, e.ty, bound) {
+      reject "expected {type_text(ft)}, found {type_text(e.ty)}" at values[i];
+    }
+    checked.push(e);
+  }
+  for name in tparams {
+    if not bound.has?(name) { reject "cannot infer the type parameter {name}; write the type" at s; }
+  }
+  Ok(checked)
+}
+
+fn subst_bound(t: Type, bound: Map[Text, Type]) -> Type {
+  match t {
+    TParam(n) => match bound.find(n) { Some(x) => x, None => t },
+    TPtr(x) => TPtr(subst_bound(x, bound)),
+    TRef(m, x) => TRef(m, subst_bound(x, bound)),
+    TSlice(x) => TSlice(subst_bound(x, bound)),
+    TArray(x, n) => TArray(subst_bound(x, bound), n),
+    TStruct(d, xs) => TStruct(d, subst_bound_all(xs, bound)),
+    TSum(d, xs) => TSum(d, subst_bound_all(xs, bound)),
+    TFn(cc, ps, r, v) => TFn(cc, subst_bound_all(ps, bound), subst_bound(r, bound), v),
+    _ => t,
+  }
+}
+
+fn subst_bound_all(ts: List[Type], bound: Map[Text, Type]) -> List[Type] {
+  let out = List[Type]();
+  for t in ts { out.push(subst_bound(t, bound)); }
+  out
+}
+
+fn bound_args(tparams: List[Text], bound: Map[Text, Type]) -> List[Type] {
+  let out = List[Type]();
+  for name in tparams {
+    match bound.find(name) { Some(t) => out.push(t), None => out.push(TVoid) }
+  }
+  out
+}
+
+fn construct_struct(fx: Fx, s: Syntax, def: StructDef, args: List[Syntax], want: Option[Type]) -> Result[Expr] {
+  try ensure_struct(fx.c, def);
+  let values = try field_arguments(fx, s, def.fields, args);
+  let wanted = match want { Some(TStruct(d, xs)) => if loom::same?(d, def) { Some(xs) } else { None }, _ => None };
+  let checked = try construct_args(fx, s, def.tparams, def.fields, values, wanted);
+  let targs = try infer_from(def.tparams, def.fields, checked, wanted, s);
+  let t = TStruct(def, targs);
+  let layout = struct_layout(def, targs);
+  let inits = List[FieldInit]();
+  for i in 0..len(def.fields) {
+    let ft = subst(def.fields[i].ty, def.tparams, targs);
+    inits.push(FieldInit { offset: layout.offsets[i], value: try coerce(checked[i], ft) });
+  }
+  Ok(expr(ERecord(inits), t, s))
+}
+
+fn infer_from(tparams: List[Text], fields: List[Field], checked: List[Expr], wanted: Option[List[Type]],
+              at: Syntax) -> Result[List[Type]] {
+  match wanted {
+    Some(xs) => return Ok(xs),
+    None => {}
+  }
+  let bound = Map[Text, Type]();
+  for i in 0..len(fields) {
+    if not unify(fields[i].ty, checked[i].ty, bound) {
+      reject "expected {type_text(fields[i].ty)}, found {type_text(checked[i].ty)}" at checked[i].at;
+    }
+  }
+  for name in tparams {
+    if not bound.has?(name) { reject "cannot infer the type parameter {name}; write the type" at at; }
+  }
+  Ok(bound_args(tparams, bound))
+}
+
+fn construct_variant(fx: Fx, s: Syntax, v: Variant, args: List[Syntax], want: Option[Type]) -> Result[Expr] {
+  let def = v.sum;
+  try ensure_sum(fx.c, def);
+  let values = try field_arguments(fx, s, v.fields, args);
+  let wanted = match want { Some(TSum(d, xs)) => if loom::same?(d, def) { Some(xs) } else { None }, _ => None };
+  let checked = try construct_args(fx, s, def.tparams, v.fields, values, wanted);
+  let targs = try infer_from(def.tparams, v.fields, checked, wanted, s);
+  let t = TSum(def, targs);
+  let offsets = payload_offsets(v.fields, def.tparams, targs);
+  let inits = List[FieldInit]();
+  for i in 0..len(v.fields) {
+    let ft = subst(v.fields[i].ty, def.tparams, targs);
+    inits.push(FieldInit { offset: offsets[i], value: try coerce(checked[i], ft) });
+  }
+  Ok(expr(EVariant(v.index, inits), t, s))
+}
+
+// (match subject (Variant [binders...] body...) ... (_ body...))
+fn check_match(fx: Fx, s: Syntax, want: Option[Type]) -> Result[Expr] {
+  if loom::syntax_count(s) < 2 { reject "expected (match value arms...)" at s; }
+  var subject = try check(fx, loom::syntax_nth(s, 1), None);
+  match subject.ty {
+    TPtr(inner) => { subject = expr(ELoad(subject), inner, subject.at); }
+    TRef(_, inner) => { subject = expr(ELoad(subject), inner, subject.at); }
+    _ => {}
+  }
+  let def = match subject.ty {
+    TSum(d, _) => d,
+    _ => reject "match expects a sum value, got {type_text(subject.ty)}" at loom::syntax_nth(s, 1),
+  };
+  let targs = match subject.ty { TSum(_, xs) => xs, _ => List[Type]() };
+  let arms = List[Arm]();
+  let covered = Map[i64, bool]();
+  var otherwise = false;
+  var result: Option[Type] = want;
+  for k in 2..loom::syntax_count(s) {
+    let arm = loom::syntax_nth(s, k);
+    if not loom::syntax_list?(arm) or loom::syntax_count(arm) < 1 { reject "expected a match arm (Variant [names] body...)" at arm; }
+    let pattern = loom::syntax_nth(arm, 0);
+    let outer = push_scope(fx);
+    var tag = -1;
+    let binds = List[Bind]();
+    var body_start = 1;
+    if loom::syntax_symbol_is?(pattern, "_") {
+      otherwise = true;
+    } else {
+      let name = try symbol_name(pattern);
+      let v = try variant_named(fx, def, name, pattern);
+      tag = v.index;
+      if covered.has?(tag) { reject "the variant {name} is matched twice" at pattern; }
+      covered.put(tag, true);
+      let offsets = payload_offsets(v.fields, def.tparams, targs);
+      if loom::syntax_count(arm) >= 2 and loom::syntax_vector?(loom::syntax_nth(arm, 1)) {
+        let names = loom::syntax_items_from(loom::syntax_nth(arm, 1), 0);
+        if len(names) != len(v.fields) {
+          reject "{name} has {len(v.fields)} fields, the pattern names {len(names)}" at loom::syntax_nth(arm, 1);
+        }
+        for i in 0..len(names) {
+          let b = names[i];
+          let bname = try symbol_name(b);
+          if bname != "_" {
+            let l = new_local(fx.c, bname, subst(v.fields[i].ty, def.tparams, targs), false, b);
+            bind(fx, l);
+            binds.push(Bind { local: l, offset: offsets[i] });
+          }
+        }
+        body_start = 2;
+      } else {
+        reject "arm '{name}': expected a bind vector" at arm;
+      }
+    }
+    let body = try check_body(fx, loom::syntax_items_from(arm, body_start), result, arm);
+    fx.scope = outer;
+    match result {
+      None => if not is_never(body.ty) { result = Some(body.ty); },
+      Some(_) => {}
+    }
+    arms.push(Arm { tag: tag, binds: binds, body: body });
+  }
+  if not otherwise {
+    for v in def.variants {
+      if not covered.has?(v.index) { reject "non-exhaustive match: {v.name} is not covered" at s; }
+    }
+  }
+  // Arms that agree give the match their type; otherwise it is a statement.
+  var ty = TNever;
+  var agree = true;
+  for a in arms {
+    if not is_never(a.body.ty) {
+      if is_never(ty) { ty = a.body.ty; }
+      else if not same_type(ty, a.body.ty) { agree = false; }
+    }
+  }
+  if not agree { ty = TVoid; }
+  Ok(expr(EMatch(subject, arms), ty, s))
+}
+
+fn variant_named(fx: Fx, def: SumDef, name: Text, at: Syntax) -> Result[Variant] {
+  let slash = find_byte(name, '/');
+  let short = if slash >= 0 { loom::slice_text(name, slash + 1, len(name)) } else { name };
+  for v in def.variants { if v.name == short { return Ok(v); } }
+  reject "{def.name} has no variant {name}" at at;
 }
