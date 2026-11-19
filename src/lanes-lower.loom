@@ -1,0 +1,641 @@
+// Vector operations carried out lane by lane: each rule of vectors.lanes,
+// its meaning evaluated for every lane into CIR with the scalar primitives
+// at the lane type. A vector lives in memory (its lanes at their offsets, a
+// mask's one bit each); the lane count is known, so the lanes are unrolled.
+use rewrite.model *;
+use rewrite.types *;
+use rewrite.lower *;
+use rewrite.lane-rules *;
+use rewrite.vectors as vectors;
+use rewrite.primitive-table as table;
+use rewrite.primitive-rules *;
+use native.cir as cir;
+use native.cir-ops as cop;
+
+// A lane's value: its CIR value and scalar type. LOOSE: an integer written,
+// or i, n or width, which takes the type of what it meets. KNOWN: its value
+// while compiling, when it has one.
+record LaneValue { v: u32, ty: Type, loose: bool, known: Option[i64] }
+
+// A name bound by a let, or a combiner's operand.
+record Binding { name: Text, value: LaneValue }
+
+record LaneCx {
+  lx: Lx,
+  rule: VectorRule,
+  args: List[Expr],
+  values: List[u32],
+  result: Type,
+  // The lane being computed, and the result's lane count.
+  lane: i64,
+  count: i64,
+  // The lanes width, signed and float describe.
+  subject: Type,
+  env: List[Binding],
+  // rank(m) at each lane, for each mask m that asks.
+  ranks: Map[Text, List[u32]],
+  // The result's storage, for put.
+  slot: u32,
+}
+
+fn lower_vector(lx: Lx, e: Expr, op: Text, args: List[Expr]) -> u32 {
+  let rule = match vectors::vector_rule(loom::slice_text(op, 7, len(op))) {
+    Some(r) => r,
+    None => fail "lowering the unknown vector operation {op}",
+  };
+  let values = match lower_operands(lx, args) { Some(vs) => vs, None => return none() };
+  var subject = lane_type(e.ty);
+  var first_count = 0;
+  var found = false;
+  for a in args {
+    match a.ty { TVec(elem, _) => if not found { subject = elem; first_count = vector_lanes(a.ty); found = true; }, _ => {} }
+  }
+  let count = match e.ty { TVec(_, _) => vector_lanes(e.ty), _ => first_count };
+  let cx = LaneCx { lx: lx, rule: rule, args: args, values: values, result: e.ty, lane: 0, count: count,
+                    subject: subject, env: List[Binding](), ranks: Map[Text, List[u32]](), slot: none() };
+  // The ranks a meaning asks for, computed before any lane branches, so
+  // every lane's code sees them.
+  let ranked = List[Text]();
+  match rule.meaning {
+    MEach(_, guard, value) => {
+      match guard { Some(g) => ranked_masks(g, ranked), None => {} }
+      ranked_masks(value, ranked);
+    }
+    _ => {}
+  }
+  for name in ranked { rank_values(cx, name); }
+  match rule.meaning {
+    MEach(start, guard, value) => lower_each(cx, start, guard, value),
+    MFold(combiner, init, each) => lower_fold(cx, combiner, init, each),
+    MScan(combiner) => lower_scan(cx, combiner),
+    MIs(value) => as_type(cx, eval(cx, value, Some(e.ty)), e.ty).v,
+  }
+}
+
+fn lane_type(t: Type) -> Type { match t { TVec(elem, _) => elem, _ => t } }
+
+// ---- meanings ----------------------------------------------------------------------
+
+fn lower_each(cx: LaneCx, start: Option[Text], guard: Option[LaneExpr], value: LaneExpr) -> u32 {
+  let lx = cx.lx;
+  let f = lx.f;
+  let vector = match cx.result { TVec(_, _) => true, _ => false };
+  if vector {
+    cx.slot = new_slot(lx, cx.result);
+    match start {
+      Some(name) => copy_bytes(lx, cx.slot, cx.values[operand_index(cx, name)], size_of(cx.result)),
+      None => { cir::op1_inst!(f, cop::OP_MEMZERO, cop::T_VOID, cx.slot, round_up(size_of(cx.result), 8), 0); }
+    }
+  }
+  // Effects: a guarded meaning, a store or put, or one with a scalar
+  // result; otherwise each lane's value is the result's lane.
+  let effects = not vector or effect_only?(value) or is_some_guard(guard);
+  for i in 0..cx.count {
+    cx.lane = i;
+    cx.env = List[Binding]();
+    if effects {
+      match guard {
+        Some(g) => {
+          let c = eval(cx, g, Some(TBool));
+          match c.known {
+            Some(k) => if k != 0 { eval(cx, value, None); },
+            None => {
+              let yes = cir::new_block!(f);
+              let join = cir::new_block!(f);
+              cir::condbr!(f, c.v, yes, join);
+              cir::set_block!(f, yes);
+              eval(cx, value, None);
+              cir::br!(f, join);
+              cir::set_block!(f, join);
+            }
+          }
+        }
+        None => { eval(cx, value, None); }
+      }
+    } else {
+      let lane = lane_type(cx.result);
+      let v = as_type(cx, eval(cx, value, Some(lane)), lane);
+      store_lane(cx, cx.slot, cx.result, word(cx, i), v.v);
+    }
+  }
+  if vector { cx.slot } else if is_void(cx.result) { none() } else { int_const(lx, 0) }
+}
+
+fn is_some_guard(g: Option[LaneExpr]) -> bool { match g { Some(_) => true, None => false } }
+
+fn effect_only?(e: LaneExpr) -> bool {
+  match e { LOp(op, _) => op == "store" or op == "put", _ => false }
+}
+
+// The lanes, each as EACH or itself, combined in order from INIT or lane 0:
+// each lane joins the running value as it is computed, so only that value
+// and the lane are live.
+fn lower_fold(cx: LaneCx, combiner: Text, init: Option[LaneExpr], each: Option[LaneExpr]) -> u32 {
+  let source = first_vector(cx);
+  var acc: Option[LaneValue] = match init {
+    Some(e) => Some(as_type(cx, eval(cx, e, Some(cx.result)), cx.result)),
+    None => None,
+  };
+  for i in 0..vector_lanes(cx.args[source].ty) {
+    cx.lane = i;
+    cx.env = List[Binding]();
+    let x = match each {
+      Some(e) => as_type(cx, eval(cx, e, Some(cx.result)), cx.result),
+      None => lane_at(cx, source, word(cx, i), Some(i)),
+    };
+    acc = match acc { Some(a) => Some(combine(cx, combiner, a, x)), None => Some(x) };
+  }
+  match acc { Some(a) => a.v, None => fail "vector-{cx.rule.name} folds no lanes" }
+}
+
+// Lane i is lanes 0..i combined, as a doubling tree: at each distance d,
+// a lane takes itself combined with the lane d below.
+fn lower_scan(cx: LaneCx, combiner: Text) -> u32 {
+  let source = first_vector(cx);
+  var xs = List[LaneValue]();
+  for i in 0..cx.count { xs.push(lane_at(cx, source, word(cx, i), Some(i))); }
+  var d = 1;
+  while d < cx.count {
+    let next = List[LaneValue]();
+    for i in 0..cx.count {
+      if i >= d { next.push(combine(cx, combiner, xs[i], xs[i - d])); } else { next.push(xs[i]); }
+    }
+    xs = next;
+    d = d * 2;
+  }
+  let slot = new_slot(cx.lx, cx.result);
+  cir::op1_inst!(cx.lx.f, cop::OP_MEMZERO, cop::T_VOID, slot, round_up(size_of(cx.result), 8), 0);
+  for i in 0..cx.count { store_lane(cx, slot, cx.result, word(cx, i), xs[i].v); }
+  slot
+}
+
+fn first_vector(cx: LaneCx) -> i64 {
+  for k in 0..len(cx.args) { match cx.args[k].ty { TVec(_, _) => return k, _ => {} } }
+  fail "vector-{cx.rule.name} has no vector operand to go through"
+}
+
+// X combined with Y: by an operator, or by another vector's meaning with
+// its two operands' lanes bound to X and Y.
+fn combine(cx: LaneCx, combiner: Text, x: LaneValue, y: LaneValue) -> LaneValue {
+  match vectors::vector_rule(combiner) {
+    Some(r) => match r.meaning {
+      MEach(_, _, body) => {
+        let saved = cx.env;
+        cx.env = List[Binding]();
+        cx.env.push(Binding { name: r.names[0], value: x });
+        cx.env.push(Binding { name: r.names[1], value: y });
+        let out = as_type(cx, eval(cx, body, Some(x.ty)), x.ty);
+        cx.env = saved;
+        out
+      }
+      _ => fail "vector-{combiner} combines no two lanes",
+    },
+    None => binary(cx, combiner, x, y),
+  }
+}
+
+// ---- lanes in memory ------------------------------------------------------------------
+
+fn word(cx: LaneCx, n: i64) -> u32 { int_const(cx.lx, n) }
+
+fn mask?(t: Type) -> bool { match t { TVec(TBool, _) => true, _ => false } }
+
+// Lane K of operand AT (STATIC, when K is known).
+fn lane_at(cx: LaneCx, at: i64, k: u32, static: Option[i64]) -> LaneValue {
+  let t = cx.args[at].ty;
+  let elem = lane_type(t);
+  LaneValue { v: load_lane(cx, cx.values[at], t, k, static), ty: elem, loose: false, known: None }
+}
+
+fn load_lane(cx: LaneCx, base: u32, t: Type, k: u32, static: Option[i64]) -> u32 {
+  let lx = cx.lx;
+  let f = lx.f;
+  let elem = lane_type(t);
+  if mask?(t) {
+    // Bit k%8 of byte k/8.
+    let byte = match static {
+      Some(s) => cir::load_mem!(f, cop::T_I64, base, s / 8, 1, false),
+      None => cir::load_mem!(f, cop::T_I64, cir::op2!(f, cop::OP_ADD, cop::T_I64, base,
+                                                      cir::op2!(f, cop::OP_LSHR, cop::T_I64, k, word(cx, 3), 0, 0), 0, 0),
+                             0, 1, false),
+    };
+    let shift = match static {
+      Some(s) => word(cx, s % 8),
+      None => cir::op2!(f, cop::OP_AND, cop::T_I64, k, word(cx, 7), 0, 0),
+    };
+    return cir::op2!(f, cop::OP_AND, cop::T_I64, cir::op2!(f, cop::OP_LSHR, cop::T_I64, byte, shift, 0, 0), word(cx, 1), 0, 0);
+  }
+  match static {
+    Some(s) => load_value(lx, base, s * size_of(elem), elem),
+    None => load_value(lx, cir::op2!(f, cop::OP_PTRADD, cop::T_I64, base, k, size_of(elem), 0), 0, elem),
+  }
+}
+
+// Lane K of the vector of type T at BASE set to V.
+fn store_lane(cx: LaneCx, base: u32, t: Type, k: u32, v: u32) {
+  let lx = cx.lx;
+  let f = lx.f;
+  let elem = lane_type(t);
+  if mask?(t) {
+    let at = cir::op2!(f, cop::OP_ADD, cop::T_I64, base, cir::op2!(f, cop::OP_LSHR, cop::T_I64, k, word(cx, 3), 0, 0), 0, 0);
+    let shift = cir::op2!(f, cop::OP_AND, cop::T_I64, k, word(cx, 7), 0, 0);
+    let bit = cir::op2!(f, cop::OP_SHL, cop::T_I64, word(cx, 1), shift, 0, 0);
+    let byte = cir::load_mem!(f, cop::T_I64, at, 0, 1, false);
+    let cleared = cir::op2!(f, cop::OP_AND, cop::T_I64, byte, cir::op1_inst!(f, cop::OP_NOT, cop::T_I64, bit, 0, 0), 0, 0);
+    let set = cir::op2!(f, cop::OP_SHL, cop::T_I64, cir::op2!(f, cop::OP_AND, cop::T_I64, v, word(cx, 1), 0, 0), shift, 0, 0);
+    cir::store_mem!(f, at, cir::op2!(f, cop::OP_OR, cop::T_I64, cleared, set, 0, 0), 0, 1);
+    return;
+  }
+  store_value(lx, cir::op2!(f, cop::OP_PTRADD, cop::T_I64, base, k, size_of(elem), 0), 0, v, elem);
+}
+
+fn operand_index(cx: LaneCx, name: Text) -> i64 {
+  for k in 0..len(cx.rule.names) { if cx.rule.names[k] == name { return k; } }
+  fail "vector-{cx.rule.name} has no operand {name}"
+}
+
+// ---- expressions -----------------------------------------------------------------------
+
+fn loose(cx: LaneCx, n: i64) -> LaneValue { LaneValue { v: word(cx, n), ty: i64_type(), loose: true, known: Some(n) } }
+
+fn fixed(v: u32, t: Type) -> LaneValue { LaneValue { v: v, ty: t, loose: false, known: None } }
+
+fn flag(cx: LaneCx, b: bool) -> LaneValue {
+  LaneValue { v: word(cx, if b { 1 } else { 0 }), ty: TBool, loose: false, known: Some(if b { 1 } else { 0 }) }
+}
+
+// What a lane's type describes: its width, sign, kind and extremes.
+fn type_bits(t: Type) -> i64 { match t { TBool => 1, TInt(b, _) => b, TFloat(b) => b, _ => 64 } }
+
+fn extreme(cx: LaneCx, t: Type, top: bool) -> LaneValue {
+  match t {
+    TInt(bits, signed) => {
+      let v = if signed {
+        if top { if bits >= 64 { 0x7FFFFFFFFFFFFFFF } else { (1 << (bits - 1)) - 1 } }
+        else { if bits >= 64 { 0 - 0x7FFFFFFFFFFFFFFF - 1 } else { 0 - (1 << (bits - 1)) } }
+      } else {
+        if top { if bits >= 64 { -1 } else { (1 << bits) - 1 } } else { 0 }
+      };
+      loose(cx, v)
+    }
+    _ => fail "lane-max and lane-min are an integer lane's",
+  }
+}
+
+fn eval(cx: LaneCx, e: LaneExpr, want: Option[Type]) -> LaneValue {
+  let lx = cx.lx;
+  let f = lx.f;
+  match e {
+    LInt(n) => loose(cx, n),
+    LName(name) => name_value(cx, name),
+    LAt(name, index) => {
+      let k = as_type(cx, index_word(cx, eval(cx, index, Some(i64_type()))), i64_type());
+      lane_at(cx, operand_index(cx, name), k.v, k.known)
+    }
+    LLet(name, value, body) => {
+      let v = eval(cx, value, None);
+      let saved = cx.env;
+      let inner = List[Binding]();
+      for b in saved { inner.push(b); }
+      inner.push(Binding { name: name, value: v });
+      cx.env = inner;
+      let out = eval(cx, body, want);
+      cx.env = saved;
+      out
+    }
+    LIf(c, yes, no) => {
+      let cond = eval(cx, c, Some(TBool));
+      match cond.known {
+        Some(k) => return if k != 0 { eval(cx, yes, want) } else { eval(cx, no, want) },
+        None => {}
+      }
+      // Branch-free when neither side reads memory or does anything.
+      if not effectful?(yes) and not effectful?(no) {
+        let a = eval(cx, yes, want);
+        let b = eval(cx, no, want);
+        let t = meeting_type(a, b, want);
+        let av = as_type(cx, a, t);
+        let bv = as_type(cx, b, t);
+        return fixed(cir::op3!(f, cop::OP_SELECT, cir_type(t), cond.v, av.v, bv.v, 0, 0), t);
+      }
+      let t = match want { Some(w) => w, None => fail "vector-{cx.rule.name}: a branching if needs a type from where it is" };
+      let result = cir::new_var!(f, cir_type(t));
+      let then_block = cir::new_block!(f);
+      let else_block = cir::new_block!(f);
+      let join = cir::new_block!(f);
+      cir::condbr!(f, cond.v, then_block, else_block);
+      cir::set_block!(f, then_block);
+      cir::def_var!(f, result, as_type(cx, eval(cx, yes, want), t).v);
+      cir::br!(f, join);
+      cir::set_block!(f, else_block);
+      cir::def_var!(f, result, as_type(cx, eval(cx, no, want), t).v);
+      cir::br!(f, join);
+      cir::set_block!(f, join);
+      fixed(cir::use_var!(f, result), t)
+    }
+    LOp(op, xs) => apply(cx, op, xs, want),
+  }
+}
+
+fn meeting_type(a: LaneValue, b: LaneValue, want: Option[Type]) -> Type {
+  if not a.loose { return a.ty; }
+  if not b.loose { return b.ty; }
+  match want { Some(w) => w, None => i64_type() }
+}
+
+fn name_value(cx: LaneCx, name: Text) -> LaneValue {
+  // The innermost binding of the name.
+  var i = len(cx.env) - 1;
+  while i >= 0 {
+    if cx.env[i].name == name { return cx.env[i].value; }
+    i -= 1;
+  }
+  if name == "i" { return loose(cx, cx.lane); }
+  if name == "n" { return loose(cx, cx.count); }
+  if name == "width" { return loose(cx, type_bits(cx.subject)); }
+  if name == "signed" { return flag(cx, signed?(cx.subject)); }
+  if name == "float" { return flag(cx, is_float(cx.subject)); }
+  if name == "lane-max" { return extreme(cx, cx.subject, true); }
+  if name == "lane-min" { return extreme(cx, cx.subject, false); }
+  if name == "result-max" { return extreme(cx, lane_type(cx.result), true); }
+  if name == "result-min" { return extreme(cx, lane_type(cx.result), false); }
+  let k = operand_index(cx, name);
+  match cx.args[k].ty {
+    TVec(_, _) => lane_at(cx, k, word(cx, cx.lane), Some(cx.lane)),
+    t => fixed(cx.values[k], t),
+  }
+}
+
+// V as type T: a loose integer takes the type; anything else must be it.
+fn as_type(cx: LaneCx, v: LaneValue, t: Type) -> LaneValue {
+  if same_type(v.ty, t) { return LaneValue { v: v.v, ty: t, loose: false, known: v.known }; }
+  if v.loose { return LaneValue { v: lower_cast(cx.lx, v.v, i64_type(), t), ty: t, loose: false, known: None }; }
+  fail "vector-{cx.rule.name}: a lane of {type_text(v.ty)} where {type_text(t)} is wanted"
+}
+
+// Whether evaluating E reads memory by a computed index or does anything:
+// such an expression is only evaluated where its branch is taken.
+fn effectful?(e: LaneExpr) -> bool {
+  match e {
+    LInt(_) => false,
+    LName(_) => false,
+    LAt(_, index) => match index { LInt(_) => false, _ => true },
+    LLet(_, v, body) => effectful?(v) or effectful?(body),
+    LIf(c, a, b) => effectful?(c) or effectful?(a) or effectful?(b),
+    LOp(op, xs) => {
+      if op == "load" or op == "store" or op == "put" or op == "sqrt" or op == "floor" or op == "ceil"
+         or op == "trunc" or op == "round" or op == "fma" { return true; }
+      var any = false;
+      for x in xs { if effectful?(x) { any = true; } }
+      any
+    }
+  }
+}
+
+// ---- operators and lane functions ------------------------------------------------------
+
+fn apply(cx: LaneCx, op: Text, xs: List[LaneExpr], want: Option[Type]) -> LaneValue {
+  let lx = cx.lx;
+  let f = lx.f;
+  if len(xs) == 2 and binary_operator?(op) {
+    let a = eval(cx, xs[0], None);
+    let b = eval(cx, xs[1], None);
+    return binary(cx, op, a, b);
+  }
+  if op == "not" {
+    let a = as_type(cx, eval(cx, xs[0], Some(TBool)), TBool);
+    match a.known { Some(k) => return flag(cx, k == 0), None => {} }
+    return fixed(cir::op2!(f, cop::OP_XOR, cop::T_I64, a.v, word(cx, 1), 0, 0), TBool);
+  }
+  if op == "neg" { return binary(cx, "-", loose(cx, 0), eval(cx, xs[0], want)); }
+  if op == "inv" {
+    let a = eval(cx, xs[0], want);
+    match a.known { Some(k) => if a.loose { return loose(cx, k ^ -1); }, None => {} }
+    return prim(cx, "inot", list1(a), a.ty);
+  }
+  if op == "convert" {
+    let target = lane_type(cx.result);
+    let a = eval(cx, xs[0], None);
+    if a.loose {
+      match a.known { Some(k) => if not is_float(target) { return fixed(lower_cast(lx, word(cx, k), i64_type(), target), target); }, None => {} }
+    }
+    // A float to an integer lane saturates at the lane's own width (where
+    // a scalar cast saturates at 32 or 64 bits and then truncates).
+    if is_float(a.ty) and is_int(target) and type_bits(target) < 32 {
+      return fixed(saturated(cx, a, target), target);
+    }
+    return fixed(lower_cast(lx, a.v, a.ty, target), target);
+  }
+  if op == "unsigned" {
+    let a = eval(cx, xs[0], None);
+    return fixed(lower_cast(lx, a.v, a.ty, TInt(64, false)), TInt(64, false));
+  }
+  if op == "bits-of" {
+    let a = eval(cx, xs[0], None);
+    let bits = type_bits(a.ty);
+    return fixed(cir::op1_inst!(f, cop::OP_BITCAST, cop::T_I64, a.v, 0, 0), TInt(bits, false));
+  }
+  if op == "float-of" {
+    let a = eval(cx, xs[0], None);
+    let t = TFloat(type_bits(a.ty));
+    return fixed(cir::op1_inst!(f, cop::OP_BITCAST, cir_type(t), a.v, 0, 0), t);
+  }
+  if op == "lshr" or op == "ashr" {
+    let a = eval(cx, xs[0], want);
+    let c = as_type(cx, eval(cx, xs[1], None), a.ty);
+    let bits = type_bits(a.ty);
+    // The lane's bits extended as the shift says, shifted in the word, and
+    // kept to the lane.
+    let extended = if bits >= 64 { a.v }
+      else { cir::op1_inst!(f, if op == "lshr" { cop::OP_ZEXT } else { cop::OP_SEXT }, cop::T_I64, a.v, bits, 0) };
+    let shifted = cir::op2!(f, if op == "lshr" { cop::OP_LSHR } else { cop::OP_ASHR }, cop::T_I64, extended, c.v, 0, 0);
+    return fixed(canon(lx, shifted, a.ty), a.ty);
+  }
+  if op == "popcount" or op == "clz" or op == "ctz" or op == "bswap" {
+    let a = eval(cx, xs[0], want);
+    return prim(cx, op, list1(a), a.ty);
+  }
+  if op == "bitrev" {
+    let a = eval(cx, xs[0], want);
+    return fixed(canon(lx, cir::op1_inst!(f, cop::OP_BITREV, cop::T_I64, a.v, type_bits(a.ty), 0), a.ty), a.ty);
+  }
+  if op == "sqrt" or op == "floor" or op == "ceil" or op == "trunc" or op == "round" or op == "fma" {
+    // The C library's, at the lane's precision; round is rint, which rounds
+    // ties to even.
+    let args = List[LaneValue]();
+    for x in xs { args.push(eval(cx, x, want)); }
+    let t = args[0].ty;
+    let base = if op == "round" { "rint" } else { op };
+    let symbol = if type_bits(t) == 32 { "{base}f" } else { base };
+    let values = List[u32]();
+    let types = List[Type]();
+    for a in args { values.push(as_type(cx, a, t).v); types.push(t); }
+    return fixed(emit_call(lx, symbol_id(lx.u, symbol), none(), values, types, len(values), t, false), t);
+  }
+  if op == "load" {
+    let p = eval(cx, xs[0], None);
+    let k = as_type(cx, index_word(cx, eval(cx, xs[1], None)), i64_type());
+    let elem = match p.ty { TPtr(t) => t, _ => fail "load reads through a pointer" };
+    let at = cir::op2!(f, cop::OP_PTRADD, cop::T_I64, p.v, k.v, size_of(elem), 0);
+    return fixed(load_value(lx, at, 0, elem), elem);
+  }
+  if op == "store" {
+    let p = eval(cx, xs[0], None);
+    let k = as_type(cx, index_word(cx, eval(cx, xs[1], None)), i64_type());
+    let elem = match p.ty { TPtr(t) => t, _ => fail "store writes through a pointer" };
+    let x = as_type(cx, eval(cx, xs[2], Some(elem)), elem);
+    let at = cir::op2!(f, cop::OP_PTRADD, cop::T_I64, p.v, k.v, size_of(elem), 0);
+    store_value(lx, at, 0, x.v, elem);
+    return fixed(none(), TVoid);
+  }
+  if op == "put" {
+    let k = as_type(cx, index_word(cx, eval(cx, xs[0], None)), i64_type());
+    let lane = lane_type(cx.result);
+    let x = as_type(cx, eval(cx, xs[1], Some(lane)), lane);
+    store_lane(cx, cx.slot, cx.result, k.v, x.v);
+    return fixed(none(), TVoid);
+  }
+  if op == "rank" or op == "active" {
+    let name = match xs[0] { LName(n) => n, _ => fail "{op} names a mask operand" };
+    let ranks = rank_values(cx, name);
+    return fixed(if op == "rank" { ranks[cx.lane] } else { ranks[len(ranks) - 1] }, i64_type());
+  }
+  if op == "lanes" {
+    let name = match xs[0] { LName(n) => n, _ => fail "lanes names an operand" };
+    return loose(cx, vector_lanes(cx.args[operand_index(cx, name)].ty));
+  }
+  if op == "bytes" {
+    let name = match xs[0] { LName(n) => n, _ => fail "bytes names an operand" };
+    let lane = lane_type(cx.result);
+    let base = cx.values[operand_index(cx, name)];
+    return fixed(load_value(lx, base, cx.lane * size_of(lane), lane), lane);
+  }
+  fail "vector-{cx.rule.name}: no lane function {op}"
+}
+
+// Float A as integer type T: converted at 32 bits, saturating (a NaN is 0),
+// then held to T's range.
+fn saturated(cx: LaneCx, a: LaneValue, t: Type) -> u32 {
+  let f = cx.lx.f;
+  let signed = signed?(t);
+  let wide = cir::op1_inst!(f, if signed { cop::OP_FPTOSI } else { cop::OP_FPTOUI }, cop::T_I64, a.v, 32, 0);
+  let top = match extreme(cx, t, true).known { Some(k) => k, None => 0 };
+  let bottom = match extreme(cx, t, false).known { Some(k) => k, None => 0 };
+  let above = cir::op2!(f, cop::OP_ICMP, cop::T_I64, wide, word(cx, top), if signed { cir::P_SGT } else { cir::P_UGT }, 0);
+  let capped = cir::op3!(f, cop::OP_SELECT, cop::T_I64, above, word(cx, top), wide, 0, 0);
+  let below = cir::op2!(f, cop::OP_ICMP, cop::T_I64, capped, word(cx, bottom), if signed { cir::P_SLT } else { cir::P_ULT }, 0);
+  canon(cx.lx, cir::op3!(f, cop::OP_SELECT, cop::T_I64, below, word(cx, bottom), capped, 0, 0), t)
+}
+
+fn list1(a: LaneValue) -> List[LaneValue] { let out = List[LaneValue](); out.push(a); out }
+
+// An index as a word, extended by its own signedness.
+fn index_word(cx: LaneCx, k: LaneValue) -> LaneValue {
+  if k.loose or same_type(k.ty, i64_type()) { return k; }
+  fixed(lower_cast(cx.lx, k.v, k.ty, i64_type()), i64_type())
+}
+
+// rank(m) for every lane: the active lanes before it; the last entry, all of them.
+fn rank_values(cx: LaneCx, name: Text) -> List[u32] {
+  match cx.ranks.find(name) { Some(r) => return r, None => {} }
+  let k = operand_index(cx, name);
+  let out = List[u32]();
+  var running = word(cx, 0);
+  out.push(running);
+  for i in 0..vector_lanes(cx.args[k].ty) {
+    running = cir::op2!(cx.lx.f, cop::OP_ADD, cop::T_I64, running, lane_at(cx, k, word(cx, i), Some(i)).v, 0, 0);
+    out.push(running);
+  }
+  cx.ranks.put(name, out);
+  out
+}
+
+// The masks rank or active is asked of in E.
+fn ranked_masks(e: LaneExpr, out: List[Text]) {
+  match e {
+    LOp(op, xs) => {
+      if op == "rank" or op == "active" {
+        match xs[0] { LName(n) => out.push(n), _ => {} }
+      }
+      for x in xs { ranked_masks(x, out); }
+    }
+    LAt(_, index) => ranked_masks(index, out),
+    LIf(c, a, b) => { ranked_masks(c, out); ranked_masks(a, out); ranked_masks(b, out); }
+    LLet(_, v, body) => { ranked_masks(v, out); ranked_masks(body, out); }
+    _ => {}
+  }
+}
+
+fn binary_operator?(op: Text) -> bool {
+  op == "+" or op == "-" or op == "*" or op == "/" or op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>"
+    or op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=" or op == "and" or op == "or"
+}
+
+fn comparison?(op: Text) -> bool {
+  op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">="
+}
+
+// A and B combined by OP at the type they meet at.
+fn binary(cx: LaneCx, op: Text, a0: LaneValue, b0: LaneValue) -> LaneValue {
+  // Both written or known: computed now.
+  if a0.loose and b0.loose {
+    match a0.known {
+      Some(x) => match b0.known {
+        Some(y) => return fold_known(cx, op, x, y),
+        None => {}
+      },
+      None => {}
+    }
+  }
+  if op == "and" or op == "or" {
+    let a = as_type(cx, a0, TBool);
+    let b = as_type(cx, b0, TBool);
+    match a.known { Some(x) => return if (x != 0) == (op == "and") { b } else { a }, None => {} }
+    match b.known { Some(y) => return if (y != 0) == (op == "and") { a } else { b }, None => {} }
+    return prim(cx, if op == "and" { "iand" } else { "ior" }, two(a, b), TBool);
+  }
+  let t = meeting_type(a0, b0, None);
+  let a = as_type(cx, a0, t);
+  let b = as_type(cx, b0, t);
+  let float = is_float(t);
+  let name = if op == "+" { if float { "fadd" } else { "iadd" } }
+    else if op == "-" { if float { "fsub" } else { "isub" } }
+    else if op == "*" { if float { "fmul" } else { "imul" } }
+    else if op == "/" { if float { "fdiv" } else { "idiv" } }
+    else if op == "&" { "iand" } else if op == "|" { "ior" } else if op == "^" { "ixor" }
+    else if op == "<<" { "ishl" } else if op == ">>" { "ishr" }
+    else if op == "==" { if float { "fcmp-eq" } else { "icmp-eq" } }
+    else if op == "!=" { if float { "fcmp-ne" } else { "icmp-ne" } }
+    else if op == "<" { if float { "fcmp-lt" } else { "icmp-lt" } }
+    else if op == "<=" { if float { "fcmp-le" } else { "icmp-le" } }
+    else if op == ">" { if float { "fcmp-gt" } else { "icmp-gt" } }
+    else if op == ">=" { if float { "fcmp-ge" } else { "icmp-ge" } }
+    else { fail "vector-{cx.rule.name}: no operator {op}" };
+  prim(cx, name, two(a, b), if comparison?(op) { TBool } else { t })
+}
+
+fn two(a: LaneValue, b: LaneValue) -> List[LaneValue] { let out = List[LaneValue](); out.push(a); out.push(b); out }
+
+fn fold_known(cx: LaneCx, op: Text, x: i64, y: i64) -> LaneValue {
+  if comparison?(op) {
+    let holds = if op == "==" { x == y } else if op == "!=" { x != y } else if op == "<" { x < y }
+                else if op == "<=" { x <= y } else if op == ">" { x > y } else { x >= y };
+    return flag(cx, holds);
+  }
+  let v = if op == "+" { x + y } else if op == "-" { x - y } else if op == "*" { x * y }
+          else if op == "&" { x & y } else if op == "|" { x | y } else if op == "^" { x ^ y }
+          else if op == "<<" { x << y } else if op == ">>" { x >> y }
+          else if op == "and" { if x != 0 and y != 0 { 1 } else { 0 } }
+          else if op == "or" { if x != 0 or y != 0 { 1 } else { 0 } }
+          else { fail "vector-{cx.rule.name}: {op} of two written integers" };
+  loose(cx, v)
+}
+
+// A scalar primitive of the table at the lanes' types.
+fn prim(cx: LaneCx, name: Text, args: List[LaneValue], result: Type) -> LaneValue {
+  let rule = match table::primitive_rule(name) { Some(r) => r, None => fail "the lane operation {name} is not a primitive" };
+  let values = List[u32]();
+  let types = List[Type]();
+  for a in args { values.push(a.v); types.push(a.ty); }
+  fixed(apply_prim(cx.lx, rule, values, types, result), result)
+}

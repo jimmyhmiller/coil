@@ -10,6 +10,9 @@
 //   call @llvm.INTRINSIC.T(...)  a floating-point operation or a C math
 //                                function; @llvm.trap() stops the program
 //   ret, unreachable, declare    the end of the body; declarations are ignored
+//   <N x T> vectors              insertelement, extractelement, shufflevector
+//                                by a constant mask, binary instructions and
+//                                intrinsics lane by lane, llvm.vector.reduce.fadd
 //
 // Anything else is reported where it is written.
 use rewrite.model *;
@@ -86,9 +89,15 @@ fn lines(t: Text) -> List[Text] {
 fn tokens(line: Text) -> List[Text] {
   let out = List[Text]();
   var start = -1;
+  var angle = -1;
   for i in 0..len(line) {
     let c = line[i];
-    if c == ' ' or c == '\t' or c == ',' or c == '(' or c == ')' or c == '{' or c == '}' {
+    // <4 x float> and <i32 0, i32 1>: one word each.
+    if angle >= 0 {
+      if c == '>' { out.push(loom::slice_text(line, angle, i + 1)); angle = -1; }
+    } else if c == '<' and start < 0 {
+      angle = i;
+    } else if c == ' ' or c == '\t' or c == ',' or c == '(' or c == ')' or c == '{' or c == '}' {
       if start >= 0 { out.push(loom::slice_text(line, start, i)); start = -1; }
       if c == '(' { out.push("("); }
       if c == ')' { out.push(")"); }
@@ -111,6 +120,13 @@ fn type_word(ir: Ir, w: Text) -> Type {
   if w == "ptr" { return TPtr(TInt(8, false)); }
   if w == "i1" { return TBool; }
   if len(w) > 1 and w[0] == 'i' { return TInt(number(ir, loom::slice_text(w, 1, len(w))), true); }
+  // <N x T>
+  if len(w) > 2 and w[0] == '<' {
+    let parts = tokens(loom::slice_text(w, 1, len(w) - 1));
+    if len(parts) == 3 and parts[1] == "x" {
+      return TVec(type_word(ir, parts[2]), TConst(CInt(number(ir, parts[0]))));
+    }
+  }
   unsupported(ir, "the type {w}")
 }
 
@@ -138,6 +154,14 @@ fn operand(ir: Ir, w: Text, ty_word: Text) -> IrValue {
     let slot = new_slot(ir.lx, t);
     cir::op1_inst!(ir.lx.f, cop::OP_MEMZERO, cop::T_VOID, slot, round_up(size_of(t), 8), 0);
     return IrValue { value: slot, ty: t };
+  }
+  // A float constant, written as LLVM writes one: as a double.
+  match t {
+    TFloat(bits) => {
+      let d = loom::text_float_bits(w);
+      return IrValue { value: cir::const!(ir.lx.f, cir_type(t), (if bits == 32 { loom::f64_bits_to_f32_bits(d) } else { d }) as u64, 0 as u64), ty: t };
+    }
+    _ => {}
   }
   IrValue { value: cir::iconst!(ir.lx.f, number(ir, w)), ty: t }
 }
@@ -201,6 +225,59 @@ fn instruction(ir: Ir, name: Text, w: List[Text]) {
     let index = number(ir, w[5]);
     let t = field_type(ir, agg_type, index);
     ir.locals.put(name, IrValue { value: load_value(lx, agg.value, field_offset(ir, agg_type, index), t), ty: t });
+  } else if op == "insertelement" {
+    // %n = insertelement VT V, T X, i32 K
+    let vt = type_word(ir, w[3]);
+    let v = operand(ir, w[4], w[3]);
+    let x = operand(ir, w[6], w[5]);
+    let k = number(ir, w[8]);
+    let slot = new_slot(lx, vt);
+    copy_bytes(lx, slot, v.value, size_of(vt));
+    store_value(lx, slot, k * lane_bytes(ir, vt), x.value, lane_of_ir(ir, vt));
+    ir.locals.put(name, IrValue { value: slot, ty: vt });
+  } else if op == "extractelement" {
+    // %n = extractelement VT V, i32 K
+    let vt = type_word(ir, w[3]);
+    let v = operand(ir, w[4], w[3]);
+    let k = number(ir, w[6]);
+    let t = lane_of_ir(ir, vt);
+    ir.locals.put(name, IrValue { value: load_value(lx, v.value, k * lane_bytes(ir, vt), t), ty: t });
+  } else if op == "shufflevector" {
+    // %n = shufflevector VT A, VT B, MT MASK: lane j is A's or B's lane MASK[j].
+    let vt = type_word(ir, w[3]);
+    let a = operand(ir, w[4], w[3]);
+    let b = operand(ir, w[6], w[5]);
+    let mt = type_word(ir, w[7]);
+    let picks = shuffle_mask(ir, w[8], vector_lanes(mt));
+    let n = vector_lanes(vt);
+    let t = lane_of_ir(ir, vt);
+    let rt = TVec(t, TConst(CInt(len(picks))));
+    let slot = new_slot(lx, rt);
+    cir::op1_inst!(lx.f, cop::OP_MEMZERO, cop::T_VOID, slot, round_up(size_of(rt), 8), 0);
+    for j in 0..len(picks) {
+      let k = picks[j];
+      if k >= 0 {
+        let from = if k < n { a.value } else { b.value };
+        let lane = load_value(lx, from, (if k < n { k } else { k - n }) * size_of(t), t);
+        store_value(lx, slot, j * size_of(t), lane, t);
+      }
+    }
+    ir.locals.put(name, IrValue { value: slot, ty: rt });
+  } else if float_op(op) >= 0 {
+    // %n = fadd|fsub|fmul|fdiv [flags] TYPE A, B: scalars or vectors.
+    var at = 3;
+    while at < len(w) and fast_math_flag?(w[at]) { at += 1; }
+    let t = type_word(ir, w[at]);
+    let a = operand(ir, w[at + 1], w[at]);
+    let b = operand(ir, w[at + 2], w[at]);
+    ir.locals.put(name, lanewise2(ir, t, a.value, b.value, float_op(op), false));
+  } else if binary_op(op) >= 0 and vector_word?(w) {
+    var at = 3;
+    while at < len(w) and (w[at] == "nuw" or w[at] == "nsw" or w[at] == "exact") { at += 1; }
+    let t = type_word(ir, w[at]);
+    let a = operand(ir, w[at + 1], w[at]);
+    let b = operand(ir, w[at + 2], w[at]);
+    ir.locals.put(name, lanewise2(ir, t, a.value, b.value, binary_op(op), true));
   } else if binary_op(op) >= 0 {
     // %n = OP [nuw] [nsw] [exact] TYPE A, B: integer arithmetic, kept to
     // the type's width.
@@ -292,10 +369,51 @@ fn emit_ir_call(ir: Ir, name: Text, w: List[Text], at: i64) {
     return;
   }
   let t = type_word(ir, rtype);
+  // A sum of a vector's lanes, in order, after the start value.
+  if starts_with_text?(callee, "@llvm.vector.reduce.fadd.") {
+    let vt = args[1].ty;
+    let lane = lane_of_ir(ir, vt);
+    var acc = args[0].value;
+    for k in 0..vector_lanes(vt) {
+      acc = cir::op2!(f, cop::OP_FADD, cir_type(lane), acc, load_value(lx, args[1].value, k * size_of(lane), lane), 0, 0);
+    }
+    if name != "" { ir.locals.put(name, IrValue { value: acc, ty: t }); }
+    return;
+  }
+  // An intrinsic of vectors: the scalar one, lane by lane.
+  match t {
+    TVec(lane, _) => {
+      let slot = new_slot(lx, t);
+      let scalar = rtype_scalar(callee, lane);
+      for k in 0..vector_lanes(t) {
+        let lanes = List[IrValue]();
+        for a in args { lanes.push(IrValue { value: load_value(lx, a.value, k * size_of(lane), lane), ty: lane }); }
+        store_value(lx, slot, k * size_of(lane), intrinsic(ir, scalar, lanes, lane), lane);
+      }
+      if name != "" { ir.locals.put(name, IrValue { value: slot, ty: t }); }
+      return;
+    }
+    _ => {}
+  }
+  let value = intrinsic(ir, callee, args, t);
+  if name != "" { ir.locals.put(name, IrValue { value: value, ty: t }); }
+}
+
+// The scalar intrinsic a vector one is lane by lane: @llvm.fma.v4f32 is
+// @llvm.fma.f32.
+fn rtype_scalar(callee: Text, lane: Type) -> Text {
+  let dot = last_dot(callee);
+  "{loom::slice_text(callee, 0, dot)}.{if size_of(lane) == 4 { "f32" } else { "f64" }}"
+}
+
+// An intrinsic of scalars, as a CIR operation or a C math function.
+fn intrinsic(ir: Ir, callee: Text, args: List[IrValue], t: Type) -> u32 {
+  let lx = ir.lx;
+  let f = lx.f;
   let ty = cir_type(t);
   let dot = last_dot(callee);
   let base = if host_intrinsic?(callee) { loom::slice_text(callee, 6, dot) } else { unsupported(ir, "a call of {callee}") };
-  let wide = rtype == "double";
+  let wide = size_of(t) == 8;
   let value = match base {
     "sqrt" => cir::op1_inst!(f, cop::OP_FSQRT, ty, args[0].value, 0, 0),
     "fabs" => cir::op1_inst!(f, cop::OP_FABS, ty, args[0].value, 0, 0),
@@ -313,7 +431,7 @@ fn emit_ir_call(ir: Ir, name: Text, w: List[Text], at: i64) {
     "maximum" => cir::op2!(f, cop::OP_FMAX, ty, args[0].value, args[1].value, 0, 0),
     _ => libm(ir, base, wide, args, t),
   };
-  if name != "" { ir.locals.put(name, IrValue { value: value, ty: t }); }
+  value
 }
 
 fn host_intrinsic?(callee: Text) -> bool {
@@ -351,4 +469,72 @@ fn binary_op(op: Text) -> i64 {
     "sdiv" => cop::OP_SDIV, "udiv" => cop::OP_UDIV, "srem" => cop::OP_SREM, "urem" => cop::OP_UREM,
     _ => -1,
   }
+}
+
+// ---- vectors -------------------------------------------------------------------------
+
+fn lane_of_ir(ir: Ir, t: Type) -> Type {
+  match t {
+    TVec(TBool, _) => unsupported(ir, "a vector of i1 in inline IR"),
+    TVec(lane, _) => lane,
+    _ => unsupported(ir, "{type_text(t)} where a vector is wanted"),
+  }
+}
+
+fn lane_bytes(ir: Ir, t: Type) -> i64 { size_of(lane_of_ir(ir, t)) }
+
+fn vector_word?(w: List[Text]) -> bool {
+  var any = false;
+  for x in w { if len(x) > 0 and x[0] == '<' { any = true; } }
+  any
+}
+
+fn fast_math_flag?(w: Text) -> bool {
+  w == "fast" or w == "nnan" or w == "ninf" or w == "nsz" or w == "arcp" or w == "contract" or w == "afn" or w == "reassoc"
+}
+
+fn float_op(op: Text) -> i64 {
+  match op { "fadd" => cop::OP_FADD, "fsub" => cop::OP_FSUB, "fmul" => cop::OP_FMUL, "fdiv" => cop::OP_FDIV, _ => -1 }
+}
+
+// OP of A and B of type T: of scalars, or of each pair of lanes of vectors.
+// Integer lanes are kept to their width.
+fn lanewise2(ir: Ir, t: Type, a: u32, b: u32, op: i64, integer: bool) -> IrValue {
+  let lx = ir.lx;
+  match t {
+    TVec(_, _) => {
+      let lane = lane_of_ir(ir, t);
+      let slot = new_slot(lx, t);
+      for k in 0..vector_lanes(t) {
+        let x = load_value(lx, a, k * size_of(lane), lane);
+        let y = load_value(lx, b, k * size_of(lane), lane);
+        let v = cir::op2!(lx.f, op, cir_type(lane), x, y, 0, 0);
+        store_value(lx, slot, k * size_of(lane), if integer { canon(lx, v, lane) } else { v }, lane);
+      }
+      IrValue { value: slot, ty: t }
+    }
+    _ => {
+      let v = cir::op2!(lx.f, op, cir_type(t), a, b, 0, 0);
+      IrValue { value: if integer { canon(lx, v, t) } else { v }, ty: t }
+    }
+  }
+}
+
+// A shuffle's constant mask: zeroinitializer (every lane 0) or
+// <i32 K, ...>; undef lanes are -1.
+fn shuffle_mask(ir: Ir, w: Text, n: i64) -> List[i64] {
+  let out = List[i64]();
+  if w == "zeroinitializer" { for _ in 0..n { out.push(0); } return out; }
+  if len(w) < 2 or w[0] != '<' { unsupported(ir, "the shuffle mask {w}"); }
+  let parts = tokens(loom::slice_text(w, 1, len(w) - 1));
+  var k = 0;
+  while k + 1 < len(parts) {
+    out.push(if parts[k + 1] == "undef" or parts[k + 1] == "poison" { -1 } else { number(ir, parts[k + 1]) });
+    k += 2;
+  }
+  out
+}
+
+fn starts_with_text?(t: Text, prefix: Text) -> bool {
+  len(t) >= len(prefix) and loom::slice_text(t, 0, len(prefix)) == prefix
 }
