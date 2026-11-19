@@ -38,16 +38,21 @@ build/debug/rewrite build FILE -o OUT [--backend native|llvm]   # also: run, che
 REWRITE_TRACE=1            # prints each function as it is lowered
 ```
 
-## Status (2026-11-18)
+## Status (2026-11-19)
 
-- `tests/run.sh`: 25/25. Each program is compared on exit status and stdout, against the reference, on both backends.
-- Corpus: **ownership passes** on native and LLVM (127 checks: drop order, moves, temporaries, defers, match, forget/take!). The other programs stop at a later missing feature:
-  - comptime machinery: `code-call-scope`, `code-known-value`, `code-without-locals`, `code-hoist`, `code-lift`, `code-specialized-value` (comptime, sums_match)
-  - `static-assert` (comptime), `export-c` (ffi_abi), `defcc` (machine_code)
-  - hidden fields (types_traits), 128-bit integers (numerics), `write-view!` (control_collections)
-  - nested patterns in match arms, which are refused explicitly
-  - static move checking (use after move) is not done; drops are right at runtime.
-- Explicit "not implemented yet" errors: `export-c`, `transform`, `transform-once`, `checker`, `static-assert`, SIMD inline IR, hidden fields, custom struct options, nested arm patterns.
+- `tests/run.sh`: 36/36. Each program's exit status and stdout are compared with the reference, natively and through LLVM. `;; build-error:` covers checks that run only on build.
+- Corpus: **ownership, sums_match, memory and control_collections pass** on both backends (8/18 runs).
+  - types_traits gets through values, structs, computed fields, generics, traits, methods, specialization, blanket impls, supertraits and callables. It stops at **type packs**: runtime packs `(rest Args...) ...` and spreading `args...`, written pack arguments, packs in traits, and packs inferred from a function pointer's type.
+  - comptime: whole-program `checker` registrations (a program reflection API).
+  - ffi_abi: `export-c`. machine_code: `defcc`. numerics: 128-bit integers.
+- Explicit "not implemented yet" errors:
+  - `export-c`, `transform`, `transform-once`, `checker`
+  - SIMD inline IR, comptime in a generic body (`code-specialized-value`)
+  - 128-bit literals, custom struct options
+- Known divergences, each noted where it is in the code:
+  - generic element indexing decides "bare type parameter" by instance type arguments
+  - `Callable::call` on a function pointer is checked as `call-ptr`, standing in for the prelude's pack impl
+  - static move checking (use after move) is not done; runtime drops are right
 
 ## Where things are
 
