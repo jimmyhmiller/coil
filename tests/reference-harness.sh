@@ -1,0 +1,31 @@
+#!/bin/bash
+# The reference compiler's own conformance scripts (../coil/scripts/tests),
+# run against this compiler: each passes the compiler as COIL, here a
+# wrapper that runs build/debug/rewrite under tests/capped.sh. Prints each
+# suite's passing and failing checks; the full output is kept in OUT_DIR.
+# Usage: tests/reference-harness.sh [SUITE...]   (meta readers projects cli:SECTION ...)
+here=$(cd "$(dirname "$0")/.." && pwd)
+coil_root=$(cd "$here/../coil" && pwd)
+out_dir=${OUT_DIR:-$(mktemp -d)}
+export COIL_STDLIB="${COIL_STDLIB:-$coil_root/src/stdlib}"
+wrapper="$out_dir/coil"
+cat > "$wrapper" <<EOF
+#!/bin/bash
+exec "$here/tests/capped.sh" "${REWRITE:-$here/build/debug/rewrite}" "\$@"
+EOF
+chmod +x "$wrapper"
+cli_sections="run usage reference new-project check fmt lint objects cross cimport cexport debuginfo sanitizers safety-traps debug-checks debug-allocator crash test-runner fuzz"
+suites=${*:-"meta readers projects $(for s in $cli_sections; do printf 'cli:%s ' "$s"; done)"}
+total_ok=0; total_fail=0
+for suite in $suites; do
+  case "$suite" in
+    cli:*) script="scripts/tests/fast/cli.sh"; arg=${suite#cli:} ;;
+    *) script="scripts/tests/fast/$suite.sh"; arg= ;;
+  esac
+  log="$out_dir/${suite//:/-}.txt"
+  (cd "$coil_root" && COIL="$wrapper" timeout 3600 bash "$script" $arg > "$log" 2>&1)
+  ok=$(grep -cE '^ *ok ' "$log"); fail=$(grep -cE '^ *FAIL ' "$log")
+  total_ok=$((total_ok + ok)); total_fail=$((total_fail + fail))
+  printf '%-22s %4d ok %4d failed\n' "$suite" "$ok" "$fail"
+done
+echo "total: $total_ok ok, $total_fail failed (logs in $out_dir)"
