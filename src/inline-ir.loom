@@ -1,0 +1,317 @@
+// Inline LLVM IR, (primitive/llvm-ir T [args] "body"), as CIR.
+//
+// The body is a function of its arguments: $K is argument K, $tK its type,
+// $ret the result type. The library writes a small set of instructions this
+// way, and each is translated to CIR here so every backend compiles them:
+//
+//   insertvalue / extractvalue   a field of an aggregate (kept in memory)
+//   load, store (atomic or not), atomicrmw, cmpxchg   memory
+//   call @llvm.INTRINSIC.T(...)  a floating-point operation or a C math
+//                                function; @llvm.trap() stops the program
+//   ret, unreachable, declare    the end of the body; declarations are ignored
+//
+// Anything else is reported where it is written.
+use rewrite.model *;
+use rewrite.types *;
+use rewrite.lower *;
+use native.cir as cir;
+use native.cir-ops as cop;
+
+record IrValue { value: u32, ty: Type }
+
+record Ir {
+  lx: Lx,
+  args: List[IrValue],
+  result: Type,
+  locals: Map[Text, IrValue],
+  // A cmpxchg's { old, success } pair: its old value and what was expected.
+  exchanges: Map[Text, List[u32]],
+  at: Syntax,
+}
+
+fn lower_inline_ir(lx: Lx, e: Expr, body: Text, args: List[Expr]) -> u32 {
+  let ir = Ir { lx: lx, args: List[IrValue](), result: e.ty, locals: Map[Text, IrValue](),
+                exchanges: Map[Text, List[u32]](), at: e.at };
+  for a in args { ir.args.push(IrValue { value: lower(lx, a), ty: a.ty }); }
+  var result = none();
+  var done = false;
+  for line in lines(body) {
+    if not done {
+      let words = tokens(line);
+      if len(words) > 0 {
+        if words[0] == "ret" {
+          if len(words) >= 3 { result = operand(ir, words[2], words[1]).value; }
+          done = true;
+        } else if words[0] == "unreachable" {
+          cir::unreachable!(lx.f);
+          dead_block(lx);
+          done = true;
+        } else if words[0] == "declare" {
+        } else if words[0] == "call" {
+          emit_ir_call(ir, "", words, 1);
+        } else if words[0] == "store" {
+          store(ir, words);
+        } else if len(words) >= 3 and words[1] == "=" {
+          instruction(ir, words[0], words);
+        } else {
+          unsupported(ir, line);
+        }
+      }
+    }
+  }
+  result
+}
+
+fn unsupported(ir: Ir, what: Text) -> never {
+  fail "inline LLVM IR the compiler cannot translate yet: {what}"
+}
+
+fn lines(t: Text) -> List[Text] {
+  let out = List[Text]();
+  var start = 0;
+  for i in 0..len(t) {
+    if t[i] == '\n' {
+      out.push(loom::slice_text(t, start, i));
+      start = i + 1;
+    }
+  }
+  out.push(loom::slice_text(t, start, len(t)));
+  out
+}
+
+// Words of a line: separated by spaces and commas; parentheses are words.
+fn tokens(line: Text) -> List[Text] {
+  let out = List[Text]();
+  var start = -1;
+  for i in 0..len(line) {
+    let c = line[i];
+    if c == ' ' or c == '\t' or c == ',' or c == '(' or c == ')' or c == '{' or c == '}' {
+      if start >= 0 { out.push(loom::slice_text(line, start, i)); start = -1; }
+      if c == '(' { out.push("("); }
+      if c == ')' { out.push(")"); }
+      if c == '{' { out.push("\{"); }
+      if c == '}' { out.push("}"); }
+    } else if start < 0 {
+      start = i;
+    }
+  }
+  if start >= 0 { out.push(loom::slice_text(line, start, len(line))); }
+  out
+}
+
+// A type word: $ret, $tK, or an LLVM scalar type.
+fn type_word(ir: Ir, w: Text) -> Type {
+  if w == "$ret" { return ir.result; }
+  if len(w) > 2 and w[0] == '$' and w[1] == 't' { return ir.args[number(ir, loom::slice_text(w, 2, len(w)))].ty; }
+  if w == "float" { return TFloat(32); }
+  if w == "double" { return TFloat(64); }
+  if w == "ptr" { return TPtr(TInt(8, false)); }
+  if w == "i1" { return TBool; }
+  if len(w) > 1 and w[0] == 'i' { return TInt(number(ir, loom::slice_text(w, 1, len(w))), true); }
+  unsupported(ir, "the type {w}")
+}
+
+fn number(ir: Ir, w: Text) -> i64 {
+  var n = 0;
+  if len(w) == 0 { unsupported(ir, "an empty number"); }
+  for c in w {
+    if c < '0' or c > '9' { unsupported(ir, "the number {w}"); }
+    n = n * 10 + ((c - '0') as i64);
+  }
+  n
+}
+
+// A value word: $K, %name, undef, or an integer.
+fn operand(ir: Ir, w: Text, ty_word: Text) -> IrValue {
+  if len(w) > 1 and w[0] == '$' { return ir.args[number(ir, loom::slice_text(w, 1, len(w)))]; }
+  if len(w) > 1 and w[0] == '%' {
+    return match ir.locals.find(w) {
+      Some(v) => v,
+      None => unsupported(ir, "the value {w} before it is defined"),
+    };
+  }
+  let t = type_word(ir, ty_word);
+  if w == "undef" or w == "zeroinitializer" {
+    let slot = new_slot(ir.lx, t);
+    cir::op1_inst!(ir.lx.f, cop::OP_MEMZERO, cop::T_VOID, slot, round_up(size_of(t), 8), 0);
+    return IrValue { value: slot, ty: t };
+  }
+  IrValue { value: cir::iconst!(ir.lx.f, number(ir, w)), ty: t }
+}
+
+// The byte offset of field INDEX of an aggregate type.
+fn field_offset(ir: Ir, t: Type, index: i64) -> i64 {
+  match t {
+    TSlice(_) => index * 8,
+    TDyn(_) => index * 8,
+    TStruct(d, args) => struct_layout(d, args).offsets[index],
+    TArray(elem, _) => index * size_of(elem),
+    _ => unsupported(ir, "a field of {type_text(t)}"),
+  }
+}
+
+fn field_type(ir: Ir, t: Type, index: i64) -> Type {
+  match t {
+    TSlice(elem) => if index == 0 { TPtr(elem) } else { TInt(64, true) },
+    TDyn(_) => TPtr(TInt(8, false)),
+    TStruct(d, args) => subst(d.fields[index].ty, d.tparams, args),
+    TArray(elem, _) => elem,
+    _ => unsupported(ir, "a field of {type_text(t)}"),
+  }
+}
+
+fn instruction(ir: Ir, name: Text, w: List[Text]) {
+  let lx = ir.lx;
+  let op = w[2];
+  if op == "insertvalue" {
+    // %n = insertvalue AGGTYPE AGG, TYPE VALUE, INDEX
+    if len(w) < 8 { unsupported(ir, "a short insertvalue"); }
+    let agg_type = type_word(ir, w[3]);
+    let agg = operand(ir, w[4], w[3]);
+    let value = operand(ir, w[6], w[5]);
+    let index = number(ir, w[7]);
+    let slot = new_slot(lx, agg_type);
+    copy_bytes(lx, slot, agg.value, size_of(agg_type));
+    store_value(lx, slot, field_offset(ir, agg_type, index), value.value, field_type(ir, agg_type, index));
+    ir.locals.put(name, IrValue { value: slot, ty: agg_type });
+  } else if op == "extractvalue" and w[3] == "\{" {
+    // %n = extractvalue { T, i1 } %pair, INDEX: a cmpxchg's old value or success.
+    var close = 3;
+    while close < len(w) and w[close] != "}" { close += 1; }
+    let t = type_word(ir, w[4]);
+    match ir.exchanges.find(w[close + 1]) {
+      Some(pair) => {
+        let index = number(ir, w[close + 2]);
+        if index == 0 { ir.locals.put(name, IrValue { value: pair[0], ty: t }); }
+        else {
+          let same = cir::op2!(lx.f, cop::OP_ICMP, cop::T_I64, pair[0], pair[1], cir::P_EQ, 0);
+          ir.locals.put(name, IrValue { value: same, ty: TBool });
+        }
+      }
+      None => unsupported(ir, "extractvalue of {w[close + 1]}"),
+    }
+  } else if op == "extractvalue" {
+    // %n = extractvalue AGGTYPE AGG, INDEX
+    if len(w) < 6 { unsupported(ir, "a short extractvalue"); }
+    let agg_type = type_word(ir, w[3]);
+    let agg = operand(ir, w[4], w[3]);
+    let index = number(ir, w[5]);
+    let t = field_type(ir, agg_type, index);
+    ir.locals.put(name, IrValue { value: load_value(lx, agg.value, field_offset(ir, agg_type, index), t), ty: t });
+  } else if op == "call" {
+    emit_ir_call(ir, name, w, 3);
+  } else if op == "load" {
+    // %n = load [atomic] TYPE, ptr P ...
+    let atomic = w[3] == "atomic";
+    let at = if atomic { 4 } else { 3 };
+    let t = type_word(ir, w[at]);
+    let p = operand(ir, w[at + 2], w[at + 1]).value;
+    let v = if atomic { cir::op1_inst!(lx.f, cop::OP_ATOMIC_LOAD, cir_type(t), p, 0, size_of(t)) }
+            else { load_value(lx, p, 0, t) };
+    ir.locals.put(name, IrValue { value: v, ty: t });
+  } else if op == "atomicrmw" {
+    // %n = atomicrmw OP ptr P, TYPE V ORDER
+    let update = match w[3] {
+      "add" => 0, "sub" => 1, "and" => 2, "or" => 3, "xor" => 4, "xchg" => 5,
+      "max" => 6, "min" => 7, "umax" => 8, "umin" => 9,
+      _ => unsupported(ir, "atomicrmw {w[3]}"),
+    };
+    let p = operand(ir, w[5], w[4]).value;
+    let t = type_word(ir, w[6]);
+    let v = operand(ir, w[7], w[6]).value;
+    ir.locals.put(name, IrValue { value: cir::op2!(lx.f, cop::OP_ATOMIC_RMW, cop::T_I64, p, v, update, size_of(t)), ty: t });
+  } else if op == "cmpxchg" {
+    // %n = cmpxchg ptr P, TYPE EXPECTED, TYPE DESIRED ORDER ORDER
+    let p = operand(ir, w[4], w[3]).value;
+    let t = type_word(ir, w[5]);
+    let expected = operand(ir, w[6], w[5]).value;
+    let desired = operand(ir, w[8], w[7]).value;
+    let old = cir::op3!(lx.f, cop::OP_CMPXCHG, cop::T_I64, p, expected, desired, 0, size_of(t));
+    let pair = List[u32]();
+    pair.push(old);
+    pair.push(expected);
+    ir.exchanges.put(name, pair);
+  } else {
+    unsupported(ir, op);
+  }
+}
+
+// store [atomic] TYPE V, ptr P ...
+fn store(ir: Ir, w: List[Text]) {
+  let atomic = w[1] == "atomic";
+  let at = if atomic { 2 } else { 1 };
+  let t = type_word(ir, w[at]);
+  let v = operand(ir, w[at + 1], w[at]).value;
+  let p = operand(ir, w[at + 3], w[at + 2]).value;
+  if atomic { cir::op2!(ir.lx.f, cop::OP_ATOMIC_STORE, cop::T_VOID, p, v, 0, size_of(t)); }
+  else { store_value(ir.lx, p, 0, v, t); }
+}
+
+// call TYPE @NAME ( TYPE ARG ... ): an intrinsic as a CIR operation, or a C
+// math function by the name C gives it.
+fn emit_ir_call(ir: Ir, name: Text, w: List[Text], at: i64) {
+  let lx = ir.lx;
+  let f = lx.f;
+  let rtype = w[at];
+  let callee = w[at + 1];
+  let args = List[IrValue]();
+  var i = at + 3;
+  while i + 1 < len(w) and w[i] != ")" {
+    args.push(operand(ir, w[i + 1], w[i]));
+    i += 2;
+  }
+  if callee == "@llvm.trap" {
+    cir::unreachable!(f);
+    dead_block(lx);
+    return;
+  }
+  let t = type_word(ir, rtype);
+  let ty = cir_type(t);
+  let dot = last_dot(callee);
+  let base = if host_intrinsic?(callee) { loom::slice_text(callee, 6, dot) } else { unsupported(ir, "a call of {callee}") };
+  let wide = rtype == "double";
+  let value = match base {
+    "sqrt" => cir::op1_inst!(f, cop::OP_FSQRT, ty, args[0].value, 0, 0),
+    "fabs" => cir::op1_inst!(f, cop::OP_FABS, ty, args[0].value, 0, 0),
+    "floor" => cir::op1_inst!(f, cop::OP_FRINT, ty, args[0].value, 2, 0),
+    "ceil" => cir::op1_inst!(f, cop::OP_FRINT, ty, args[0].value, 1, 0),
+    "trunc" => cir::op1_inst!(f, cop::OP_FRINT, ty, args[0].value, 3, 0),
+    "round" => cir::op1_inst!(f, cop::OP_FRINT, ty, args[0].value, 4, 0),
+    "roundeven" => cir::op1_inst!(f, cop::OP_FRINT, ty, args[0].value, 0, 0),
+    "rint" => cir::op1_inst!(f, cop::OP_FRINT, ty, args[0].value, 0, 0),
+    "nearbyint" => cir::op1_inst!(f, cop::OP_FRINT, ty, args[0].value, 0, 0),
+    "fma" => cir::op3!(f, cop::OP_FMA, ty, args[0].value, args[1].value, args[2].value, 0, 0),
+    "minnum" => cir::op2!(f, cop::OP_FMINNM, ty, args[0].value, args[1].value, 0, 0),
+    "maxnum" => cir::op2!(f, cop::OP_FMAXNM, ty, args[0].value, args[1].value, 0, 0),
+    "minimum" => cir::op2!(f, cop::OP_FMIN, ty, args[0].value, args[1].value, 0, 0),
+    "maximum" => cir::op2!(f, cop::OP_FMAX, ty, args[0].value, args[1].value, 0, 0),
+    _ => libm(ir, base, wide, args, t),
+  };
+  if name != "" { ir.locals.put(name, IrValue { value: value, ty: t }); }
+}
+
+fn host_intrinsic?(callee: Text) -> bool {
+  len(callee) > 6 and loom::slice_text(callee, 0, 6) == "@llvm."
+}
+
+fn last_dot(t: Text) -> i64 {
+  var at = len(t);
+  for i in 0..len(t) { if t[i] == '.' { at = i; } }
+  at
+}
+
+// A math intrinsic CIR has no operation for: the C library's function of
+// the same name, with an f suffix for single precision.
+fn libm(ir: Ir, base: Text, wide: bool, args: List[IrValue], t: Type) -> u32 {
+  let known = base == "sin" or base == "cos" or base == "tan" or base == "asin" or base == "acos"
+    or base == "atan" or base == "atan2" or base == "sinh" or base == "cosh" or base == "tanh"
+    or base == "exp" or base == "exp2" or base == "log" or base == "log2" or base == "log10"
+    or base == "pow" or base == "copysign" or base == "fmod" or base == "cbrt" or base == "hypot"
+    or base == "expm1" or base == "log1p";
+  if not known { unsupported(ir, "the intrinsic llvm.{base}"); }
+  let symbol = if wide { base } else { "{base}f" };
+  let values = List[u32]();
+  let types = List[Type]();
+  for a in args { values.push(a.value); types.push(a.ty); }
+  emit_call(ir.lx, symbol_id(ir.lx.u, symbol), none(), values, types, len(values), t)
+}

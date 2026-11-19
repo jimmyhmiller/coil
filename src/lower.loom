@@ -15,6 +15,7 @@ use rewrite.primitive-rules *;
 use rewrite.primitive-table as table;
 use native.cir as cir;
 use native.cir-ops as cop;
+use rewrite.inline-ir as inline;
 
 // What lowering produces: functions and data under symbols, numbered in
 // the order they were first named.
@@ -29,7 +30,9 @@ record Unit {
 }
 
 record Lowered { symbol: i64, body: cir::Func, name: Text, results: List[i64] }
-record Datum { symbol: i64, bytes: Text, align: i64 }
+// Data under a symbol; eight bytes at each of `pointers` hold the address
+// of the symbol beside it in `pointees`.
+record Datum { symbol: i64, bytes: Text, align: i64, writable: bool, pointers: List[i64], pointees: List[i64] }
 
 fn new_unit() -> Unit {
   Unit { names: List[Text](), ids: Map[Text, i64](), funcs: List[Lowered](),
@@ -58,7 +61,8 @@ fn string_symbol(u: Unit, text: Text, terminated: bool) -> u32 {
       let id = symbol_id(u, "coil.str.{len(u.data)}");
       u.external.set_at(id as i64, false);
       let bytes = if terminated { loom::concat(text, "\0") } else { text };
-      u.data.push(Datum { symbol: id as i64, bytes: bytes, align: 1 });
+      u.data.push(Datum { symbol: id as i64, bytes: bytes, align: 1, writable: false,
+                          pointers: List[i64](), pointees: List[i64]() });
       u.strings.put(key, id as i64);
       id
     }
@@ -495,6 +499,45 @@ fn lower(lx: Lx, e: Expr) -> u32 {
     EMember(base, offset) => load_value(lx, lower(lx, base), offset, e.ty),
     EMatch(subject, arms) => lower_match(lx, e, subject, arms),
     ESyntax(node) => int_const(lx, node as i64),
+    EInlineIr(body, args) => inline::lower_inline_ir(lx, e, body, args),
+    EStatic(t, init) => {
+      let id = symbol_id(lx.u, "coil.static.{len(lx.u.data)}");
+      lx.u.external.set_at(id as i64, false);
+      let image = StaticImage { bytes: List[u8](), pointers: List[i64](), pointees: List[i64]() };
+      for _ in 0..round_up(size_of(t), 8) { image.bytes.push(0 as u8); }
+      match init {
+        Some(value) => {
+          if not constant_bytes(lx.u, value, image, 0) {
+            fail "a static's initializer is not a constant the compiler can lay out";
+          }
+        }
+        None => {}
+      }
+      let b = loom::text_builder();
+      for x in image.bytes { loom::add_byte(b, x); }
+      lx.u.data.push(Datum { symbol: id as i64, bytes: b.finish_text(), align: 16,
+                             writable: true, pointers: image.pointers, pointees: image.pointees });
+      cir::sym!(f, id, 0)
+    }
+    EMakeDyn(def, methods, pointer) => {
+      let slot = new_slot(lx, e.ty);
+      cir::store_mem!(f, slot, lower(lx, pointer), 0, 8);
+      cir::store_mem!(f, slot, cir::sym!(f, vtable_symbol(lx.u, def, methods), 0), 8, 8);
+      slot
+    }
+    EDynCall(target, index, args) => {
+      let object = lower(lx, target);
+      let payload = cir::load_mem!(f, cop::T_I64, object, 0, 8, false);
+      let table = cir::load_mem!(f, cop::T_I64, object, 8, 8, false);
+      let method = cir::load_mem!(f, cop::T_I64, table, index * 8, 8, false);
+      let values = List[u32]();
+      let types = List[Type]();
+      values.push(payload);
+      types.push(TPtr(TInt(8, false)));
+      let rest = lower_args(lx, args);
+      for i in 0..len(args) { values.push(rest[i]); types.push(args[i].ty); }
+      emit_call(lx, none(), method, values, types, len(values), e.ty)
+    }
     _ => fail "lowering this expression is not implemented yet",
   }
 }
@@ -556,6 +599,8 @@ fn float_type(bits: i64) -> i64 { if bits == 32 { cop::T_F32 } else { cop::T_F64
 fn emit_call(lx: Lx, target: u32, callee: u32, values: List[u32], types: List[Type],
              fixed: i64, result: Type) -> u32 {
   let f = lx.f;
+  // An argument that never produced a value left the call unreachable.
+  for i in 0..len(values) { if values[i] == none() and is_never(types[i]) { return none(); } }
   let args = List[u32]();
   let flags = List[u32]();
   let returns = not is_void(result) and not is_never(result);
@@ -750,7 +795,11 @@ fn lower_prim(lx: Lx, e: Expr, op: Text, args: List[Expr]) -> u32 {
     return if aggregate?(e.ty) { slot } else { load_value(lx, slot, 0, e.ty) };
   }
   let values = List[u32]();
-  for a in args { values.push(lower(lx, a)); }
+  for a in args {
+    let v = lower(lx, a);
+    if v == none() and is_never(a.ty) { return none(); }
+    values.push(v);
+  }
   if rule.strategy == "host" {
     let types = List[Type]();
     for a in args { types.push(a.ty); }
@@ -812,4 +861,91 @@ fn lower_cast(lx: Lx, v: u32, from: Type, to: Type) -> u32 {
     return cir::op1_inst!(f, op, cir_type(to), v, 0, 0);
   }
   canon(lx, v, to)
+}
+
+fn zero_bytes(n: i64) -> Text {
+  let b = loom::text_builder();
+  for _ in 0..n { loom::add_byte(b, 0 as u8); }
+  b.finish_text()
+}
+
+// The vtable of a trait's methods for one type: their addresses, in the
+// trait's order, one per distinct list of methods.
+fn vtable_symbol(u: Unit, def: TraitDef, methods: List[Func]) -> u32 {
+  let key = loom::text_builder();
+  key.add_text("vtable:{def.module}.{def.name}");
+  for m in methods { key.add_text(":{m.symbol}"); }
+  let k = key.finish_text();
+  match u.strings.find(k) {
+    Some(id) => id as u32,
+    None => {
+      let id = symbol_id(u, "coil.vtable.{len(u.data)}");
+      u.external.set_at(id as i64, false);
+      let pointers = List[i64]();
+      let pointees = List[i64]();
+      for i in 0..len(methods) {
+        pointers.push(i * 8);
+        pointees.push(symbol_id(u, methods[i].symbol) as i64);
+      }
+      u.data.push(Datum { symbol: id as i64, bytes: zero_bytes(8 * len(methods)), align: 8, writable: false,
+                          pointers: pointers, pointees: pointees });
+      u.strings.put(k, id as i64);
+      id
+    }
+  }
+}
+
+// ---- constant data --------------------------------------------------------------
+
+record StaticImage { bytes: List[u8], pointers: List[i64], pointees: List[i64] }
+
+fn put_word(image: StaticImage, at: i64, value: i64, bytes: i64) {
+  var v = value;
+  for k in 0..bytes {
+    image.bytes.set_at(at + k, (v & 255) as u8);
+    v = v >> 8;
+  }
+}
+
+fn put_pointer(image: StaticImage, at: i64, symbol: u32) {
+  image.pointers.push(at);
+  image.pointees.push(symbol as i64);
+}
+
+// Lay a constant expression's value out at AT: whether it could be.
+fn constant_bytes(u: Unit, e: Expr, image: StaticImage, at: i64) -> bool {
+  match e.kind {
+    EInt(v) => { put_word(image, at, v, size_of(e.ty)); true }
+    EBool(b) => { put_word(image, at, if b { 1 } else { 0 }, 1); true }
+    EFloat(bits) => {
+      if size_of(e.ty) == 4 { put_word(image, at, float32_bits(bits), 4); } else { put_word(image, at, bits, 8); }
+      true
+    }
+    EUnit => true,
+    EFnAddr(func) => { put_pointer(image, at, symbol_id(u, func.symbol)); true }
+    ECStr(text) => { put_pointer(image, at, string_symbol(u, text, true)); true }
+    EStr(text) => {
+      put_pointer(image, at, string_symbol(u, text, false));
+      put_word(image, at + 8, len(text), 8);
+      true
+    }
+    ERecord(fields) => {
+      var ok = true;
+      for init in fields { if ok and not constant_bytes(u, init.value, image, at + init.offset) { ok = false; } }
+      ok
+    }
+    EVariant(tag, fields) => {
+      put_word(image, at, tag, 8);
+      var ok = true;
+      for init in fields { if ok and not constant_bytes(u, init.value, image, at + init.offset) { ok = false; } }
+      ok
+    }
+    // A cast keeps a constant's bits: an integer as a pointer, a function's
+    // address as another pointer type.
+    EPrim(op, args) => if op == "cast" and len(args) == 1 and size_of(args[0].ty) == size_of(e.ty)
+                          and not is_float(args[0].ty) and not is_float(e.ty) {
+      constant_bytes(u, args[0], image, at)
+    } else { false },
+    _ => false,
+  }
 }
