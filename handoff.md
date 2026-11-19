@@ -85,8 +85,23 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 - **Compatibility evidence:**
   - Corpus: **all 9 programs pass on both backends (18/18 runs)**: ownership, sums_match, memory, control_collections, types_traits, ffi_abi, machine_code, numerics, comptime.
   - `tests/diag.sh`: of the reference's 32 diagnostic programs, 30 get the same first error; none is accepted. The other 2 are names (the reference doesn't find the support modules when run this way) and a SIMD generic's constant parameter.
-  - `tests/diag-all.sh`: every error of those programs, one function at a time. 96 of 124 are the same. The rest are mostly wording, plus these checks ours lacks: struct parameter bounds at instantiation, associated-type mismatches, ambiguous impls, machine-code placement, and `bare-break` and `void-value` in types.coil.
-  - `check` checks every module of the program's own, and every generic body once as itself (`check_generic_body`): a parameter's trait methods are those its bounds give it (`traits.logic: bounded`), and a call through a bound is an `EBoundCall`, which is never lowered.
+  - `tests/diag-all.sh`: every error of those programs, one function at a time. 112 of 124 are the same. Of the remaining 12:
+    - machine-code placement and wording (3);
+    - SIMD const-generic and lane checks (2);
+    - names (an environment difference);
+    - compile-time-helper's arm wording;
+    - void as a type argument;
+    - bare-break;
+    - map-argument-order (a bound checked before inference);
+    - an ambiguous impl;
+    - the generic-field-mismatch rule.
+  - Reference checks ours lacks, found by probing: an unused `def`'s value is not checked; `(cc/C)` without importing `coil.cc` is accepted.
+  - The term-rewriting suite has failed once under heavy machine load (171 of 172); it passes when run alone.
+  - `check` checks every module of the program's own, and every generic body once as itself (`check_generic_body`).
+    - A parameter's trait methods are those its bounds give it (`traits.logic: bounded`).
+    - A call through a bound is an `EBoundCall`, which is never lowered.
+    - Layout is provisional meanwhile: process-wide word 1 of the Loom runtime, `types.loom: provisional_layout?`.
+    - A call's bounds are met through the caller's bounds (`implements_in`).
   - `tests/real-projects.sh`: 13/13, nine real projects and the test suites of four. `rewrite test` and `coil test` print the same for each suite:
     - term-rewriting: 172 tests
     - lith: 24
