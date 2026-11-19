@@ -449,6 +449,14 @@ fn check_function_in(c: Compiler, f: Func) -> Result[bool] {
   if len(c.holes) > 0 {
     match resolve_holes(c, result) { Ok(_) => {} Err(d) => { f.state = 2; return Err(d); } }
   }
+  // A slice of an array this call's frame holds is gone once it returns.
+  match frame_slice(result) {
+    Some(at) => {
+      f.state = 2;
+      return Err(error_at(at, "function '{function_name(f)}' returns a slice of an array literal that this call's frame holds: the elements are gone once it returns. Return the array itself, (array T N), or allocate the elements"));
+    }
+    None => {}
+  }
   // Which values own something is a question about every impl of Drop.
   match ensure_impls(c) { Ok(_) => {} Err(d) => { f.state = 2; return Err(d); } }
   let elaborated = elaborate::elaborate_function(c, f, result);
@@ -710,6 +718,9 @@ fn check_symbol(fx: Fx, s: Syntax, name: Text, want: Option[Type]) -> Result[Exp
     Some(DVariant(v)) => construct_variant(fx, s, v, List[Syntax](), want),
     Some(DConst(form, module)) => constant(fx, form, module, want, s),
     Some(DStatic(form, module)) => {
+      if fx.f.kind == "def initializer" {
+        reject "a def's initializer cannot read the def '{name}': defs are laid out when the program is linked, before any of them holds a value; make it a const" at s;
+      }
       let g = try global(fx.c, form, module);
       Ok(expr(EGlobal(g), g.ty, s))
     }
@@ -2964,6 +2975,34 @@ fn check_array_literal(fx: Fx, s: Syntax, want: Option[Type]) -> Result[Expr] {
   }
 }
 
+// Where a value given back is a slice of an array literal, which the
+// call's frame holds.
+fn frame_slice(e: Expr) -> Option[Syntax] {
+  match e.kind {
+    ELet(_, _, body) => frame_slice(body),
+    EDo(items) => if len(items) > 0 { frame_slice(items[len(items) - 1]) } else { None },
+    EIf(_, yes, no) => match frame_slice(yes) { Some(at) => Some(at), None => frame_slice(no) },
+    EBlock(_, body) => frame_slice(body),
+    EMatch(_, arms) => {
+      for a in arms { match frame_slice(a.body) { Some(at) => return Some(at), None => {} } }
+      None
+    }
+    ERecord(fields) => match e.ty {
+      TSlice(_) => if len(fields) == 2 {
+        match fields[0].value.kind {
+          EBytesOf(array) => match array.kind {
+            ERecord(_) => Some(array.at),
+            _ => None,
+          },
+          _ => None,
+        }
+      } else { None },
+      _ => None,
+    },
+    _ => None,
+  }
+}
+
 // An array borrowed as a slice: its address and length.
 fn array_slice(array: Expr, t: Type) -> Expr {
   let inits = List[FieldInit]();
@@ -3268,6 +3307,7 @@ fn constant(fx: Fx, form: Syntax, module: Text, want: Option[Type], at: Syntax) 
   if match fx.c.consts_active.find(key) { Some(b) => b, None => false } { reject "this constant's value needs itself" at at; }
   let m = try require_module(fx.c, module, form);
   fx.c.consts_active.put(key, true);
+  fx.c.computing.push("{module}.{loom::syntax_text(loom::syntax_nth(form, 1))}");
   // (const NAME Type value): the value as the type written.
   let mfx = module_fx(fx.c, m, form);
   let value = if loom::syntax_count(form) == 4 {
@@ -3276,6 +3316,7 @@ fn constant(fx: Fx, form: Syntax, module: Text, want: Option[Type], at: Syntax) 
       Err(d) => Err(d),
     }
   } else { check(mfx, declared_value(form), want) };
+  fx.c.computing.truncate(len(fx.c.computing) - 1);
   fx.c.consts_active.put(key, false);
   let checked = try value;
   // A constant's value is known while compiling; one that runs code says so
@@ -3307,7 +3348,10 @@ fn global(c: Compiler, form: Syntax, module: Text) -> Result[Global] {
     }
   }
   c.consts_active.put(key, true);
-  let checked = check(module_fx(c, m, form), value, None);
+  // Checked as a def's initializer, which may not read another def.
+  let fx = module_fx(c, m, form);
+  fx.f.kind = "def initializer";
+  let checked = check(fx, value, None);
   c.consts_active.put(key, false);
   let init = try engine::fold_constant(c, try checked, module);
   let name = try symbol_name(loom::syntax_nth(form, 1));
@@ -5289,12 +5333,50 @@ fn extern_symbol_at(f: Func) -> Syntax {
 
 // Each struct the program's own modules declare, resolved whether or not
 // anything uses it, its hidden fields' initializers of their fields' types.
+// The mistake of a type T that holds itself within itself (layout.logic),
+// with the way it does.
+fn contains_itself(c: Compiler, t: Type, what: Text, at: Syntax) -> Result[bool] {
+  let path = List[Type]();
+  path.push(t);
+  if try held_path(c, t, type_text(t), path, Map[Text, bool]()) {
+    let b = loom::text_builder();
+    for i in 0..len(path) { if i > 0 { b.add_text(" -> "); } b.add_text(type_text(path[i])); }
+    reject "{what} '{type_text(t)}' contains itself by value ({b.finish_text()}), so it would have no finite size; hold the inner one through a pointer, e.g. (ptr ...)" at at;
+  }
+  Ok(false)
+}
+
+// Whether what T holds reaches the type GOAL names, PATH extended to it.
+fn held_path(c: Compiler, t: Type, goal: Text, path: List[Type], seen: Map[Text, bool]) -> Result[bool] {
+  match t {
+    TStruct(d, _) => { try ensure_struct(c, d); }
+    TSum(d, _) => { try ensure_sum(c, d); }
+    _ => {}
+  }
+  for inner in layout::held_within(t) {
+    let key = type_text(inner);
+    path.push(inner);
+    if key == goal { return Ok(true); }
+    if not seen.has?(key) {
+      seen.put(key, true);
+      if try held_path(c, inner, goal, path, seen) { return Ok(true); }
+    }
+    path.truncate(len(path) - 1);
+  }
+  Ok(false)
+}
+
 fn check_declarations(c: Compiler) -> Result[bool] {
   for name in c.module_order {
     let m = match c.modules.find(name) { Some(m) => m, None => continue };
     if not engine::user_module?(c, m) { continue; }
     for key in m.order {
       match m.decls.find(key) {
+        // A type that holds itself within itself has no finite size.
+        Some(DSum(d)) => if len(d.tparams) == 0 {
+          try ensure_sum(c, d);
+          try contains_itself(c, TSum(d, List[Type]()), "sum", d.form);
+        },
         // A def naming a primitive is another name for it; any other is a
         // value, checked as one.
         Some(DValueAlias(target, module, form)) => {
@@ -5335,6 +5417,7 @@ fn check_declarations(c: Compiler) -> Result[bool] {
         Some(DStruct(def)) => {
           try ensure_struct(c, def);
           if len(def.tparams) > 0 { continue; }
+          try contains_itself(c, TStruct(def, List[Type]()), "struct", def.form);
           for h in def.hidden {
             match h.default {
               Some(init) => {
