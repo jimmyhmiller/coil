@@ -57,9 +57,14 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - `tests/selfhost.sh`: stage 2 (built by the reference-built compiler) builds stage 3, and their objects are byte-identical, a fixpoint.
   - Stage 2 passes all 52 differential tests and all 18 corpus runs.
   - This exercises the whole pipeline: project mode (`Coil.toml` through `coil.project`, path dependencies), reader metaprograms for every DSL here and for the declarative backend's 14 languages, lang-kit, and the backend itself.
+- **Real projects** (the projects next to this one that today's reference builds; five others fail with the reference itself, on removed stdlib names):
+  - **difflang** (16k lines): builds. `selftest`, `fuzz 1 300`, `fuzztext 1 300` and `compile` of two programs print exactly what the reference's build prints. Our build runs `fuzztext` in 88 s against the reference build's 208 s.
+  - **term-rewriting**: builds; the notebook tool behaves the same.
+  - **lith** (13k lines, a terminal app on AppKit and Ghostty): builds and links, including its `[native-dependencies]` provider. It's a GUI, so it hasn't been run.
 - **Compatibility evidence:**
   - Corpus: **all 9 programs pass on both backends (18/18 runs)**: ownership, sums_match, memory, control_collections, types_traits, ffi_abi, machine_code, numerics, comptime.
-  - `tests/run.sh`: 52/52, each compared with the reference natively and through LLVM. That includes build errors, with their source positions and messages.
+  - `tests/projects.sh`: 2/2, including `[native-dependencies]` with a provider that builds an archive.
+  - `tests/run.sh`: 57/57, each compared with the reference natively and through LLVM. That includes build errors, with their source positions and messages.
   - `tests/examples.sh`: the reference repo's 47 example programs; **44/45 that the reference builds pass**, natively and through LLVM. The one left, `jit_sdk`, embeds the reference compiler's own JIT (`coil.compiler.jit_api`).
 - **Explicit "not implemented yet" errors that remain:**
   - `transform`, `transform-once`, and checker `:phase`
@@ -114,7 +119,7 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 ## Next
 
 1. The out-of-range-literal column: report at the form that imposed the type (see Known divergences).
-2. More real projects: the larger Coil projects next to this one (see the projects list in the pad).
+2. More real projects. The others nearby fail with the reference too (removed stdlib names), so look further afield. A `test` command (deftest/defprop) would let the projects' own test suites run.
 3. Move the remaining checking out of `check.loom` into `.judge`/`.logic`: calls, quasiquote templates. Write the elaboration walk as rewrite rules; give `wide.loom` and lowering a language.
 4. Static move checking as a dataflow relation.
 5. transform registrations; x86-64/ELF; git dependencies.
