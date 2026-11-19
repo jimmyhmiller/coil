@@ -32,7 +32,13 @@ rewrite starts over with a different architecture.
   - `names.logic`: name resolution. `traits.logic`: impl selection. `abi.logic`: AAPCS64 classes. `matching.logic`: match coverage.
   - `conversions.logic`: implicit conversions. `machine.logic`: machine code, pinned conventions, returns-twice. `layout.logic`: struct, bitfield and vector layout.
   - `wide.loom`: 128-bit operations CIR lacks, built from word operations (a candidate for a rewrite language).
-  - `moves.dataflow`: static move checking, the reference's whole-binding pass (use after move; ownership differing between branches, match arms, loop iterations, loop and block exits; defer cleanups that move or read moved owners).
+  - `moves.dataflow`: static move checking, the reference's whole-binding pass. It reports:
+    - use after move;
+    - ownership differing between branches, match arms, loop iterations, and loop and block exits;
+    - defer cleanups that move owners or read moved ones;
+    - moves out of a field, borrow, reference, match binding or temporary;
+    - owners copied out of collections (functions annotated `:collection/copies-element`).
+    - elaborate.loom marks those moves (`EMoveFrom`). `ownership.logic` (`moved_from`) says where the value comes from.
   - `forms.judge`: core forms (if, do, not/and/or, let*, loop, block*, break, continue, set!, mut, match). `primitives.prims`.
   - Loom glue: `check.loom` (calls, generics, constructors, quasiquote, primitives), `dispatch.loom`, `lower.loom`, `load.loom`, `types.loom`, `engine.loom`, `meta.loom`, `inline-ir.loom`, `llvm.loom`, `native.loom`, `main.loom`.
 
@@ -48,6 +54,7 @@ tests/selfhost.sh [--quick]   # the compiler builds itself twice; the objects mu
 tests/real-projects.sh [name]  # nine real projects next to this one, built by both compilers, outputs compared (about 4.5 min)
 tests/test-command.sh      # `rewrite test FILE` against `coil test FILE`, tests passing, failing and panicking
 tests/diag.sh [-q]         # the reference's diagnostic tests: first errors compared, accepted programs listed
+tests/diag-all.sh [-q] [F] # every error of them: each round drops the function the first error names
 REWRITE=path               # any test script, run with another build of the compiler
 REWRITE_DUMP_READER=suffix # print what a reader made of a file
 build/debug/rewrite build FILE -o OUT [--backend native|llvm]   # also: run, check, emit-obj, emit-llvm
@@ -152,6 +159,7 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - The walk that marks moves and drops: `src/elaborate.loom`.
   - Static move checking over that marked tree: `src/moves.dataflow`, run as each function is checked. Impls are filed before elaborating, since which values own something depends on every impl of Drop (before this, an owner in a body that called no method was never dropped).
   - Drop flags, cleanups and drop glue: the end of `src/lower.loom`.
+- **Stack:** the compiler runs on a thread with a 1 GB stack (`main.loom`), since its walks recurse per level of nesting, which the reader allows 2000 deep (tests/programs/core-deep-nesting).
 - **Layouts:** `src/layout.logic`, with every layout mistake as a rule.
 - **Bitfields, destructuring, match, defer, operators:** typing rules in `src/forms.judge`.
 
