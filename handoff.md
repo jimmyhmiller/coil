@@ -21,12 +21,18 @@ rewrite starts over with a different architecture.
     - Metavariables are solved in order. A known type is checked against; an unknown one is synthesized; a never-typed premise doesn't fix it.
     - Premises: `body... : T`, `xs* : T`, `scope`, `each … in …` (gathers lists), `require`, `forbid P = e`, `P = e`, `when`, `x : T by j(..)` (named sub-judgments).
     - The compiler derives head dispatch, fall-through between rules, and located "expected X, found Y" errors.
+  - `.dataflow` (`dsls/flow`): analyses that follow control through a tree, in the order it runs. (The Stogir backend's manifest already claims `.flow`, so the extension is `.dataflow`.)
+    - A flow has one rule per kind of node. It tracks items (`tracking o: T keyed K states a | b`), each in one of its states.
+    - The language provides the control flow: `either … or …` and `either for` (paths that join), `loop t`/`block t` with `exit t`/`again t` (iterations and exits that must agree), `guard … leaving …` (steps run at every way out), and `stop`.
+    - Where paths meet, the stacks they bring must agree item by item, or the flow's `differing` message is the error.
+    - A `start` is an entry: a fresh walk over its steps, answering `Result[bool]`.
   - `.prims` (`dsls/prims`): the primitive table (operand constraints, result rule, lowering strategy).
   - `.loom` (`dsls/loom`): thin host glue (data, functions, externs). It is being drained: semantics belong in the declarative languages.
 - **Compiler sources** (`src/`):
   - `names.logic`: name resolution. `traits.logic`: impl selection. `abi.logic`: AAPCS64 classes. `matching.logic`: match coverage.
   - `conversions.logic`: implicit conversions. `machine.logic`: machine code, pinned conventions, returns-twice. `layout.logic`: struct, bitfield and vector layout.
   - `wide.loom`: 128-bit operations CIR lacks, built from word operations (a candidate for a rewrite language).
+  - `moves.dataflow`: static move checking, the reference's whole-binding pass (use after move; ownership differing between branches, match arms, loop iterations, loop and block exits; defer cleanups that move or read moved owners).
   - `forms.judge`: core forms (if, do, not/and/or, let*, loop, block*, break, continue, set!, mut, match). `primitives.prims`.
   - Loom glue: `check.loom` (calls, generics, constructors, quasiquote, primitives), `dispatch.loom`, `lower.loom`, `load.loom`, `types.loom`, `engine.loom`, `meta.loom`, `inline-ir.loom`, `llvm.loom`, `native.loom`, `main.loom`.
 
@@ -144,6 +150,7 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 - **Ownership:**
   - Policy as rules in `src/ownership.logic`: `needs_drop`, `affine`, `drop_steps`, `forget`/`take!`.
   - The walk that marks moves and drops: `src/elaborate.loom`.
+  - Static move checking over that marked tree: `src/moves.dataflow`, run as each function is checked. Impls are filed before elaborating, since which values own something depends on every impl of Drop (before this, an owner in a body that called no method was never dropped).
   - Drop flags, cleanups and drop glue: the end of `src/lower.loom`.
 - **Layouts:** `src/layout.logic`, with every layout mistake as a rule.
 - **Bitfields, destructuring, match, defer, operators:** typing rules in `src/forms.judge`.
