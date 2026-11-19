@@ -1,0 +1,356 @@
+// Finding, reading and indexing modules.
+//
+// A module is found by name: the standard library and the directories of the
+// program's sources are scanned once for the `(module NAME)` each file opens
+// with. Reading a module parses it; indexing records what its top-level
+// forms declare and import.
+use rewrite.model *;
+use rewrite.diag *;
+use rewrite.host *;
+
+record Compiler {
+  sources: Sources,
+  modules: Map[Text, Module],
+  // Where each known module name is defined.
+  paths: Map[Text, Text],
+  stdlib: Text,
+  prelude: bool,
+  next_id: i64,
+  // Functions whose bodies lowering needs, in the order they were found.
+  instances: List[Func],
+  instance_keys: Map[Text, Func],
+}
+
+fn new_compiler(stdlib: Text, prelude: bool) -> Compiler {
+  Compiler {
+    sources: new_sources(),
+    modules: Map[Text, Module](),
+    paths: Map[Text, Text](),
+    stdlib: stdlib,
+    prelude: prelude,
+    next_id: 0,
+    instances: List[Func](),
+    instance_keys: Map[Text, Func](),
+  }
+}
+
+fn fresh_id(c: Compiler) -> i64 {
+  c.next_id += 1;
+  c.next_id
+}
+
+// ---- module discovery --------------------------------------------------------
+
+// The name in a file's leading (module NAME), skipping whitespace and comments.
+fn module_header(text: Text) -> Option[Text] {
+  var i = 0;
+  var scanning = true;
+  while scanning and i < len(text) {
+    let ch = text[i];
+    if ch == ' ' or ch == '\n' or ch == '\t' or ch == '\r' {
+      i += 1;
+    } else if ch == ';' {
+      while i < len(text) and text[i] != '\n' { i += 1; }
+    } else {
+      scanning = false;
+    }
+  }
+  let opener = "(module";
+  if i + len(opener) >= len(text) { return None; }
+  if loom::slice_text(text, i, i + len(opener)) != opener { return None; }
+  i += len(opener);
+  while i < len(text) and (text[i] == ' ' or text[i] == '\t') { i += 1; }
+  let start = i;
+  while i < len(text) and text[i] != ')' and text[i] != ' ' and text[i] != '\n' { i += 1; }
+  if i == start { None } else { Some(loom::slice_text(text, start, i)) }
+}
+
+// Record every module defined in a directory and its subdirectories.
+fn scan_directory(c: Compiler, dir: Text, depth: i64) {
+  if depth > 8 { return; }
+  if let Some(names) = list_dir(dir) {
+    for name in names {
+      let path = join_path(dir, name);
+      if ends_with?(name, ".coil") {
+        if let Some(text) = read_file(path) {
+          if let Some(module) = module_header(text) {
+            if not c.paths.has?(module) { c.paths.put(module, path); }
+          }
+        }
+      } else if not starts_with?(name, ".") and name != "tests" and name != "build" {
+        scan_directory(c, path, depth + 1);
+      }
+    }
+  }
+}
+
+fn scan_stdlib(c: Compiler) {
+  scan_directory(c, c.stdlib, 0);
+  let prelude = join_path(directory_of(c.stdlib), "compiler/prelude.coil");
+  c.paths.put("coil.core", prelude);
+}
+
+// ---- reading -----------------------------------------------------------------
+
+fn read_source(c: Compiler, path: Text) -> Result[i64] {
+  match read_file(path) {
+    Some(text) => Ok(add_source(c.sources, path, text)),
+    None => Err(error_in(-1, -1, -1, "cannot read {path}")),
+  }
+}
+
+fn parse_source(c: Compiler, source: i64) -> Result[List[Syntax]] {
+  match source_of(c.sources, source) {
+    Some(src) => loom::read_forms(src.text, source),
+    None => Err(error_in(-1, -1, -1, "unknown source")),
+  }
+}
+
+fn new_module(name: Text, source: i64, path: Text, forms: List[Syntax]) -> Module {
+  Module {
+    name: name,
+    source: source,
+    path: path,
+    forms: forms,
+    decls: Map[Text, Decl](),
+    order: List[Text](),
+    imports: List[Import](),
+    exports: None,
+    state: 0,
+  }
+}
+
+// The module with this name, read and indexed on first use.
+fn require_module(c: Compiler, name: Text, at: Syntax) -> Result[Module] {
+  if let Some(m) = c.modules.find(name) {
+    if m.state == 1 { reject "modules import each other in a cycle through {name}" at at; }
+    return Ok(m);
+  }
+  match c.paths.find(name) {
+    Some(path) => {
+      let source = try read_source(c, path);
+      let forms = try parse_source(c, source);
+      let m = new_module(name, source, path, forms);
+      c.modules.put(name, m);
+      try index_module(c, m);
+      Ok(m)
+    }
+    None => reject "unknown module {name}" at at,
+  }
+}
+
+// The program's entry file: a module of its own, named by its header.
+fn load_entry(c: Compiler, path: Text) -> Result[Module] {
+  let source = try read_source(c, path);
+  let forms = try parse_source(c, source);
+  var name = "user";
+  if len(forms) > 0 {
+    match forms[0] {
+      #(module $n) => { if loom::syntax_symbol?(n) { name = loom::syntax_name(n); } }
+      _ => {}
+    }
+  }
+  let m = new_module(name, source, path, forms);
+  c.modules.put(name, m);
+  try index_module(c, m);
+  Ok(m)
+}
+
+// ---- indexing ----------------------------------------------------------------
+
+fn declare_name(m: Module, name: Text, d: Decl, at: Syntax) -> Result[bool] {
+  if m.decls.has?(name) { reject "{name} is already defined in {m.name}" at at; }
+  m.decls.put(name, d);
+  m.order.push(name);
+  Ok(true)
+}
+
+fn symbol_name(s: Syntax) -> Result[Text] {
+  if loom::syntax_symbol?(s) { Ok(loom::syntax_name(s)) } else { reject "expected a name" at s }
+}
+
+fn index_module(c: Compiler, m: Module) -> Result[bool] {
+  m.state = 1;
+  if c.prelude and m.name != "coil.core" and not is_prelude_dependency(m.name) {
+    m.imports.push(Import { module: "coil.core", alias: "", uses: List[Text](), all: true,
+                            excludes: List[Text](), reexport: false, at: loom::null_syntax() });
+  }
+  for form in m.forms { try index_form(c, m, form); }
+  // Imported modules are indexed before anything resolves through them.
+  for imp in m.imports {
+    if imp.module != m.name { try require_module(c, imp.module, imp.at); }
+  }
+  m.state = 2;
+  Ok(true)
+}
+
+// Modules coil.core is built from cannot see it.
+fn is_prelude_dependency(name: Text) -> bool {
+  name == "coil.primitive" or name == "coil.cc" or name == "coil.binding" or name == "coil.binding.runtime"
+}
+
+fn index_form(c: Compiler, m: Module, form: Syntax) -> Result[bool] {
+  match form {
+    #(module $name) => Ok(true),
+    #(import $target $options...) => index_import(m, form, target, options),
+    #(export $names...) => {
+      let out = List[Text]();
+      for n in names { out.push(try symbol_name(n)); }
+      m.exports = Some(out);
+      Ok(true)
+    }
+    #(defn* $name $rest...) => index_function(c, m, form, name, "defn"),
+    #(extern $name $rest...) => index_function(c, m, form, name, "extern"),
+    #(defprimitive $name $rest...) => index_function(c, m, form, name, "primitive"),
+    #(defstruct $name $rest...) => {
+      let def = StructDef { name: try symbol_name(name), module: m.name, form: form,
+                            tparams: List[Text](), fields: List[Field](), packed: false,
+                            align: 0, state: 0 };
+      declare_name(m, def.name, DStruct(def), name)
+    }
+    #(defsum $name $rest...) => index_sum(m, form, name),
+    #(deftrait $name $rest...) => {
+      let def = TraitDef { name: try symbol_name(name), module: m.name, form: form,
+                           params: List[Text](), methods: List[TraitMethod]() };
+      declare_name(m, def.name, DTrait(def), name)
+    }
+    #(const $name $rest...) => declare_name(m, try symbol_name(name), DConst(form, m.name), name),
+    #(defalias $name $target) =>
+      declare_name(m, try symbol_name(name), DAlias(try symbol_name(target), m.name, form), name),
+    _ => reject "this form is not a declaration the compiler knows (macro expansion is not implemented yet)" at form,
+  }
+}
+
+fn index_import(m: Module, form: Syntax, target: Syntax, options: List[Syntax]) -> Result[bool] {
+  if not loom::syntax_string?(target) { reject "import names a module as a string" at target; }
+  let imp = Import { module: loom::syntax_string(target), alias: "", uses: List[Text](), all: false,
+                     excludes: List[Text](), reexport: false, at: form };
+  var i = 0;
+  while i < len(options) {
+    let opt = options[i];
+    match opt {
+      #:reexport => { imp.reexport = true; i += 1; }
+      #:as => {
+        if i + 1 >= len(options) { reject ":as needs a name" at opt; }
+        imp.alias = try symbol_name(options[i + 1]);
+        i += 2;
+      }
+      #:use => {
+        if i + 1 >= len(options) { reject ":use needs names or *" at opt; }
+        let what = options[i + 1];
+        if loom::syntax_symbol_is?(what, "*") {
+          imp.all = true;
+        } else if loom::syntax_vector?(what) {
+          for n in loom::syntax_items_from(what, 0) { imp.uses.push(try symbol_name(n)); }
+        } else {
+          reject ":use takes a vector of names or *" at what;
+        }
+        i += 2;
+      }
+      #:exclude => {
+        if i + 1 >= len(options) { reject ":exclude needs names" at opt; }
+        for n in loom::syntax_items_from(options[i + 1], 0) { imp.excludes.push(try symbol_name(n)); }
+        i += 2;
+      }
+      _ => reject "unknown import option" at opt,
+    }
+  }
+  m.imports.push(imp);
+  Ok(true)
+}
+
+fn index_function(c: Compiler, m: Module, form: Syntax, name: Syntax, kind: Text) -> Result[bool] {
+  let n = try symbol_name(name);
+  let f = Func {
+    name: n, module: m.name, form: form, tparams: List[Text](),
+    params: List[Local](), result: TVoid, body: List[Syntax](),
+    cc: "C", variadic: false, kind: kind, symbol: "", opcode: "", state: 0,
+    checked: None, targs: List[Type](), exported: false,
+  };
+  declare_name(m, n, DFunc(f), name)
+}
+
+fn index_sum(m: Module, form: Syntax, name: Syntax) -> Result[bool] {
+  let def = SumDef { name: try symbol_name(name), module: m.name, form: form,
+                     tparams: List[Text](), variants: List[Variant](), state: 0 };
+  try declare_name(m, def.name, DSum(def), name);
+  // Variants are names of the module too; their fields resolve later.
+  let items = loom::syntax_items_from(form, 2);
+  var index = 0;
+  for item in items {
+    if loom::syntax_list?(item) and loom::syntax_count(item) >= 1 {
+      let vname = try symbol_name(loom::syntax_nth(item, 0));
+      let v = Variant { name: vname, index: index, fields: List[Field](), sum: def, at: item };
+      def.variants.push(v);
+      try declare_name(m, vname, DVariant(v), item);
+      index += 1;
+    } else if not loom::syntax_vector?(item) {
+      reject "expected a variant (Name [fields...])" at item;
+    }
+  }
+  Ok(true)
+}
+
+// ---- name lookup -------------------------------------------------------------
+
+// What NAME means at module scope in M: its own declaration, then imports
+// that use it, then coil.core.
+fn lookup(c: Compiler, m: Module, name: Text, at: Syntax) -> Result[Option[Decl]] {
+  let slash = find_byte(name, '/');
+  if slash > 0 and slash < len(name) - 1 {
+    let prefix = loom::slice_text(name, 0, slash);
+    let rest = loom::slice_text(name, slash + 1, len(name));
+    for imp in m.imports {
+      if imp.alias == prefix {
+        let target = try require_module(c, imp.module, imp.at);
+        return lookup_exported(c, target, rest, at, 0);
+      }
+    }
+    reject "unknown module alias {prefix}" at at;
+  }
+  if let Some(d) = m.decls.find(name) { return Ok(Some(d)); }
+  for imp in m.imports {
+    if (imp.all or contains_text(imp.uses, name)) and not contains_text(imp.excludes, name) {
+      let target = try require_module(c, imp.module, imp.at);
+      let found = try lookup_exported(c, target, name, at, 0);
+      if let Some(d) = found { return Ok(Some(d)); }
+    }
+  }
+  Ok(None)
+}
+
+// A name M publishes: its own exported declarations, then what it re-exports.
+fn lookup_exported(c: Compiler, m: Module, name: Text, at: Syntax, depth: i64) -> Result[Option[Decl]] {
+  if depth > 32 { reject "re-exports of {name} form a cycle" at at; }
+  if let Some(d) = m.decls.find(name) {
+    let visible = match m.exports {
+      Some(names) => contains_text(names, name),
+      None => true,
+    };
+    if visible { return Ok(Some(d)); }
+  }
+  for imp in m.imports {
+    if imp.reexport and not contains_text(imp.excludes, name) {
+      let target = try require_module(c, imp.module, imp.at);
+      let found = try lookup_exported(c, target, name, at, depth + 1);
+      if let Some(d) = found { return Ok(Some(d)); }
+    }
+  }
+  Ok(None)
+}
+
+fn find_byte(t: Text, b: u8) -> i64 {
+  var at = -1;
+  var i = 0;
+  while at < 0 and i < len(t) {
+    if t[i] == b { at = i; }
+    i += 1;
+  }
+  at
+}
+
+fn contains_text(xs: List[Text], t: Text) -> bool {
+  var found = false;
+  for x in xs { if x == t { found = true; } }
+  found
+}

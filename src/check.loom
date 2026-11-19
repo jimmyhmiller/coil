@@ -1,0 +1,655 @@
+// Checking: a function's forms become typed expressions.
+//
+// Checking is bidirectional. A form is checked against the type its context
+// expects when there is one (an integer literal takes that type), and
+// otherwise synthesizes its own. Every rule rejects with the form it is
+// about, so a diagnostic points at source.
+use rewrite.model *;
+use rewrite.diag *;
+use rewrite.load *;
+use rewrite.types *;
+use rewrite.primitive-rules *;
+use rewrite.primitive-table as table;
+
+record Scope { names: Map[Text, Local], parent: Option[Scope] }
+
+record Fx {
+  c: Compiler,
+  m: Module,
+  f: Func,
+  scope: Scope,
+  targets: List[Target],
+  tparams: List[Text],
+  targs: List[Type],
+}
+
+fn expr(kind: Kind, ty: Type, at: Syntax) -> Expr { Expr { kind: kind, ty: ty, at: at } }
+fn unit(at: Syntax) -> Expr { expr(EUnit, TVoid, at) }
+
+// ---- signatures --------------------------------------------------------------
+
+// Resolve what a function takes and gives, once.
+fn ensure_signature(c: Compiler, f: Func) -> Result[bool] {
+  if f.state >= 2 { return Ok(true); }
+  if f.state == 1 { reject "the signature of {f.name} depends on itself" at f.form; }
+  f.state = 1;
+  let m = try require_module(c, f.module, f.form);
+  if f.kind == "primitive" {
+    try primitive_signature(c, m, f);
+  } else if f.kind == "extern" {
+    try extern_signature(c, m, f);
+  } else {
+    try defn_signature(c, m, f);
+  }
+  f.state = 2;
+  Ok(true)
+}
+
+// (defn* name options... [T...]? [(param Type)...] (-> Result) body...)
+fn defn_signature(c: Compiler, m: Module, f: Func) -> Result[bool] {
+  let items = loom::syntax_items_from(f.form, 2);
+  var i = 0;
+  while i < len(items) and loom::syntax_keyword?(items[i]) {
+    let key = loom::syntax_keyword_name(items[i]);
+    if i + 1 >= len(items) { reject "option :{key} needs a value" at items[i]; }
+    if key == "cc" { f.cc = try convention_name(c, m, items[i + 1]); }
+    i += 2;
+  }
+  if i < len(items) and loom::syntax_string?(items[i]) { i += 1; }
+  if i + 1 < len(items) and loom::syntax_vector?(items[i]) and loom::syntax_vector?(items[i + 1]) {
+    f.tparams = try tparam_names(items[i]);
+    i += 1;
+  }
+  if i >= len(items) or not loom::syntax_vector?(items[i]) {
+    reject "expected the parameters [(name Type) ...]" at f.form;
+  }
+  let params = loom::syntax_items_from(items[i], 0);
+  var rest = false;
+  for p in params {
+    match p {
+      #& => { rest = true; f.variadic = true; }
+      #($name $ty) => {
+        let t = try resolve_type(c, m, f.tparams, ty);
+        f.params.push(new_local(c, try symbol_name(name), t, false, p));
+      }
+      _ => reject "expected a parameter (name Type)" at p,
+    }
+  }
+  i += 1;
+  if i >= len(items) { reject "expected the result type (-> Type)" at f.form; }
+  match items[i] {
+    #(-> $ty) => { f.result = try resolve_type(c, m, f.tparams, ty); }
+    _ => reject "expected the result type (-> Type)" at items[i],
+  }
+  f.body = loom::syntax_items_from(f.form, i + 3);
+  if f.symbol == "" { f.symbol = mangle(m.name, f.name); }
+  Ok(true)
+}
+
+// (extern name :as "symbol"? :cc (cc/C)? [Type...] (-> Result))
+fn extern_signature(c: Compiler, m: Module, f: Func) -> Result[bool] {
+  let items = loom::syntax_items_from(f.form, 2);
+  f.symbol = f.name;
+  var i = 0;
+  while i < len(items) and loom::syntax_keyword?(items[i]) {
+    let key = loom::syntax_keyword_name(items[i]);
+    if i + 1 >= len(items) { reject "option :{key} needs a value" at items[i]; }
+    if key == "as" {
+      if not loom::syntax_string?(items[i + 1]) { reject ":as names the linker symbol as a string" at items[i + 1]; }
+      f.symbol = loom::syntax_string(items[i + 1]);
+    } else if key == "cc" {
+      f.cc = try convention_name(c, m, items[i + 1]);
+    }
+    i += 2;
+  }
+  if i >= len(items) or not loom::syntax_vector?(items[i]) { reject "expected the parameter types [Type ...]" at f.form; }
+  var n = 0;
+  for p in loom::syntax_items_from(items[i], 0) {
+    if loom::syntax_symbol_is?(p, "...") { f.variadic = true; }
+    else {
+      f.params.push(new_local(c, "arg{n}", try resolve_type(c, m, List[Text](), p), false, p));
+      n += 1;
+    }
+  }
+  i += 1;
+  if i >= len(items) { reject "expected the result type (-> Type)" at f.form; }
+  match items[i] {
+    #(-> $ty) => { f.result = try resolve_type(c, m, List[Text](), ty); }
+    _ => reject "expected the result type (-> Type)" at items[i],
+  }
+  Ok(true)
+}
+
+// (defprimitive name [T]? (-> Type)? :opcode)
+fn primitive_signature(c: Compiler, m: Module, f: Func) -> Result[bool] {
+  let items = loom::syntax_items_from(f.form, 2);
+  if len(items) == 0 or not loom::syntax_keyword?(items[len(items) - 1]) {
+    reject "expected a primitive opcode" at f.form;
+  }
+  f.opcode = loom::syntax_keyword_name(items[len(items) - 1]);
+  Ok(true)
+}
+
+// The linker symbol of a function: its module and name.
+fn mangle(module: Text, name: Text) -> Text {
+  if name == "main" { return "main"; }
+  let b = loom::text_builder();
+  for ch in module { if ch == '.' or ch == '-' { b.add_text("_"); } else { loom::add_byte(b, ch); } }
+  b.add_text("__");
+  for ch in name {
+    if (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_' {
+      loom::add_byte(b, ch);
+    } else {
+      b.add_text("_{ch as i64}_");
+    }
+  }
+  b.finish_text()
+}
+
+fn new_local(c: Compiler, name: Text, ty: Type, mutable: bool, at: Syntax) -> Local {
+  Local { id: fresh_id(c), name: name, ty: ty, mutable: mutable, addressed: false, at: at }
+}
+
+// ---- function bodies ---------------------------------------------------------
+
+fn check_function(c: Compiler, f: Func) -> Result[bool] {
+  try ensure_signature(c, f);
+  if f.state >= 3 or f.kind != "defn" { return Ok(true); }
+  f.state = 3;
+  let m = try require_module(c, f.module, f.form);
+  let scope = Scope { names: Map[Text, Local](), parent: None };
+  for p in f.params { scope.names.put(p.name, p); }
+  let fx = Fx { c: c, m: m, f: f, scope: scope, targets: List[Target](),
+                tparams: f.tparams, targs: f.targs };
+  let body = try check_body(fx, f.body, Some(f.result), f.form);
+  f.checked = Some(try coerce(body, f.result));
+  f.state = 4;
+  Ok(true)
+}
+
+fn check_body(fx: Fx, forms: List[Syntax], want: Option[Type], at: Syntax) -> Result[Expr] {
+  if len(forms) == 0 { return Ok(unit(at)); }
+  if len(forms) == 1 { return check(fx, forms[0], want); }
+  let items = List[Expr]();
+  for i in 0..len(forms) {
+    let last = i == len(forms) - 1;
+    items.push(try check(fx, forms[i], if last { want } else { None }));
+  }
+  let ty = if diverges(items) { TNever } else { items[len(items) - 1].ty };
+  Ok(expr(EDo(items), ty, at))
+}
+
+fn diverges(items: List[Expr]) -> bool {
+  var any = false;
+  for e in items { if is_never(e.ty) { any = true; } }
+  any
+}
+
+// E as a value of type WANT.
+fn coerce(e: Expr, want: Type) -> Result[Expr] {
+  if same_type(e.ty, want) or is_never(e.ty) { return Ok(e); }
+  if is_void(want) { return Ok(e); }
+  reject "expected {type_text(want)}, found {type_text(e.ty)}" at e.at;
+}
+
+fn check_as(fx: Fx, s: Syntax, want: Type) -> Result[Expr] {
+  let e = try check(fx, s, Some(want));
+  coerce(e, want)
+}
+
+fn bind(fx: Fx, l: Local) {
+  fx.scope.names.put(l.name, l);
+}
+
+fn push_scope(fx: Fx) -> Scope {
+  let outer = fx.scope;
+  fx.scope = Scope { names: Map[Text, Local](), parent: Some(outer) };
+  outer
+}
+
+fn has_local(fx: Fx, name: Text) -> bool {
+  match find_local(fx, name) { Some(_) => true, None => false }
+}
+
+fn find_local(fx: Fx, name: Text) -> Option[Local] {
+  var scope = Some(fx.scope);
+  var found: Option[Local] = None;
+  var searching = true;
+  while searching {
+    match scope {
+      Some(s) => {
+        if let Some(l) = s.names.find(name) { found = Some(l); searching = false; }
+        else { scope = s.parent; }
+      }
+      None => { searching = false; }
+    }
+  }
+  found
+}
+
+// ---- expressions -------------------------------------------------------------
+
+fn check(fx: Fx, s: Syntax, want: Option[Type]) -> Result[Expr] {
+  if loom::syntax_int?(s) { return check_int(s, loom::syntax_int(s), want); }
+  if loom::syntax_string?(s) { return Ok(expr(EStr(loom::syntax_string(s)), text_type(), s)); }
+  if loom::syntax_cstring?(s) { return Ok(expr(ECStr(loom::syntax_cstring(s)), TPtr(TInt(8, true)), s)); }
+  if loom::syntax_float?(s) {
+    let ty = match want { Some(TFloat(bits)) => TFloat(bits), _ => TFloat(64) };
+    return Ok(expr(EFloat(loom::syntax_float_bits(s)), ty, s));
+  }
+  if loom::syntax_symbol?(s) { return check_symbol(fx, s, loom::syntax_name(s), want); }
+  if loom::syntax_list?(s) {
+    if loom::syntax_count(s) == 0 { reject "an empty form is not an expression" at s; }
+    return check_form(fx, s, want);
+  }
+  reject "this is not an expression" at s;
+}
+
+fn int_fits(value: i64, bits: i64, signed: bool) -> bool {
+  if bits >= 64 { return true; }
+  if signed {
+    let limit = 1 << (bits - 1);
+    value >= 0 - limit and value < limit
+  } else {
+    value >= 0 and value < (1 << bits)
+  }
+}
+
+fn check_int(s: Syntax, value: i64, want: Option[Type]) -> Result[Expr] {
+  match want {
+    Some(TInt(bits, signed)) => {
+      if not int_fits(value, bits, signed) {
+        reject "integer literal {value} does not fit {type_text(TInt(bits, signed))}" at s;
+      }
+      Ok(expr(EInt(value), TInt(bits, signed), s))
+    }
+    _ => Ok(expr(EInt(value), i64_type(), s)),
+  }
+}
+
+fn check_symbol(fx: Fx, s: Syntax, name: Text, want: Option[Type]) -> Result[Expr] {
+  if name == "true" { return Ok(expr(EBool(true), TBool, s)); }
+  if name == "false" { return Ok(expr(EBool(false), TBool, s)); }
+  if let Some(l) = find_local(fx, name) { return Ok(expr(ELocal(l), l.ty, s)); }
+  match try lookup(fx.c, fx.m, name, s) {
+    Some(DFunc(f)) => {
+      try ensure_signature(fx.c, f);
+      if f.kind == "primitive" { reject "the primitive {name} is not a value" at s; }
+      let ps = List[Type]();
+      for p in f.params { ps.push(p.ty); }
+      Ok(expr(EFnAddr(f), TFn(f.cc, ps, f.result, f.variadic), s))
+    }
+    Some(_) => reject "{name} is not a value" at s,
+    None => reject "unknown name {name}" at s,
+  }
+}
+
+fn check_form(fx: Fx, s: Syntax, want: Option[Type]) -> Result[Expr] {
+  let head = loom::syntax_nth(s, 0);
+  if loom::syntax_symbol?(head) {
+    let name = loom::syntax_name(head);
+    if not has_local(fx, name) {
+      if let Some(e) = try check_special(fx, s, name, want) { return Ok(e); }
+    }
+  }
+  check_call(fx, s, want)
+}
+
+// The core forms. None when the head names no core form.
+fn check_special(fx: Fx, s: Syntax, name: Text, want: Option[Type]) -> Result[Option[Expr]] {
+  match name {
+    "let*" => Ok(Some(try check_let(fx, s, want))),
+    "if" => Ok(Some(try check_if(fx, s, want))),
+    "do" => Ok(Some(try check_body(fx, loom::syntax_items_from(s, 1), want, s))),
+    "and" => Ok(Some(try check_logic(fx, s, true))),
+    "or" => Ok(Some(try check_logic(fx, s, false))),
+    "not" => {
+      if loom::syntax_count(s) != 2 { reject "not takes one operand" at s; }
+      let inner = try check_as(fx, loom::syntax_nth(s, 1), TBool);
+      Ok(Some(expr(ENot(inner), TBool, s)))
+    }
+    "set!" => Ok(Some(try check_set(fx, s))),
+    "loop" => Ok(Some(try check_loop(fx, s))),
+    "break" => Ok(Some(try check_break(fx, s))),
+    "continue" => Ok(Some(try check_continue(fx, s))),
+    "block*" => Ok(Some(try check_block(fx, s, want))),
+    ":" => {
+      match s {
+        #(: $value $ty) => {
+          let t = try resolve_type(fx.c, fx.m, fx.tparams, ty);
+          Ok(Some(try check_as(fx, value, t)))
+        }
+        _ => reject "expected (: value Type)" at s,
+      }
+    }
+    _ => Ok(None),
+  }
+}
+
+// (let* [name value ...] body...): bindings in order, each seeing the last.
+fn check_let(fx: Fx, s: Syntax, want: Option[Type]) -> Result[Expr] {
+  if loom::syntax_count(s) < 2 or not loom::syntax_vector?(loom::syntax_nth(s, 1)) {
+    reject "expected (let* [name value ...] body ...)" at s;
+  }
+  let binds = loom::syntax_items_from(loom::syntax_nth(s, 1), 0);
+  if len(binds) % 2 != 0 { reject "let* binds names to values in pairs" at loom::syntax_nth(s, 1); }
+  let outer = push_scope(fx);
+  let locals = List[Local]();
+  let values = List[Expr]();
+  var i = 0;
+  while i < len(binds) {
+    let pattern = binds[i];
+    let value_form = binds[i + 1];
+    var mutable = false;
+    var name_form = pattern;
+    match pattern {
+      #(mut $n) => { mutable = true; name_form = n; }
+      _ => {}
+    }
+    let name = try symbol_name(name_form);
+    let value = try check(fx, value_form, None);
+    if is_void(value.ty) { reject "{name} would bind a void value" at value_form; }
+    let l = new_local(fx.c, name, value.ty, mutable, name_form);
+    if name != "_" { bind(fx, l); }
+    locals.push(l);
+    values.push(value);
+    i += 2;
+  }
+  let body = try check_body(fx, loom::syntax_items_from(s, 2), want, s);
+  fx.scope = outer;
+  var result = body;
+  var k = len(locals) - 1;
+  while k >= 0 {
+    result = expr(ELet(locals[k], values[k], result), result.ty, s);
+    k -= 1;
+  }
+  Ok(result)
+}
+
+fn check_if(fx: Fx, s: Syntax, want: Option[Type]) -> Result[Expr] {
+  let n = loom::syntax_count(s);
+  if n != 4 and n != 3 { reject "expected (if condition then else)" at s; }
+  let cond = try check_as(fx, loom::syntax_nth(s, 1), TBool);
+  let yes = try check(fx, loom::syntax_nth(s, 2), want);
+  if n == 3 {
+    return Ok(expr(EIf(cond, yes, unit(s)), TVoid, s));
+  }
+  let no = try check(fx, loom::syntax_nth(s, 3), match want { Some(t) => Some(t), None => if is_never(yes.ty) { None } else { Some(yes.ty) } });
+  let ty = join_types(yes, no);
+  match ty {
+    Some(t) => Ok(expr(EIf(cond, try coerce(yes, t), try coerce(no, t)), t, s)),
+    // Branches of different types are a statement: their value is unused.
+    None => Ok(expr(EIf(cond, yes, no), TVoid, s)),
+  }
+}
+
+// The type two branches agree on, if any: a diverging branch takes the other's.
+fn join_types(a: Expr, b: Expr) -> Option[Type] {
+  if is_never(a.ty) { return Some(b.ty); }
+  if is_never(b.ty) { return Some(a.ty); }
+  if same_type(a.ty, b.ty) { Some(a.ty) } else { None }
+}
+
+fn check_logic(fx: Fx, s: Syntax, conjunction: bool) -> Result[Expr] {
+  let n = loom::syntax_count(s);
+  if n < 2 { return Ok(expr(EBool(conjunction), TBool, s)); }
+  var acc = try check_as(fx, loom::syntax_nth(s, 1), TBool);
+  for i in 2..n {
+    let next = try check_as(fx, loom::syntax_nth(s, i), TBool);
+    acc = if conjunction { expr(EAnd(acc, next), TBool, s) } else { expr(EOr(acc, next), TBool, s) };
+  }
+  Ok(acc)
+}
+
+fn check_set(fx: Fx, s: Syntax) -> Result[Expr] {
+  match s {
+    #(set! $place $value) => {
+      if loom::syntax_symbol?(place) {
+        match find_local(fx, loom::syntax_name(place)) {
+          Some(l) => {
+            if not l.mutable { reject "cannot assign to {l.name}: it is not (mut {l.name})" at place; }
+            let v = try check_as(fx, value, l.ty);
+            Ok(expr(ESet(l, v), TVoid, s))
+          }
+          None => reject "unknown local {loom::syntax_name(place)}" at place,
+        }
+      } else {
+        reject "this place cannot be assigned yet" at place
+      }
+    }
+    _ => reject "expected (set! place value)" at s,
+  }
+}
+
+fn new_target(fx: Fx, label: Text, is_loop: bool) -> Target {
+  Target { id: fresh_id(fx.c), label: label, ty: TNever, is_loop: is_loop }
+}
+
+// (loop body...): runs until a break; its value is the break's.
+fn check_loop(fx: Fx, s: Syntax) -> Result[Expr] {
+  let t = new_target(fx, "", true);
+  fx.targets.push(t);
+  let body = try check_body(fx, loom::syntax_items_from(s, 1), None, s);
+  loom::pop(fx.targets);
+  Ok(expr(ELoop(t, body), t.ty, s))
+}
+
+// (block* :label body...): return-from :label leaves it with a value.
+fn check_block(fx: Fx, s: Syntax, want: Option[Type]) -> Result[Expr] {
+  if loom::syntax_count(s) < 2 or not loom::syntax_keyword?(loom::syntax_nth(s, 1)) {
+    reject "expected (block* :label body ...)" at s;
+  }
+  let t = new_target(fx, loom::syntax_keyword_name(loom::syntax_nth(s, 1)), false);
+  match want { Some(w) => { t.ty = w; } None => {} }
+  fx.targets.push(t);
+  let body = try check_body(fx, loom::syntax_items_from(s, 2), want, s);
+  loom::pop(fx.targets);
+  let ty = if is_never(t.ty) { body.ty } else { t.ty };
+  Ok(expr(EBlock(t, try coerce(body, ty)), ty, s))
+}
+
+fn find_target(fx: Fx, label: Text, is_loop: bool, at: Syntax) -> Result[Target] {
+  var i = len(fx.targets) - 1;
+  while i >= 0 {
+    let t = fx.targets[i];
+    if (label == "" and t.is_loop) or (label != "" and t.label == label) { return Ok(t); }
+    i -= 1;
+  }
+  if label == "" { reject "break outside a loop" at at; }
+  reject "no enclosing block or loop is labeled :{label}" at at;
+}
+
+// (break), (break value), (break :label), (break :label value)
+fn check_break(fx: Fx, s: Syntax) -> Result[Expr] {
+  let items = loom::syntax_items_from(s, 1);
+  var label = "";
+  var at = 0;
+  if len(items) > 0 and loom::syntax_keyword?(items[0]) { label = loom::syntax_keyword_name(items[0]); at = 1; }
+  let t = try find_target(fx, label, label == "", s);
+  var value = unit(s);
+  if at < len(items) {
+    value = try check(fx, items[at], if is_never(t.ty) { None } else { Some(t.ty) });
+  }
+  if is_never(t.ty) { t.ty = value.ty; }
+  else { value = try coerce(value, t.ty); }
+  Ok(expr(EBreak(t, value), TNever, s))
+}
+
+fn check_continue(fx: Fx, s: Syntax) -> Result[Expr] {
+  let items = loom::syntax_items_from(s, 1);
+  let label = if len(items) > 0 and loom::syntax_keyword?(items[0]) { loom::syntax_keyword_name(items[0]) } else { "" };
+  let t = try find_target(fx, label, true, s);
+  Ok(expr(EContinue(t), TNever, s))
+}
+
+// ---- calls -------------------------------------------------------------------
+
+fn check_call(fx: Fx, s: Syntax, want: Option[Type]) -> Result[Expr] {
+  let head = loom::syntax_nth(s, 0);
+  let args = loom::syntax_items_from(s, 1);
+  if loom::syntax_symbol?(head) and not has_local(fx, loom::syntax_name(head)) {
+    let name = loom::syntax_name(head);
+    match try lookup(fx.c, fx.m, name, head) {
+      Some(DFunc(f)) => {
+        try ensure_signature(fx.c, f);
+        if f.kind == "primitive" { return check_primitive(fx, s, f.opcode, args, want); }
+        return check_direct_call(fx, s, f, args);
+      }
+      Some(_) => reject "{name} cannot be called" at head,
+      None => reject "call to undefined function {name}" at head,
+    }
+  }
+  let callee = try check(fx, head, None);
+  match callee.ty {
+    TFn(_, params, result, variadic) => {
+      let checked = try check_arguments(fx, s, params, variadic, args);
+      Ok(expr(ECallPtr(callee, checked), result, s))
+    }
+    _ => reject "{type_text(callee.ty)} is not a function" at head,
+  }
+}
+
+fn check_arguments(fx: Fx, s: Syntax, params: List[Type], variadic: bool, args: List[Syntax]) -> Result[List[Expr]] {
+  if len(args) < len(params) or (not variadic and len(args) != len(params)) {
+    reject "expected {len(params)} arguments, found {len(args)}" at s;
+  }
+  let out = List[Expr]();
+  for i in 0..len(args) {
+    if i < len(params) { out.push(try check_as(fx, args[i], params[i])); }
+    else { out.push(try check(fx, args[i], None)); }
+  }
+  Ok(out)
+}
+
+fn check_direct_call(fx: Fx, s: Syntax, f: Func, args: List[Syntax]) -> Result[Expr] {
+  if len(f.tparams) > 0 { reject "calls to generic functions are not implemented yet" at s; }
+  let types = List[Type]();
+  for p in f.params { types.push(p.ty); }
+  let checked = try check_arguments(fx, s, types, f.variadic, args);
+  use_function(fx.c, f);
+  Ok(expr(ECall(f, checked), f.result, s))
+}
+
+// Lowering emits every function a reachable call names.
+fn use_function(c: Compiler, f: Func) {
+  if f.kind != "defn" { return; }
+  if not c.instance_keys.has?(f.symbol) {
+    c.instance_keys.put(f.symbol, f);
+    c.instances.push(f);
+  }
+}
+
+// ---- primitives ----------------------------------------------------------------
+
+// A primitive's operands are checked by its rule in the primitive table. An
+// operand and those required to be the same type form a group whose type
+// comes from its first operand that is not a literal, so (iadd 1 x) has x's
+// type; a group of literals takes the type the context wants.
+fn check_primitive(fx: Fx, s: Syntax, op: Text, args: List[Syntax], want: Option[Type]) -> Result[Expr] {
+  let rule = match table::primitive_rule(op) {
+    Some(r) => r,
+    None => reject "the primitive {op} is not implemented" at s,
+  };
+  let targs = List[Type]();
+  var at = 0;
+  for name in rule.tparams {
+    if at >= len(args) { reject "{op} needs the type {name}" at s; }
+    targs.push(try resolve_type(fx.c, fx.m, fx.tparams, args[at]));
+    at += 1;
+  }
+  let operands = List[Syntax]();
+  for i in at..len(args) { operands.push(args[i]); }
+  let n = len(rule.operands);
+  if len(operands) < n or (not rule.variadic and len(operands) != n) {
+    reject "{op} takes {n} operands, found {len(operands)}" at s;
+  }
+  let types = List[Type]();
+  let checked = List[Expr]();
+  for i in 0..n { types.push(TVoid); checked.push(unit(s)); }
+  for i in 0..n {
+    match rule.operands[i] {
+      Kind(kind) => {
+        let group_want = match rule.result { RSame(k) => if k == i { want } else { None }, _ => None };
+        // The first member of the group that is not a literal decides.
+        var decided = false;
+        var ty = TVoid;
+        for j in i..n {
+          if not decided and (j == i or same_as(rule.operands[j], i)) and not loom::syntax_int?(operands[j]) {
+            let e = try check(fx, operands[j], group_want);
+            checked.set_at(j, e);
+            ty = e.ty;
+            decided = true;
+          }
+        }
+        if not decided {
+          let e = try check(fx, operands[i], group_want);
+          checked.set_at(i, e);
+          ty = e.ty;
+        }
+        if not kind_admits(kind, ty) {
+          reject "{op} expects {kind} operands, found {type_text(ty)}" at operands[i];
+        }
+        types.set_at(i, ty);
+        for j in i..n {
+          if j == i or same_as(rule.operands[j], i) {
+            if j != i { types.set_at(j, ty); }
+            if is_void(checked[j].ty) and not is_void(ty) {
+              checked.set_at(j, try check_as(fx, operands[j], ty));
+            } else {
+              checked.set_at(j, try coerce(checked[j], ty));
+            }
+          }
+        }
+      }
+      Same(_) => {}
+      Pointee(k) => {
+        let t = match types[k] {
+          TPtr(inner) => inner,
+          TRef(_, inner) => inner,
+          _ => reject "{op} expects a pointer" at operands[k],
+        };
+        types.set_at(i, t);
+        checked.set_at(i, try check_as(fx, operands[i], t));
+      }
+    }
+  }
+  for i in n..len(operands) { checked.push(try check(fx, operands[i], None)); }
+  let result = match rule.result {
+    RSame(k) => types[k],
+    RPointee(k) => match types[k] {
+      TPtr(inner) => inner,
+      TRef(_, inner) => inner,
+      _ => reject "{op} expects a pointer" at s,
+    },
+    RNamed(name) => {
+      var found = TVoid;
+      var known = false;
+      for k in 0..len(rule.tparams) { if rule.tparams[k] == name { found = targs[k]; known = true; } }
+      if not known {
+        match scalar_named(name) {
+          Some(t) => { found = t; }
+          None => reject "the primitive table names an unknown type {name}" at s,
+        }
+      }
+      found
+    }
+  };
+  Ok(expr(EPrim(op, checked), result, s))
+}
+
+fn same_as(cn: Constraint, k: i64) -> bool {
+  match cn { Same(j) => j == k, _ => false }
+}
+
+fn kind_admits(kind: Text, t: Type) -> bool {
+  match kind {
+    "integer" => is_int(t),
+    "float" => is_float(t),
+    "number" => is_int(t) or is_float(t),
+    "pointer" => is_pointer(t),
+    "comparable" => is_int(t) or is_pointer(t) or (match t { TBool => true, _ => false }),
+    "bool" => match t { TBool => true, _ => false },
+    "code" => match t { TCode => true, _ => false },
+    _ => true,
+  }
+}
