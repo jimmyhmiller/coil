@@ -11,6 +11,7 @@ use rewrite.types *;
 use rewrite.ownership as ownership;
 use rewrite.layout as layout;
 use rewrite.elaborate as elaborate;
+use rewrite.meta as meta;
 use rewrite.primitive-rules *;
 use rewrite.primitive-table as table;
 use coil.primitive as primitive;
@@ -18,7 +19,8 @@ use rewrite.engine as engine;
 use rewrite.dispatch *;
 use rewrite.forms as forms;
 
-record Scope { names: Map[Text, Local], parent: Option[Scope] }
+// The locals a scope binds, by name and mark, and in the order bound.
+record Scope { names: Map[Text, Local], order: List[Local], parent: Option[Scope] }
 
 record Fx {
   c: Compiler,
@@ -31,6 +33,9 @@ record Fx {
   targets: List[Target],
   tparams: List[Text],
   targs: List[Type],
+  // Names a read of is an error, by name and mark: the locals of code a
+  // comptime moved out of its function (code-without-locals).
+  hidden: Map[Text, bool],
 }
 
 fn expr(kind: Kind, ty: Type, at: Syntax) -> Expr { Expr { kind: kind, ty: ty, at: at } }
@@ -198,7 +203,8 @@ fn mangle(module: Text, name: Text) -> Text {
 
 fn new_local(c: Compiler, name: Text, ty: Type, mutable: bool, at: Syntax) -> Local {
   let mark = if loom::null?(at) { 0 } else { at.hyg };
-  Local { id: fresh_id(c), name: name, mark: mark, ty: ty, mutable: mutable, addressed: false, positional: false, at: at }
+  Local { id: fresh_id(c), name: name, mark: mark, ty: ty, mutable: mutable, addressed: false, positional: false,
+          init: None, binder: at, at: at }
 }
 
 // Locals are found by name and hygiene mark.
@@ -213,15 +219,15 @@ fn check_function(c: Compiler, f: Func) -> Result[bool] {
   if len(f.tparams) > 0 { return Ok(true); }
   f.state = 3;
   let m = try require_module(c, f.module, f.form);
-  let scope = Scope { names: Map[Text, Local](), parent: None };
-  for p in f.params { scope.names.put(local_key(p.name, p.mark), p); }
+  let scope = Scope { names: Map[Text, Local](), order: List[Local](), parent: None };
+  for p in f.params { scope.names.put(local_key(p.name, p.mark), p); scope.order.push(p); }
   let names = Func { name: f.name, module: f.module, form: f.form, tparams: f.generic,
                      params: List[Local](), result: TVoid, body: List[Syntax](), cc: "C",
                      variadic: false, kind: "names", symbol: "", opcode: "", state: 2, checked: None,
                      targs: List[Type](), generic: List[Text](), exported: false, owner: f.owner,
                      instances: Map[Text, Func]() };
   let fx = Fx { c: c, m: m, f: f, f_generic: names, scope: scope, targets: List[Target](),
-                tparams: f.generic, targs: f.targs };
+                tparams: f.generic, targs: f.targs, hidden: Map[Text, bool]() };
   let body = try check_body(fx, f.body, Some(f.result), f.form);
   f.checked = Some(elaborate::elaborate_function(c, f, try coerce(body, f.result)));
   f.state = 4;
@@ -318,11 +324,12 @@ fn check_as(fx: Fx, s: Syntax, want: Type) -> Result[Expr] {
 
 fn bind(fx: Fx, l: Local) {
   fx.scope.names.put(local_key(l.name, l.mark), l);
+  fx.scope.order.push(l);
 }
 
 fn push_scope(fx: Fx) -> Scope {
   let outer = fx.scope;
-  fx.scope = Scope { names: Map[Text, Local](), parent: Some(outer) };
+  fx.scope = Scope { names: Map[Text, Local](), order: List[Local](), parent: Some(outer) };
   outer
 }
 
@@ -409,6 +416,9 @@ fn check_symbol(fx: Fx, s: Syntax, name: Text, want: Option[Type]) -> Result[Exp
   if name == "true" { return Ok(expr(EBool(true), TBool, s)); }
   if name == "false" { return Ok(expr(EBool(false), TBool, s)); }
   if let Some(l) = find_local(fx, s) { return Ok(expr(ELocal(l), l.ty, s)); }
+  if fx.hidden.has?(local_key(name, s.hyg)) {
+    reject "'{name}' is a local of the code around this `comptime`, and has no value until that code runs" at s;
+  }
   // A value parameter, (const N i64), of the instance being checked.
   for i in 0..len(fx.tparams) {
     if fx.tparams[i] == name and i < len(fx.targs) {
@@ -1469,7 +1479,12 @@ fn variant_named(fx: Fx, def: SumDef, name: Text, at: Syntax) -> Result[Variant]
 fn call_is_macro(c: Compiler, f: Func) -> Result[bool] { engine::macro?(c, f) }
 
 fn expand_with(fx: Fx, f: Func, args: List[Syntax], site: Syntax) -> Result[Syntax] {
-  engine::expand(fx.c, fx.m, f, args, site)
+  let state = meta::meta_state();
+  let outer = state.caller;
+  state.caller = Some(fx);
+  let result = engine::expand(fx.c, fx.m, f, args, site);
+  state.caller = outer;
+  result
 }
 
 // In a metaprogram, a call of a macro whose arguments all check as Code is a
@@ -1831,6 +1846,13 @@ fn pairs(v: Syntax) -> List[Syntax] {
 
 // A local a binder introduces: a name, or (mut name) for a mutable one; `_`
 // binds nothing.
+// A let's local, which records what a plain (let [x value]) gives it.
+fn bind_let(fx: Fx, binder: Syntax, value: Expr) -> Result[Local] {
+  let l = try bind_local(fx, binder, value.ty);
+  if not l.mutable { l.init = Some(value.at); l.binder = binder; }
+  Ok(l)
+}
+
 fn bind_local(fx: Fx, binder: Syntax, ty: Type) -> Result[Local] {
   var mutable = false;
   var name_form = binder;
@@ -1936,8 +1958,8 @@ fn module_fx(c: Compiler, m: Module, at: Syntax) -> Fx {
                  variadic: false, kind: "names", symbol: "", opcode: "", state: 2, checked: None,
                  targs: List[Type](), generic: List[Text](), exported: false, owner: None,
                  instances: Map[Text, Func]() };
-  Fx { c: c, m: m, f: f, f_generic: f, scope: Scope { names: Map[Text, Local](), parent: None },
-       targets: List[Target](), tparams: List[Text](), targs: List[Type]() }
+  Fx { c: c, m: m, f: f, f_generic: f, scope: Scope { names: Map[Text, Local](), order: List[Local](), parent: None },
+       targets: List[Target](), tparams: List[Text](), targs: List[Type](), hidden: Map[Text, bool]() }
 }
 
 // The value a form's last item gives: (const NAME VALUE), (def NAME VALUE).
@@ -2188,3 +2210,54 @@ fn reroot(e: Expr, root: Expr) -> Expr {
     _ => root,
   }
 }
+
+// ---- comptime (forms.judge) -------------------------------------------------------------
+
+// What a constant may hold: no pointer, borrow or code.
+fn constant_shaped?(t: Type) -> bool {
+  match t {
+    TInt(_, _) => true, TFloat(_) => true, TBool => true, TVoid => true,
+    TArray(e, _) => constant_shaped?(e),
+    TStruct(d, args) => {
+      var ok = true;
+      for f in d.fields { if not constant_shaped?(subst(f.ty, d.tparams, args)) { ok = false; } }
+      ok
+    }
+    TSum(d, args) => {
+      var ok = true;
+      for v in d.variants { for f in v.fields { if not constant_shaped?(subst(f.ty, d.tparams, args)) { ok = false; } } }
+      ok
+    }
+    _ => same_type(t, text_type()),
+  }
+}
+
+// The last part checked with the names before it hidden.
+fn check_without(fx: Fx, parts: List[Syntax], want: Option[Type]) -> Result[Expr] {
+  let added = List[Text]();
+  for i in 0..len(parts) - 1 {
+    let n = parts[i];
+    if not loom::syntax_symbol?(n) { reject "code-without-locals: the names must be identifiers" at n; }
+    let key = local_key(loom::syntax_name(n), n.hyg);
+    if not fx.hidden.has?(key) { fx.hidden.put(key, true); added.push(key); }
+  }
+  let result = check(fx, parts[len(parts) - 1], want);
+  for key in added { fx.hidden.put(key, false); }
+  result
+}
+
+// Syntax for a value, made where the metaprogram runs: the compiler reads it
+// in place, by its type (code-lift-at).
+fn lift_value(fx: Fx, value: Expr, at: Syntax) -> Result[Expr] {
+  if not constant_shaped?(value.ty) {
+    reject "code-lift: a value of type {type_text(value.ty)} holds what has no syntax" at at;
+  }
+  let address = borrow(fx, value, TPtr(value.ty));
+  let args = List[Expr]();
+  args.push(address);
+  args.push(expr(EInt(type_handle(value.ty)), i64_type(), at));
+  Ok(host_op("code-lift-at", args, TCode, at))
+}
+
+// The compiler's own Type object, as a word a metaprogram hands back.
+fn type_handle(t: Type) -> i64 { loom::handle(t) }

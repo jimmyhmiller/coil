@@ -12,6 +12,7 @@ use rewrite.diag *;
 use coil.reader as rd;
 use rewrite.load as load;
 use rewrite.types as types;
+use rewrite.check as check;
 
 // The state of expansion that host functions read: the current expansion's
 // mark, the call being expanded, and the module of each source.
@@ -27,6 +28,10 @@ record MetaState {
   sources: Sources,
   modules: Map[i64, Text],
   failed: Option[Diag],
+  // The checking a macro call is expanded within: its scope and generics.
+  caller: Option[check::Fx],
+  // What code-hoist has added, by module and key.
+  hoisted: Map[Text, Syntax],
 }
 
 fn meta_state() -> MetaState { loom::global() as MetaState }
@@ -429,6 +434,9 @@ fn host_address(name: Text) -> i64 {
     "code-src" => address(`fnptr-of`(host_code_src) as Ptr[i8]),
     "code-sym" => address(`fnptr-of`(host_code_sym) as Ptr[i8]),
     "code-call-site" => address(`fnptr-of`(host_code_call_site) as Ptr[i8]),
+    "code-call-scope" => address(`fnptr-of`(host_code_call_scope) as Ptr[i8]),
+    "code-hoist" => address(`fnptr-of`(host_code_hoist) as Ptr[i8]),
+    "code-lift-at" => address(`fnptr-of`(host_code_lift_at) as Ptr[i8]),
     "code-variant-ref" => address(`fnptr-of`(host_code_variant_ref) as Ptr[i8]),
     "code-type-shape" => address(`fnptr-of`(host_code_type_shape) as Ptr[i8]),
     "code-deriver" => address(`fnptr-of`(host_code_deriver) as Ptr[i8]),
@@ -525,4 +533,154 @@ fn host_code_type_shape(out: Ptr[i64], ty: Syntax) {
     }
   }
   loom::put_word!(out, 0, shape);
+}
+
+// ---- comptime -------------------------------------------------------------------------
+
+// (code-call-scope): what is bound around the macro call being expanded,
+// outermost first: (generic NAME PARAM), then (let NAME BINDER VALUE) for a
+// plain let and (local NAME) for any other local.
+fn host_code_call_scope() -> Syntax {
+  let state = meta_state();
+  let entries = List[Syntax]();
+  match state.caller {
+    Some(fx) => {
+      for name in fx.tparams {
+        let n = loom::make_symbol(name, loom::null_syntax());
+        let items = List[Syntax]();
+        items.push(loom::make_symbol("generic", loom::null_syntax()));
+        items.push(n);
+        items.push(n);
+        entries.push(loom::make_sequence(items, false, state.site));
+      }
+      let chain = List[check::Scope]();
+      var at: Option[check::Scope] = Some(fx.scope);
+      var going = true;
+      while going {
+        match at {
+          Some(s) => { chain.push(s); at = s.parent; }
+          None => { going = false; }
+        }
+      }
+      var k = len(chain) - 1;
+      while k >= 0 {
+        for l in chain[k].order {
+          match l.init {
+            Some(value) => {
+              let items = List[Syntax]();
+              items.push(loom::make_symbol("let", loom::null_syntax()));
+              items.push(l.at);
+              items.push(l.binder);
+              items.push(value);
+              entries.push(loom::make_sequence(items, false, state.site));
+            }
+            None => {
+              let items = List[Syntax]();
+              items.push(loom::make_symbol("local", loom::null_syntax()));
+              items.push(l.at);
+              entries.push(loom::make_sequence(items, false, state.site));
+            }
+          }
+        }
+        k -= 1;
+      }
+    }
+    None => {}
+  }
+  loom::make_sequence(entries, false, state.site)
+}
+
+// (code-hoist KEY FORM): FORM, with the name written `_` replaced by a name
+// of its own, defined in the module being expanded; the same KEY there
+// answers that name again.
+fn host_code_hoist(key: Syntax, form: Syntax) -> Syntax {
+  let state = meta_state();
+  let k = "{state.module}|{loom::syntax_text(key)}";
+  if let Some(name) = state.hoisted.find(k) { return name; }
+  if not loom::syntax_list?(form) or loom::syntax_count(form) < 2 { host_fail("code-hoist: FORM is a definition (defn* _ ...)"); }
+  let name = loom::make_symbol("__hoisted_{len(state.hoisted)}", loom::null_syntax());
+  let items = loom::syntax_items_from(form, 0);
+  items.set_at(1, name);
+  let defined = loom::make_sequence(items, false, form);
+  let c = state.compiler;
+  match c.modules.find(state.module) {
+    Some(m) => match load::index_form(c, m, defined) {
+      Ok(_) => {}
+      Err(d) => host_fail(d.msg),
+    },
+    None => host_fail("code-hoist: no module is being expanded"),
+  }
+  state.hoisted.put(k, name);
+  name
+}
+
+// (code-lift-at ADDRESS TYPE): syntax rebuilding the value of TYPE at ADDRESS.
+fn host_code_lift_at(address: i64, ty: Type) -> Syntax { lift_at(address, ty, meta_state().site) }
+
+fn lift_at(address: i64, t: Type, at: Syntax) -> Syntax {
+  match t {
+    TInt(bits, signed) => {
+      let v = loom::peek(address, 0, types::size_of(t), signed and bits < 64);
+      if bits == 64 and signed { return loom::make_int(v, at); }
+      let items = List[Syntax]();
+      items.push(loom::make_keyword("", at));
+      items.push(loom::make_int(v, at));
+      items.push(type_syntax(t));
+      loom::make_sequence(items, false, at)
+    }
+    TBool => loom::make_symbol(if loom::peek(address, 0, 1, false) != 0 { "true" } else { "false" }, at),
+    TFloat(bits) => {
+      if bits == 64 { return loom::make_float(loom::peek(address, 0, 8, false), at); }
+      let items = List[Syntax]();
+      items.push(loom::make_keyword("", at));
+      items.push(loom::make_float(loom::f32_bits_to_f64_bits(loom::peek(address, 0, 4, false)), at));
+      items.push(type_syntax(t));
+      loom::make_sequence(items, false, at)
+    }
+    TVoid => loom::make_sequence(List[Syntax](), false, at),
+    TArray(elem, _) => {
+      let items = List[Syntax]();
+      let size = types::size_of(elem);
+      for k in 0..types::array_count(t) { items.push(lift_at(address + k * size, elem, at)); }
+      loom::make_sequence(items, true, at)
+    }
+    TStruct(d, args) => {
+      let items = List[Syntax]();
+      items.push(loom::make_symbol("{d.module}.{d.name}", at));
+      if len(args) > 0 { items.push(type_args_syntax(args, at)); }
+      let layout = types::struct_layout(d, args);
+      for i in 0..len(d.fields) {
+        items.push(loom::make_keyword(d.fields[i].name, at));
+        items.push(lift_at(address + layout.offsets[i], types::subst(d.fields[i].ty, d.tparams, args), at));
+      }
+      loom::make_sequence(items, false, at)
+    }
+    TSum(d, args) => {
+      let tag = loom::peek(address, 0, 4, false);
+      let v = d.variants[tag];
+      let items = List[Syntax]();
+      items.push(loom::make_symbol("{d.module}.{v.name}", at));
+      if len(args) > 0 { items.push(type_args_syntax(args, at)); }
+      let offsets = types::payload_offsets(v.fields, d.tparams, args);
+      for i in 0..len(v.fields) {
+        items.push(lift_at(address + offsets[i], types::subst(v.fields[i].ty, d.tparams, args), at));
+      }
+      loom::make_sequence(items, false, at)
+    }
+    _ => if types::same_type(t, types::text_type()) {
+      let start = loom::peek(address, 0, 8, false);
+      let n = loom::peek(address, 8, 8, false);
+      let b = loom::text_builder();
+      for i in 0..n { loom::add_byte(b, loom::peek(start, i, 1, false) as u8); }
+      loom::make_string(b.finish_text(), at)
+    } else {
+      host_fail("code-lift: a value of type {types::type_text(t)} has no syntax")
+    },
+  }
+}
+
+fn type_args_syntax(args: List[Type], at: Syntax) -> Syntax {
+  let items = List[Syntax]();
+  for a in args { items.push(type_syntax(a)); }
+  loom::make_sequence(items, true, at)
 }
