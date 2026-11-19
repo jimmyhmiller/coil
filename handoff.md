@@ -56,11 +56,23 @@ tests/test-command.sh      # `rewrite test FILE` against `coil test FILE`, tests
 tests/diag.sh [-q]         # the reference's diagnostic tests: first errors compared, accepted programs listed
 tests/diag-all.sh [-q] [F] # every error of them: each round drops the function the first error names
 tests/reference-programs.sh [-q] [F] # the reference's own test programs (meta, simd, stdlib, prop, readers, backend, ...): run alike, or rejected alike
+tests/reference-harness.sh [SUITE...]  # the reference's own scripts/tests/fast suites (meta readers projects cli:SECTION) run with this compiler as COIL; logs in OUT_DIR
+REWRITE_DUMP_TRANSFORM=module  # print what a transform made of a module
 REWRITE=path               # any test script, run with another build of the compiler
 REWRITE_DUMP_READER=suffix # print what a reader made of a file
-build/debug/rewrite build FILE -o OUT [--backend native|llvm]   # also: run, check, emit-obj, emit-llvm
+build/debug/rewrite build FILE -o OUT [--backend native|llvm]   # also: run, check, emit-obj, emit-ir, emit-llvm, expand, test; the reference's flags (cli.logic)
 REWRITE_TRACE=1            # prints each function as it is lowered
 ```
+
+## Command line, projects, metaprograms (2026-11-19, late)
+
+- The command line is the reference's: `src/cli.logic` holds the commands, value flags, switches, targets, backends and signal names; `src/help.logic` the reference's `--help` texts. `main.loom` parses against them (unknown flags, missing values, missing files and directories, `--`, `--release`/`--profile`, `--quiet`, `-l`, `--link-flag`). Builds write `build/PROFILE/NAME` and say `wrote PATH`; `run` reports a signal death as 128+N.
+- Commands not yet written fail with "coil NAME is not implemented by this compiler yet" (`run_tool`): fmt, lint, guide, cheatsheet, doc, namespace(s), new, cheader, install, update, verify, fuzz, repl, build-unit, balance. Decided (user, 2026-11-19): each is rewritten in our DSLs, new ones as needed; the reference's tool code is not reused.
+- Projects: git dependencies checked out under `.coil/deps` at their SHA; profiles (`src/project.logic`); `[metaprograms]`, `[run]` args; artifacts built in child processes; an object needs no main. Not yet: prebuilt units (`prebuilt = true` builds from source), workspaces, `[project]` pointers, `--suite`, install, verify.
+- Readers: `[readers]`/`--use` name the module declaring the provider; `coil-module:` markers; a provider module compiled whole; errors say "reading 'PATH' with reader 'R'". Not yet: `build-provider`, the reference's COIL_TRACE counters.
+- Metaprogramming: code->code `run` (Code-signed main; files of transforms), `binding-of`, `report`, `gensym`, `model-status`, `check-error`; `:phase (phase/BeforeExpand)`. Transforms on the expanded program read a checked model; a changed program is checked again from scratch (types whose forms did not change keep their identity). `coil.safety` works (30/35 of its traps).
+- `cimport` with no `:use` binds the header's API, macros typed and folded in a few batched clang runs.
+- Reference harness: 246 → more since (see the logs); diag 31/32, diag-all 117/124.
 
 ## Status (2026-11-19, night)
 
@@ -198,6 +210,7 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 
 ## Next
 
+0. The tools above, each in a DSL (fmt first: a layout language for the reference's formatting rules); then units (build-unit/--unit), workspaces and pointers, `--suite`, cross targets (x86-64 Mach-O via LLVM, target-arch folding), sanitizers, `--lib/--shared`.
 1. Keep draining `check.loom` into rules. `calls.logic` now decides what a call is and which method a call by name reaches. Next: arguments (named and positional, packs), construction, and the literal rules. Write the elaboration walk (`elaborate.loom`) as rewrite rules, and give lowering a language.
 2. An out-of-range literal's column: report it at the form that imposed the type (see Known divergences).
 3. `rewrite test` options: suite names, `--list`, `--jobs`. Also `cimport :link`, and `:phase (phase/BeforeExpand)`.
