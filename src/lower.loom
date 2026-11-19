@@ -11,6 +11,8 @@ use rewrite.model *;
 use rewrite.load *;
 use rewrite.types *;
 use rewrite.abi *;
+use rewrite.ownership as ownership;
+use rewrite.check (expr);
 use rewrite.abi as abi;
 use rewrite.primitive-rules *;
 use rewrite.primitive-table as table;
@@ -82,8 +84,10 @@ record Lx {
   vars: Map[i64, i64],
   slots: Map[i64, i64],
   jumps: Map[i64, Jump],
-  // The cleanups of the defers control is inside, outermost first.
+  // The cleanups of the defers and owners control is inside, outermost first.
   cleanups: List[Expr],
+  // Each owner local's flag: a variable that is 1 while it holds a value.
+  flags: Map[i64, i64],
   // Where the result goes when it is returned through memory.
   sret: u32,
   result: Type,
@@ -123,7 +127,8 @@ fn lower_function(u: Unit, c: Compiler, func: Func) {
   u.external.set_at(id as i64, false);
   let f = loom::box(`cir/Func::new`());
   let lx = Lx { u: u, c: c, f: f, vars: Map[i64, i64](), slots: Map[i64, i64](),
-                jumps: Map[i64, Jump](), cleanups: List[Expr](), sret: none(), result: func.result };
+                jumps: Map[i64, Jump](), cleanups: List[Expr](), flags: Map[i64, i64](),
+                sret: none(), result: func.result };
   let entry = cir::new_block!(f);
   cir::set_block!(f, entry);
   let rclass = if is_void(func.result) or is_never(func.result) { Empty } else { classify(func.result) };
@@ -132,10 +137,19 @@ fn lower_function(u: Unit, c: Compiler, func: Func) {
     _ => {}
   }
   for p in func.params { receive_param(lx, p); }
+  // A parameter that owns its value drops it as the function returns, unless
+  // it moved out; forget keeps what it is given.
+  let keeps = match ownership::keeps_params(func) { Some(_) => true, None => false };
+  if not keeps {
+    for p in func.params { if owner?(lx, p.ty) { own(lx, p); } }
+  }
   match func.checked {
     Some(body) => {
       let v = lower(lx, body);
-      if not cir::terminated?(f) { return_value(lx, v); }
+      if not cir::terminated?(f) {
+        run_cleanups(lx, 0);
+        if not cir::terminated?(f) { return_value(lx, v); }
+      }
     }
     None => fail "lowering {func.name}, which was never checked",
   }
@@ -400,12 +414,22 @@ fn lower(lx: Lx, e: Expr) -> u32 {
     }
     ESet(l, value) => {
       let v = lower(lx, value);
-      write_local(lx, l, v);
+      if cir::terminated?(f) { return none(); }
+      // An owner's old value is dropped once the new one is made.
+      if owner?(lx, l.ty) {
+        drop_local(lx, l);
+        write_local(lx, l, v);
+        set_flag(lx, l, 1);
+      } else {
+        write_local(lx, l, v);
+      }
       none()
     }
     EAssign(place, value) => {
       let v = lower(lx, value);
+      if cir::terminated?(f) { return none(); }
       let p = lower_place(lx, place);
+      if owner?(lx, value.ty) { drop_at(lx, p, value.ty); }
       store_value(lx, p, 0, v, value.ty);
       none()
     }
@@ -491,6 +515,34 @@ fn lower(lx: Lx, e: Expr) -> u32 {
       v
     }
     EDeferMark(_) => fail "a defer reached lowering outside a body",
+    EOwned(l, body) => {
+      own(lx, l);
+      let v = lower(lx, body);
+      if not cir::terminated?(f) { run_cleanup(lx, len(lx.cleanups) - 1); }
+      loom::pop(lx.cleanups);
+      v
+    }
+    EMove(l) => {
+      let v = read_local(lx, l);
+      set_flag(lx, l, 0);
+      v
+    }
+    EMoveOut(l) => {
+      let slot = match lx.slots.find(l.id) { Some(s) => s as u32, None => fail "take! of {l.name}, which is not in memory" };
+      set_flag(lx, l, 0);
+      slot
+    }
+    EDrop(value) => {
+      match value.kind {
+        // A local's value, if it still holds one.
+        ELocal(l) => drop_local(lx, l),
+        _ => {
+          let v = lower(lx, value);
+          if not cir::terminated?(f) and v != none() { drop_at(lx, v, value.ty); }
+        }
+      }
+      none()
+    }
     ELoad(pointer) => load_value(lx, lower(lx, pointer), 0, e.ty),
     EStore(pointer, value) => {
       let p = lower(lx, pointer);
@@ -503,24 +555,21 @@ fn lower(lx: Lx, e: Expr) -> u32 {
       cir::op2!(f, cop::OP_PTRADD, cop::T_I64, lower(lx, pointer), lower(lx, index), scale, 0),
     EStack(t) => new_slot(lx, t),
     ERecord(fields) => {
+      let values = match lower_operands(lx, field_values(fields)) { Some(vs) => vs, None => return none() };
       let slot = new_slot(lx, e.ty);
       cir::op1_inst!(f, cop::OP_MEMZERO, cop::T_VOID, slot, round_up(size_of(e.ty), 8), 0);
-      for init in fields {
-        let v = lower(lx, init.value);
-        store_value(lx, slot, init.offset, v, init.value.ty);
-      }
+      for i in 0..len(fields) { store_value(lx, slot, fields[i].offset, values[i], fields[i].value.ty); }
       slot
     }
     EVariant(tag, fields) => {
+      let values = match lower_operands(lx, field_values(fields)) { Some(vs) => vs, None => return none() };
       let slot = new_slot(lx, e.ty);
       cir::op1_inst!(f, cop::OP_MEMZERO, cop::T_VOID, slot, round_up(size_of(e.ty), 8), 0);
       cir::store_mem!(f, slot, int_const(lx, tag), 0, 8);
-      for init in fields {
-        let v = lower(lx, init.value);
-        store_value(lx, slot, init.offset, v, init.value.ty);
-      }
+      for i in 0..len(fields) { store_value(lx, slot, fields[i].offset, values[i], fields[i].value.ty); }
       slot
     }
+    ELowered(v) => v as u32,
     EMember(base, offset) => load_value(lx, lower(lx, base), offset, e.ty),
     EMatch(subject, arms) => lower_match(lx, e, subject, arms),
     ESyntax(node) => int_const(lx, node as i64),
@@ -610,22 +659,65 @@ fn lower_place(lx: Lx, e: Expr) -> u32 {
 
 // Arguments are evaluated in order; an aggregate argument is copied as it is
 // evaluated, so a later argument cannot change it.
-// The arguments' values, in order; none when one of them never gives a
-// value, and then the call is never made.
+// The arguments' values, in order, each aggregate a copy the callee gets;
+// none when one of them never gives a value, and then the call is never made.
 fn lower_args(lx: Lx, args: List[Expr]) -> Option[List[u32]] {
+  match lower_operands(lx, args) {
+    Some(values) => {
+      let out = List[u32]();
+      for i in 0..len(args) {
+        if aggregate?(args[i].ty) {
+          let copy = new_slot(lx, args[i].ty);
+          copy_bytes(lx, copy, values[i], size_of(args[i].ty));
+          out.push(copy);
+        } else {
+          out.push(values[i]);
+        }
+      }
+      Some(out)
+    }
+    None => None,
+  }
+}
+
+// The operands of a call or construction, in order. Until the operation
+// happens, an owner already made is pending: an operand that leaves (a
+// break) drops them on the way out, in the order they were made, and an
+// owner a local moves into an operand stays with the local. Once every
+// operand has its value, the moves happen and what was pending belongs to
+// the operation.
+fn lower_operands(lx: Lx, operands: List[Expr]) -> Option[List[u32]] {
+  let f = lx.f;
+  let depth = len(lx.cleanups);
   let out = List[u32]();
-  for a in args {
-    let v = lower(lx, a);
-    if is_never(a.ty) { return None; }
-    if aggregate?(a.ty) {
-      let copy = new_slot(lx, a.ty);
-      copy_bytes(lx, copy, v, size_of(a.ty));
-      out.push(copy);
-    } else {
-      out.push(v);
+  let moved = List[Local]();
+  let pending = List[Expr]();
+  for a in operands {
+    let v = match a.kind {
+      EMove(l) => { moved.push(l); read_local(lx, l) }
+      _ => lower(lx, a),
+    };
+    if is_never(a.ty) or cir::terminated?(f) {
+      truncate_cleanups(lx, depth);
+      return None;
+    }
+    out.push(v);
+    match a.kind {
+      EMove(_) => {}
+      _ => if owner?(lx, a.ty) and v != none() {
+        pending.push(expr(EDrop(expr(ELowered(v as i64), a.ty, a.at)), TVoid, a.at));
+        truncate_cleanups(lx, depth);
+        lx.cleanups.push(expr(EDo(pending), TVoid, a.at));
+      },
     }
   }
+  for l in moved { set_flag(lx, l, 0); }
+  truncate_cleanups(lx, depth);
   Some(out)
+}
+
+fn truncate_cleanups(lx: Lx, depth: i64) {
+  while len(lx.cleanups) > depth { loom::pop(lx.cleanups); }
 }
 
 fn float_type(bits: i64) -> i64 { if bits == 32 { cop::T_F32 } else { cop::T_F64 } }
@@ -1061,6 +1153,9 @@ fn constant_bytes(u: Unit, e: Expr, image: StaticImage, at: i64) -> bool {
     EPrim(op, args) => if op == "cast" and len(args) == 1 and size_of(args[0].ty) == size_of(e.ty)
                           and not is_float(args[0].ty) and not is_float(e.ty) {
       constant_bytes(u, args[0], image, at)
+    } else if op == "zeroed" {
+      // The storage starts as zero bytes.
+      true
     } else { false },
     _ => false,
   }
@@ -1113,4 +1208,101 @@ fn run_cleanup(lx: Lx, k: i64) {
   lx.cleanups = outer;
   lower(lx, cleanup);
   lx.cleanups = saved;
+}
+
+// ---- owners -----------------------------------------------------------------------------
+
+fn owner?(lx: Lx, t: Type) -> bool {
+  match ownership::needs_drop(lx.c, t) { Some(_) => true, None => false }
+}
+
+// L holds an owner from here: its flag is set, and leaving drops it.
+fn own(lx: Lx, l: Local) {
+  let flag = match lx.flags.find(l.id) {
+    Some(v) => v as u32,
+    None => {
+      let v = cir::new_var!(lx.f, cop::T_I64);
+      lx.flags.put(l.id, v as i64);
+      v
+    }
+  };
+  cir::def_var!(lx.f, flag, int_const(lx, 1));
+  lx.cleanups.push(expr(EDrop(expr(ELocal(l), l.ty, l.at)), TVoid, l.at));
+}
+
+fn set_flag(lx: Lx, l: Local, on: i64) {
+  match lx.flags.find(l.id) {
+    Some(v) => cir::def_var!(lx.f, v as u32, int_const(lx, on)),
+    None => {}
+  }
+}
+
+// L's value dropped, if its flag says it still holds one.
+fn drop_local(lx: Lx, l: Local) {
+  let f = lx.f;
+  let address = match lx.slots.find(l.id) {
+    Some(s) => s as u32,
+    None => fail "dropping {l.name}, which is not in memory",
+  };
+  match lx.flags.find(l.id) {
+    Some(flag) => {
+      let held = cir::use_var!(f, flag as u32);
+      let yes = cir::new_block!(f);
+      let join = cir::new_block!(f);
+      let test = cir::op2!(f, cop::OP_ICMP, cop::T_I64, held, int_const(lx, 0), cir::P_NE, 0);
+      cir::condbr!(f, test, yes, join);
+      cir::set_block!(f, yes);
+      drop_at(lx, address, l.ty);
+      cir::def_var!(f, flag as u32, int_const(lx, 0));
+      if not cir::terminated?(f) { cir::br!(f, join); }
+      cir::set_block!(f, join);
+    }
+    None => drop_at(lx, address, l.ty),
+  }
+}
+
+// The value of type T at P dropped: ownership.logic's steps.
+fn drop_at(lx: Lx, p: u32, t: Type) {
+  let f = lx.f;
+  for step in ownership::drop_steps(lx.c, t) {
+    if cir::terminated?(f) { return; }
+    match step {
+      RunDrop(m) => {
+        let values = List[u32]();
+        values.push(p);
+        let types = List[Type]();
+        types.push(TRef(true, t));
+        emit_call(lx, symbol_id(lx.u, m.symbol), none(), values, types, 1, TVoid);
+      }
+      DropAt(offset, ft) => drop_at(lx, offset_address(lx, p, offset), ft),
+      DropIfVariant(tag, offset, ft) => {
+        let current = cir::load_mem!(f, cop::T_I64, p, 0, 4, false);
+        let yes = cir::new_block!(f);
+        let join = cir::new_block!(f);
+        let test = cir::op2!(f, cop::OP_ICMP, cop::T_I64, current, int_const(lx, tag), cir::P_EQ, 0);
+        cir::condbr!(f, test, yes, join);
+        cir::set_block!(f, yes);
+        drop_at(lx, offset_address(lx, p, offset), ft);
+        if not cir::terminated?(f) { cir::br!(f, join); }
+        cir::set_block!(f, join);
+      }
+      DropElements(et, count) => {
+        var k = count - 1;
+        while k >= 0 {
+          drop_at(lx, offset_address(lx, p, k * size_of(et)), et);
+          k -= 1;
+        }
+      }
+    }
+  }
+}
+
+fn offset_address(lx: Lx, p: u32, offset: i64) -> u32 {
+  if offset == 0 { p } else { cir::op1_inst!(lx.f, cop::OP_ADDI, cop::T_I64, p, offset, 0) }
+}
+
+fn field_values(fields: List[FieldInit]) -> List[Expr] {
+  let out = List[Expr]();
+  for f in fields { out.push(f.value); }
+  out
 }

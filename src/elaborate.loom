@@ -1,0 +1,348 @@
+// Ownership made explicit in a checked body. Which types own something, what
+// dropping one does, and which calls move as no other call does are rules in
+// ownership.logic; this walk applies them to each position of a body:
+//
+//   - A local an owner moves out of becomes (EMove l): a call's argument by
+//     value, a let's or set!'s value, a field of a construction, a break's
+//     value, and the value a body gives back.
+//   - A value nothing receives that owns something is dropped where it is
+//     made (EDrop), at the end of its statement.
+//   - A temporary lent to a call, or whose field a call's argument reads,
+//     lives until the call is done.
+//   - A match on a temporary consumes it: each arm owns the owners it binds,
+//     and drops, as it ends, the ones it does not bind (all of them for `_`).
+//
+// Lowering gives each owner local a flag: set while it holds a value, it is
+// cleared by a move, and a scope's end, break, continue or return-from drops
+// what the flag says is still there.
+use rewrite.model *;
+use rewrite.types *;
+use rewrite.load *;
+use rewrite.check (new_local, place?, expr);
+use rewrite.ownership as ownership;
+
+record Ex { c: Compiler, drops: List[Func], seen: Map[Text, bool] }
+
+// A function's body with its moves and drops; the drop functions it needs
+// are kept for the program's reachable set.
+fn elaborate_function(c: Compiler, f: Func, body: Expr) -> Expr {
+  let x = Ex { c: c, drops: List[Func](), seen: Map[Text, bool]() };
+  for p in f.params { if owner?(x, p.ty) { need_drop(x, p.ty); } }
+  let out = take(x, body);
+  c.drop_deps.put(f.symbol, x.drops);
+  out
+}
+
+fn owner?(x: Ex, t: Type) -> bool {
+  match ownership::needs_drop(x.c, t) { Some(_) => true, None => false }
+}
+
+// The functions dropping a T calls, recorded once per type.
+fn need_drop(x: Ex, t: Type) {
+  let key = type_text(t);
+  if x.seen.has?(key) { return; }
+  x.seen.put(key, true);
+  for step in ownership::drop_steps(x.c, t) {
+    match step {
+      RunDrop(m) => x.drops.push(m),
+      DropAt(_, ft) => need_drop(x, ft),
+      DropIfVariant(_, _, ft) => need_drop(x, ft),
+      DropElements(et, _) => need_drop(x, et),
+    }
+  }
+}
+
+fn with_kind(e: Expr, k: Kind) -> Expr { expr(k, e.ty, e.at) }
+
+// E where what it gives is taken: an owner local there moves.
+fn take(x: Ex, e: Expr) -> Expr { walk(x, e, true) }
+
+// E read where it lies.
+fn read(x: Ex, e: Expr) -> Expr { walk(x, e, false) }
+
+fn take_all(x: Ex, es: List[Expr]) -> List[Expr] {
+  let out = List[Expr]();
+  for e in es { out.push(take(x, e)); }
+  out
+}
+
+fn take_fields(x: Ex, fields: List[FieldInit]) -> List[FieldInit] {
+  let out = List[FieldInit]();
+  for f in fields { out.push(FieldInit { offset: f.offset, value: take(x, f.value) }); }
+  out
+}
+
+// E whose value nothing receives: an owner it makes is dropped there.
+fn discard(x: Ex, e: Expr) -> Expr {
+  match e.kind {
+    EDo(items) => {
+      let out = List[Expr]();
+      for item in items { out.push(discard(x, item)); }
+      with_kind(e, EDo(out))
+    }
+    ELet(l, v, body) => owned_let(x, e, l, take(x, v), discard(x, body)),
+    EIf(cond, yes, no) => with_kind(e, EIf(read(x, cond), discard(x, yes), discard(x, no))),
+    EDefer(cleanup, body) => with_kind(e, EDefer(discard(x, cleanup), discard(x, body))),
+    _ => {
+      // Naming a place neither moves nor drops it.
+      if place?(e) { return read(x, e); }
+      let r = take(x, e);
+      if owner?(x, e.ty) and not is_never(e.ty) {
+        need_drop(x, e.ty);
+        expr(EDrop(r), TVoid, e.at)
+      } else { r }
+    }
+  }
+}
+
+// A let whose local owns its value: dropped when the body is left.
+fn owned_let(x: Ex, e: Expr, l: Local, value: Expr, body: Expr) -> Expr {
+  if owner?(x, l.ty) {
+    need_drop(x, l.ty);
+    with_kind(e, ELet(l, value, expr(EOwned(l, body), body.ty, body.at)))
+  } else {
+    with_kind(e, ELet(l, value, body))
+  }
+}
+
+fn walk(x: Ex, e: Expr, taking: bool) -> Expr {
+  match e.kind {
+    ELocal(l) => if taking and owner?(x, l.ty) { with_kind(e, EMove(l)) } else { e },
+    ELet(l, v, body) => owned_let(x, e, l, take(x, v), walk(x, body, taking)),
+    ESet(l, v) => {
+      if owner?(x, l.ty) { need_drop(x, l.ty); }
+      with_kind(e, ESet(l, take(x, v)))
+    }
+    EAssign(place, v) => {
+      if owner?(x, v.ty) { need_drop(x, v.ty); }
+      with_kind(e, EAssign(read(x, place), take(x, v)))
+    }
+    EStore(p, v) => with_kind(e, EStore(read(x, p), take(x, v))),
+    EDo(items) => {
+      let out = List[Expr]();
+      for i in 0..len(items) {
+        out.push(if i == len(items) - 1 { walk(x, items[i], taking) } else { discard(x, items[i]) });
+      }
+      with_kind(e, EDo(out))
+    }
+    EIf(cond, yes, no) => with_kind(e, EIf(read(x, cond), walk(x, yes, taking), walk(x, no, taking))),
+    EAnd(a, b) => with_kind(e, EAnd(read(x, a), read(x, b))),
+    EOr(a, b) => with_kind(e, EOr(read(x, a), read(x, b))),
+    ENot(a) => with_kind(e, ENot(read(x, a))),
+    ECall(f, args) => direct(x, e, f, args),
+    ECallPtr(callee, args) => hoisted(x, e, args, fn_ptr_call(read(x, callee))),
+    EDynCall(target, index, args) => hoisted(x, e, args, dyn_call(read(x, target), index)),
+    EPrim(op, args) => with_kind(e, EPrim(op, take_all(x, args))),
+    ERecord(fields) => with_kind(e, ERecord(take_fields(x, fields))),
+    EVariant(tag, fields) => with_kind(e, EVariant(tag, take_fields(x, fields))),
+    EMember(base, offset) => member(x, e, base, offset),
+    ELoad(p) => with_kind(e, ELoad(read(x, p))),
+    EAddrOf(p) => with_kind(e, EAddrOf(read(x, p))),
+    EOffset(p, off) => with_kind(e, EOffset(read(x, p), off)),
+    EIndex(p, i, scale) => with_kind(e, EIndex(read(x, p), read(x, i), scale)),
+    EBytesOf(v) => with_kind(e, EBytesOf(read(x, v))),
+    // A loop body's value is discarded each time round.
+    ELoop(t, body) => with_kind(e, ELoop(t, discard(x, body))),
+    EBlock(t, body) => with_kind(e, EBlock(t, walk(x, body, taking))),
+    EBreak(t, v) => with_kind(e, EBreak(t, take(x, v))),
+    EMatch(subject, arms) => match_ownership(x, e, subject, arms, taking),
+    EDefer(cleanup, body) => with_kind(e, EDefer(discard(x, cleanup), walk(x, body, taking))),
+    EStatic(t, init) => match init {
+      Some(v) => with_kind(e, EStatic(t, Some(take(x, v)))),
+      None => e,
+    },
+    EMakeDyn(def, methods, p) => with_kind(e, EMakeDyn(def, methods, read(x, p))),
+    EInlineIr(body, args) => with_kind(e, EInlineIr(body, take_all(x, args))),
+    _ => e,
+  }
+}
+
+// ---- calls ----------------------------------------------------------------------------
+
+// (take! (mut x)) moves x's value out through the borrow.
+fn direct(x: Ex, e: Expr, f: Func, args: List[Expr]) -> Expr {
+  if match ownership::moves_out(f) { Some(_) => true, None => false } and len(args) == 1 {
+    match args[0].kind {
+      EAddr(l) => {
+        let out = List[Expr]();
+        out.push(with_kind(args[0], EMoveOut(l)));
+        return with_kind(e, ECall(f, out));
+      }
+      _ => {}
+    }
+  }
+  hoisted(x, e, args, direct_call(f))
+}
+
+data CallShape {
+  Direct(func: Func),
+  ThroughPointer(callee: Expr),
+  Dynamic(target: Expr, index: i64),
+}
+
+fn direct_call(f: Func) -> CallShape { Direct(f) }
+fn fn_ptr_call(callee: Expr) -> CallShape { ThroughPointer(callee) }
+fn dyn_call(target: Expr, index: i64) -> CallShape { Dynamic(target, index) }
+
+fn make_call(shape: CallShape, args: List[Expr]) -> Kind {
+  match shape {
+    Direct(f) => ECall(f, args),
+    ThroughPointer(callee) => ECallPtr(callee, args),
+    Dynamic(target, index) => EDynCall(target, index, args),
+  }
+}
+
+// A temporary an argument lends, or whose field it reads: it must outlive
+// the call. TMP is its local, VALUE what makes it, and USE what the argument
+// is once the temporary is bound.
+record Lent { tmp: Local, value: Expr, use: Expr }
+
+fn lent(x: Ex, a: Expr) -> Option[Lent] {
+  match a.kind {
+    // (borrow of a temporary)
+    ELet(tmp, v, body) => if owner?(x, tmp.ty) and lends?(body, tmp) { Some(Lent { tmp: tmp, value: v, use: body }) } else { None },
+    // (.field temporary)
+    EMember(base, offset) => if owner?(x, base.ty) and not place?(base) and not is_never(base.ty) {
+      let tmp = new_local(x.c, "temporary", base.ty, false, loom::null_syntax());
+      tmp.addressed = true;
+      Some(Lent { tmp: tmp, value: base, use: with_kind(a, EMember(expr(ELocal(tmp), base.ty, base.at), offset)) })
+    } else { None },
+    _ => None,
+  }
+}
+
+// A borrow of TMP, or of a place in it.
+fn lends?(body: Expr, tmp: Local) -> bool {
+  match body.kind {
+    EAddr(l) => l.id == tmp.id,
+    EAddrOf(place) => rooted_in?(place, tmp),
+    _ => false,
+  }
+}
+
+fn rooted_in?(place: Expr, tmp: Local) -> bool {
+  match place.kind {
+    ELocal(l) => l.id == tmp.id,
+    EMember(base, _) => rooted_in?(base, tmp),
+    _ => false,
+  }
+}
+
+// Arguments, taken; the temporaries they lend are bound around the call, in
+// the order they are made, so they live until it returns. Arguments before
+// one are bound first, so evaluation keeps its order.
+fn hoisted(x: Ex, e: Expr, args: List[Expr], shape: CallShape) -> Expr {
+  var any = false;
+  for a in args { match lent(x, a) { Some(_) => { any = true; } None => {} } }
+  if not any { return with_kind(e, make_call(shape, take_all(x, args))); }
+  let lets = List[Local]();
+  let values = List[Expr]();
+  let used = List[Expr]();
+  for a in args {
+    match lent(x, a) {
+      Some(t) => {
+        need_drop(x, t.tmp.ty);
+        lets.push(t.tmp);
+        values.push(take(x, t.value));
+        used.push(read(x, t.use));
+      }
+      None => if trivial?(a) {
+        used.push(take(x, a));
+      } else {
+        let tmp = new_local(x.c, "argument", a.ty, false, loom::null_syntax());
+        lets.push(tmp);
+        values.push(take(x, a));
+        used.push(take(x, expr(ELocal(tmp), a.ty, a.at)));
+      },
+    }
+  }
+  var out = with_kind(e, make_call(shape, used));
+  var k = len(lets) - 1;
+  while k >= 0 {
+    out = owned_let(x, out, lets[k], values[k], out);
+    k -= 1;
+  }
+  out
+}
+
+// An argument whose evaluation has no effect to order.
+fn trivial?(e: Expr) -> bool {
+  match e.kind {
+    EInt(_) => true, EFloat(_) => true, EBool(_) => true, EStr(_) => true, ECStr(_) => true,
+    EUnit => true, ELocal(_) => true, EAddr(_) => true, EFnAddr(_) => true, EGlobal(_) => true,
+    _ => false,
+  }
+}
+
+// (.field temporary): the temporary lives until its field is read.
+fn member(x: Ex, e: Expr, base: Expr, offset: i64) -> Expr {
+  if owner?(x, base.ty) and not place?(base) and not is_never(base.ty) {
+    let tmp = new_local(x.c, "temporary", base.ty, false, loom::null_syntax());
+    tmp.addressed = true;
+    let field = with_kind(e, EMember(expr(ELocal(tmp), base.ty, base.at), offset));
+    return owned_let(x, e, tmp, take(x, base), field);
+  }
+  with_kind(e, EMember(read(x, base), offset))
+}
+
+// ---- match ----------------------------------------------------------------------------
+
+// A match on a place reads it: its arms' names are views of what it holds.
+// A match on a temporary consumes it: each arm owns the owners it binds and
+// drops the others as it ends; a `_` arm drops the whole value.
+fn match_ownership(x: Ex, e: Expr, subject: Expr, arms: List[Arm], taking: bool) -> Expr {
+  if place?(subject) or not owner?(x, subject.ty) {
+    let out = List[Arm]();
+    for a in arms { out.push(Arm { tag: a.tag, binds: a.binds, body: walk(x, a.body, taking) }); }
+    return with_kind(e, EMatch(read(x, subject), out));
+  }
+  need_drop(x, subject.ty);
+  let tmp = new_local(x.c, "scrutinee", subject.ty, false, loom::null_syntax());
+  tmp.addressed = true;
+  let whole = expr(ELocal(tmp), subject.ty, subject.at);
+  let out = List[Arm]();
+  for a in arms {
+    var body = walk(x, a.body, taking);
+    if a.tag < 0 {
+      body = expr(EDefer(expr(EDrop(whole), TVoid, e.at), body), body.ty, body.at);
+    } else {
+      // The payload's owners no name binds.
+      match variant_of(subject.ty, a.tag) {
+        Some(v) => {
+          let offsets = variant_offsets(subject.ty, v);
+          for i in 0..len(v.fields) {
+            let ft = variant_field_type(subject.ty, v, i);
+            var bound = false;
+            for b in a.binds { if b.offset == offsets[i] { bound = true; } }
+            if not bound and owner?(x, ft) {
+              let field = expr(EMember(whole, offsets[i]), ft, e.at);
+              body = expr(EDefer(expr(EDrop(field), TVoid, e.at), body), body.ty, body.at);
+            }
+          }
+        }
+        None => fail "a match arm for a variant its sum does not have",
+      }
+      // Each owner it binds is the arm's.
+      for b in a.binds {
+        if owner?(x, b.local.ty) {
+          need_drop(x, b.local.ty);
+          body = expr(EOwned(b.local, body), body.ty, body.at);
+        }
+      }
+    }
+    out.push(Arm { tag: a.tag, binds: a.binds, body: body });
+  }
+  with_kind(e, ELet(tmp, take(x, subject), with_kind(e, EMatch(whole, out))))
+}
+
+fn variant_of(t: Type, tag: i64) -> Option[Variant] {
+  match t { TSum(d, _) => if tag < len(d.variants) { Some(d.variants[tag]) } else { None }, _ => None }
+}
+
+fn variant_offsets(t: Type, v: Variant) -> List[i64] {
+  match t { TSum(d, args) => payload_offsets(v.fields, d.tparams, args), _ => List[i64]() }
+}
+
+fn variant_field_type(t: Type, v: Variant, i: i64) -> Type {
+  match t { TSum(d, args) => subst(v.fields[i].ty, d.tparams, args), _ => v.fields[i].ty }
+}
