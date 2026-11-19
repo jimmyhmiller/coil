@@ -1,0 +1,22 @@
+#!/bin/bash
+# The compiler builds itself, and the result builds itself again: stage 2 is
+# the compiler as built by build/debug/rewrite, stage 3 as built by stage 2.
+# Their objects must be the same bytes (a fixpoint); then stage 2 runs the
+# differential tests and the corpus.
+here=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d)
+export COIL_STDLIB="${COIL_STDLIB:-$here/../coil/src/stdlib}"
+cd "$here"
+echo "stage 2: build/debug/rewrite builds the compiler"
+build/debug/rewrite build . -o "$tmp/stage2" || exit 1
+echo "stage 3: stage 2 builds the compiler"
+"$tmp/stage2" build . -o "$tmp/stage3" || exit 1
+if cmp -s "$tmp/stage2.o" "$tmp/stage3.o"; then
+  echo "fixpoint: stage 2 and stage 3 objects are identical ($(wc -c < "$tmp/stage2.o") bytes)"
+else
+  echo "FAIL: stage 2 and stage 3 objects differ"; exit 1
+fi
+[ "$1" = "--quick" ] && exit 0
+REWRITE="$tmp/stage2" tests/run.sh -q || exit 1
+REWRITE="$tmp/stage2" tests/corpus.sh | tail -1
+rm -rf "$tmp"

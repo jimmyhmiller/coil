@@ -2,7 +2,7 @@
 # Each project under tests/projects, built from its Coil.toml by the
 # reference and by the rewrite: exit status and output must agree.
 here=$(cd "$(dirname "$0")/.." && pwd)
-rewrite="$here/build/debug/rewrite"
+rewrite="${REWRITE:-$here/build/debug/rewrite}"
 tmp=$(mktemp -d)
 pass=0; fail=0
 for dir in "$here"/tests/projects/*/; do

@@ -37,12 +37,20 @@ coil build                 # ~10 s; build/debug/rewrite
 tests/run.sh [-q] [name]   # differential programs: the reference agrees, then the rewrite matches natively and through LLVM
 tests/corpus.sh [name]     # ../coil/tests/corpus: stdout and exit status vs the reference outputs
 tests/examples.sh [name] [--backend llvm]   # ../coil/src/examples, built by both compilers and compared
+tests/projects.sh          # tests/projects/*: Coil.toml projects (readers, modules), both compilers
+tests/selfhost.sh [--quick]   # the compiler builds itself twice; the objects must match
+REWRITE=path               # any test script, run with another build of the compiler
+REWRITE_DUMP_READER=suffix # print what a reader made of a file
 build/debug/rewrite build FILE -o OUT [--backend native|llvm]   # also: run, check, emit-obj, emit-llvm
 REWRITE_TRACE=1            # prints each function as it is lowered
 ```
 
 ## Status (2026-11-19, evening)
 
+- **Self-hosting:** the compiler builds itself.
+  - `tests/selfhost.sh`: stage 2 (built by the reference-built compiler) builds stage 3, and their objects are byte-identical, a fixpoint. Each stage takes about 10 s.
+  - Stage 2 passes all 46 differential tests and all 18 corpus runs.
+  - This exercises the whole pipeline: project mode (`Coil.toml` through `coil.project`, path dependencies), reader metaprograms for every DSL here and for the declarative backend's 14 languages, lang-kit, and the backend itself.
 - **Compatibility evidence:**
   - Corpus: **all 9 programs pass on both backends (18/18 runs)**: ownership, sums_match, memory, control_collections, types_traits, ffi_abi, machine_code, numerics, comptime.
   - `tests/run.sh`: 46/46, each compared with the reference natively and through LLVM. That includes build errors, with their source positions and messages.
@@ -84,8 +92,8 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 
 ## Next
 
-1. Performance of native output: the quick direct a64 plan is 1.9x slower than the reference. Use the declarative backend's optimizing pipeline where the reference does.
-2. Real projects and self-hosting: build the reference compiler's sources and other Coil projects with the rewrite.
+1. Performance of native output: the quick direct a64 plan is 1.9x slower than the reference. Use the declarative backend's optimizing pipeline where the reference does. The compiler compiling itself is a good benchmark.
+2. More real projects: the larger Coil projects next to this one (see the projects list in the pad).
 3. Move the remaining checking out of `check.loom` into `.judge`/`.logic`: calls, quasiquote templates. Write the elaboration walk as rewrite rules; give `wide.loom` and lowering a language.
 4. Static move checking as a dataflow relation.
-5. transform registrations; x86-64/ELF.
+5. transform registrations; x86-64/ELF; git dependencies.

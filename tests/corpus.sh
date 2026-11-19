@@ -5,7 +5,7 @@
 # Usage: tests/corpus.sh [NAME-SUBSTRING]
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 corpus="$root/../coil/tests/corpus"
-rewrite="$root/build/debug/rewrite"
+rewrite="${REWRITE:-$root/build/debug/rewrite}"
 filter=${1:-}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

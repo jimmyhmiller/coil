@@ -9,7 +9,7 @@
 # must match it with the native backend and, for `expect`, the LLVM backend.
 # Usage: tests/run.sh [-q] [NAME-SUBSTRING]
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-rewrite="$root/build/debug/rewrite"
+rewrite="${REWRITE:-$root/build/debug/rewrite}"
 quiet=0
 if [ "${1:-}" = "-q" ]; then quiet=1; shift; fi
 filter=${1:-}

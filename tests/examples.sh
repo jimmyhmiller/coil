@@ -5,7 +5,7 @@
 # a program that prints its argv[0] prints the same thing.
 #   tests/examples.sh [name-substring] [--backend native|llvm]
 here=$(cd "$(dirname "$0")/.." && pwd)
-rewrite="$here/build/debug/rewrite"
+rewrite="${REWRITE:-$here/build/debug/rewrite}"
 examples="$here/../coil/src/examples"
 filter=""
 backend=native
