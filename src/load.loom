@@ -7,6 +7,9 @@
 use rewrite.model *;
 use rewrite.diag *;
 use rewrite.host *;
+use coil.reader as rd;
+use coil.primitive as primitive;
+use rewrite.engine as engine;
 
 record Compiler {
   sources: Sources,
@@ -19,6 +22,15 @@ record Compiler {
   // Functions whose bodies lowering needs, in the order they were found.
   instances: List[Func],
   instance_keys: Map[Text, Func],
+  // The module each source holds, for hygiene.
+  source_modules: Map[i64, Text],
+  // Addresses of functions the engine has compiled into this process.
+  jitted: Map[Text, i64],
+  // The engine's entry points (engine.loom), as addresses: the loader and
+  // checker are below it.
+  expand_top: i64,
+  expand_call: i64,
+  is_macro: i64,
 }
 
 fn new_compiler(stdlib: Text, prelude: bool) -> Compiler {
@@ -31,6 +43,11 @@ fn new_compiler(stdlib: Text, prelude: bool) -> Compiler {
     next_id: 0,
     instances: List[Func](),
     instance_keys: Map[Text, Func](),
+    source_modules: Map[i64, Text](),
+    jitted: Map[Text, i64](),
+    expand_top: 0,
+    expand_call: 0,
+    is_macro: 0,
   }
 }
 
@@ -122,16 +139,15 @@ fn new_module(name: Text, source: i64, path: Text, forms: List[Syntax]) -> Modul
 
 // The module with this name, read and indexed on first use.
 fn require_module(c: Compiler, name: Text, at: Syntax) -> Result[Module] {
-  if let Some(m) = c.modules.find(name) {
-    if m.state == 1 { reject "modules import each other in a cycle through {name}" at at; }
-    return Ok(m);
-  }
+  // Modules may import each other: names resolve as they are used.
+  if let Some(m) = c.modules.find(name) { return Ok(m); }
   match c.paths.find(name) {
     Some(path) => {
       let source = try read_source(c, path);
       let forms = try parse_source(c, source);
       let m = new_module(name, source, path, forms);
       c.modules.put(name, m);
+      c.source_modules.put(source, name);
       try index_module(c, m);
       Ok(m)
     }
@@ -152,16 +168,20 @@ fn load_entry(c: Compiler, path: Text) -> Result[Module] {
   }
   let m = new_module(name, source, path, forms);
   c.modules.put(name, m);
+  c.source_modules.put(source, name);
   try index_module(c, m);
   Ok(m)
 }
 
 // ---- indexing ----------------------------------------------------------------
 
+// A name a template introduced is declared under its mark, so only names
+// from the same expansion see it.
 fn declare_name(m: Module, name: Text, d: Decl, at: Syntax) -> Result[bool] {
-  if m.decls.has?(name) { reject "{name} is already defined in {m.name}" at at; }
-  m.decls.put(name, d);
-  m.order.push(name);
+  let key = if not loom::null?(at) and at.hyg != 0 { "{name}#{at.hyg}" } else { name };
+  if m.decls.has?(key) { reject "{name} is already defined in {m.name}" at at; }
+  m.decls.put(key, d);
+  m.order.push(key);
   Ok(true)
 }
 
@@ -169,34 +189,49 @@ fn symbol_name(s: Syntax) -> Result[Text] {
   if loom::syntax_symbol?(s) { Ok(loom::syntax_name(s)) } else { reject "expected a name" at s }
 }
 
+// Indexing reads a module's imports first, so the names its other forms use
+// resolve; then its declarations in order, expanding top-level macro calls.
+// Every module but coil.core refers all of coil.core unless it imports
+// coil.core itself.
 fn index_module(c: Compiler, m: Module) -> Result[bool] {
   m.state = 1;
-  if c.prelude and m.name != "coil.core" and not is_prelude_dependency(m.name) {
+  var explicit_core = false;
+  for form in m.forms {
+    match form {
+      #(import $target $options...) => {
+        try index_import(m, form, target, options);
+        if loom::syntax_string_is?(target, "coil.core") { explicit_core = true; }
+      }
+      #(export $names...) => {
+        let out = List[Text]();
+        for n in names { out.push(try symbol_name(n)); }
+        m.exports = Some(out);
+      }
+      _ => {}
+    }
+  }
+  if c.prelude and m.name != "coil.core" and not explicit_core {
     m.imports.push(Import { module: "coil.core", alias: "", uses: List[Text](), all: true,
                             excludes: List[Text](), reexport: false, at: loom::null_syntax() });
   }
-  for form in m.forms { try index_form(c, m, form); }
-  // Imported modules are indexed before anything resolves through them.
   for imp in m.imports {
     if imp.module != m.name { try require_module(c, imp.module, imp.at); }
   }
+  for form in m.forms { try index_form(c, m, form); }
   m.state = 2;
   Ok(true)
 }
 
 // Modules coil.core is built from cannot see it.
-fn is_prelude_dependency(name: Text) -> bool {
-  name == "coil.primitive" or name == "coil.cc" or name == "coil.binding" or name == "coil.binding.runtime"
-}
+fn is_prelude_dependency(name: Text) -> bool { false }
 
 fn index_form(c: Compiler, m: Module, form: Syntax) -> Result[bool] {
   match form {
     #(module $name) => Ok(true),
-    #(import $target $options...) => index_import(m, form, target, options),
-    #(export $names...) => {
-      let out = List[Text]();
-      for n in names { out.push(try symbol_name(n)); }
-      m.exports = Some(out);
+    #(import $target $options...) => Ok(true),
+    #(export $names...) => Ok(true),
+    #(do $forms...) => {
+      for f in forms { try index_form(c, m, f); }
       Ok(true)
     }
     #(defn* $name $rest...) => index_function(c, m, form, name, "defn"),
@@ -217,8 +252,19 @@ fn index_form(c: Compiler, m: Module, form: Syntax) -> Result[bool] {
     #(const $name $rest...) => declare_name(m, try symbol_name(name), DConst(form, m.name), name),
     #(defalias $name $target) =>
       declare_name(m, try symbol_name(name), DAlias(try symbol_name(target), m.name, form), name),
-    _ => reject "this form is not a declaration the compiler knows (macro expansion is not implemented yet)" at form,
+    _ => {
+      match try expand_top(c, m, form) {
+        Some(expansion) => index_form(c, m, expansion),
+        None => reject "this form is not a declaration" at form,
+      }
+    }
   }
+}
+
+// The engine's expansion of a top-level macro call, if the form is one.
+fn expand_top(c: Compiler, m: Module, form: Syntax) -> Result[Option[Syntax]] {
+  if c.expand_top == 0 { return Ok(None); }
+  engine::expand_top_level(c, m, form)
 }
 
 fn index_import(m: Module, form: Syntax, target: Syntax, options: List[Syntax]) -> Result[bool] {
@@ -308,9 +354,23 @@ fn lookup(c: Compiler, m: Module, name: Text, at: Syntax) -> Result[Option[Decl]
     }
     reject "unknown module alias {prefix}" at at;
   }
+  // A name a template introduced resolves in the template's module first.
+  if not loom::null?(at) {
+    let home = rd::hmod_name(at.hmod);
+    if home != "" and home != m.name {
+      if let Some(owner) = c.modules.find(home) {
+        let found = try lookup(c, owner, name, loom::null_syntax());
+        if let Some(d) = found { return Ok(Some(d)); }
+      }
+    }
+  }
+  if not loom::null?(at) and at.hyg != 0 {
+    if let Some(d) = m.decls.find("{name}#{at.hyg}") { return Ok(Some(d)); }
+  }
   if let Some(d) = m.decls.find(name) { return Ok(Some(d)); }
   for imp in m.imports {
-    if (imp.all or contains_text(imp.uses, name)) and not contains_text(imp.excludes, name) {
+    if (imp.all or contains_text(imp.uses, name) or (imp.reexport and len(imp.uses) == 0))
+       and not contains_text(imp.excludes, name) {
       let target = try require_module(c, imp.module, imp.at);
       let found = try lookup_exported(c, target, name, at, 0);
       if let Some(d) = found { return Ok(Some(d)); }
@@ -330,7 +390,8 @@ fn lookup_exported(c: Compiler, m: Module, name: Text, at: Syntax, depth: i64) -
     if visible { return Ok(Some(d)); }
   }
   for imp in m.imports {
-    if imp.reexport and not contains_text(imp.excludes, name) {
+    if imp.reexport and (imp.all or len(imp.uses) == 0 or contains_text(imp.uses, name))
+       and not contains_text(imp.excludes, name) {
       let target = try require_module(c, imp.module, imp.at);
       let found = try lookup_exported(c, target, name, at, depth + 1);
       if let Some(d) = found { return Ok(Some(d)); }

@@ -1,0 +1,200 @@
+// The metaprogram engine: a macro is an ordinary Coil function over Code,
+// compiled by this compiler and run as native code in its process.
+//
+// To call a macro, the engine checks it and everything it calls, lowers what
+// has not run before into a unit of its own, compiles that straight to the
+// host's machine code, links it into the process (each symbol bound to code
+// that already ran, a host function of meta.loom, or the C library) and
+// calls it with the call's syntax. What it returns is the expansion.
+use rewrite.model *;
+use rewrite.diag *;
+use rewrite.load *;
+use rewrite.types *;
+use rewrite.check *;
+use rewrite.lower *;
+use rewrite.native *;
+use rewrite.meta *;
+use rewrite.host *;
+use declarative.rt.image as image;
+use declarative.rt.jit as jit;
+use declarative.a64.target as isa;
+use coil.os as os;
+use coil.primitive as primitive;
+
+// A function whose parameters and result are all Code is a macro.
+fn macro?(c: Compiler, f: Func) -> Result[bool] {
+  if f.kind != "defn" { return Ok(false); }
+  try ensure_signature(c, f);
+  match f.result { TCode => {}, _ => return Ok(false) }
+  for p in f.params { match p.ty { TCode => {}, _ => return Ok(false) } }
+  Ok(true)
+}
+
+// ---- what a function needs -------------------------------------------------------
+
+// Every function a call from FUNCS can reach, checked, in the order found.
+fn reachable(c: Compiler, roots: List[Func]) -> Result[List[Func]] {
+  let seen = Map[Text, bool]();
+  let out = List[Func]();
+  for f in roots {
+    if not seen.has?(f.symbol) or f.symbol == "" { try ensure_signature(c, f); seen.put(f.symbol, true); out.push(f); }
+  }
+  var i = 0;
+  while i < len(out) {
+    let f = out[i];
+    try check_function(c, f);
+    match f.checked {
+      Some(body) => {
+        let found = List[Func]();
+        calls_in(body, found);
+        for g in found {
+          if g.kind == "defn" and not seen.has?(g.symbol) {
+            seen.put(g.symbol, true);
+            out.push(g);
+          }
+        }
+      }
+      None => {}
+    }
+    i += 1;
+  }
+  Ok(out)
+}
+
+// The functions an expression calls or takes the address of.
+fn calls_in(e: Expr, out: List[Func]) {
+  match e.kind {
+    ECall(f, args) => { out.push(f); for a in args { calls_in(a, out); } }
+    EFnAddr(f) => out.push(f),
+    ECallPtr(callee, args) => { calls_in(callee, out); for a in args { calls_in(a, out); } }
+    ELet(_, value, body) => { calls_in(value, out); calls_in(body, out); }
+    ESet(_, value) => calls_in(value, out),
+    EAssign(place, value) => { calls_in(place, out); calls_in(value, out); }
+    EDo(items) => { for x in items { calls_in(x, out); } }
+    EIf(c, y, n) => { calls_in(c, out); calls_in(y, out); calls_in(n, out); }
+    EAnd(a, b) => { calls_in(a, out); calls_in(b, out); }
+    EOr(a, b) => { calls_in(a, out); calls_in(b, out); }
+    ENot(a) => calls_in(a, out),
+    EPrim(_, args) => { for a in args { calls_in(a, out); } }
+    ELoop(_, body) => calls_in(body, out),
+    EBlock(_, body) => calls_in(body, out),
+    EBreak(_, value) => calls_in(value, out),
+    ELoad(p) => calls_in(p, out),
+    EStore(p, v) => { calls_in(p, out); calls_in(v, out); }
+    EOffset(p, _) => calls_in(p, out),
+    EIndex(p, i, _) => { calls_in(p, out); calls_in(i, out); }
+    ERecord(fields) => { for init in fields { calls_in(init.value, out); } }
+    EVariant(_, fields) => { for init in fields { calls_in(init.value, out); } }
+    EMember(base, _) => calls_in(base, out),
+    EMatch(subject, arms) => { calls_in(subject, out); for a in arms { calls_in(a.body, out); } }
+    _ => {}
+  }
+}
+
+// ---- running ---------------------------------------------------------------------
+
+// Compile and link what FUNCS needs that has not run yet; then the address
+// of each is in c.jitted.
+fn load_functions(c: Compiler, funcs: List[Func]) -> Result[bool] {
+  let fresh = List[Func]();
+  for f in funcs { if not c.jitted.has?(f.symbol) { fresh.push(f); } }
+  if len(fresh) == 0 { return Ok(true); }
+  let u = new_unit();
+  for f in fresh { lower_function(u, c, f); }
+  let im = try native_image(u);
+  let outside = List[u64]();
+  for s in 0..len(loom::deref(im).names) {
+    let name = loom::deref(im).names[s];
+    var at = 0;
+    if s < len(u.external) and not u.external[s] {
+      at = 0;
+    } else if loom::deref(im).defined[s] >= 0 {
+      at = 0;
+    } else if starts_with?(name, "coil.host.") {
+      at = host_address(loom::slice_text(name, 10, len(name)));
+      if at == 0 { reject "a metaprogram uses the host operation {name}, which is not implemented" at loom::null_syntax(); }
+    } else if c.jitted.has?(name) {
+      match c.jitted.find(name) { Some(a) => { at = a; } None => {} }
+    } else {
+      at = os::dlsym((0 - 2) as Ptr[i8], c_text(name)) as i64;
+      if at == 0 { reject "a metaprogram calls {name}, which is not defined" at loom::null_syntax(); }
+    }
+    outside.push(at as u64);
+  }
+  let loaded = loom::box(jit::load_image(loom::deref(im), loom::array_of(outside), `fnptr-of`(isa::patch)));
+  for f in fresh {
+    let id = symbol_id(u, f.symbol) as i64;
+    c.jitted.put(f.symbol, jit::address_of(loom::deref(loaded), id) as i64);
+  }
+  Ok(true)
+}
+
+// Expand a call of the macro F with the syntax ARGS, at SITE.
+fn expand(c: Compiler, f: Func, args: List[Syntax], site: Syntax) -> Result[Syntax] {
+  let roots = List[Func]();
+  roots.push(f);
+  let funcs = try reachable(c, roots);
+  try load_functions(c, funcs);
+  // Fixed parameters take one form each; a rest parameter takes the others
+  // as a list.
+  let n = len(f.params);
+  let words = List[i64]();
+  if f.variadic {
+    if len(args) < n - 1 { reject "{f.name} takes at least {n - 1} arguments, found {len(args)}" at site; }
+    for i in 0..(n - 1) { words.push(args[i] as i64); }
+    let rest = List[Syntax]();
+    for i in (n - 1)..len(args) { rest.push(args[i]); }
+    words.push(loom::make_sequence(rest, false, site) as i64);
+  } else {
+    if len(args) != n { reject "{f.name} takes {n} arguments, found {len(args)}" at site; }
+    for a in args { words.push(a as i64); }
+  }
+  if len(words) > 8 { reject "a macro of more than 8 parameters is not supported" at site; }
+  while len(words) < 8 { words.push(0); }
+  let address = match c.jitted.find(f.symbol) {
+    Some(a) => a,
+    None => fail "the macro {f.name} was not loaded",
+  };
+  let state = meta_state();
+  let outer_mark = state.mark;
+  let outer_site = state.site;
+  state.mark = fresh_mark();
+  state.site = site;
+  let result = invoke(address, words);
+  state.mark = outer_mark;
+  state.site = outer_site;
+  Ok(result as Syntax)
+}
+
+fn invoke(address: i64, words: List[i64]) -> i64 {
+  let fp = (address as Ptr[u8]) as fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64;
+  primitive::call_ptr(fp, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7])
+}
+
+// ---- where expansion happens -----------------------------------------------------
+
+// A top-level form that calls a macro, expanded; none when it is not one.
+fn expand_top_level(c: Compiler, m: Module, form: Syntax) -> Result[Option[Syntax]] {
+  if not loom::syntax_list?(form) or loom::syntax_count(form) == 0 { return Ok(None); }
+  let head = loom::syntax_nth(form, 0);
+  if not loom::syntax_symbol?(head) { return Ok(None); }
+  match try lookup(c, m, loom::syntax_name(head), head) {
+    Some(DFunc(f)) => {
+      if try macro?(c, f) {
+        return Ok(Some(try expand(c, f, loom::syntax_items_from(form, 1), form)));
+      }
+      Ok(None)
+    }
+    _ => Ok(None),
+  }
+}
+
+// The engine, installed where the loader and checker reach it.
+fn install_engine(c: Compiler) {
+  c.expand_top = (`fnptr-of`(expand_top_level) as Ptr[u8]) as i64;
+  c.expand_call = (`fnptr-of`(expand) as Ptr[u8]) as i64;
+  c.is_macro = (`fnptr-of`(macro?) as Ptr[u8]) as i64;
+  let state = MetaState { mark: 0, next_mark: 0, site: loom::null_syntax(), sources: c.sources,
+                          modules: c.source_modules, failed: None };
+  install_meta_state(state);
+}
