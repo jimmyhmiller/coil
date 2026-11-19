@@ -209,9 +209,16 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 - **Layouts:** `src/layout.logic`, with every layout mistake as a rule.
 - **Bitfields, destructuring, match, defer, operators:** typing rules in `src/forms.judge`.
 
+## The formatter (next; design)
+
+`coil fmt` must reproduce `../coil/src/stdlib/source/format.coil` byte for byte (tests/cli/fmt/*_expected.coil, and every reference-formatted file must stay clean). Plan:
+- `dsls/layout/`: a layout language. Its runtime is the Wadler document algebra the reference uses (`source/doc.coil`: DText, DLine kind 0 line/1 softline/2 hardline, DNest, DAlign, DGroup forced; a group fits when col + flat width <= width; trailing spaces trimmed at each break) and a concrete syntax tree that keeps comments and how many newlines precede each node (`source/cst.coil`).
+- `src/format.layout`: the rules, by head: def family (defn defn* defn- defmacro defmethod def defonce defmulti deftest defprop) = DEFN (name, params, `(-> R)` on the head line, body +2); do = block 0; let/loop/binding/let*/when/when-not/unless/while/when-let/assert-compile-error/fn/fn*/match = block 1; cond/case/condp = clauses (pairs); if and anything else = call (arguments aligned under the first). Plus the reference's special shapes: binding vectors as pair rows, defstruct/defsum/deftrait/impl heads (an optional [T] vector shifts them), named calls `(Ctor :k v ...)`, keyword option pairs on a head line, comments (a trailing comment stays on its line; a comment right after `(` moves before the list; a closer after a comment gets its own line), blank lines kept (at most one), width 80 (`--width`).
+- CLI: `fmt [--check|--write] [--width N] [file...|-]`; exit 0 clean, 1 unformatted, 2 error; a file the reader refuses is reported and left alone; `fmt` of a directory is an error; `coil-fmt` beside the compiler (the tests run it).
+
 ## Next
 
-0. The tools above, each in a DSL (fmt first: a layout language for the reference's formatting rules); then units (build-unit/--unit), workspaces and pointers, `--suite`, cross targets (x86-64 Mach-O via LLVM, target-arch folding), sanitizers, `--lib/--shared`.
+0. The tools above, each in a DSL: fmt (design above), lint (`--fix`), guide/cheatsheet, doc/namespace(s), cheader/`--emit-header` (C spellings as rules), verify (fmt+lint+check+build+test), repl. Then units (build-unit/--unit, prebuilt dependencies), sanitizers (LLVM with sanitize attributes), debug info, wasm32's 4-byte pointers in layout, -O0 tail calls in the quick plan.
 1. Keep draining `check.loom` into rules. `calls.logic` now decides what a call is and which method a call by name reaches. Next: arguments (named and positional, packs), construction, and the literal rules. Write the elaboration walk (`elaborate.loom`) as rewrite rules, and give lowering a language.
 2. An out-of-range literal's column: report it at the form that imposed the type (see Known divergences).
 3. `rewrite test` options: suite names, `--list`, `--jobs`. Also `cimport :link`, and `:phase (phase/BeforeExpand)`.
