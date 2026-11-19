@@ -1,6 +1,7 @@
 #!/bin/sh
 # Differential tests. Each tests/programs/NAME.coil starts with comment lines:
-#   ;; expect: N          the program exits with status N
+#   ;; expect: N          the program exits with status N, printing what the
+#                         reference's build prints
 #   ;; error: TEXT        checking fails with a diagnostic containing TEXT
 #   ;; flags: ...         extra flags for the rewrite compiler
 # The reference compiler (`coil`) must agree with the expectation; the rewrite
@@ -22,13 +23,14 @@ for t in "$root"/tests/programs/*.coil; do
   flags=$(sed -n 's/^;; flags: //p' "$t" | head -1)
   ok=1; why=""
   if [ -n "$expect" ]; then
-    coil build "$t" -o "$tmp/ref" >"$tmp/ref.log" 2>&1 && "$tmp/ref" >/dev/null 2>&1; got=$?
+    coil build "$t" -o "$tmp/ref" >"$tmp/ref.log" 2>&1 && "$tmp/ref" >"$tmp/ref.out" 2>&1; got=$?
     [ "$got" = "$expect" ] || { ok=0; why="reference exited $got"; }
     for backend in native llvm; do
       [ $ok = 1 ] || break
       if $rewrite build "$t" -o "$tmp/$backend" --backend $backend $flags >"$tmp/$backend.log" 2>&1; then
-        "$tmp/$backend" >/dev/null 2>&1; got=$?
+        "$tmp/$backend" >"$tmp/$backend.out" 2>&1; got=$?
         [ "$got" = "$expect" ] || { ok=0; why="$backend exited $got"; }
+        [ $ok = 0 ] || cmp -s "$tmp/ref.out" "$tmp/$backend.out" || { ok=0; why="$backend printed $(head -c 200 "$tmp/$backend.out" | tr '\n' ' ') instead of $(head -c 200 "$tmp/ref.out" | tr '\n' ' ')"; }
       else
         ok=0; why="$backend failed to build: $(head -3 "$tmp/$backend.log" | tr '\n' ' ')"
       fi
