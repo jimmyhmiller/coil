@@ -36,6 +36,7 @@ rewrite starts over with a different architecture.
 coil build                 # ~10 s; build/debug/rewrite
 tests/run.sh [-q] [name]   # differential programs: the reference agrees, then the rewrite matches natively and through LLVM
 tests/corpus.sh [name]     # ../coil/tests/corpus: stdout and exit status vs the reference outputs
+tests/examples.sh [name] [--backend llvm]   # ../coil/src/examples, built by both compilers and compared
 build/debug/rewrite build FILE -o OUT [--backend native|llvm]   # also: run, check, emit-obj, emit-llvm
 REWRITE_TRACE=1            # prints each function as it is lowered
 ```
@@ -45,9 +46,9 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 - **Compatibility evidence:**
   - Corpus: **all 9 programs pass on both backends (18/18 runs)**: ownership, sums_match, memory, control_collections, types_traits, ffi_abi, machine_code, numerics, comptime.
   - `tests/run.sh`: 46/46, each compared with the reference natively and through LLVM. That includes build errors, with their source positions and messages.
+  - `tests/examples.sh`: the reference repo's 47 example programs; **44/45 that the reference builds pass**, natively and through LLVM. The one left, `jit_sdk`, embeds the reference compiler's own JIT (`coil.compiler.jit_api`).
 - **Explicit "not implemented yet" errors that remain:**
   - `transform`, `transform-once`, and checker `:phase`
-  - a Coil body under a `:shim` convention (the reference uses a trampoline)
   - function pointers to pinned-convention functions
 - **Known divergences**, each noted where it is in the code:
   - generic element indexing decides "bare type parameter" by instance type arguments
