@@ -1,0 +1,298 @@
+// Traits, impls and generic instances.
+//
+// A call of a trait's method finds the impl for the type in the method's
+// Self position: the arguments are checked, the method's declared parameter
+// types are unified with theirs (a borrowed argument stands for what it
+// borrows), and the impl whose target that type is an instance of supplies
+// the method. A generic function is checked once for each list of type
+// arguments it is used with: its instance is its body with them in place.
+use rewrite.model *;
+use rewrite.diag *;
+use rewrite.load *;
+use rewrite.types *;
+use rewrite.check *;
+
+// ---- impls -------------------------------------------------------------------------
+
+fn ensure_impls(c: Compiler) -> Result[bool] {
+  var i = 0;
+  while i < len(c.impls) {
+    let imp = c.impls[i];
+    if imp.state == 0 { try resolve_impl(c, imp); }
+    i += 1;
+  }
+  Ok(true)
+}
+
+// The name an inherent impl's target is filed under: its type's name.
+fn type_key(t: Type) -> Text {
+  match t {
+    TStruct(d, _) => "{d.module}.{d.name}",
+    TSum(d, _) => "{d.module}.{d.name}",
+    TPtr(_) => "ptr",
+    TRef(_, _) => "ref",
+    TSlice(_) => "slice",
+    TArray(_, _) => "array",
+    TFn(_, _, _, _) => "fnptr",
+    _ => type_text(t),
+  }
+}
+
+// (impl [T (U Bound)...]? Trait? Target (method [params] (-> R) body...)...)
+fn resolve_impl(c: Compiler, imp: ImplDef) -> Result[bool] {
+  imp.state = 1;
+  let m = try require_module(c, imp.module, imp.form);
+  let items = loom::syntax_items_from(imp.form, 1);
+  var at = 0;
+  if len(items) > 0 and loom::syntax_vector?(items[0]) {
+    for p in loom::syntax_items_from(items[0], 0) {
+      match p {
+        #($name $bounds...) => { imp.tparams.push(try symbol_name(name)); imp.bounds.push(p); }
+        _ => { imp.tparams.push(try symbol_name(p)); imp.bounds.push(p); }
+      }
+    }
+    at = 1;
+  }
+  if at >= len(items) { reject "expected (impl Trait Type methods...) or (impl Type methods...)" at imp.form; }
+  // A trait impl names the trait first.
+  let first = items[at];
+  var is_trait = false;
+  if loom::syntax_symbol?(first) {
+    match try lookup(c, m, loom::syntax_name(first), first) {
+      Some(DTrait(def)) => { imp.trait = Some(def); is_trait = true; }
+      _ => {}
+    }
+  }
+  if is_trait { at += 1; }
+  if at >= len(items) { reject "expected the type the impl is for" at imp.form; }
+  imp.target = try resolve_type(c, m, imp.tparams, items[at]);
+  at += 1;
+  for k in at..len(items) {
+    let mform = items[k];
+    if not loom::syntax_list?(mform) or loom::syntax_count(mform) < 1 { reject "expected a method (name [params] (-> Type) body...)" at mform; }
+    let name = try symbol_name(loom::syntax_nth(mform, 0));
+    // A method is a function whose form, (name ...), reads as (defn* name ...).
+    let f = Func {
+      name: name, module: imp.module, form: method_form(mform), tparams: List[Text](),
+      params: List[Local](), result: TVoid, body: List[Syntax](),
+      cc: "C", variadic: false, kind: "defn", symbol: "", opcode: "", state: 0,
+      checked: None, targs: List[Type](), generic: List[Text](), exported: false,
+      owner: Some(imp), instances: Map[Text, Func](),
+    };
+    imp.methods.push(f);
+  }
+  match imp.trait {
+    Some(def) => def.impls.push(imp),
+    None => {
+      let key = type_key(imp.target);
+      match c.inherent.find(key) {
+        Some(list) => list.push(imp),
+        None => { let list = List[ImplDef](); list.push(imp); c.inherent.put(key, list); }
+      }
+    }
+  }
+  imp.state = 2;
+  Ok(true)
+}
+
+// A method form (name options... [params] (-> R) body...) as the
+// (defn* name ...) a function's signature is read from.
+fn method_form(m: Syntax) -> Syntax {
+  let items = List[Syntax]();
+  items.push(loom::make_symbol("defn*", m));
+  for x in loom::syntax_items_from(m, 0) { items.push(x); }
+  loom::make_sequence(items, false, m)
+}
+
+// The method NAME of the impl, if it has one.
+fn impl_method(imp: ImplDef, name: Text) -> Option[Func] {
+  var found: Option[Func] = None;
+  for f in imp.methods { if f.name == name { found = Some(f); } }
+  found
+}
+
+// The impl of a trait for a type: the bindings of its generic parameters,
+// or none. An impl for exactly the type wins over a generic one.
+record ImplMatch { imp: ImplDef, bound: Map[Text, Type] }
+
+fn find_impl(c: Compiler, def: TraitDef, t: Type) -> Result[Option[ImplMatch]] {
+  try ensure_impls(c);
+  var best: Option[ImplMatch] = None;
+  var exact = false;
+  for imp in def.impls {
+    let bound = Map[Text, Type]();
+    if unify(imp.target, t, bound) {
+      let is_exact = len(imp.tparams) == 0;
+      if (match best { None => true, Some(_) => is_exact and not exact }) {
+        if try bounds_hold(c, imp, bound) {
+          best = Some(ImplMatch { imp: imp, bound: bound });
+          exact = is_exact;
+        }
+      }
+    }
+  }
+  Ok(best)
+}
+
+// Whether each generic parameter of an impl has the traits its bounds name.
+fn bounds_hold(c: Compiler, imp: ImplDef, bound: Map[Text, Type]) -> Result[bool] {
+  let m = try require_module(c, imp.module, imp.form);
+  for i in 0..len(imp.tparams) {
+    let b = imp.bounds[i];
+    if loom::syntax_list?(b) {
+      match bound.find(imp.tparams[i]) {
+        Some(t) => {
+          for k in 1..loom::syntax_count(b) {
+            let tn = loom::syntax_nth(b, k);
+            match try lookup(c, m, loom::syntax_name(tn), tn) {
+              Some(DTrait(def)) => {
+                match try find_impl(c, def, t) { Some(_) => {}, None => return Ok(false) }
+              }
+              _ => {}
+            }
+          }
+        }
+        None => {}
+      }
+    }
+  }
+  Ok(true)
+}
+
+// The inherent method NAME of a type, with its impl's generic bindings.
+record MethodMatch { func: Func, bound: Map[Text, Type] }
+
+fn find_inherent(c: Compiler, t: Type, name: Text) -> Result[Option[MethodMatch]] {
+  try ensure_impls(c);
+  match c.inherent.find(type_key(t)) {
+    Some(list) => {
+      for imp in list {
+        let bound = Map[Text, Type]();
+        if unify(imp.target, t, bound) {
+          if let Some(f) = impl_method(imp, name) { return Ok(Some(MethodMatch { func: f, bound: bound })); }
+        }
+      }
+      Ok(None)
+    }
+    None => Ok(None),
+  }
+}
+
+// ---- trait methods -------------------------------------------------------------------
+
+// A trait method's declared parameter and result types, with Self and the
+// trait's parameters as generic parameters.
+fn ensure_method_signature(c: Compiler, tm: TraitMethod) -> Result[bool] {
+  if tm.state == 2 { return Ok(true); }
+  let def = tm.trait;
+  let m = try require_module(c, def.module, def.form);
+  let items = loom::syntax_items_from(tm.form, 1);
+  var i = 0;
+  while i < len(items) and not loom::syntax_vector?(items[i]) { i += 1; }
+  if i >= len(items) { reject "expected the method's parameters" at tm.form; }
+  for p in loom::syntax_items_from(items[i], 0) {
+    match p {
+      #($name $ty) => tm.params.push(try resolve_type(c, m, def.params, ty)),
+      _ => {}
+    }
+  }
+  if i + 1 < len(items) {
+    match items[i + 1] {
+      #(-> $ty) => { tm.result = try resolve_type(c, m, def.params, ty); }
+      _ => {}
+    }
+  }
+  tm.state = 2;
+  Ok(true)
+}
+
+// What a value of type T stands for as Self: a borrow or pointer stands for
+// what it points at.
+fn pointee(t: Type) -> Type {
+  match t { TRef(_, inner) => inner, TPtr(inner) => inner, _ => t }
+}
+
+// The Self type a call of a trait method gives: the type of the argument in
+// the first parameter that mentions Self.
+fn self_type(tm: TraitMethod, args: List[Expr]) -> Option[Type] {
+  var found: Option[Type] = None;
+  for i in 0..len(tm.params) {
+    if i < len(args) {
+      match found {
+        Some(_) => {}
+        None => {
+          let bound = Map[Text, Type]();
+          if unify(tm.params[i], args[i].ty, bound) {
+            if let Some(t) = bound.find("Self") { found = Some(t); }
+          } else if unify(tm.params[i], pointee(args[i].ty), bound) {
+            if let Some(t) = bound.find("Self") { found = Some(t); }
+          }
+        }
+      }
+    }
+  }
+  found
+}
+
+// ---- instances -----------------------------------------------------------------------
+
+fn instance_key(targs: List[Type]) -> Text {
+  let b = loom::text_builder();
+  for t in targs { b.add_text(type_text(t)); b.add_text(";"); }
+  b.finish_text()
+}
+
+// The instance of a generic function for type arguments, made once.
+fn instantiate(c: Compiler, f: Func, targs: List[Type]) -> Result[Func] {
+  try ensure_signature(c, f);
+  if len(f.tparams) == 0 { return Ok(f); }
+  if len(targs) != len(f.tparams) { fail "instantiating {f.name} with the wrong number of type arguments"; }
+  let key = instance_key(targs);
+  if let Some(existing) = f.instances.find(key) { return Ok(existing); }
+  let params = List[Local]();
+  for p in f.params {
+    params.push(Local { id: fresh_id(c), name: p.name, mark: p.mark, ty: subst(p.ty, f.tparams, targs),
+                        mutable: p.mutable, addressed: false, at: p.at });
+  }
+  let inst = Func {
+    name: f.name, module: f.module, form: f.form, tparams: List[Text](),
+    params: params, result: subst(f.result, f.tparams, targs), body: f.body,
+    cc: f.cc, variadic: f.variadic, kind: f.kind, symbol: "{f.symbol}__{mangle_types(targs)}",
+    opcode: f.opcode, state: 2, checked: None, targs: targs, generic: f.tparams, exported: false,
+    owner: f.owner, instances: Map[Text, Func](),
+  };
+  f.instances.put(key, inst);
+  Ok(inst)
+}
+
+fn mangle_types(targs: List[Type]) -> Text {
+  let b = loom::text_builder();
+  for t in targs {
+    for ch in type_text(t) {
+      if (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') { loom::add_byte(b, ch); }
+      else { b.add_text("_{ch as i64}"); }
+    }
+    b.add_text("__");
+  }
+  b.finish_text()
+}
+
+// The type arguments of F's generic parameters: those already bound, then
+// those its parameters' types bind from the arguments'.
+fn infer_targs(f: Func, bound: Map[Text, Type], args: List[Expr], at: Syntax) -> Result[List[Type]] {
+  for i in 0..len(f.params) {
+    if i < len(args) {
+      if not unify(f.params[i].ty, args[i].ty, bound) {
+        unify(f.params[i].ty, pointee(args[i].ty), bound);
+      }
+    }
+  }
+  let out = List[Type]();
+  for name in f.tparams {
+    match bound.find(name) {
+      Some(t) => out.push(t),
+      None => reject "cannot infer the type parameter {name} of {f.name}; write [types]" at at,
+    }
+  }
+  Ok(out)
+}
