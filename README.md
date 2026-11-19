@@ -9,6 +9,37 @@ Build a complete, self-hosting Coil compiler whose entire authored source is wri
 
 Start with [AGENTS.md](AGENTS.md) for the implementation boundary and [DESIGN.md](DESIGN.md) for reference projects, a first implementation exercise, and the evidence needed to claim compatibility.
 
+## Authoring compiler rules
+
+The manifest registers each language's source extension with its reader metaprogram. The reader parses its grammar at build time and emits Coil definitions that other modules import normally. Place the lang-kit checkout at `../lang-kit` alongside the maintained Coil checkout.
+
+- [Declaration patterns](src/declarations.patterns) match source nodes and derive extractors from named captures. [Signature indexing](src/signatures.scope) selects the extracted fields that become keys, values, and diagnostic sites.
+- [Name resolution](src/names.resolution) declares lookup precedence, qualified visibility, prelude eligibility, and import and re-export conflict rules.
+- [Desugaring](src/control.templates) constructs syntax with explicit operand slots and splice points. [Literal typing](src/literals.typing) declares default types, contextual constraints, and rejection messages.
+- [Code observations](src/code.observations) declare the macro evaluator's syntax predicates, Boolean composition, integer reads, structural equality, and sequence access operations.
+- [Scalar and signature rules](src/scalar.rules) use ordered premises, pattern-bound names, existential checks over syntax children, and located judgment failures. [Literal lowering rules](src/literals.lower-rules) use the same premise language to select typed graph constructors.
+- [Layout rules](src/layout.rules) infer struct field offsets, tagged-sum and array sizes, and address representations using typed conclusions and located proof failures.
+- [Constant rules](src/constants.rules) define contextual conversion, branch joins, storage restrictions, and array bounds. [Expression expectations](src/expectations.rules) define which synthesized results satisfy a requested type.
+- [Trait rules](src/traits.rules) validate parameters, required traits, and method receivers using premises over syntax children. [Callable rules](src/callables.rules) resolve inline policies and calling conventions.
+- [Macro quotation](src/macro.quotation) declares template stages and splicing, the scope of introduced syntax, and how expansion results become ordinary syntax.
+- [Macro invocation](src/macro.invocation) declares call and expansion limits, argument arity, variadic packing, and local binding visibility.
+- [Scalar representations](src/scalars.representations) define integer spellings, literal ranges, layout sizes, and native types. [Mutable cell storage](src/cells.lower-rules) defines memory representations and how loads and stores convert them. [Numeric conversions](src/numeric.lower-rules), [operator overloads](src/core.operators), and [graph builders](src/nodes.graphs) express backend choices in terms of Stogir operations.
+- [Native call lowering](src/abi.lower-rules) produces the continuation control and optional result projection. A rule can declare graph emissions and effects that occur only when its premises hold. ABI rules also define specialization keys with a fold and map parameter names to resolved arguments with a text index.
+- [Native joins](src/native.lower-rules) define when a join forwards an edge, constructs a region and phi, or marks the result unreachable.
+- [Native value rules](src/native-values.lower-rules) select the lowering for each checked expression, resolve local values and cells, and emit static reads and specialized size literals.
+- [Signature judgments](src/signatures.rules) validate declaration names, parameter shapes, result types, primitive opcodes, and foreign linker symbols. Collection judgments check each parameter in order and enforce name uniqueness with a scoped index.
+- [Operator reduction rules](src/operator-reduction.lower-rules) select the starting value and Stogir reduction steps. Total lowerings can keep an existing node or emit a new one.
+- [Operator typing rules](src/operator-typing.rules) select the operand that supplies the type, validate the overload, and infer the result. [Scalar rules](src/scalar.rules) also validate numeric cast operands.
+- [Conditional lowering rules](src/branches.lower-rules) select truth tests and pair reachable branch controls with their values for the Stogir join.
+- [Conditional typing rules](src/branches.rules) decide which branch supplies the type, how a diverging branch affects inference, and when the result is discarded.
+- [Binding rules](src/bindings.rules) define which declarations introduce a name or cell, and which references can be loaded or written.
+- [Jump edge rules](src/jump-edges.lower-rules) select backedges and exit values, and specify how to close a loop header or bypass it.
+- [Jump rules](src/jumps.rules) select the nearest matching loop within the current control boundary.
+- [Inlining rules](src/inlining.lower-rules) define inlining depth, cost and budget, and when native function bodies must be emitted eagerly.
+- [Commands](src/main.commands) declare source inputs, options, and phase order. [Workspace rules](src/packages.workspace) describe which members each command visits and where artifacts go. [Host targets](src/host.machine) select backend modules and plans. The [toolchain](src/tools.toolchain) declares compiler and linker arguments, dependency selection, and link order.
+
+The judgment modules and general native lowering still use their earlier S-expression formats with embedded Coil. Literal typing uses a dedicated language, and numeric conversions use the graph lowering rules.
+
 ## Build and exercise the checker
 
 From this checkout, run:
