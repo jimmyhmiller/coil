@@ -41,6 +41,7 @@ tests/projects.sh          # tests/projects/*: Coil.toml projects (readers, modu
 tests/selfhost.sh [--quick]   # the compiler builds itself twice; the objects must match
 tests/real-projects.sh [name]  # nine real projects next to this one, built by both compilers, outputs compared (about 4.5 min)
 tests/test-command.sh      # `rewrite test FILE` against `coil test FILE`, tests passing, failing and panicking
+tests/diag.sh [-q]         # the reference's diagnostic tests: first errors compared, accepted programs listed
 REWRITE=path               # any test script, run with another build of the compiler
 REWRITE_DUMP_READER=suffix # print what a reader made of a file
 build/debug/rewrite build FILE -o OUT [--backend native|llvm]   # also: run, check, emit-obj, emit-llvm
@@ -70,6 +71,9 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - **lith** (13k lines, a terminal app on AppKit and Ghostty): builds and links, including its `[native-dependencies]` provider. It's a GUI, so it hasn't been run.
 - **Compatibility evidence:**
   - Corpus: **all 9 programs pass on both backends (18/18 runs)**: ownership, sums_match, memory, control_collections, types_traits, ffi_abi, machine_code, numerics, comptime.
+  - `tests/diag.sh`: of the reference's 32 diagnostic programs, 20 get the same first error. The other 12:
+    - 7 are accepted. Ours lacks compile-time evaluation errors (division by zero, Code reached at run time, constants whose value runs code), the `defcc :lower` type check, and unreachable match arms.
+    - 4 differ: static move checking; names (the reference doesn't find the support modules when run this way); a borrow's wording; a SIMD const-parameter check.
   - `tests/real-projects.sh`: 13/13, nine real projects and the test suites of four. `rewrite test` and `coil test` print the same for each suite:
     - term-rewriting: 172 tests
     - lith: 24
