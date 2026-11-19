@@ -74,7 +74,10 @@ suite() {
 }
 
 check difflang difflang
-check high-level-lang bundler
+# high-level-lang needs about 9 GB to build, with either compiler (the
+# reference peaks at 9 GB): it runs only when asked for by name, with
+# CAP_MB raised to suit the machine.
+case "$filter" in high-level-lang*) check high-level-lang bundler ;; *) ;; esac
 check coil-stogir-declarative fuzzer
 check coil-factory factory
 check coil-factory-tests suite_of coil-factory
