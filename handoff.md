@@ -80,7 +80,7 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - static move checking (use after move) is not done; runtime drops are right
   - A symbol a macro builds with `code-symbol` from its own text resolves to the macro module's definitions; the reference doesn't resolve it.
   - jim-coil-rewrite needs the reference compiler's own JIT API.
-  - `cimport` covers functions, structs, unions, all-bitfield structs, enums, typedefs, macros and `:probe`. Not yet: macros whose value is a pointer (`NULL`, `SIG_DFL`); the reference binds those as typed `def`s, ours reports a clear error. `:link` is also rejected with a clear error.
+  - `cimport` covers functions, structs, unions, all-bitfield structs, enums, typedefs, macros (integers, floats, pointers) and `:probe`. Not yet: `:link`, which is rejected with a clear error.
   - An out-of-range literal's error has the reference's wording but not always its column. The reference reports it at the form whose value is converted (a function's whole body, an ascription's `(:` form). We report it at the literal, because the expected type is pushed down through `do`/`let`/`if`/`block` tails.
   - For the same reason, a body whose tail call returns the wrong type is reported as `expected T, found U` at that call. The reference says `function 'f': body has type U but the declared return type is T`; we say that only when the mismatch is found at the body itself.
 
