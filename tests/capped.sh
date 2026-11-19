@@ -7,7 +7,8 @@
 # Usage: tests/capped.sh COMMAND ARGS...
 cap_mb=${CAP_MB:-4096}
 cap_seconds=${CAP_SECONDS:-300}
-"$@" &
+# A background job's stdin is /dev/null unless given: the command reads ours.
+"$@" <&0 &
 pid=$!
 start=$SECONDS
 # The memory of the command and every process it started, in KB.
