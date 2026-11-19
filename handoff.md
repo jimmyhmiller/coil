@@ -71,9 +71,10 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - **lith** (13k lines, a terminal app on AppKit and Ghostty): builds and links, including its `[native-dependencies]` provider. It's a GUI, so it hasn't been run.
 - **Compatibility evidence:**
   - Corpus: **all 9 programs pass on both backends (18/18 runs)**: ownership, sums_match, memory, control_collections, types_traits, ffi_abi, machine_code, numerics, comptime.
-  - `tests/diag.sh`: of the reference's 32 diagnostic programs, 20 get the same first error. The other 12:
-    - 7 are accepted. Ours lacks compile-time evaluation errors (division by zero, Code reached at run time, constants whose value runs code), the `defcc :lower` type check, and unreachable match arms.
-    - 4 differ: static move checking; names (the reference doesn't find the support modules when run this way); a borrow's wording; a SIMD const-parameter check.
+  - `tests/diag.sh`: of the reference's 32 diagnostic programs, 28 get the same first error, and none is accepted. The other 3 differ:
+    - static move checking (use after move) isn't done
+    - names: the reference doesn't find the support modules when run this way
+    - a SIMD generic's constant parameter of the wrong type
   - `tests/real-projects.sh`: 13/13, nine real projects and the test suites of four. `rewrite test` and `coil test` print the same for each suite:
     - term-rewriting: 172 tests
     - lith: 24
