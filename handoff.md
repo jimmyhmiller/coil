@@ -73,7 +73,7 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 - Readers: `[readers]`/`--use` name the module declaring the provider; `coil-module:` markers; a provider module compiled whole; errors say "reading 'PATH' with reader 'R'". Not yet: `build-provider`, the reference's COIL_TRACE counters.
 - Metaprogramming: code->code `run` (Code-signed main; files of transforms), `binding-of`, `report`, `gensym`, `model-status`, `check-error`; `:phase (phase/BeforeExpand)`. Transforms on the expanded program read a checked model; a changed program is checked again from scratch (types whose forms did not change keep their identity). `coil.safety` works (30/35 of its traps).
 - `cimport` with no `:use` binds the header's API, macros typed and folded in a few batched clang runs.
-- Reference harness (tests/reference-harness.sh): 97 → 291+ passing of ~513 checks; projects 53/76; diag 31/32, diag-all 117/124. The biggest remaining blocks: fmt (39), lint (15), guide/doc/namespace (14), units, repl, sanitizers.
+- Reference harness (tests/reference-harness.sh): 97 → 344 passing of 529 checks; projects 57/76, cimport 22/24, check 59/72; diag 31/32, diag-all 117/124. The biggest remaining blocks: fmt (39), lint (15), guide/doc/namespace (14), units, repl, sanitizers.
 
 ## Status (2026-11-19, night)
 
