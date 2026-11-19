@@ -6,6 +6,8 @@
 #   tests/examples.sh [name-substring] [--backend native|llvm]
 here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
+# Every run of this compiler, and of what it built, under a memory and time ceiling.
+cap="$here/tests/capped.sh"
 examples="$here/../coil/src/examples"
 filter=""
 backend=native
@@ -25,11 +27,11 @@ for f in *.coil; do
   if ! timeout 120 coil build "$f" -o "$tmp/ref/$n" > "$tmp/ref.build" 2>&1; then
     echo "skip $n (the reference does not build it)"; skip=$((skip + 1)); continue
   fi
-  if ! timeout 300 "$rewrite" build "$f" -o "$tmp/mine/$n" --backend $backend > "$tmp/mine.build" 2>&1; then
+  if ! CAP_SECONDS=300 "$cap" "$rewrite" build "$f" -o "$tmp/mine/$n" --backend $backend > "$tmp/mine.build" 2>&1; then
     echo "FAIL $n build: $(grep -m1 'error\|panic' "$tmp/mine.build" | cut -c1-160)"; fail=$((fail + 1)); continue
   fi
   (cd "$tmp/ref" && timeout 20 "./$n" < /dev/null > "$tmp/ref.out" 2>&1); r=$?
-  (cd "$tmp/mine" && timeout 20 "./$n" < /dev/null > "$tmp/mine.out" 2>&1); m=$?
+  (cd "$tmp/mine" && CAP_SECONDS=20 "$cap" "./$n" < /dev/null > "$tmp/mine.out" 2>&1); m=$?
   if [ $r -ne $m ]; then echo "FAIL $n exit $m, want $r"; fail=$((fail + 1)); continue; fi
   if ! cmp -s "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $n output differs"; fail=$((fail + 1)); continue; fi
   echo "ok   $n"; pass=$((pass + 1))

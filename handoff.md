@@ -178,6 +178,16 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - The native backend makes one an ordinary call again when the frame's address escapes.
   - The LLVM printer prints `tail call` and the return, but an ordinary call when the frame escapes.
   - Test: the reference's backend/stogir-tail-calls.coil, 10 million levels deep.
+- **Memory:**
+  - The compiler never frees: Loom allocates and nothing is released.
+  - The compiler building itself peaks at 4 GB.
+  - Building high-level-lang takes over 12 GB; the reference takes 9 GB. So `tests/real-projects.sh` now fails high-level-lang under its 6 GB cap until this is fixed.
+  - Every test script runs our compiler, and what it built, under `tests/capped.sh`: 4 GB and a time limit by default; `CAP_MB` and `CAP_SECONDS` change them.
+  - Runaway cases stop as errors, as the reference's do:
+    - generic instances nested more than 64 deep ("monomorphization: … ever-growing type");
+    - a macro whose expansion is its own call ("macro expansion cycle");
+    - more than 4096 expansions under way at once.
+  - Macro expansions are recorded by the call node's address, not its syntax id: syntax a transform rebuilds in place shares the id.
 - **Stack:** the compiler runs on a thread with a 1 GB stack (`main.loom`), since its walks recurse per level of nesting, which the reader allows 2000 deep (tests/programs/core-deep-nesting).
 - **Layouts:** `src/layout.logic`, with every layout mistake as a rule.
 - **Bitfields, destructuring, match, defer, operators:** typing rules in `src/forms.judge`.

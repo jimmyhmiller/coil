@@ -3,12 +3,14 @@
 # reference and by the rewrite: exit status and output must agree.
 here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
+# Every run of this compiler, and of what it built, under a memory and time ceiling.
+cap="$here/tests/capped.sh"
 tmp=$(mktemp -d)
 pass=0; fail=0
 for dir in "$here"/tests/projects/*/; do
   name=$(basename "$dir")
   (cd "$dir" && coil run > "$tmp/ref.out" 2>&1); r=$?
-  (cd "$dir" && "$rewrite" run . > "$tmp/mine.out" 2>&1); m=$?
+  (cd "$dir" && "$cap" "$rewrite" run . > "$tmp/mine.out" 2>&1); m=$?
   if [ $r -ne $m ]; then echo "FAIL $name: exit $m, want $r"; head -5 "$tmp/mine.out"; fail=$((fail + 1)); continue; fi
   if ! cmp -s "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $name: output differs"; fail=$((fail + 1)); continue; fi
   echo "ok   $name"; pass=$((pass + 1))

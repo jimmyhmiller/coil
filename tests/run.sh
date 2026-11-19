@@ -10,6 +10,8 @@
 # Usage: tests/run.sh [-q] [NAME-SUBSTRING]
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 rewrite="${REWRITE:-$root/build/debug/rewrite}"
+# Every run of this compiler, and of what it built, under a memory and time ceiling.
+cap="$root/tests/capped.sh"
 quiet=0
 if [ "${1:-}" = "-q" ]; then quiet=1; shift; fi
 filter=${1:-}
@@ -29,7 +31,7 @@ for t in "$root"/tests/programs/*.coil; do
     [ "$got" = "$expect" ] || { ok=0; why="reference exited $got"; }
     for backend in native llvm; do
       [ $ok = 1 ] || break
-      if $rewrite build "$t" -o "$tmp/$backend" --backend $backend $flags >"$tmp/$backend.log" 2>&1; then
+      if "$cap" $rewrite build "$t" -o "$tmp/$backend" --backend $backend $flags >"$tmp/$backend.log" 2>&1; then
         "$tmp/$backend" >"$tmp/$backend.out" 2>&1; got=$?
         [ "$got" = "$expect" ] || { ok=0; why="$backend exited $got"; }
         [ $ok = 0 ] || cmp -s "$tmp/ref.out" "$tmp/$backend.out" || { ok=0; why="$backend printed $(head -c 200 "$tmp/$backend.out" | tr '\n' ' ') instead of $(head -c 200 "$tmp/ref.out" | tr '\n' ' ')"; }
@@ -39,11 +41,11 @@ for t in "$root"/tests/programs/*.coil; do
     done
   elif [ -n "$build_error" ]; then
     if coil build "$t" -o "$tmp/ref" >"$tmp/ref.log" 2>&1; then ok=0; why="reference built it"; fi
-    if $rewrite build "$t" -o "$tmp/rw" $flags >"$tmp/rw.log" 2>&1; then ok=0; why="rewrite built it";
+    if "$cap" $rewrite build "$t" -o "$tmp/rw" $flags >"$tmp/rw.log" 2>&1; then ok=0; why="rewrite built it";
     elif ! grep -qF -- "$build_error" "$tmp/rw.log"; then ok=0; why="rewrite said: $(head -1 "$tmp/rw.log")"; fi
   elif [ -n "$error" ]; then
     if coil check "$t" >"$tmp/ref.log" 2>&1; then ok=0; why="reference accepted it"; fi
-    if $rewrite check "$t" $flags >"$tmp/rw.log" 2>&1; then ok=0; why="rewrite accepted it";
+    if "$cap" $rewrite check "$t" $flags >"$tmp/rw.log" 2>&1; then ok=0; why="rewrite accepted it";
     elif ! grep -qF -- "$error" "$tmp/rw.log"; then ok=0; why="rewrite said: $(head -1 "$tmp/rw.log")"; fi
   else
     ok=0; why="no expectation"

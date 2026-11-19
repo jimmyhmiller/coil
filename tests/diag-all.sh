@@ -7,6 +7,8 @@
 # Usage: tests/diag-all.sh [-q] [FILE-SUBSTRING]
 here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
+# Every run of this compiler, and of what it built, under a memory and time ceiling.
+cap="$here/tests/capped.sh"
 quiet=
 if [ "${1:-}" = -q ]; then quiet=1; shift; fi
 filter=${1:-}
@@ -22,7 +24,7 @@ for f in compile/*.coil; do
   for round in $(seq 1 60); do
     r=$(timeout 120 coil check "$work" 2>&1 | grep -m1 "^error" | sed 's/^error: //')
     [ -z "$r" ] && break
-    o=$(timeout 120 "$rewrite" check "$work" 2>&1 | grep -m1 "^error" | sed 's/^error: //')
+    o=$(CAP_SECONDS=120 "$cap" "$rewrite" check "$work" 2>&1 | grep -m1 "^error" | sed 's/^error: //')
     if [ "$r" = "$o" ]; then same=$((same+1)); [ -n "$quiet" ] || echo "ok   $f: ${r:0:100}"
     elif [ -z "$o" ]; then missed=$((missed+1)); echo "MISSED $f"; echo "  reference: ${r:0:200}"
     else differ=$((differ+1)); echo "DIFF $f"; echo "  reference: ${r:0:200}"; echo "  rewrite:   ${o:0:200}"; fi

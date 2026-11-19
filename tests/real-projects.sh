@@ -7,6 +7,10 @@
 here=$(cd "$(dirname "$0")/.." && pwd)
 projects=$(cd "$here/.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
+# Every run of this compiler, and of what it built, under a memory and time ceiling.
+cap="$here/tests/capped.sh"
+# A whole project builds in more than a test program.
+export CAP_MB=${CAP_MB:-6144}
 filter=${1:-}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -16,14 +20,14 @@ pass=0; fail=0
 build() {
   local name=$1
   (cd "$projects/$name" && coil build -o "$tmp/$name-ref" > "$tmp/$name-ref.log" 2>&1) || { echo "FAIL $name: the reference does not build it"; return 1; }
-  (cd "$projects/$name" && "$rewrite" build . -o "$tmp/$name-ours" > "$tmp/$name-ours.log" 2>&1) || { echo "FAIL $name: $(head -1 "$tmp/$name-ours.log")"; return 1; }
+  (cd "$projects/$name" && CAP_SECONDS=900 "$cap" "$rewrite" build . -o "$tmp/$name-ours" > "$tmp/$name-ours.log" 2>&1) || { echo "FAIL $name: $(head -1 "$tmp/$name-ours.log")"; return 1; }
 }
 
 # same NAME LABEL ARGS...: both builds run with ARGS in the project, the same output.
 same() {
   local name=$1 label=$2; shift 2
   (cd "$projects/$name" && "$tmp/$name-ref" "$@" > "$tmp/out-ref" 2>&1); local r=$?
-  (cd "$projects/$name" && "$tmp/$name-ours" "$@" > "$tmp/out-ours" 2>&1); local o=$?
+  (cd "$projects/$name" && "$cap" "$tmp/$name-ours" "$@" > "$tmp/out-ours" 2>&1); local o=$?
   if [ $r = $o ] && cmp -s "$tmp/out-ref" "$tmp/out-ours"; then return 0; fi
   echo "FAIL $name $label: exit $o (reference $r), output $(cmp -s "$tmp/out-ref" "$tmp/out-ours" && echo same || echo differs)"
   return 1
@@ -61,7 +65,7 @@ built() { return 0; }
 suite() {
   local name=$1
   (cd "$projects/$name" && timeout 900 coil test > "$tmp/suite-ref" 2>&1); local r=$?
-  (cd "$projects/$name" && timeout 900 "$rewrite" test > "$tmp/suite-ours" 2>&1); local o=$?
+  (cd "$projects/$name" && CAP_SECONDS=900 "$cap" "$rewrite" test > "$tmp/suite-ours" 2>&1); local o=$?
   grep -Ev '^[0-9]+ +[^ ]+ +0x[0-9a-f]+ ' "$tmp/suite-ref" > "$tmp/suite-ref.kept"
   grep -Ev '^[0-9]+ +[^ ]+ +0x[0-9a-f]+ ' "$tmp/suite-ours" > "$tmp/suite-ours.kept"
   if [ $r = $o ] && cmp -s "$tmp/suite-ref.kept" "$tmp/suite-ours.kept"; then return 0; fi

@@ -6,6 +6,8 @@
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 corpus="$root/../coil/tests/corpus"
 rewrite="${REWRITE:-$root/build/debug/rewrite}"
+# Every run of this compiler, and of what it built, under a memory and time ceiling.
+cap="$root/tests/capped.sh"
 filter=${1:-}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -16,7 +18,7 @@ for t in "$corpus"/*.coil; do
   want_out="$corpus/reference/$name.stdout"
   want_exit=$(cat "$corpus/reference/$name.exit" 2>/dev/null || echo 0)
   for backend in native llvm; do
-    if ! $rewrite build "$t" -o "$tmp/$name-$backend" --backend $backend >"$tmp/build.log" 2>&1; then
+    if ! "$cap" $rewrite build "$t" -o "$tmp/$name-$backend" --backend $backend >"$tmp/build.log" 2>&1; then
       fail=$((fail+1)); echo "FAIL $name/$backend: build: $(head -2 "$tmp/build.log" | tr '\n' ' ')"; continue
     fi
     # Arguments the corpus list gives a program, after `--`.

@@ -6,6 +6,8 @@
 # Usage: tests/reference-programs.sh [-q] [PATH-SUBSTRING]
 here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
+# Every run of this compiler, and of what it built, under a memory and time ceiling.
+cap="$here/tests/capped.sh"
 quiet=
 if [ "${1:-}" = -q ]; then quiet=1; shift; fi
 filter=${1:-}
@@ -19,12 +21,12 @@ for f in $(find meta simd stdlib prop readers cabi backend comprehensive diag/li
   case "$f" in *"$filter"*) ;; *) continue ;; esac
   if grep -q "(deftest\|(defprop" "$f"; then
     timeout 600 coil test "$f" > "$tmp/ref" 2>&1; r=$?
-    timeout 600 "$rewrite" test "$f" > "$tmp/ours" 2>&1; o=$?
+    CAP_SECONDS=600 "$cap" "$rewrite" test "$f" > "$tmp/ours" 2>&1; o=$?
     rs=$(grep "test result" "$tmp/ref" | tail -1); os=$(grep "test result" "$tmp/ours" | tail -1)
     if [ $r = $o ] && [ "$rs" = "$os" ]; then ok "$f"; else bad "$f" "exit $o (reference $r): ${os:-$(head -1 "$tmp/ours")} vs ${rs:-$(head -1 "$tmp/ref")}"; fi
   elif grep -q "(defn main" "$f"; then
     timeout 300 coil build "$f" -o "$tmp/ref-bin" > "$tmp/ref-build" 2>&1; rb=$?
-    timeout 300 "$rewrite" build "$f" -o "$tmp/ours-bin" > "$tmp/ours-build" 2>&1; ob=$?
+    CAP_SECONDS=300 "$cap" "$rewrite" build "$f" -o "$tmp/ours-bin" > "$tmp/ours-build" 2>&1; ob=$?
     if [ $rb != 0 ] || [ $ob != 0 ]; then
       re=$(grep -m1 "^error" "$tmp/ref-build"); oe=$(grep -m1 "^error" "$tmp/ours-build")
       if [ $rb != 0 ] && [ $ob != 0 ] && [ "$re" = "$oe" ]; then ok "$f (rejected alike)"
@@ -32,7 +34,7 @@ for f in $(find meta simd stdlib prop readers cabi backend comprehensive diag/li
       continue
     fi
     (cd "$(dirname "$f")" && timeout 60 "$tmp/ref-bin" > "$tmp/ref-out" 2>&1); r=$?
-    (cd "$(dirname "$f")" && timeout 60 "$tmp/ours-bin" > "$tmp/ours-out" 2>&1); o=$?
+    (cd "$(dirname "$f")" && CAP_SECONDS=60 "$cap" "$tmp/ours-bin" > "$tmp/ours-out" 2>&1); o=$?
     if [ $r = $o ] && cmp -s "$tmp/ref-out" "$tmp/ours-out"; then ok "$f"
     else bad "$f" "exit $o (reference $r), output $(cmp -s "$tmp/ref-out" "$tmp/ours-out" && echo same || echo differs)"; fi
   fi
