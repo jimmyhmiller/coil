@@ -55,6 +55,7 @@ tests/real-projects.sh [name]  # nine real projects next to this one, built by b
 tests/test-command.sh      # `rewrite test FILE` against `coil test FILE`, tests passing, failing and panicking
 tests/diag.sh [-q]         # the reference's diagnostic tests: first errors compared, accepted programs listed
 tests/diag-all.sh [-q] [F] # every error of them: each round drops the function the first error names
+tests/reference-programs.sh [-q] [F] # the reference's own test programs (meta, simd, stdlib, prop, readers, backend, ...): run alike, or rejected alike
 REWRITE=path               # any test script, run with another build of the compiler
 REWRITE_DUMP_READER=suffix # print what a reader made of a file
 build/debug/rewrite build FILE -o OUT [--backend native|llvm]   # also: run, check, emit-obj, emit-llvm
@@ -173,6 +174,10 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - The walk that marks moves and drops: `src/elaborate.loom`.
   - Static move checking over that marked tree: `src/moves.dataflow`, run as each function is checked. Impls are filed before elaborating, since which values own something depends on every impl of Drop (before this, an owner in a body that called no method was never dropped).
   - Drop flags, cleanups and drop glue: the end of `src/lower.loom`.
+- **Tail calls:** a call in tail position is a tail call when nothing is left after it: no drops, no defers, the same result type and convention, and the result in registers. `lower.loom: mark_tails` marks them.
+  - The native backend makes one an ordinary call again when the frame's address escapes.
+  - The LLVM printer prints `tail call` and the return, but an ordinary call when the frame escapes.
+  - Test: the reference's backend/stogir-tail-calls.coil, 10 million levels deep.
 - **Stack:** the compiler runs on a thread with a 1 GB stack (`main.loom`), since its walks recurse per level of nesting, which the reader allows 2000 deep (tests/programs/core-deep-nesting).
 - **Layouts:** `src/layout.logic`, with every layout mistake as a rule.
 - **Bitfields, destructuring, match, defer, operators:** typing rules in `src/forms.judge`.
