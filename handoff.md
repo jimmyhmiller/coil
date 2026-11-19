@@ -1,19 +1,62 @@
 # Coil rewrite handoff
 
-The goal is paused. The rewrite builds and runs a tested subset of Coil. It has yet to check or rebuild itself. Treat the worktree as the handoff: it contains modified and untracked DSL sources and readers. Inspect `git status --short` before moving or packaging the work.
+The previous attempt (a staged *interpreter* for compile-time code plus
+S-expression "judgment" formats) is preserved at the git tag `legacy-v1`. This
+rewrite starts over with a different architecture.
 
-## Start here
+## Architecture
 
-- Read [AGENTS.md](AGENTS.md), [DESIGN.md](DESIGN.md), and [Coil.toml](Coil.toml). Compiler policy belongs in `src/`. Language implementations belong in `dsls/`. The normal package build must compile the DSLs through registered reader metaprograms.
-- `coil build --release` succeeds. The last full `tests/cli/check.sh` run passed after the type-substitution fold change. The subsequent move of canonical type decoding into [signature rules](src/signatures.rules) passed the release build and `git diff --check` before the pause. It still needs a full suite run.
-- The CLI suite compares the implemented subset against installed Coil and exercises native execution on macOS arm64. Use the upstream [compiler test guide](../coil/docs/reference/COMPILER_TESTS.md) and real projects for broader compatibility evidence.
+- **Backend boundary: CIR** (`native.cir` in `../coil/src/declarative`).
+  - Native: CIR → the declarative backend's direct a64 compiler → `rt/image` → Mach-O (`src/native.loom`).
+  - LLVM: CIR printed as LLVM IR, compiled by clang (`src/llvm.loom`).
+  - Metaprograms: CIR → the same direct compiler → `rt/jit`, loaded into the compiler's process and called (`src/engine.loom`).
+    Code operations are host functions in `src/meta.loom`. There is no interpreter: macros, readers and derivers run as native code.
+- **Languages** (`dsls/`). Each is a lang-kit grammar plus a reader written as a Coil metaprogram.
+  - `dsls/langkit`: vendored lang-kit. Its fixes are listed in its NOTICE.
+  - `dsls/expr`: the shared expression sublanguage (types, expressions, patterns, `#( )` syntax quotes, `data`/`record`). Its compiler places generated forms on their source line, so Coil errors point into DSL files.
+  - `.logic` (`dsls/logic`): relations with ordered clauses.
+    - Premises: joins (`x in xs`, `r(..) -> p`, `r(..) ->* p`), `every … satisfies`, `not`, `P = e`, aggregates (`n = sum e for x in xs`).
+    - Modes: `-> T` (first answer), `->* T` (all answers), `best by`, `tabled by` (memoized; cycles fail inductively).
+  - `.judge` (`dsls/judge`): typing rules `rule (shape) : T ~> Kind { premises }`.
+    - Metavariables are solved in order. A known type is checked against; an unknown one is synthesized; a never-typed premise doesn't fix it.
+    - Premises: `body... : T`, `xs* : T`, `scope`, `each … in …` (gathers lists), `require`, `forbid P = e`, `P = e`, `when`, `x : T by j(..)` (named sub-judgments).
+    - The compiler derives head dispatch, fall-through between rules, and located "expected X, found Y" errors.
+  - `.prims` (`dsls/prims`): the primitive table (operand constraints, result rule, lowering strategy).
+  - `.loom` (`dsls/loom`): thin host glue (data, functions, externs). It is being drained: semantics belong in the declarative languages.
+- **Compiler sources** (`src/`):
+  - `names.logic`: name resolution. `traits.logic`: impl selection. `abi.logic`: AAPCS64 classes. `matching.logic`: match coverage.
+  - `forms.judge`: core forms (if, do, not/and/or, let*, loop, block*, break, continue, set!, mut, match). `primitives.prims`.
+  - Loom glue: `check.loom` (calls, generics, constructors, quasiquote, primitives), `dispatch.loom`, `lower.loom`, `load.loom`, `types.loom`, `engine.loom`, `meta.loom`, `inline-ir.loom`, `llvm.loom`, `native.loom`, `main.loom`.
 
-## Work left
+## Build and test
 
-1. **Get a reader through the replacement compiler.** The last recorded `build/release/rewrite check` reached the staged call limit of 256 at `../lang-kit/src/langkit/peg.coil:297:26`, inside the first operand of a PEG sequence. A scratch build at 512 hit the native stack guard. Trace the reader bootstrap using one real DSL module and verify that the replacement can execute the reader and check its output. Lang-kit is optional. It can be vendored, forked, or replaced. Compare a smaller reader bootstrap with explicit continuation storage for non-tail staged evaluation. Preserve custom syntax, located errors, reader protocols, and ordinary package imports.
-2. **Finish the language migration at subsystem boundaries.** [Checking](src/check.judgments), [staged evaluation](src/macros.judgments), [module loading](src/modules.judgments), and [native graph orchestration](src/native.lowering) still contain about 7,600 lines in the legacy formats. The migrated rules cover individual decisions across these subsystems. Replace entire flows with domain constructs that express their semantics clearly. Keep generated traversal and bookkeeping in the language compilers. As the reader implementations converge, express their shared machinery in the language-definition language called for in the design.
-3. **Complete native lowering.** Implement general compound parameter and result lowering, including the supported calling conventions and foreign-call ABI. Extend that work through aggregate construction, access, and matching in real executed programs. Add 128-bit integer lowering and validate boundaries, casts, arithmetic, memory, and calls against upstream behavior. Reuse the maintained Stogir backend and preserve provenance.
-4. **Close compiler compatibility gaps.** Track coverage against the reference compiler for package resolution and custom readers, expansion order and semantic reflection, checking and specialization, traits and ownership, diagnostics, and foreign calls. Exercise the reference backend and tooling paths identified in [DESIGN.md](DESIGN.md), including object files, LLVM and Wasm, debug information, JIT sessions, CLI behavior, and installed artifacts. Git package dependencies are still open. The local CLI suite covers only part of this scope.
-5. **Prove bootstrap, size, and performance.** Once the rewrite can check its own source, build the readers and compiler with it, repeat the build with the resulting compiler, and rerun the behavioral checks. Pin representative real projects and upstream revisions. Count all authored production code, including the DSL compilers, bootstrap, and retained backend. Count generated code separately. Measure cold and warm compilation, peak memory, and generated-program performance at comparable settings. A successful self-check is an intermediate gate.
+```sh
+coil build                 # ~10 s; build/debug/rewrite
+tests/run.sh [-q] [name]   # differential programs: the reference agrees, then the rewrite matches natively and through LLVM
+tests/corpus.sh [name]     # ../coil/tests/corpus: stdout and exit status vs the reference outputs
+build/debug/rewrite build FILE -o OUT [--backend native|llvm]   # also: run, check, emit-obj, emit-llvm
+REWRITE_TRACE=1            # prints each function as it is lowered
+```
 
-The next milestone is one real DSL reader working end to end through the replacement compiler. The completion gate is a compiler that can rebuild itself and pass the agreed compatibility and performance checks. The project pad `coil-rewrite-declarative` contains prior experiments and reproductions.
+## Status (2026-11-18)
+
+- `tests/run.sh`: 15/15. Hello world with `println` builds through the full stdlib on both backends in 0.15 s; the reference takes 0.13 s.
+- Corpus: 0/9. Each program is blocked by a missing feature:
+  - `pattern-*` destructuring primitives (memory)
+  - `code-call-scope`, used by comptime (sums_match)
+  - struct options `:hidden`, `:packed`, `:align` (types_traits)
+  - `export-c` (ffi_abi), `defcc` (machine_code)
+  - arity of variadic calls (numerics:97)
+  - deriving for the generic struct pattern (ownership)
+  - ownership: Drop elaboration is not implemented at all.
+- Explicit "not implemented yet" errors: `export-c`, `transform`, `transform-once`, `checker`, `static-assert`, SIMD inline IR.
+
+## Next
+
+1. Keep moving checking out of `check.loom` into `.judge` and `.logic`.
+   - Calls: classify the callee in logic; let rules choose the path.
+   - Quasiquote templates as rules.
+   - Implement the `pattern-*` primitives as rules.
+2. A lowering language for `lower.loom`: control-flow templates and value/memory conventions.
+3. The corpus long tail, then ownership (Drop elaboration as rules), then self-hosting (run the readers in `dsls/` through the engine).
+4. x86-64/ELF target selection, Linux.
