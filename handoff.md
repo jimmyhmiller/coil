@@ -61,11 +61,12 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - **difflang** (16k lines): builds. `selftest`, `fuzz 1 300`, `fuzztext 1 300` and `compile` of two programs print exactly what the reference's build prints. Our build runs `fuzztext` in 88 s against the reference build's 208 s.
   - **term-rewriting**: builds; the notebook tool behaves the same.
   - **high-level-lang** (a JavaScript bundler written in its own languages, 208k lines with generated code): builds, its reader metaprograms included. On seven bundles (lodash, d3, date-fns, rxjs, immer; minified, ESM, source maps) it writes byte-identical output to the reference's build, about twice as fast.
+  - **coil-factory** (84k lines, agent orchestration with an HTTP client on the bundled libcurl): builds; `--version`, `--help` and `agent guide` print what the reference's build prints. The rest of its commands start daemons and agents, so they haven't been run.
   - **lith** (13k lines, a terminal app on AppKit and Ghostty): builds and links, including its `[native-dependencies]` provider. It's a GUI, so it hasn't been run.
 - **Compatibility evidence:**
   - Corpus: **all 9 programs pass on both backends (18/18 runs)**: ownership, sums_match, memory, control_collections, types_traits, ffi_abi, machine_code, numerics, comptime.
   - `tests/projects.sh`: 3/3, including `[native-dependencies]` with a provider that builds an archive.
-  - `tests/run.sh`: 61/61, each compared with the reference natively and through LLVM. That includes build errors, with their source positions and messages.
+  - `tests/run.sh`: 63/63, each compared with the reference natively and through LLVM. That includes build errors, with their source positions and messages.
   - `tests/examples.sh`: the reference repo's 47 example programs; **44/45 that the reference builds pass**, natively and through LLVM. The one left, `jit_sdk`, embeds the reference compiler's own JIT (`coil.compiler.jit_api`).
 - **Explicit "not implemented yet" errors that remain:**
   - `transform`, `transform-once`, and checker `:phase`
@@ -74,9 +75,8 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - generic element indexing decides "bare type parameter" by instance type arguments
   - `Callable::call` on a function pointer is checked as `call-ptr`
   - static move checking (use after move) is not done; runtime drops are right
-  - A panic's location names the file as the compiler was given it (relative); the reference gives the absolute path.
   - A symbol a macro builds with `code-symbol` from its own text resolves to the macro module's definitions; the reference doesn't resolve it.
-  - Not yet: `cimport` (async-rust-debugger, ai-markdown); coil-factory stops on inferring a variant constructor's type parameter; coil-stogir-declarative's reader can't find its unit. jim-coil-rewrite needs the reference compiler's own JIT API.
+  - Not yet: `cimport` (async-rust-debugger, ai-markdown); coil-stogir-declarative's reader can't find its unit. jim-coil-rewrite needs the reference compiler's own JIT API.
   - An out-of-range literal's error has the reference's wording but not always its column. The reference reports it at the form whose value is converted (a function's whole body, an ascription's `(:` form). We report it at the literal, because the expected type is pushed down through `do`/`let`/`if`/`block` tails.
   - For the same reason, a body whose tail call returns the wrong type is reported as `expected T, found U` at that call. The reference says `function 'f': body has type U but the declared return type is T`; we say that only when the mismatch is found at the body itself.
 
