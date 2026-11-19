@@ -70,17 +70,21 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - **lith** (13k lines, a terminal app on AppKit and Ghostty): builds and links, including its `[native-dependencies]` provider. It's a GUI, so it hasn't been run.
 - **Compatibility evidence:**
   - Corpus: **all 9 programs pass on both backends (18/18 runs)**: ownership, sums_match, memory, control_collections, types_traits, ffi_abi, machine_code, numerics, comptime.
-  - `tests/real-projects.sh`: 9/9 real projects.
+  - `tests/real-projects.sh`: 13/13, nine real projects and the test suites of four. `rewrite test` and `coil test` print the same for each suite:
+    - term-rewriting: 172 tests
+    - lith: 24
+    - async-rust-debugger: 61, 4 failing alike because their debug targets aren't built here
+    - coil-factory: 191, 2 failing alike
   - `tests/projects.sh`: 3/3, including `[native-dependencies]` with a provider that builds an archive.
   - `tests/run.sh`: 69/69, each compared with the reference natively and through LLVM. That includes build errors, with their source positions and messages.
   - `tests/examples.sh`: the reference repo's 47 example programs; **44/45 that the reference builds pass**, natively and through LLVM. The one left, `jit_sdk`, embeds the reference compiler's own JIT (`coil.compiler.jit_api`).
 - **Transforms and tests:**
   - `transform` and `transform-once` run on the expanded program before checking, until it settles. A changed module is indexed again, with what its old forms registered forgotten.
   - `--use MODULE` loads a module for what it registers.
-  - `rewrite test FILE` builds the file with `coil.test-runner` (the library's transform) and runs it. Output matches `coil test` (tests/test-command.sh).
+  - `rewrite test FILE` builds the file with `coil.test-runner` (the library's transform) and runs it. `rewrite test` in a project runs its default suites from a harness module. Output matches `coil test` (tests/test-command.sh, tests/real-projects.sh).
 - **Explicit "not implemented yet" errors that remain:**
   - `:phase (phase/BeforeExpand)` for transforms and checkers
-  - `rewrite test` of a project (Coil.toml [test] suites)
+  - `rewrite test` options beyond a file or a project's default suites: suite names, `--jobs`, `--list`
   - function pointers to pinned-convention functions
 - **Known divergences**, each noted where it is in the code:
   - generic element indexing decides "bare type parameter" by instance type arguments

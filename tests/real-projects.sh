@@ -1,7 +1,8 @@
 #!/bin/bash
 # Real Coil projects next to this one, each built by the reference (`coil
 # build`) and by the rewrite, and run where running them only prints:
-# their outputs must be the same. GUI apps and daemons are built, not run.
+# their outputs must be the same; and the projects' own test suites, run by
+# `coil test` and by `rewrite test`. GUI apps and daemons are built, not run.
 # Usage: tests/real-projects.sh [NAME-SUBSTRING]
 here=$(cd "$(dirname "$0")/.." && pwd)
 projects=$(cd "$here/.." && pwd)
@@ -31,6 +32,11 @@ same() {
 check() {
   local name=$1; shift
   case "$name" in *"$filter"*) ;; *) return ;; esac
+  # A suite check builds nothing itself: `test` builds the project's tests.
+  if [ "$1" = suite_of ]; then
+    if suite "$2"; then echo "ok   $name"; pass=$((pass+1)); else fail=$((fail+1)); fi
+    return
+  fi
   if build "$name" && "$@"; then echo "ok   $name"; pass=$((pass+1)); else fail=$((fail+1)); fi
 }
 
@@ -50,15 +56,31 @@ bundler() {
 fuzzer() { same coil-stogir-declarative fuzz 200 1; }
 factory() { same coil-factory version --version && same coil-factory help --help; }
 built() { return 0; }
+# suite NAME: the project's own tests, `coil test` against `rewrite test`
+# (a panic's stack frames left out).
+suite() {
+  local name=$1
+  (cd "$projects/$name" && timeout 900 coil test > "$tmp/suite-ref" 2>&1); local r=$?
+  (cd "$projects/$name" && timeout 900 "$rewrite" test > "$tmp/suite-ours" 2>&1); local o=$?
+  grep -Ev '^[0-9]+ +[^ ]+ +0x[0-9a-f]+ ' "$tmp/suite-ref" > "$tmp/suite-ref.kept"
+  grep -Ev '^[0-9]+ +[^ ]+ +0x[0-9a-f]+ ' "$tmp/suite-ours" > "$tmp/suite-ours.kept"
+  if [ $r = $o ] && cmp -s "$tmp/suite-ref.kept" "$tmp/suite-ours.kept"; then return 0; fi
+  echo "FAIL $name tests: exit $o (reference $r); $(grep 'test result' "$tmp/suite-ours" | tail -1) vs $(grep 'test result' "$tmp/suite-ref" | tail -1)"
+  return 1
+}
 
 check difflang difflang
 check high-level-lang bundler
 check coil-stogir-declarative fuzzer
 check coil-factory factory
+check coil-factory-tests suite_of coil-factory
 check async-rust-debugger built
+check async-rust-debugger-tests suite_of async-rust-debugger
 check ai-markdown built
 check lith built
+check lith-tests suite_of lith
 check term-rewriting built
+check term-rewriting-tests suite_of term-rewriting
 check live-coil built
 echo "$pass passed, $fail failed"
 [ $fail = 0 ]
