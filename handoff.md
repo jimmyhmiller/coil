@@ -25,6 +25,8 @@ rewrite starts over with a different architecture.
   - `.loom` (`dsls/loom`): thin host glue (data, functions, externs). It is being drained: semantics belong in the declarative languages.
 - **Compiler sources** (`src/`):
   - `names.logic`: name resolution. `traits.logic`: impl selection. `abi.logic`: AAPCS64 classes. `matching.logic`: match coverage.
+  - `conversions.logic`: implicit conversions. `machine.logic`: machine code, pinned conventions, returns-twice. `layout.logic`: struct, bitfield and vector layout.
+  - `wide.loom`: 128-bit operations CIR lacks, built from word operations (a candidate for a rewrite language).
   - `forms.judge`: core forms (if, do, not/and/or, let*, loop, block*, break, continue, set!, mut, match). `primitives.prims`.
   - Loom glue: `check.loom` (calls, generics, constructors, quasiquote, primitives), `dispatch.loom`, `lower.loom`, `load.loom`, `types.loom`, `engine.loom`, `meta.loom`, `inline-ir.loom`, `llvm.loom`, `native.loom`, `main.loom`.
 
@@ -38,17 +40,16 @@ build/debug/rewrite build FILE -o OUT [--backend native|llvm]   # also: run, che
 REWRITE_TRACE=1            # prints each function as it is lowered
 ```
 
-## Status (2026-11-19)
+## Status (2026-11-19, later)
 
-- `tests/run.sh`: 36/36. Each program's exit status and stdout are compared with the reference, natively and through LLVM. `;; build-error:` covers checks that run only on build.
-- Corpus: **ownership, sums_match, memory and control_collections pass** on both backends (8/18 runs).
-  - types_traits gets through values, structs, computed fields, generics, traits, methods, specialization, blanket impls, supertraits and callables. It stops at **type packs**: runtime packs `(rest Args...) ...` and spreading `args...`, written pack arguments, packs in traits, and packs inferred from a function pointer's type.
-  - comptime: whole-program `checker` registrations (a program reflection API).
-  - ffi_abi: `export-c`. machine_code: `defcc`. numerics: 128-bit integers.
+- `tests/run.sh`: 43/43. Each program's exit status and stdout are compared with the reference, natively and through LLVM. `;; build-error:` covers checks that run only on build, including their source positions.
+- Corpus: **ownership, sums_match, memory, control_collections, types_traits, ffi_abi and machine_code pass** on both backends (14/18 runs).
+  - numerics: everything but SIMD passes (128-bit integers are done). SIMD is in progress: `vec`/`mask` types and their layout are in; the vector operations are next, as a lanes language (`dsls/lanes`, `src/vectors.lanes`), plus `<N x T>` in inline IR.
+  - comptime: whole-program `checker` registrations need per-node answers (type, declaration, alias, scope, macro provenance) and about a dozen reflection host primitives.
 - Explicit "not implemented yet" errors:
-  - `export-c`, `transform`, `transform-once`, `checker`
-  - SIMD inline IR, comptime in a generic body (`code-specialized-value`)
-  - 128-bit literals, custom struct options
+  - `transform`, `transform-once`, `checker`
+  - a Coil body under a `:shim` convention (the reference uses a trampoline); function pointers to pinned-convention functions
+  - comptime in a generic body (`code-specialized-value`), custom struct options
 - Known divergences, each noted where it is in the code:
   - generic element indexing decides "bare type parameter" by instance type arguments
   - `Callable::call` on a function pointer is checked as `call-ptr`, standing in for the prelude's pack impl
@@ -65,8 +66,8 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 
 ## Next
 
-1. Comptime: give the macro engine the checker's scope at a call (`code-call-scope`), then the other comptime operations, then `static-assert` through the JIT.
-2. Move the remaining checking out of `check.loom` into `.judge`/`.logic`: calls, quasiquote templates. Write the elaboration walk as rewrite rules.
-3. Static move checking as a dataflow relation.
-4. 128-bit integers, hidden fields, export-c, defcc.
+1. SIMD: the lanes language and table, vector lowering, `<N x T>` inline IR. Then numerics passes.
+2. Comptime checkers: record per-node answers while checking; the reflection host primitives.
+3. Move the remaining checking out of `check.loom` into `.judge`/`.logic`: calls, quasiquote templates. Write the elaboration walk as rewrite rules.
+4. Static move checking as a dataflow relation.
 5. A lowering language for `lower.loom`; self-hosting; x86-64/ELF.
