@@ -1,0 +1,745 @@
+;;; The compiler of the shared expression language (dsls/expr/expr.syntax):
+;;; types, blocks, expressions, patterns, syntax quotes and names, to Coil.
+;;; Every DSL reader here builds on it, and places what it generates at the
+;;; source line it came from (`originate`, `relocate`).
+;;;
+;;; Named types are references, so a data or record value is a pointer to
+;;; its Coil sum or struct and an uppercase call boxes what it constructs.
+;;; `match` becomes a chain of single-arm tests inside a block, one per arm,
+;;; so arms may nest patterns, test Coil syntax shapes and carry guards. A
+;;; function body is a block named :return, which `return`, `reject` and
+;;; `try` leave.
+(module expr.compiler)
+(import "coil.primitive" :as p)
+(import "coil.meta" :as meta)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :as str)
+(import "coil.slice" :use [subslice])
+(import "langkit.peg" :as peg)
+(import "langkit.reader" :as reader)
+(import "langkit.source" :use [Span])
+
+
+(defstruct Cx
+  [(input reader/Input)
+   (tree peg/Tree)
+   (fresh i64)
+   ;; Type parameters in scope: they name themselves, not a reference.
+   (tparams (ArrayList (slice u8)))
+   (void-return bool)
+   ;; The start offset of each line, for placing generated forms.
+   (line-starts (ArrayList i64))])
+
+;;; ---- the tree ----------------------------------------------------------------
+(defn node [(c (mut Cx)) (id i64)] (-> peg/Node) (get (.nodes (.tree c)) id))
+(defn tag [(c (mut Cx)) (id i64)] (-> (slice u8)) (.tag (node (mut c) id)))
+(defn span [(c (mut Cx)) (id i64)] (-> Span) (.span (node (mut c) id)))
+(defn text [(c (mut Cx)) (id i64)] (-> (slice u8)) (peg/text (.tree c) id (.text (.input c))))
+
+;;; A captured token without the space it consumed after itself.
+(defn token-text [(c (mut Cx)) (id i64)] (-> (slice u8))
+  (let [t (text (mut c) id)
+        (mut n) (len t)]
+    (while (and (> n 0) (or (= (get t (- n 1)) #\space) (= (get t (- n 1)) #\newline)
+                            (= (get t (- n 1)) #\tab) (= (get t (- n 1)) #\return)))
+      (set! n (- n 1)))
+    (subslice t 0 n)))
+(defn kids [(c (mut Cx)) (id i64)] (-> (ArrayList i64))
+  (peg/children (.tree c) id (meta/expansion-allocator)))
+(defn kid [(c (mut Cx)) (id i64) (n i64)] (-> i64)
+  (reader/child (.input c) (.tree c) id n))
+(defn kid-count [(c (mut Cx)) (id i64)] (-> i64) (peg/child-count (.tree c) id))
+(defn is? [(c (mut Cx)) (id i64) (t (slice u8))] (-> bool) (= (tag (mut c) id) t))
+
+(defn fail [(c (mut Cx)) (id i64) (message (slice u8))] (-> never)
+  (reader/fail (.input c) (span (mut c) id) message))
+
+(defn fresh [(c (mut Cx)) (stem (slice u8))] (-> Code)
+  (set! (.fresh c) (+ (.fresh c) 1))
+  (p/code-symbol (p/code-str "loom-" stem "-" (.fresh c))))
+
+(defn sym [(t (slice u8))] (-> Code) (p/code-symbol t))
+
+;;; ---- names -------------------------------------------------------------------
+(defn upper? [(t (slice u8))] (-> bool)
+  (and (> (len t) 0) (>= (get t 0) #\A) (<= (get t 0) #\Z)))
+
+;;; A constructor's name is capitalized and has lowercase letters: Circle,
+;;; TInt. An all-capitals name such as WORD or T_F32 is a constant.
+(defn ctor-name? [(t (slice u8))] (-> bool)
+  (and (upper? t)
+       (let [(mut lower) false]
+         (for b t (when (and (>= b #\a) (<= b #\z)) (set! lower true)))
+         lower)))
+
+;;; A Loom identifier as Coil spells it: underscores become hyphens.
+(defn coil-spelling [(t (slice u8))] (-> (slice u8))
+  (if (= t "_")
+      t
+      (let [(mut out) (str/StrBuf::new (meta/expansion-allocator))]
+        (for b t (push! (mut (.bytes out)) (if (= b #\_) #\- b)))
+        (finish! (mut out)))))
+
+;;; The Coil spelling of an @id or @raw node.
+(defn ident [(c (mut Cx)) (id i64)] (-> (slice u8))
+  (cond (is? (mut c) id "raw") (text (mut c) id)
+        (is? (mut c) id "id") (coil-spelling (text (mut c) id))
+        :else (fail (mut c) id "expected a name")))
+
+(defn ident-sym [(c (mut Cx)) (id i64)] (-> Code) (sym (ident (mut c) id)))
+
+;;; A @qual node: `m::name` names `name` through the module alias m,
+;;; `Type::name` is an associated function, and `m::Type::name` one reached
+;;; through the alias, as Coil writes them.
+(defn qual-text [(c (mut Cx)) (id i64)] (-> (slice u8))
+  (let [parts (kids (mut c) id)
+        first (ident (mut c) (get parts 0))]
+    (if (= (len parts) 1)
+        first
+        (let [(mut out) (str/StrBuf::new (meta/expansion-allocator))]
+          (push-str! (mut out) first)
+          (for i (range 1 (len parts))
+            (push-str! (mut out) (if (and (= i 1) (not (upper? first))) "/" "::"))
+            (push-str! (mut out) (ident (mut c) (get parts i))))
+          (finish! (mut out))))))
+
+;;; The last segment of a @qual, as written.
+(defn qual-last [(c (mut Cx)) (id i64)] (-> (slice u8))
+  (let [parts (kids (mut c) id)]
+    (ident (mut c) (get parts (- (len parts) 1)))))
+
+(defn qualified? [(c (mut Cx)) (id i64)] (-> bool) (> (kid-count (mut c) id) 1))
+
+;;; Methods of Loom's lists, maps and text, from loom.rt. Any other
+;;; `x.f(args)` calls the function f in scope with x first.
+(defn builtin-method? [(m (slice u8))] (-> bool)
+  (or (= m "push") (= m "pop") (= m "last") (= m "set-at") (= m "truncate") (= m "empty?")
+      (= m "items") (= m "copy") (= m "find") (= m "has?") (= m "put") (= m "show")
+      (= m "add-text") (= m "add-int") (= m "add-byte") (= m "finish-text")))
+
+;;; ---- types -------------------------------------------------------------------
+(defn builtin-scalar? [(t (slice u8))] (-> bool)
+  (or (= t "i8") (= t "i16") (= t "i32") (= t "i64") (= t "u8") (= t "u16") (= t "u32")
+      (= t "u64") (= t "f32") (= t "f64") (= t "bool") (= t "void") (= t "never")
+      (= t "Code") (= t "CodeBuilder")))
+
+(defn type-param? [(c (mut Cx)) (t (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for name (.tparams c) (when (= name t) (set! found true)))
+    found))
+
+(defn compile-type [(c (mut Cx)) (id i64)] (-> Code)
+  (let [t (tag (mut c) id)]
+    (cond (= t "tname")
+            (let [q (kid (mut c) id 0)
+                  name (qual-text (mut c) q)]
+              (cond (qualified? (mut c) q) `(ptr ~(sym name))
+                    (builtin-scalar? name) (sym name)
+                    (type-param? (mut c) name) (sym name)
+                    (= name "Text") `(slice u8)
+                    (= name "Syntax") `(ptr coil.reader.Sexp)
+                    (= name "Diag") `coil.reader.Diag
+                    :else `(ptr ~(sym name))))
+          (= t "tapp")
+            (let [parts (kids (mut c) id)
+                  q (get parts 0)
+                  name (qual-text (mut c) q)
+                  (mut args) (p/code-list-new)]
+              (for i (range 1 (len parts))
+                (push! (mut args) (compile-type (mut c) (get parts i))))
+              (let [arity (- (len parts) 1)
+                    first (compile-type (mut c) (get parts 1))]
+                (cond (and (= name "List") (= arity 1)) `(loom/List ~first)
+                      (and (= name "Map") (= arity 2))
+                        `(loom/Map ~first ~(compile-type (mut c) (get parts 2)))
+                      (and (= name "Option") (= arity 1)) `(Option ~first)
+                      (and (= name "Result") (= arity 1)) `(Result ~first coil.reader.Diag)
+                      (and (= name "Result") (= arity 2))
+                        `(Result ~first ~(compile-type (mut c) (get parts 2)))
+                      (and (= name "Ptr") (= arity 1)) `(ptr ~first)
+                      (and (= name "Slice") (= arity 1)) `(slice ~first)
+                      (and (= name "Dyn") (= arity 1)) `(dyn ~first)
+                      :else `(ptr (~(sym name) ~@(p/code-list-done args))))))
+          (= t "tval")
+            (let [inner (kid (mut c) id 0)]
+              (cond (is? (mut c) inner "tname")
+                      (sym (qual-text (mut c) (kid (mut c) inner 0)))
+                    (is? (mut c) inner "tapp")
+                      (let [parts (kids (mut c) inner)
+                            (mut args) (p/code-list-new)]
+                        (for i (range 1 (len parts))
+                          (push! (mut args) (compile-type (mut c) (get parts i))))
+                        `(~(sym (qual-text (mut c) (get parts 0))) ~@(p/code-list-done args)))
+                    :else (fail (mut c) id "`val` applies to a named type")))
+          (= t "tfn")
+            (let [types (kid (mut c) id 0)
+                  (mut params) (p/code-list-new)]
+              (for ty (kids (mut c) types) (push! (mut params) (compile-type (mut c) ty)))
+              `(fnptr (coil.cc.C) [~@(p/code-list-done params)]
+                      ~(compile-type (mut c) (kid (mut c) id 1))))
+          :else (fail (mut c) id "expected a type"))))
+
+;;; ---- literals ----------------------------------------------------------------
+(defn digit-value [(b u8)] (-> i64)
+  (cond (and (>= b #\0) (<= b #\9)) (- (cast i64 b) 48)
+        (and (>= b #\a) (<= b #\f)) (+ (- (cast i64 b) 97) 10)
+        (and (>= b #\A) (<= b #\F)) (+ (- (cast i64 b) 65) 10)
+        :else -1))
+
+;;; Decimal or 0x hexadecimal, with `_` separators, optionally negative.
+(defn integer-value [(c (mut Cx)) (id i64)] (-> i64)
+  (let [t (text (mut c) id)
+        negative (and (> (len t) 0) (= (get t 0) #\-))
+        start (if negative 1 0)
+        hex (and (> (len t) (+ start 1)) (= (get t start) #\0) (= (get t (+ start 1)) #\x))
+        base (if hex 16 10)
+        (mut n) 0]
+    (for i (range (if hex (+ start 2) start) (len t))
+      (let [b (get t i)]
+        (unless (= b #\_)
+          (let [d (digit-value b)]
+            (when (or (< d 0) (>= d base)) (fail (mut c) id "malformed integer literal"))
+            (set! n (+ (* n base) d))))))
+    (if negative (- 0 n) n)))
+
+(defn escape-byte [(c (mut Cx)) (id i64) (e u8)] (-> u8)
+  (cond (= e #\n) #\newline
+        (= e #\t) #\tab
+        (= e #\r) #\return
+        (= e #\0) (: 0 u8)
+        (or (= e #\\) (= e #\") (= e #\') (= e #\{) (= e #\})) e
+        :else (fail (mut c) id "unknown escape")))
+
+;;; The byte a @char (or @pchar) node denotes, as an integer.
+(defn char-value [(c (mut Cx)) (id i64)] (-> i64)
+  (let [inner (kid (mut c) id 0)
+        t (text (mut c) inner)]
+    (if (is? (mut c) inner "escape")
+        (cast i64 (escape-byte (mut c) inner (get t 1)))
+        (cast i64 (get t 0)))))
+
+;;; The text of a @chunk with escapes decoded.
+(defn chunk-text [(c (mut Cx)) (id i64)] (-> (slice u8))
+  (let [t (text (mut c) id)
+        (mut out) (str/StrBuf::new (meta/expansion-allocator))
+        (mut i) 0]
+    (while (< i (len t))
+      (if (= (get t i) #\\)
+          (do (push! (mut (.bytes out)) (escape-byte (mut c) id (get t (+ i 1))))
+              (set! i (+ i 2)))
+          (do (push! (mut (.bytes out)) (get t i))
+              (set! i (+ i 1)))))
+    (finish! (mut out))))
+
+;;; A @string: a plain Coil string, or a text built from its pieces.
+(defn compile-string [(c (mut Cx)) (id i64)] (-> Code)
+  (let [pieces (kids (mut c) id)
+        (mut plain) true]
+    (for piece pieces (when (is? (mut c) piece "interp") (set! plain false)))
+    (if plain
+        (let [(mut out) (str/StrBuf::new (meta/expansion-allocator))]
+          (for piece pieces (push-str! (mut out) (chunk-text (mut c) piece)))
+          (let [t (finish! (mut out))] `~t))
+        (let [b (fresh (mut c) "text")
+              (mut steps) (p/code-list-new)]
+          (for piece pieces
+            (if (is? (mut c) piece "interp")
+                (push! (mut steps) `(loom/add-text ~b (loom/show ~(compile-expr (mut c) (kid (mut c) piece 0)))))
+                (let [t (chunk-text (mut c) piece)]
+                  (push! (mut steps) `(loom/add-text ~b ~t)))))
+          `(let [~b (loom/text-builder)]
+             ~@(p/code-list-done steps)
+             (loom/finish-text ~b))))))
+
+;;; ---- expressions -------------------------------------------------------------
+(defn compile-args [(c (mut Cx)) (id i64)] (-> Code)
+  (let [(mut out) (p/code-list-new)]
+    (for a (kids (mut c) id) (push! (mut out) (compile-expr (mut c) a)))
+    (p/code-list-done out)))
+
+(defn compile-targs [(c (mut Cx)) (id i64)] (-> Code)
+  (let [(mut out) (p/code-list-new)]
+    (for a (kids (mut c) id) (push! (mut out) (compile-type (mut c) a)))
+    (p/code-list-done out)))
+
+;;; Left-associative chains: operand (op operand)*.
+(defn compile-chain [(c (mut Cx)) (id i64)] (-> Code)
+  (let [parts (kids (mut c) id)
+        (mut acc) (compile-expr (mut c) (get parts 0))
+        (mut i) 1]
+    (while (< i (len parts))
+      (let [op (token-text (mut c) (get parts i))
+            rhs (compile-expr (mut c) (get parts (+ i 1)))
+            coil-op (cond (= op "==") "=" :else op)]
+        (set! acc `(~(sym coil-op) ~acc ~rhs)))
+      (set! i (+ i 2)))
+    acc))
+
+(defn compile-variadic [(c (mut Cx)) (id i64) (head (slice u8))] (-> Code)
+  (let [parts (kids (mut c) id)]
+    (if (= (len parts) 1)
+        (compile-expr (mut c) (get parts 0))
+        (let [(mut out) (p/code-list-new)]
+          (for part parts (push! (mut out) (compile-expr (mut c) part)))
+          `(~(sym head) ~@(p/code-list-done out))))))
+
+(defn return-code [(c (mut Cx)) (value Code)] (-> Code)
+  `(return-from :return ~value))
+
+(defn compile-call [(c (mut Cx)) (id i64)] (-> Code)
+  (let [q (kid (mut c) id 0)
+        targs (kid (mut c) id 1)
+        args (compile-args (mut c) (kid (mut c) id 2))
+        name (qual-text (mut c) q)
+        last (qual-last (mut c) q)
+        has-targs (> (kid-count (mut c) targs) 0)]
+    (cond (= name "Some") `(Some ~@args)
+          (= name "Ok") `(Ok ~@args)
+          (= name "Err") `(Err ~@args)
+          (and (= name "List") has-targs) `(loom/new-list [~@(compile-targs (mut c) targs)])
+          (and (= name "Map") has-targs)
+            (let [types (kids (mut c) targs)]
+              (when (!= (len types) 2) (fail (mut c) targs "Map takes a key and a value type"))
+              (let [key (text (mut c) (get types 0))
+                    value (compile-type (mut c) (get types 1))]
+                (cond (= key "Text") `(loom/new-text-map [~value])
+                      (= key "i64") `(loom/new-int-map [~value])
+                      :else (fail (mut c) (get types 0) "a Map key is Text or i64"))))
+          (and (ctor-name? last) (not (and (qualified? (mut c) q) (upper? (ident (mut c) (kid (mut c) q 0))))))
+            (if has-targs
+                `(loom/box (~(sym name) [~@(compile-targs (mut c) targs)] ~@args))
+                `(loom/box (~(sym name) ~@args)))
+          has-targs `(~(sym name) [~@(compile-targs (mut c) targs)] ~@args)
+          :else `(~(sym name) ~@args))))
+
+(defn compile-name [(c (mut Cx)) (id i64)] (-> Code)
+  (let [q (kid (mut c) id 0)
+        name (qual-text (mut c) q)]
+    (cond (= name "None") `(None)
+          (and (ctor-name? (qual-last (mut c) q))
+               (not (and (qualified? (mut c) q) (upper? (ident (mut c) (kid (mut c) q 0))))))
+            `(loom/box (~(sym name)))
+          :else (sym name))))
+
+(defn compile-postfix [(c (mut Cx)) (id i64)] (-> Code)
+  (let [parts (kids (mut c) id)
+        (mut acc) (compile-expr (mut c) (get parts 0))]
+    (for i (range 1 (len parts))
+      (let [s (get parts i)]
+        (cond (is? (mut c) s "dot") (set! acc `(~(sym (p/code-str "." (ident (mut c) (kid (mut c) s 0)))) ~acc))
+              (is? (mut c) s "index") (set! acc `(get ~acc ~(compile-expr (mut c) (kid (mut c) s 0))))
+              (is? (mut c) s "method")
+                (let [method (ident (mut c) (kid (mut c) s 0))
+                      name (if (builtin-method? method) (sym (p/code-str "loom/" method)) (sym method))
+                      targs (kid (mut c) s 1)
+                      args (compile-args (mut c) (kid (mut c) s 2))]
+                  (set! acc (if (> (kid-count (mut c) targs) 0)
+                                `(~name [~@(compile-targs (mut c) targs)] ~acc ~@args)
+                                `(~name ~acc ~@args))))
+              :else (fail (mut c) s "unknown suffix"))))
+    acc))
+
+(defn compile-if [(c (mut Cx)) (id i64)] (-> Code)
+  (let [cnd (compile-expr (mut c) (kid (mut c) id 0))
+        thn (compile-expr (mut c) (kid (mut c) id 1))
+        els (kid (mut c) id 2)]
+    (if (= (kid-count (mut c) els) 0)
+        `(when ~cnd ~thn)
+        `(if ~cnd ~thn ~(compile-expr (mut c) (kid (mut c) els 0))))))
+
+(defn compile-expr [(c (mut Cx)) (id i64)] (-> Code)
+  (originate (mut c) id (compile-expr* (mut c) id)))
+
+(defn compile-expr* [(c (mut Cx)) (id i64)] (-> Code)
+  (let [t (tag (mut c) id)]
+    (cond (= t "or") (compile-variadic (mut c) id "or")
+          (= t "and") (compile-variadic (mut c) id "and")
+          (= t "not") `(not ~(compile-expr (mut c) (kid (mut c) id 0)))
+          (or (= t "compare") (= t "bits") (= t "shift") (= t "arith")) (compile-chain (mut c) id)
+          (= t "neg")
+            (let [inner (kid (mut c) id 0)]
+              `(- 0 ~(compile-expr (mut c) inner)))
+          (= t "try")
+            (let [v (fresh (mut c) "ok")
+                  d (fresh (mut c) "err")]
+              `(match ~(compile-expr (mut c) (kid (mut c) id 0))
+                 (Ok [~v] ~v)
+                 (Err [~d] ~(return-code (mut c) `(Err ~d)))))
+          (= t "cast")
+            (let [parts (kids (mut c) id)
+                  (mut acc) (compile-expr (mut c) (get parts 0))]
+              (for i (range 1 (len parts))
+                (set! acc `(cast ~(compile-type (mut c) (get parts i)) ~acc)))
+              acc)
+          (= t "postfix") (compile-postfix (mut c) id)
+          (= t "if") (compile-if (mut c) id)
+          (= t "iflet") (compile-iflet (mut c) id)
+          (= t "match") (compile-match (mut c) id)
+          (= t "while")
+            `(while ~(compile-expr (mut c) (kid (mut c) id 0)) ~(compile-expr (mut c) (kid (mut c) id 1)))
+          (= t "loop") `(while true ~(compile-expr (mut c) (kid (mut c) id 0)))
+          (= t "for") (compile-for (mut c) id)
+          (= t "block") (compile-block (mut c) id)
+          (= t "return")
+            (let [v (kid (mut c) id 0)]
+              (if (= (kid-count (mut c) v) 0)
+                  (if (.void-return c) `(return-from :return 0) (fail (mut c) id "this function returns a value"))
+                  (return-code (mut c) (compile-expr (mut c) (kid (mut c) v 0)))))
+          (= t "break") `(break)
+          (= t "continue") `(continue)
+          (= t "reject")
+            (return-code (mut c) `(Err (loom/diag ~(compile-expr (mut c) (kid (mut c) id 1))
+                                                              ~(compile-expr (mut c) (kid (mut c) id 0)))))
+          (= t "fail") `(panic "{}" ~(compile-expr (mut c) (kid (mut c) id 0)))
+          (= t "true") `true
+          (= t "false") `false
+          (= t "int") (let [n (integer-value (mut c) id)] `~n)
+          (= t "float") (sym (p/code-str "(: " (text (mut c) id) " f64)"))
+          (= t "char") (let [n (char-value (mut c) id)] `(: ~n u8))
+          (= t "string") (compile-string (mut c) id)
+          (= t "quote") (build-quote (mut c) (kid (mut c) id 0))
+          (= t "list")
+            (let [items (kids (mut c) id)]
+              (when (= (len items) 0)
+                (fail (mut c) id "an empty list needs its element type: List[T]()"))
+              (let [(mut acc) `(loom/list-of ~(compile-expr (mut c) (get items 0)))]
+                (for i (range 1 (len items))
+                  (set! acc `(loom/push ~acc ~(compile-expr (mut c) (get items i)))))
+                acc))
+          (= t "recordlit")
+            (let [parts (kids (mut c) id)
+                  (mut fields) (p/code-list-new)]
+              (for i (range 1 (len parts))
+                (let [init (get parts i)]
+                  (push! (mut fields) (sym (p/code-str ":" (ident (mut c) (kid (mut c) init 0)))))
+                  (push! (mut fields) (compile-expr (mut c) (kid (mut c) init 1)))))
+              `(loom/box (~(sym (qual-text (mut c) (get parts 0))) ~@(p/code-list-done fields))))
+          (= t "call") (compile-call (mut c) id)
+          (= t "name") (compile-name (mut c) id)
+          :else (fail (mut c) id (p/code-str "unexpected " t)))))
+
+(defn compile-for [(c (mut Cx)) (id i64)] (-> Code)
+  (let [binder (kid (mut c) id 0)
+        source (kid (mut c) id 1)
+        body (compile-expr (mut c) (kid (mut c) id 2))
+        name (if (is? (mut c) binder "wild") `_ (ident-sym (mut c) binder))]
+    (if (is? (mut c) source "range")
+        `(for ~name (range ~(compile-expr (mut c) (kid (mut c) source 0))
+                           ~(compile-expr (mut c) (kid (mut c) source 1)))
+           ~body)
+        `(for ~name ~(compile-expr (mut c) source) ~body))))
+
+;;; ---- blocks ------------------------------------------------------------------
+(defn binder-sym [(c (mut Cx)) (id i64)] (-> Code)
+  (if (is? (mut c) id "wild") `_ (ident-sym (mut c) id)))
+
+;;; Statements fold from the last: a `let` scopes everything after it.
+(defn compile-block [(c (mut Cx)) (id i64)] (-> Code)
+  (let [parts (kids (mut c) id)
+        value-node (get parts (- (len parts) 1))
+        (mut count) (- (len parts) 1)
+        (mut acc) `0]
+    (if (> (kid-count (mut c) value-node) 0)
+        (set! acc (compile-expr (mut c) (kid (mut c) value-node 0)))
+        (when (and (> count 0) (or (is? (mut c) (get parts (- count 1)) "bare")
+                                   (is? (mut c) (get parts (- count 1)) "semi")))
+          (set! acc (compile-expr (mut c) (kid (mut c) (get parts (- count 1)) 0)))
+          (set! count (- count 1))))
+    (let [(mut i) (- count 1)]
+      (while (>= i 0)
+        (let [s (get parts i)]
+          (set! acc (originate (mut c) s (compile-statement (mut c) s acc))))
+        (set! i (- i 1))))
+    acc))
+
+(defn compile-statement [(c (mut Cx)) (s i64) (acc Code)] (-> Code)
+  (let [st (tag (mut c) s)]
+                (cond (= st "let")
+                        (let [n (kid-count (mut c) s)
+                              name (binder-sym (mut c) (kid (mut c) s 0))
+                              value (compile-expr (mut c) (kid (mut c) s (- n 1)))]
+                          (if (= n 3)
+                              `(let [~name (: ~value ~(compile-type (mut c) (kid (mut c) s 1)))] ~acc)
+                              `(let [~name ~value] ~acc)))
+                      (= st "var")
+                        (let [n (kid-count (mut c) s)
+                              name (ident-sym (mut c) (kid (mut c) s 0))
+                              value (compile-expr (mut c) (kid (mut c) s (- n 1)))]
+                          (if (= n 3)
+                              `(let [(mut ~name) (: ~value ~(compile-type (mut c) (kid (mut c) s 1)))] ~acc)
+                              `(let [(mut ~name) ~value] ~acc)))
+                      (= st "assign")
+                        (let [place (compile-expr (mut c) (kid (mut c) s 0))
+                              op (token-text (mut c) (kid (mut c) s 1))
+                              value (compile-expr (mut c) (kid (mut c) s 2))
+                              stored (cond (= op "+=") `(+ ~place ~value)
+                                           (= op "-=") `(- ~place ~value)
+                                           :else value)]
+                          `(do ~(assignment (mut c) (kid (mut c) s 0) place stored) ~acc))
+                      (or (= st "semi") (= st "bare"))
+                        `(do ~(compile-expr (mut c) (kid (mut c) s 0)) ~acc)
+                      :else (fail (mut c) s "unknown statement"))))
+
+;;; `xs[i] = v` sets an element; anything else is set!.
+(defn assignment [(c (mut Cx)) (target i64) (place Code) (value Code)] (-> Code)
+  (let [parts (kids (mut c) target)
+        last (get parts (- (len parts) 1))]
+    (if (and (is? (mut c) target "postfix") (> (len parts) 1) (is? (mut c) last "index"))
+        (let [(mut recv) (compile-expr (mut c) (get parts 0))]
+          (for i (range 1 (- (len parts) 1))
+            (let [s (get parts i)]
+              (cond (is? (mut c) s "dot") (set! recv `(~(sym (p/code-str "." (ident (mut c) (kid (mut c) s 0)))) ~recv))
+                    (is? (mut c) s "index") (set! recv `(get ~recv ~(compile-expr (mut c) (kid (mut c) s 0))))
+                    :else (fail (mut c) s "cannot assign through a call"))))
+          `(loom/set-at ~recv ~(compile-expr (mut c) (kid (mut c) last 0)) ~value))
+        `(set! ~place ~value))))
+
+;;; ---- patterns ----------------------------------------------------------------
+(defn by-value-ctor? [(name (slice u8))] (-> bool)
+  (or (= name "Some") (= name "None") (= name "Ok") (= name "Err")))
+
+(defn ctor-sym [(name (slice u8))] (-> Code)
+  (cond (= name "Ok") `Ok
+        (= name "Err") `Err
+        :else (sym name)))
+
+;;; Code that runs K when SUBJECT (a symbol) matches pattern ID, binding its
+;;; names around K, and otherwise does nothing.
+(defn test-pattern [(c (mut Cx)) (id i64) (subject Code) (k Code)] (-> Code)
+  (let [t (tag (mut c) id)]
+    (cond (= t "pwild") k
+          (= t "pname")
+            (let [q (kid (mut c) id 0)
+                  name (qual-text (mut c) q)]
+              (cond (= name "None") `(match ~subject (None [] ~k) (_ 0))
+                    (ctor-name? (qual-last (mut c) q)) `(match (load ~subject) (~(sym name) [] ~k) (_ 0))
+                    (qualified? (mut c) q) (fail (mut c) id "a qualified name in a pattern names a constructor")
+                    :else `(let [~(sym name) ~subject] ~k)))
+          (= t "pint") (let [n (integer-value (mut c) id)] `(when (= ~subject ~n) ~k))
+          (= t "pchar") (let [n (char-value (mut c) id)] `(when (= ~subject (: ~n u8)) ~k))
+          (= t "pstr") `(when (= ~subject ~(compile-string (mut c) (kid (mut c) id 0))) ~k)
+          (= t "ptrue") `(when ~subject ~k)
+          (= t "pfalse") `(when (not ~subject) ~k)
+          (= t "pctor")
+            (let [parts (kids (mut c) id)
+                  q (get parts 0)
+                  name (qual-text (mut c) q)
+                  (mut binders) (p/code-list-new)
+                  (mut inner) k
+                  (mut i) (- (len parts) 1)]
+              ;; Nested patterns test their field after the constructor matched.
+              (let [(mut names) (p/code-list-new)]
+                (for j (range 1 (len parts))
+                  (let [sub (get parts j)]
+                    (push! (mut names)
+                           (cond (is? (mut c) sub "pwild") `_
+                                 (and (is? (mut c) sub "pname")
+                                      (not (qualified? (mut c) (kid (mut c) sub 0)))
+                                      (not (ctor-name? (qual-last (mut c) (kid (mut c) sub 0))))
+                                      (!= (qual-text (mut c) (kid (mut c) sub 0)) "None"))
+                                   (sym (qual-text (mut c) (kid (mut c) sub 0)))
+                                 :else (fresh (mut c) "field")))))
+                (let [names-done (p/code-list-done names)]
+                  (while (>= i 1)
+                    (let [sub (get parts i)
+                          field (p/code-nth names-done (- i 1))]
+                      (unless (or (is? (mut c) sub "pwild")
+                                  (and (is? (mut c) sub "pname")
+                                       (not (qualified? (mut c) (kid (mut c) sub 0)))
+                                       (not (ctor-name? (qual-last (mut c) (kid (mut c) sub 0))))
+                                       (!= (qual-text (mut c) (kid (mut c) sub 0)) "None")))
+                        (set! inner (test-pattern (mut c) sub field inner))))
+                    (set! i (- i 1)))
+                  (if (by-value-ctor? name)
+                      `(match ~subject (~(ctor-sym name) [~@names-done] ~inner) (_ 0))
+                      `(match (load ~subject) (~(sym name) [~@names-done] ~inner) (_ 0))))))
+          (= t "pquote") (test-quote (mut c) (kid (mut c) id 0) subject k)
+          :else (fail (mut c) id "unknown pattern"))))
+
+;;; Syntax shapes: a list or vector pattern checks its length (at least, when
+;;; it has a $rest...) and then each element in turn.
+(defn test-quote [(c (mut Cx)) (id i64) (subject Code) (k Code)] (-> Code)
+  (let [t (tag (mut c) id)]
+    (cond (= t "qwild") k
+          (= t "qvar") `(let [~(sym (coil-spelling (text (mut c) (kid (mut c) id 0)))) ~subject] ~k)
+          (= t "qrest") (fail (mut c) id "a $name... pattern only appears inside a list")
+          (= t "qint") (let [n (integer-value (mut c) id)] `(when (loom/syntax-int-is? ~subject ~n) ~k))
+          (= t "qstr")
+            (let [raw (text (mut c) id)
+                  body (p/code-str (subslice raw 1 (- (len raw) 1)))]
+              `(when (loom/syntax-string-is? ~subject ~body) ~k))
+          (= t "qsym")
+            (let [s (text (mut c) id)]
+              (if (and (> (len s) 1) (= (get s 0) #\:))
+                  (let [kw (subslice s 1 (len s))] `(when (loom/syntax-keyword-is? ~subject ~kw) ~k))
+                  `(when (loom/syntax-symbol-is? ~subject ~s) ~k)))
+          (or (= t "qlist") (= t "qvec"))
+            (let [items (kids (mut c) id)
+                  n (len items)
+                  (mut rest-at) -1]
+              (for i (range 0 n)
+                (when (is? (mut c) (get items i) "qrest")
+                  (when (>= rest-at 0) (fail (mut c) (get items i) "only one $name... in a list pattern"))
+                  (set! rest-at i)))
+              (let [(mut inner) k
+                    (mut i) (- n 1)]
+                (while (>= i 0)
+                  (let [item (get items i)]
+                    (if (= i rest-at)
+                        (set! inner `(let [~(sym (coil-spelling (text (mut c) (kid (mut c) item 0))))
+                                           (loom/syntax-items-between ~subject ~i ~(- n (+ i 1)))]
+                                       ~inner))
+                        (unless (is? (mut c) item "qwild")
+                          (let [element (fresh (mut c) "item")
+                                index (if (and (>= rest-at 0) (> i rest-at))
+                                          `(- (loom/syntax-count ~subject) ~(- n i))
+                                          `~i)]
+                            (set! inner `(let [~element (loom/syntax-nth ~subject ~index)]
+                                           ~(test-quote (mut c) item element inner)))))))
+                  (set! i (- i 1)))
+                `(when (loom/syntax-shape? ~subject ~(= t "qvec")
+                                           ~(if (>= rest-at 0) (- n 1) n)
+                                           ~(< rest-at 0))
+                   ~inner)))
+          :else (fail (mut c) id "unknown syntax pattern"))))
+
+;;; Construction from a syntax template: $x is a form, $xs... splices a list.
+(defn build-quote [(c (mut Cx)) (id i64)] (-> Code)
+  (let [t (tag (mut c) id)]
+    (cond (= t "qvar") (sym (coil-spelling (text (mut c) (kid (mut c) id 0))))
+          (= t "qwild") (fail (mut c) id "`_` only appears in a pattern")
+          (= t "qrest") (fail (mut c) id "a $name... splice only appears inside a list")
+          (= t "qint") (let [n (integer-value (mut c) id)] `(loom/make-int ~n (loom/null-syntax)))
+          (= t "qstr")
+            (let [raw (text (mut c) id)
+                  body (p/code-str (subslice raw 1 (- (len raw) 1)))]
+              `(loom/make-string ~body (loom/null-syntax)))
+          (= t "qsym")
+            (let [s (text (mut c) id)]
+              (if (and (> (len s) 1) (= (get s 0) #\:))
+                  (let [kw (subslice s 1 (len s))] `(loom/make-keyword ~kw (loom/null-syntax)))
+                  `(loom/make-symbol ~s (loom/null-syntax))))
+          (or (= t "qlist") (= t "qvec"))
+            (let [l (fresh (mut c) "items")
+                  (mut steps) (p/code-list-new)]
+              (for item (kids (mut c) id)
+                (if (is? (mut c) item "qrest")
+                    (let [x (fresh (mut c) "x")]
+                      (push! (mut steps)
+                             `(for ~x ~(sym (coil-spelling (text (mut c) (kid (mut c) item 0)))) (loom/push ~l ~x))))
+                    (push! (mut steps) `(loom/push ~l ~(build-quote (mut c) item)))))
+              `(let [~l (loom/new-list [(ptr coil.reader.Sexp)])]
+                 ~@(p/code-list-done steps)
+                 (loom/make-sequence ~l ~(= t "qvec") (loom/null-syntax))))
+          :else (fail (mut c) id "unknown syntax template"))))
+
+;;; A match evaluates its subject once and tries each arm in order.
+(defn compile-match [(c (mut Cx)) (id i64)] (-> Code)
+  (let [parts (kids (mut c) id)
+        subject (fresh (mut c) "subject")
+        label-name (fresh (mut c) "match")
+        label (sym (p/code-str ":" (p/code-sym label-name)))
+        (mut arms) (p/code-list-new)]
+    (for i (range 1 (len parts))
+      (let [arm (get parts i)
+            pieces (kids (mut c) arm)
+            n (len pieces)
+            guard (get pieces (- n 2))
+            body `(return-from ~label ~(compile-expr (mut c) (get pieces (- n 1))))
+            k (if (> (kid-count (mut c) guard) 0)
+                  `(when ~(compile-expr (mut c) (kid (mut c) guard 0)) ~body)
+                  body)]
+        (for j (range 0 (- n 2))
+          (push! (mut arms) (test-pattern (mut c) (get pieces j) subject k)))))
+    `(let [~subject ~(compile-expr (mut c) (get parts 0))]
+       (block ~label
+         ~@(p/code-list-done arms)
+         (panic "no match arm applies")))))
+
+(defn compile-iflet [(c (mut Cx)) (id i64)] (-> Code)
+  (let [subject (fresh (mut c) "subject")
+        label-name (fresh (mut c) "iflet")
+        label (sym (p/code-str ":" (p/code-sym label-name)))
+        els (kid (mut c) id 3)
+        body `(return-from ~label ~(compile-expr (mut c) (kid (mut c) id 2)))
+        otherwise (if (= (kid-count (mut c) els) 0) `0 (compile-expr (mut c) (kid (mut c) els 0)))]
+    `(let [~subject ~(compile-expr (mut c) (kid (mut c) id 1))]
+       (block ~label
+         ~(test-pattern (mut c) (kid (mut c) id 0) subject body)
+         ~otherwise))))
+
+;;; ---- locations -------------------------------------------------------------
+;;; Generated forms are placed at the Loom line they came from, so a Coil
+;;; diagnostic about them names that line. The loader reads every offset of a
+;;; reader's output against the guest file; a form takes its span from an
+;;; anchor: a node read from a text the length of the file holding `(x)` at
+;;; the first word of each line and spaces elsewhere.
+
+(defn line-of [(c (mut Cx)) (offset i64)] (-> i64)
+  (let [(mut lo) 0
+        (mut hi) (- (len (.line-starts c)) 1)]
+    (while (< lo hi)
+      (let [mid (/ (+ lo hi 1) 2)]
+        (if (<= (get (.line-starts c) mid) offset) (set! lo mid) (set! hi (- mid 1)))))
+    lo))
+
+;;; Mark CODE as coming from node ID's line. The marker travels with the form
+;;; through templates and is removed when the output is placed.
+(defn originate [(c (mut Cx)) (id i64) (code Code)] (-> Code)
+  (let [line (line-of (mut c) (.lo (span (mut c) id)))]
+    `(~(origin-marker) ~line ~code)))
+
+(defn origin-marker [] (-> Code) (p/code-symbol "loom origin"))
+
+(defn origin? [(code Code)] (-> bool)
+  (and (p/code-list? code) (= (p/code-count code) 3)
+       (p/code-sym? (p/code-nth code 0)) (= (p/code-sym (p/code-nth code 0)) "loom origin")))
+
+(defn anchor-text [(source (slice u8)) (starts (ArrayList i64)) (anchored (mut (ArrayList bool)))]
+  (-> (slice u8))
+  (let [(mut out) (str/StrBuf::new (meta/expansion-allocator))]
+    (for b source (push! (mut (.bytes out)) (if (= b #\newline) #\newline #\space)))
+    (for line (range 0 (len starts))
+      (let [start (get starts line)
+            end (if (< (+ line 1) (len starts)) (- (get starts (+ line 1)) 1) (len source))
+            (mut col) start]
+        (while (and (< col end) (or (= (get source col) #\space) (= (get source col) #\tab)))
+          (set! col (+ col 1)))
+        (if (<= (+ col 3) end)
+            (do (set! (mut (.bytes out)) col #\()
+                (set! (mut (.bytes out)) (+ col 1) #\x)
+                (set! (mut (.bytes out)) (+ col 2) #\))
+                (push! (mut anchored) true))
+            (push! (mut anchored) false))))
+    (finish! (mut out))))
+
+;;; The anchor for each line: its own, else the nearest line before it.
+(defn line-anchors [(c (mut Cx))] (-> (ArrayList Code))
+  (let [(mut anchored) (ArrayList::new [bool] (meta/expansion-allocator))
+        text (anchor-text (.text (.input c)) (.line-starts c) (mut anchored))
+        read (p/code-read text `(reader-config))
+        (mut out) (ArrayList::new [Code] (meta/expansion-allocator))
+        (mut next) 1
+        (mut current) `(x)]
+    (for line (range 0 (len anchored))
+      (when (get anchored line)
+        (set! current (p/code-nth read next))
+        (set! next (+ next 1)))
+      (push! (mut out) current))
+    out))
+
+;;; Rebuild CODE on its anchors; symbols lose the reader's template context
+;;; and resolve in the module being read, as a textual reader's would.
+(defn relocate [(c (mut Cx)) (code Code) (anchors (ArrayList Code)) (line i64)] (-> Code)
+  (if (origin? code)
+      (relocate (mut c) (p/code-nth code 2) anchors (p/code-int (p/code-nth code 1)))
+      (let [anchor (get anchors line)]
+        (cond (p/code-sym? code) (p/datum->syntax (p/code-nth anchor 0) (p/syntax->datum code))
+              (or (p/code-list? code) (p/code-vector? code))
+                (let [(mut items) (p/code-list-new)]
+                  (for i (range 0 (p/code-count code))
+                    (push! (mut items) (relocate (mut c) (p/code-nth code i) anchors line)))
+                  (p/code-list-like (if (p/code-vector? code) code anchor) (p/code-list-done items)))
+              :else code))))
+
