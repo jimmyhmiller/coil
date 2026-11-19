@@ -40,23 +40,28 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 
 ## Status (2026-11-18)
 
-- `tests/run.sh`: 15/15. Hello world with `println` builds through the full stdlib on both backends in 0.15 s; the reference takes 0.13 s.
-- Corpus: 0/9. Each program is blocked by a missing feature:
-  - `pattern-*` destructuring primitives (memory)
-  - `code-call-scope`, used by comptime (sums_match)
-  - struct options `:hidden`, `:packed`, `:align` (types_traits)
-  - `export-c` (ffi_abi), `defcc` (machine_code)
-  - arity of variadic calls (numerics:97)
-  - deriving for the generic struct pattern (ownership)
-  - ownership: Drop elaboration is not implemented at all.
-- Explicit "not implemented yet" errors: `export-c`, `transform`, `transform-once`, `checker`, `static-assert`, SIMD inline IR.
+- `tests/run.sh`: 25/25. Each program is compared on exit status and stdout, against the reference, on both backends.
+- Corpus: **ownership passes** on native and LLVM (127 checks: drop order, moves, temporaries, defers, match, forget/take!). The other programs stop at a later missing feature:
+  - comptime machinery: `code-call-scope`, `code-known-value`, `code-without-locals`, `code-hoist`, `code-lift`, `code-specialized-value` (comptime, sums_match)
+  - `static-assert` (comptime), `export-c` (ffi_abi), `defcc` (machine_code)
+  - hidden fields (types_traits), 128-bit integers (numerics), `write-view!` (control_collections)
+  - nested patterns in match arms, which are refused explicitly
+  - static move checking (use after move) is not done; drops are right at runtime.
+- Explicit "not implemented yet" errors: `export-c`, `transform`, `transform-once`, `checker`, `static-assert`, SIMD inline IR, hidden fields, custom struct options, nested arm patterns.
+
+## Where things are
+
+- **Ownership:**
+  - Policy as rules in `src/ownership.logic`: `needs_drop`, `affine`, `drop_steps`, `forget`/`take!`.
+  - The walk that marks moves and drops: `src/elaborate.loom`.
+  - Drop flags, cleanups and drop glue: the end of `src/lower.loom`.
+- **Layouts:** `src/layout.logic`, with every layout mistake as a rule.
+- **Bitfields, destructuring, match, defer, operators:** typing rules in `src/forms.judge`.
 
 ## Next
 
-1. Keep moving checking out of `check.loom` into `.judge` and `.logic`.
-   - Calls: classify the callee in logic; let rules choose the path.
-   - Quasiquote templates as rules.
-   - Implement the `pattern-*` primitives as rules.
-2. A lowering language for `lower.loom`: control-flow templates and value/memory conventions.
-3. The corpus long tail, then ownership (Drop elaboration as rules), then self-hosting (run the readers in `dsls/` through the engine).
-4. x86-64/ELF target selection, Linux.
+1. Comptime: give the macro engine the checker's scope at a call (`code-call-scope`), then the other comptime operations, then `static-assert` through the JIT.
+2. Move the remaining checking out of `check.loom` into `.judge`/`.logic`: calls, quasiquote templates. Write the elaboration walk as rewrite rules.
+3. Static move checking as a dataflow relation.
+4. 128-bit integers, hidden fields, export-c, defcc.
+5. A lowering language for `lower.loom`; self-hosting; x86-64/ELF.
