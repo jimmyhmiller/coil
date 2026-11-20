@@ -14,6 +14,12 @@ cat > "$wrapper" <<EOF
 exec "$here/tests/capped.sh" "${REWRITE:-$here/build/debug/rewrite}" "\$@"
 EOF
 chmod +x "$wrapper"
+# The tools `coil NAME` runs beside the compiler, beside the wrapper too.
+for tool in coil-fmt; do
+  printf '#!/bin/bash\nexec "%s" "%s" "$@"\n' "$here/tests/capped.sh" \
+    "$(dirname "${REWRITE:-$here/build/debug/rewrite}")/$tool" > "$out_dir/$tool"
+  chmod +x "$out_dir/$tool"
+done
 cli_sections="run usage reference new-project check fmt lint objects cross cimport cexport debuginfo sanitizers safety-traps debug-checks debug-allocator crash test-runner fuzz"
 suites=${*:-"meta readers projects $(for s in $cli_sections; do printf 'cli:%s ' "$s"; done)"}
 total_ok=0; total_fail=0
