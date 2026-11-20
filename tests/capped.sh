@@ -4,11 +4,19 @@
 # resident memory and stops it past CAP_MB (default 4096) or CAP_SECONDS
 # (default 300). Exits as the command does; 137 when it was stopped, with the
 # reason on stderr.
+# CAP_ARGV0, when set, is the name the command is run under (its argv[0]),
+# for a wrapper that stands in for the command.
 # Usage: tests/capped.sh COMMAND ARGS...
 cap_mb=${CAP_MB:-4096}
 cap_seconds=${CAP_SECONDS:-300}
 # A background job's stdin is /dev/null unless given: the command reads ours.
-"$@" <&0 &
+if [ -n "$CAP_ARGV0" ]; then
+  argv0=$CAP_ARGV0
+  unset CAP_ARGV0
+  (exec -a "$argv0" "$@") <&0 &
+else
+  "$@" <&0 &
+fi
 pid=$!
 start=$SECONDS
 # The memory of the command and every process it started, in KB.

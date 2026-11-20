@@ -10,13 +10,15 @@ out_dir=${OUT_DIR:-$(mktemp -d)}
 mkdir -p "$out_dir"
 export COIL_STDLIB="${COIL_STDLIB:-$coil_root/src/stdlib}"
 wrapper="$out_dir/coil"
+# The compiler runs as the wrapper (its argv[0]), so it looks for the tools
+# it runs beside the wrapper, as it would beside itself.
 cat > "$wrapper" <<EOF
 #!/bin/bash
-exec "$here/tests/capped.sh" "${REWRITE:-$here/build/debug/rewrite}" "\$@"
+CAP_ARGV0="\$0" exec "$here/tests/capped.sh" "${REWRITE:-$here/build/debug/rewrite}" "\$@"
 EOF
 chmod +x "$wrapper"
 # The tools `coil NAME` runs beside the compiler, beside the wrapper too.
-for tool in coil-fmt; do
+for tool in coil-fmt coil-balance; do
   printf '#!/bin/bash\nexec "%s" "%s" "$@"\n' "$here/tests/capped.sh" \
     "$(dirname "${REWRITE:-$here/build/debug/rewrite}")/$tool" > "$out_dir/$tool"
   chmod +x "$out_dir/$tool"
