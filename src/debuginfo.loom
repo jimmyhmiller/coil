@@ -1,0 +1,310 @@
+// The debugging information of a program compiled for a debugger: its
+// entries (debug.dwarf) and its line program, as the object's __DWARF
+// sections. What is described and how is debuginfo.logic's; where each
+// piece of code came from is what the backend recorded as it compiled
+// (DebugFunction).
+//
+// The unit holds a subprogram for each function, its parameters, and each
+// local in a lexical block that is the code where it holds its value; the
+// types they have come after the functions. The entries are written twice:
+// once to learn where each type's entry is, once with those places, which
+// are the same both times since every reference is four bytes.
+use rewrite.model *;
+use rewrite.types *;
+use rewrite.lower *;
+use rewrite.diag *;
+use rewrite.debug-entries as entries;
+use rewrite.debuginfo-rules as rules;
+use dwarf.rt as dw;
+use object.rt as objects;
+
+// What the backend made of a function compiled for a debugger: where its
+// code is in the text and how long it is; for each place in the code an
+// instruction's starts, the CIR value it is (+ 1); and how far each of the
+// function's locals (DebugVar) is from the frame base, 0 for nowhere.
+record DebugFunction { lowered: Lowered, address: i64, size: i64, row_at: List[i64], row_from: List[i64], offsets: List[i64] }
+
+// A part of a description: a type, or a sum's tag, payload, or variant.
+data Part {
+  PType(ty: Type),
+  PTag(def: SumDef, key: Text),
+  PPayload(def: SumDef, args: List[Type], key: Text, size: i64),
+  PVariant(variant: Variant, args: List[Type], key: Text),
+}
+
+record Dwarf {
+  w: Ptr[val dw::Writer],
+  lines: Ptr[val dw::Lines],
+  sources: Sources,
+  // Where each source's lines start.
+  starts: Map[i64, List[i64]],
+  // Each part's entry, by its name: where the last writing put it.
+  at: Map[Text, i64],
+  // The parts whose entries are to be written, and those already asked for.
+  pending: List[Part],
+  asked: Map[Text, bool],
+}
+
+// The sections, for an object whose text is TEXT_SIZE bytes: the unit NAME,
+// compiled in DIR.
+fn debug_sections(sources: Sources, u: Unit, fns: List[DebugFunction], text_size: i64, name: Text, dir: Text) -> Ptr[val objects::Sections] {
+  let d = Dwarf { w: dw::writer_new(), lines: dw::lines_new(), sources: sources, starts: Map[i64, List[i64]](),
+                  at: Map[Text, i64](), pending: List[Part](), asked: Map[Text, bool]() };
+  line_program(d, fns);
+  write_unit(d, u, fns, text_size, name, dir);
+  d.w = dw::writer_new();
+  d.pending = List[Part]();
+  d.asked = Map[Text, bool]();
+  write_unit(d, u, fns, text_size, name, dir);
+  let secs = objects::sections_new();
+  let debug = 0x02000000;
+  objects::add!(secs, "__debug_abbrev", "__DWARF", debug, loom::array_slice(entries::abbreviations()));
+  let info = objects::add!(secs, "__debug_info", "__DWARF", debug, loom::array_slice(dw::info(d.w)));
+  for i in 0..dw::address_count(d.w) { objects::reloc!(secs, info, dw::address_at(d.w, i), 1, 3); }
+  objects::add!(secs, "__debug_str", "__DWARF", debug, loom::array_slice(dw::strings(d.w)));
+  let line = objects::add!(secs, "__debug_line", "__DWARF", debug, loom::array_slice(dw::line_bytes(d.lines)));
+  for i in 0..dw::line_address_count(d.lines) { objects::reloc!(secs, line, dw::line_address_at(d.lines, i), 1, 3); }
+  secs
+}
+
+// ---- places ------------------------------------------------------------------------
+
+// A place in the source as lowering made it (lower.loom: source_place): its
+// file's number in the line program, its line and its column.
+record Place { file: i64, line: i64, column: i64 }
+
+fn place_of(d: Dwarf, place: u64) -> Option[Place] {
+  if place == 0 as u64 { return None; }
+  let source = ((place >> 32) as i64) - 1;
+  let offset = (place & 0xffffffff as u64) as i64;
+  match source_of(d.sources, source) {
+    Some(src) => {
+      let starts = line_starts(d, source, src.text);
+      // The last line that starts at or before the offset.
+      var lo = 0;
+      var hi = len(starts) - 1;
+      while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if starts[mid] <= offset { lo = mid; } else { hi = mid - 1; }
+      }
+      Some(Place { file: dw::file!(d.lines, shown_path(d.sources, src.path)), line: lo + 1, column: offset - starts[lo] + 1 })
+    }
+    None => None,
+  }
+}
+
+fn line_starts(d: Dwarf, source: i64, text: Text) -> List[i64] {
+  match d.starts.find(source) {
+    Some(s) => s,
+    None => {
+      let s = List[i64]();
+      s.push(0);
+      for i in 0..len(text) { if text[i] == '\n' { s.push(i + 1); } }
+      d.starts.put(source, s);
+      s
+    }
+  }
+}
+
+fn place_at(d: Dwarf, at: Syntax) -> Option[Place] {
+  match source_place(at) { Some(p) => place_of(d, p), None => None }
+}
+
+// ---- the line program ----------------------------------------------------------------
+
+// Each function a sequence: its start at the line its definition is on (a
+// debugger stops for the function at the row after it), then a row where the
+// place its code came from changes.
+fn line_program(d: Dwarf, fns: List[DebugFunction]) {
+  for df in fns {
+    dw::start!(d.lines, df.address);
+    var last = 0 as u64;
+    match source_place(df.lowered.at) {
+      Some(place) => match place_of(d, place) {
+        Some(p) => { dw::row!(d.lines, df.address, p.file, p.line, p.column); last = place; }
+        None => {}
+      },
+      None => {}
+    }
+    for i in 0..len(df.row_at) {
+      let place = df.lowered.body.locs[df.row_from[i] - 1];
+      if place != 0 as u64 and place != last {
+        match place_of(d, place) {
+          Some(p) => dw::row!(d.lines, df.address + df.row_at[i], p.file, p.line, p.column),
+          None => {}
+        }
+        last = place;
+      }
+    }
+    dw::end_sequence!(d.lines, df.address + df.size);
+  }
+  dw::finish!(d.lines);
+}
+
+// ---- the unit ---------------------------------------------------------------------
+
+fn write_unit(d: Dwarf, u: Unit, fns: List[DebugFunction], text_size: i64, name: Text, dir: Text) {
+  dw::unit_begin!(d.w);
+  entries::unit(d.w, rules::producer(), rules::language(), name, dir, 0, 0, text_size);
+  let frame = loom::array_slice(dw::reg(rules::frame_register(u.arch)));
+  for df in fns { write_function(d, u, df, frame); }
+  // The types the functions' locals have, and theirs in turn.
+  var i = 0;
+  while i < len(d.pending) {
+    write_part(d, d.pending[i]);
+    i += 1;
+  }
+  dw::end!(d.w);
+  dw::unit_end!(d.w);
+}
+
+fn write_function(d: Dwarf, u: Unit, df: DebugFunction, frame: Text) {
+  let l = df.lowered;
+  let decl = match place_at(d, l.at) { Some(p) => p, None => Place { file: 0, line: 0, column: 0 } };
+  entries::subprogram(d.w, u.names[l.symbol], decl.file, decl.line, df.address, df.size, frame);
+  for k in 0..len(l.vars) {
+    let v = l.vars[k];
+    if v.param { write_var(d, v, df.offsets[k], true); }
+  }
+  // Each local in a block from its store to the end of its scope, a block
+  // inside the blocks of the locals whose scopes are around it.
+  let open = List[i64]();
+  for k in 0..len(l.vars) {
+    let v = l.vars[k];
+    if not v.param {
+      while len(open) > 0 and not inside?(v, l.vars[open[len(open) - 1]]) {
+        dw::end!(d.w);
+        open.truncate(len(open) - 1);
+      }
+      let low = code_at(df, v.start, 0);
+      let high = if v.end < 0 { df.size } else { code_at(df, v.end, df.size) };
+      entries::lexical(d.w, df.address + low, if high > low { high - low } else { 0 });
+      write_var(d, v, df.offsets[k], false);
+      open.push(k);
+    }
+  }
+  for _ in open { dw::end!(d.w); }
+  dw::end!(d.w);
+}
+
+// Whether local V's scope is inside OUTER's.
+fn inside?(v: DebugVar, outer: DebugVar) -> bool {
+  v.start >= outer.start and (outer.end < 0 or (v.end >= 0 and v.end <= outer.end))
+}
+
+// Where in the function the code made from CIR value V on starts: the first
+// instruction made from it or a later value; OTHERWISE when there is none.
+fn code_at(df: DebugFunction, v: i64, otherwise: i64) -> i64 {
+  for i in 0..len(df.row_at) { if df.row_from[i] - 1 >= v { return df.row_at[i]; } }
+  otherwise
+}
+
+fn write_var(d: Dwarf, v: DebugVar, offset: i64, param: bool) {
+  if offset == 0 or not described?(v.ty) { return; }
+  let decl = match place_at(d, v.at) { Some(p) => p, None => Place { file: 0, line: 0, column: 0 } };
+  let location = loom::array_slice(dw::fbreg(offset));
+  let ty = type_ref(d, v.ty);
+  if param { entries::parameter(d.w, v.name, decl.file, decl.line, ty, location); }
+  else { entries::local(d.w, v.name, decl.file, decl.line, ty, location); }
+}
+
+// ---- types --------------------------------------------------------------------------
+
+// Whether a type is described: a rule says how, and what it is made of is
+// described too.
+fn described?(t: Type) -> bool {
+  match rules::shape(t) {
+    Some(SArray(element, _)) => described?(element),
+    Some(_) => true,
+    None => false,
+  }
+}
+
+// Where T's entry is, asking for it to be written.
+fn type_ref(d: Dwarf, t: Type) -> i64 { part_ref(d, rules::type_key(t), PType(t)) }
+
+fn part_ref(d: Dwarf, key: Text, part: Part) -> i64 {
+  if not d.asked.has?(key) {
+    d.asked.put(key, true);
+    d.pending.push(part);
+  }
+  match d.at.find(key) { Some(at) => at, None => 0 }
+}
+
+fn write_part(d: Dwarf, part: Part) {
+  match part {
+    PType(t) => write_type(d, t),
+    PTag(def, key) => {
+      d.at.put(key, dw::at(d.w));
+      entries::enumeration(d.w, key, rules::tag_bytes());
+      for v in def.variants { entries::enumerator(d.w, rules::variant_name(v), v.index); }
+      dw::end!(d.w);
+    }
+    PPayload(def, args, key, size) => {
+      d.at.put(key, dw::at(d.w));
+      entries::union_type(d.w, key, size);
+      for v in def.variants {
+        if len(v.fields) > 0 {
+          let vkey = rules::variant_struct_name(rules::type_key(TSum(def, args)), v);
+          entries::member(d.w, rules::variant_name(v), part_ref(d, vkey, PVariant(v, args, vkey)), 0);
+        }
+      }
+      dw::end!(d.w);
+    }
+    PVariant(v, args, key) => {
+      d.at.put(key, dw::at(d.w));
+      entries::structure(d.w, key, payload_bytes(v.fields, v.sum.tparams, args));
+      let offsets = payload_offsets(v.fields, v.sum.tparams, args);
+      for i in 0..len(v.fields) {
+        let ft = subst(v.fields[i].ty, v.sum.tparams, args);
+        if described?(ft) { entries::member(d.w, v.fields[i].name, type_ref(d, ft), offsets[i] - rules::payload_offset()); }
+      }
+      dw::end!(d.w);
+    }
+  }
+}
+
+fn write_type(d: Dwarf, t: Type) {
+  let key = rules::type_key(t);
+  d.at.put(key, dw::at(d.w));
+  match rules::shape(t) {
+    Some(SBase(encoding, size)) => { entries::base(d.w, key, encoding, size); }
+    Some(SPointer(to)) => if described?(to) { entries::pointer(d.w, type_ref(d, to)); } else { entries::opaque_pointer(d.w); },
+    Some(SOpaque) => { entries::opaque_pointer(d.w); }
+    Some(SSlice(element)) => {
+      entries::structure(d.w, key, 16);
+      entries::member(d.w, "data", type_ref(d, TPtr(element)), 0);
+      entries::member(d.w, "len", type_ref(d, TInt(64, true)), 8);
+      dw::end!(d.w);
+    }
+    Some(SArray(element, count)) => {
+      entries::array(d.w, type_ref(d, element));
+      entries::subrange(d.w, count);
+      dw::end!(d.w);
+    }
+    Some(SStruct(def, args)) => {
+      entries::structure(d.w, key, size_of(t));
+      let layout = struct_layout(def, args);
+      for i in 0..len(def.stored) {
+        let f = def.stored[i];
+        let ft = field_type(def, args, i);
+        if rules::described_field?(f) and described?(ft) { entries::member(d.w, f.name, type_ref(d, ft), layout.offsets[i]); }
+      }
+      dw::end!(d.w);
+    }
+    Some(SSum(def, args)) => {
+      entries::structure(d.w, key, size_of(t));
+      let tag = rules::tag_name(key);
+      entries::member(d.w, "tag", part_ref(d, tag, PTag(def, tag)), 0);
+      var payload = false;
+      for v in def.variants { if len(v.fields) > 0 { payload = true; } }
+      if payload {
+        let p = rules::payload_name(key);
+        entries::member(d.w, "payload", part_ref(d, p, PPayload(def, args, p, size_of(t) - rules::payload_offset())),
+                        rules::payload_offset());
+      }
+      dw::end!(d.w);
+    }
+    None => fail "debug info: a type no rule describes was asked for: {key}",
+  }
+}
