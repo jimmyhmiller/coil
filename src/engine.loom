@@ -15,6 +15,7 @@ use rewrite.lower *;
 use rewrite.native *;
 use rewrite.meta *;
 use rewrite.host *;
+use coil.reader as rd;
 use declarative.rt.image as image;
 use declarative.rt.jit as jit;
 use declarative.a64.target as isa;
@@ -532,7 +533,8 @@ fn run_transforms(c: Compiler, before: bool) -> Result[bool] {
       let program = if before { read_program_code(c, reg.own, reg.form) } else { try program_code(c, reg.own, reg.form) };
       let args = List[Syntax]();
       args.push(program);
-      let result = try run_macro(c, m, f, args, reg.form);
+      let ran = try run_macro(c, m, f, args, reg.form);
+      let result = if before { try staged(c, ran, reg.form) } else { ran };
       reg.done = true;
       if try apply_program(c, program, result, reg.form) {
         changing = true;
@@ -544,6 +546,125 @@ fn run_transforms(c: Compiler, before: bool) -> Result[bool] {
     round += 1;
   }
   Ok(true)
+}
+
+// ---- staged metacompilation -----------------------------------------------------
+//
+// A before-expand transform may give back, among a module's forms:
+//
+//   (stage MARKER FORM…)   an increment of the program that runs while
+//                          compiling: FORM… are compiled apart and never join
+//                          the program; each increment has the ones before it
+//                          in scope.
+//   (MARKER ENTRY ARG…)    a request: the staged ENTRY run on ARG…, its result
+//                          standing where the request was; the transforms then
+//                          run again on what that made (the language resumes).
+//
+// A request is known by a marker a (stage …) declared, never by its spelling,
+// so quoted syntax and runtime data spelled alike stay what they are.
+fn staged(c: Compiler, result: Syntax, at: Syntax) -> Result[Syntax] {
+  if not loom::syntax_list?(result) { return Ok(result); }
+  let wrapped = loom::syntax_count(result) > 0 and loom::syntax_symbol_is?(loom::syntax_nth(result, 0), "do");
+  let records = List[Syntax]();
+  for item in loom::syntax_items_from(result, if wrapped { 1 } else { 0 }) {
+    if not loom::syntax_list?(item) or loom::syntax_count(item) < 1 or not loom::syntax_symbol?(loom::syntax_nth(item, 0)) {
+      records.push(item);
+      continue;
+    }
+    let name = loom::syntax_name(loom::syntax_nth(item, 0));
+    let kept = List[Syntax]();
+    kept.push(loom::syntax_nth(item, 0));
+    var any = false;
+    for f in loom::syntax_items_from(item, 1) {
+      match f {
+        #(stage $marker $body...) => { try stage_increment(c, name, marker, body); any = true; }
+        _ => kept.push(f),
+      }
+    }
+    records.push(if any { loom::make_sequence(kept, false, item) } else { item });
+  }
+  // The requests, each answered by its entry.
+  let out = List[Syntax]();
+  if wrapped { out.push(loom::syntax_nth(result, 0)); }
+  for r in records { out.push(try requests_answered(c, r)); }
+  Ok(loom::make_sequence(out, false, result))
+}
+
+fn marker_key(s: Syntax) -> Text { "{loom::syntax_name(s)}#{s.hyg}" }
+
+// An increment of MODULE's compile-time program: its forms as data (a
+// separate compilation, its names its own), with the earlier increments'
+// definitions in scope.
+fn stage_increment(c: Compiler, module: Text, marker: Syntax, body: List[Syntax]) -> Result[bool] {
+  if not loom::syntax_symbol?(marker) { reject "stage: expected (stage MARKER FORM...), MARKER a symbol" at marker; }
+  c.stage_markers.put(marker_key(marker), true);
+  let earlier = match c.stages.find(module) { Some(xs) => xs, None => { let xs = List[Module](); c.stages.put(module, xs); xs } };
+  let name = "{module}%stage{len(earlier) + 1}";
+  let forms = List[Syntax]();
+  for e in earlier {
+    let imp = List[Syntax]();
+    imp.push(loom::make_symbol("import", marker));
+    imp.push(loom::make_string(e.name, marker));
+    imp.push(loom::make_keyword("use", marker));
+    imp.push(loom::make_symbol("*", marker));
+    forms.push(loom::make_sequence(imp, false, marker));
+  }
+  for f in body { forms.push(as_datum(f)); }
+  let m = new_module(name, marker.source, "", forms);
+  c.modules.put(name, m);
+  c.module_order.push(name);
+  earlier.push(m);
+  try index_module(c, m);
+  Ok(true)
+}
+
+// S with every identifier's context removed, as syntax->datum removes one's.
+fn as_datum(s: Syntax) -> Syntax {
+  if loom::syntax_list?(s) or loom::syntax_vector?(s) {
+    let items = List[Syntax]();
+    for x in loom::syntax_items_from(s, 0) { items.push(as_datum(x)); }
+    return loom::make_sequence(items, loom::syntax_vector?(s), s);
+  }
+  if loom::syntax_symbol?(s) {
+    let node = loom::make_symbol(loom::syntax_name(s), s);
+    node.hyg = 0;
+    node.hmod = rd::no_hmod();
+    return node;
+  }
+  s
+}
+
+// S with each request in it answered, innermost first.
+fn requests_answered(c: Compiler, s: Syntax) -> Result[Syntax] {
+  if not loom::syntax_list?(s) and not loom::syntax_vector?(s) { return Ok(s); }
+  let items = List[Syntax]();
+  for x in loom::syntax_items_from(s, 0) { items.push(try requests_answered(c, x)); }
+  if loom::syntax_list?(s) and len(items) >= 2 and loom::syntax_symbol?(items[0]) and c.stage_markers.has?(marker_key(items[0])) {
+    let entry = items[1];
+    if not loom::syntax_symbol?(entry) { reject "stage: a request names its entry, (MARKER ENTRY ARG...)" at s; }
+    let local = last_name_part(loom::syntax_name(entry));
+    let args = List[Syntax]();
+    for i in 2..len(items) { args.push(items[i]); }
+    // The newest increment that declares it, of any module's program.
+    for module in c.module_order {
+      match c.stages.find(module) {
+        Some(increments) => {
+          var k = len(increments) - 1;
+          while k >= 0 {
+            let inc = increments[k];
+            match inc.decls.find(local) {
+              Some(DFunc(f)) => return run_macro(c, inc, f, args, s),
+              _ => {}
+            }
+            k -= 1;
+          }
+        }
+        None => {}
+      }
+    }
+    reject "stage: no staged entry named {loom::syntax_name(entry)}" at entry;
+  }
+  Ok(loom::make_sequence(items, loom::syntax_vector?(s), s))
 }
 
 // The modules RESULT gives back that are not those PROGRAM gave the
