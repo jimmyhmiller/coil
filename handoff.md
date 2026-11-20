@@ -227,15 +227,18 @@ The default profile is the library's own checkers (`coil.lint.default` → `stdl
 
 ## Next
 
-Reference harness 2026-11-20 (late): cross 35/36 (wasm left), projects 67/76 (units left), objects 32/42, sanitizers 7/7.
-Done this day: cross builds keep two worlds (`load.loom: World`, `enter_host`/`leave_host`; lazy program-world imports; a module failing as it loads says why it is in the program); 32-bit layouts (`types.loom: pointer_bytes`, process word 5); assembly per architecture (`src/assembly.logic`: shim constraints, call text, frame saving, x86-64/AArch64/RISC-V trampolines, `.byte`/`.inst`/`.insn`); LLVM modules declare datalayout and triple; logic folds `join` texts and run over ranges; a judge rule's conclusion type is the caller's want as a hint (a rule rewriting its form checks the rewrite as the form); native inputs per package (`LinkPackage`, `--dep-*`, provider checks, `COIL_NAMESPACE_ROOTS`).
+Reference harness 2026-11-20 (night): cross 35/36 (wasm left), projects 76/76, objects 37/42, debuginfo 8/8, sanitizers 7/7, cexport 12/12.
+Done this day, besides the morning's (worlds, 32-bit layouts, assembly.logic, logic `join`, judge hints, per-package native inputs):
+- **Object language** (`dsls/object`, `src/macho.object`): the declarative backend's `.layout` with the writer's own sections (`each x in sections { block contents { bytes x } }`, `offset(contents[x])`) and symbol binding (`symbols local first`, `s.local`, `s.weak`).
+- **Debug info**: the DWARF schema language (`dsls/dwarf`, `src/debug.dwarf`), `src/debuginfo.logic` (what is described and how), `src/debuginfo.loom` (native: unit, subprograms, parameters, locals in lexical blocks, types; line program from the quick plan's rows), `src/llvmdebug.loom` (the same as LLVM metadata). The debug profile is -O0 as the reference's; `-g`, `-g0`/`--no-debug`, `--no-dsym`; a link gathers a .dSYM. Native debug info only below -O2 (the backend's module keeps no rows; the reference compiles per function with `compile-debug!` there).
+- **Units** (`src/units.logic`, `src/units.loom`): build-unit, `--unit`, `prebuilt = true`, `(declare ...)` forms, forwarders for impl methods, weak instance statics (statics are named by their function), unit.key with the backend's settings and "up to date".
+- An aggregate loaded and stored is moved (memmove); `COIL_CODEGEN_TIMINGS`; a returns-twice function makes no LLVM tail calls.
 
-1. **Debug info** (in progress; 6 debuginfo tests). Plan:
-   - the backend half exists upstream: the quick plan (`dst::State`) records rows (code offset per CIR value), followed values' locations (`track`, `loc-row/-track/-what`) and frame-object distances (`dregs::object-distance`) when `rows` is set; CIR has `set-loc!`.
-   - our own object language (`dsls/object/`, a superset of upstream's `.layout`, which is the dependency's reader) so the Mach-O object gets `__DWARF` sections with their relocations (dsymutil keeps a DIE only when its address has a relocation); `src/macho.object` from upstream's `a64/macho.layout` with provenance.
-   - a DWARF language (`dsls/dwarf/`): entries and their attributes' forms as a schema, compiled to the abbreviation table and a writer per entry; line programs and location expressions in its runtime.
-   - content rules in `src/` (functions, lines, parameters and locals by followed value or frame object, base/struct/sum types), lowering setting source positions; `build -g` runs dsymutil and leaves no object; then the LLVM `-g` path (`!dbg` metadata).
-2. Units (build-unit/--unit, prebuilt), build-provider, build-library-state, the lint profile cache.
-3. Program queries that need recorded lookups (see Not yet), i256, inline LLVM IR parsed and verified as LLVM does (`llvm-ir: could not parse IR`, dominance), emit-obj writing through a temporary.
-4. The wasm backend.
-5. Keep draining `check.loom` into rules (calls.logic …); lowering as a language; `inline-ir.loom`'s hand tokenizer as a grammar.
+Left, by size:
+1. **Compile-time code ahead of time**: `build-provider` (a reader's image + metadata, `--reader-artifact`, digests) and the lint profile cache (`$COIL.lint-profile`) both need compile-time code built into a loadable image. The JIT links `coil.host.*` to the compiler's own addresses; an artifact needs the compiler to export those operations under stable names (or our image format loaded by our loader), and the meta runtime's state installed in it.
+2. **Program queries** that need recorded lookups: `meta/dependencies`/`dependents` (the reference records at its six declaration lookups and field reads, with `(struct T-dyn)` for a dyn), `field-uses`, `cast-structs`, `definition-declaration`, `program-modules`, `module-header`, `module-impls`, `code-definition-form`, `code-resolved-uses`.
+3. **Inline LLVM IR as LLVM reads it**: a grammar for the IR subset (replacing inline-ir.loom's tokenizer), LLVM's parse messages (`llvm-ir: could not parse IR: "coil_llvm_ir:L:C: error: expected instruction opcode..."`) and the verifier's dominance check; emit-obj leaving the old output on failure.
+4. **Integers wider than 128 bits** (i256 literals, LLVM): CIR holds words and 128-bit values only.
+5. **The wasm backend**; `build-library-state`; debug info at -O2 (per-function `compile-debug!`).
+6. Not applicable: tests that count the reference's internal traces (`frontend.expand.round.resolve` tower generations, `reader.unit.released`/`kept`).
+7. Keep draining `check.loom` into rules; lowering as a language.
