@@ -216,7 +216,7 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 - **guide, cheatsheet, doc, namespace, namespaces**: `src/guide.logic` (the topic table, search ranking, excerpts), `src/docs.logic` (`;;;` documentation, definition kinds, the library's internal namespaces), glue `src/library.loom`; the text is the reference documents beside the library (`STDLIB/../../docs/reference`). Identical to the reference on every bundled namespace; harness reference section 26/26.
 - **balance**: `coil balance` runs `coil-balance` (`[artifacts.coil-balance]`, entry `dsls/balance-entry.coil`): `src/tokens.syntax` reads any text as a flat token stream; `src/balance.logic` is every decision (regions at column-0 openers, the indent rule and when a line's own closers overrule it, where a closer goes and when that is a guess, which stray closer may be deleted, the fallback, each refusal's code and sentence, the log's causes); `src/balance.loom` walks, plans, applies, verifies and logs. `tests/balance.sh` compares with the reference on the library and ~2500 damaged copies (all the same).
 - **repl** (`src/repl.logic` what a submission defines and how a value prints; `src/repl.loom` the session as source, checked and run by child compiles; `check --repl-show` classifies the value), **interp** (main run in this process, its code loaded like compile-time code but compiled as a build compiles it: `engine.loom: interpret`), **cheader** (`src/cheader.logic`: C declarators inside out, describable types, reserved words, namesakes, layouts, every mistake), **stage dumps** (`src/dumps.loom`; `dump-read` byte-identical; each stage fails only on its own or an earlier stage's mistakes, `diagnostics.logic: mistake_stage`), **cimport** layout (`cimport.logic: output_rank`).
-- **Not yet**: verify's lint profile cache (`$COIL.lint-profile`), build-unit/--unit, build-provider, sanitizers, debug info, `meta/dependencies` (needs the reference's internal method names), the phase split for cross builds (below).
+- **Not yet**: verify's lint profile cache (`$COIL.lint-profile`), build-unit/--unit, build-provider, build-library-state, debug info, the program queries that need recorded lookups (`meta/dependencies`/`dependents`, `field-uses`, `cast-structs`, `definition-declaration`, `program-modules`, `module-header`, `module-impls`, `code-definition-form`, `code-resolved-uses`).
 
 ## Lint (next; design)
 
@@ -227,10 +227,15 @@ The default profile is the library's own checkers (`coil.lint.default` → `stdl
 
 ## Next
 
-Reference harness 2026-11-20: 441 → ~470 of 529 (run, usage, reference, new-project, fmt, cexport, cimport, test-runner, safety-traps, debug-checks, debug-allocator, crash all pass in full).
-0. **Cross builds need a phase split.** Code that runs inside the compiler is the host's: a function compile-time code reaches must be expanded (and lowered) for the host, with target-os/arch answering the host, while the program's copy answers for the target; and a module only compile-time code uses (coil.fs in a bare-metal build) is not in the program, which `os/requires-os` must respect and explain ("`coil.fs` is in the program because …"). Plan: a host-checked body per function (`c.host_bodies` by symbol) in cross builds, used by compile-time lowering and reachability; phase-membership of modules by what phase-0 code references. ~7 cross tests.
-1. **32-bit targets**: layouts assume 8-byte pointers and registers (WORD); wasm32/riscv32 need 4 (sizeof answers, `.insn` operands as i32, RISC-V shim trampolines are written only for AArch64).
-2. Units (build-unit/--unit, prebuilt), `--dep-*` providers, build-provider.
-3. Inline LLVM IR with branches (a CFG and the verifier's dominance check), i256 literals, `--meta-opt`, emit-obj writing through a temporary.
-4. Sanitizers (LLVM attributes + clang runtime), DWARF debug info, the wasm backend.
-5. Keep draining `check.loom` into rules (calls.logic …); lowering as a language.
+Reference harness 2026-11-20 (late): cross 35/36 (wasm left), projects 67/76 (units left), objects 32/42, sanitizers 7/7.
+Done this day: cross builds keep two worlds (`load.loom: World`, `enter_host`/`leave_host`; lazy program-world imports; a module failing as it loads says why it is in the program); 32-bit layouts (`types.loom: pointer_bytes`, process word 5); assembly per architecture (`src/assembly.logic`: shim constraints, call text, frame saving, x86-64/AArch64/RISC-V trampolines, `.byte`/`.inst`/`.insn`); LLVM modules declare datalayout and triple; logic folds `join` texts and run over ranges; a judge rule's conclusion type is the caller's want as a hint (a rule rewriting its form checks the rewrite as the form); native inputs per package (`LinkPackage`, `--dep-*`, provider checks, `COIL_NAMESPACE_ROOTS`).
+
+1. **Debug info** (in progress; 6 debuginfo tests). Plan:
+   - the backend half exists upstream: the quick plan (`dst::State`) records rows (code offset per CIR value), followed values' locations (`track`, `loc-row/-track/-what`) and frame-object distances (`dregs::object-distance`) when `rows` is set; CIR has `set-loc!`.
+   - our own object language (`dsls/object/`, a superset of upstream's `.layout`, which is the dependency's reader) so the Mach-O object gets `__DWARF` sections with their relocations (dsymutil keeps a DIE only when its address has a relocation); `src/macho.object` from upstream's `a64/macho.layout` with provenance.
+   - a DWARF language (`dsls/dwarf/`): entries and their attributes' forms as a schema, compiled to the abbreviation table and a writer per entry; line programs and location expressions in its runtime.
+   - content rules in `src/` (functions, lines, parameters and locals by followed value or frame object, base/struct/sum types), lowering setting source positions; `build -g` runs dsymutil and leaves no object; then the LLVM `-g` path (`!dbg` metadata).
+2. Units (build-unit/--unit, prebuilt), build-provider, build-library-state, the lint profile cache.
+3. Program queries that need recorded lookups (see Not yet), i256, inline LLVM IR parsed and verified as LLVM does (`llvm-ir: could not parse IR`, dominance), emit-obj writing through a temporary.
+4. The wasm backend.
+5. Keep draining `check.loom` into rules (calls.logic …); lowering as a language; `inline-ir.loom`'s hand tokenizer as a grammar.
