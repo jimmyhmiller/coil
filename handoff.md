@@ -216,7 +216,7 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 - **guide, cheatsheet, doc, namespace, namespaces**: `src/guide.logic` (the topic table, search ranking, excerpts), `src/docs.logic` (`;;;` documentation, definition kinds, the library's internal namespaces), glue `src/library.loom`; the text is the reference documents beside the library (`STDLIB/../../docs/reference`). Identical to the reference on every bundled namespace; harness reference section 26/26.
 - **balance**: `coil balance` runs `coil-balance` (`[artifacts.coil-balance]`, entry `dsls/balance-entry.coil`): `src/tokens.syntax` reads any text as a flat token stream; `src/balance.logic` is every decision (regions at column-0 openers, the indent rule and when a line's own closers overrule it, where a closer goes and when that is a guess, which stray closer may be deleted, the fallback, each refusal's code and sentence, the log's causes); `src/balance.loom` walks, plans, applies, verifies and logs. `tests/balance.sh` compares with the reference on the library and ~2500 damaged copies (all the same).
 - **repl** (`src/repl.logic` what a submission defines and how a value prints; `src/repl.loom` the session as source, checked and run by child compiles; `check --repl-show` classifies the value), **interp** (main run in this process, its code loaded like compile-time code but compiled as a build compiles it: `engine.loom: interpret`), **cheader** (`src/cheader.logic`: C declarators inside out, describable types, reserved words, namesakes, layouts, every mistake), **stage dumps** (`src/dumps.loom`; `dump-read` byte-identical; each stage fails only on its own or an earlier stage's mistakes, `diagnostics.logic: mistake_stage`), **cimport** layout (`cimport.logic: output_rank`).
-- **Not yet**: verify's lint profile cache (`$COIL.lint-profile`), build-unit/--unit, build-provider, build-library-state, debug info, the program queries that need recorded lookups (`meta/dependencies`/`dependents`, `field-uses`, `cast-structs`, `definition-declaration`, `program-modules`, `module-header`, `module-impls`, `code-definition-form`, `code-resolved-uses`).
+- **Done since**: the lint profile cache, build-unit/--unit, build-provider, build-library-state (says it keeps none), debug info and every program query (see Next).
 
 ## Lint (next; design)
 
@@ -227,18 +227,24 @@ The default profile is the library's own checkers (`coil.lint.default` → `stdl
 
 ## Next
 
-Reference harness 2026-11-20 (night): cross 35/36 (wasm left), projects 76/76, objects 37/42, debuginfo 8/8, sanitizers 7/7, cexport 12/12.
+Reference harness 2026-11-20 (evening): 529 ok, 6 failed — wasm 1, i256 literals 2, internal-trace tests 3 (tower generations; reader.unit released/kept).
 Done this day, besides the morning's (worlds, 32-bit layouts, assembly.logic, logic `join`, judge hints, per-package native inputs):
 - **Object language** (`dsls/object`, `src/macho.object`): the declarative backend's `.layout` with the writer's own sections (`each x in sections { block contents { bytes x } }`, `offset(contents[x])`) and symbol binding (`symbols local first`, `s.local`, `s.weak`).
 - **Debug info**: the DWARF schema language (`dsls/dwarf`, `src/debug.dwarf`), `src/debuginfo.logic` (what is described and how), `src/debuginfo.loom` (native: unit, subprograms, parameters, locals in lexical blocks, types; line program from the quick plan's rows), `src/llvmdebug.loom` (the same as LLVM metadata). The debug profile is -O0 as the reference's; `-g`, `-g0`/`--no-debug`, `--no-dsym`; a link gathers a .dSYM. Native debug info only below -O2 (the backend's module keeps no rows; the reference compiles per function with `compile-debug!` there).
 - **Units** (`src/units.logic`, `src/units.loom`): build-unit, `--unit`, `prebuilt = true`, `(declare ...)` forms, forwarders for impl methods, weak instance statics (statics are named by their function), unit.key with the backend's settings and "up to date".
 - An aggregate loaded and stored is moved (memmove); `COIL_CODEGEN_TIMINGS`; a returns-twice function makes no LLVM tail calls.
 
+Done 2026-11-20 (afternoon):
+- **Inline LLVM IR** as LLVM reads it: `src/llvmir.syntax` (the IR a body may hold), `src/llvmir.loom` (blocks, LLVM's dominance check), `src/llvmir.logic` (each instruction in CIR; LLVM's parse and verifier messages). Phis are CIR variables their predecessors set; each ret jumps to a join.
+- **Program queries**, all of them: `src/dependencies.logic` and `src/program.logic`. Each checked body is walked once (`check.loom: note_body`) for dependencies, field uses and pointer casts; `note_target` keeps the nodes resolved to each name; `note_binder` keeps each let's binder. Where ours answers differently on purpose is in the pad (source facts outside lint, cast order, `:unknown` toolchain, module order).
+- **Checking** now covers every impl method (as the reference's check does, called or not), and a code->code run checks its code base the same way. A method is named by its symbol in messages. A field mistake is the whole `(.f x)` form's. A def takes `:key value` annotations and a written type (`(def NAME :k v Type value)`), checked as the reference does; a typed const/def holds its value to the type (`const 'M.x': value has type A but declared B`), a literal fitted, `fnptr-of` (and a const's `fn`) read as the type.
+- **Compile-time code ahead of time** (`src/artifacts.logic`, `src/artifacts.loom`). An image is a real dylib. Its host calls go through exported slots (`coil.host-slot.OP`) that the loader fills; its syntax goes through `coil.syntax-slot.K`, which is filled with the node re-read at its span in its source. It carries its own meta runtime, started with the compiler's callbacks.
+  - `build-provider` publishes `DIR/KEY` (image + metadata), refuses semantic reflection with the reference's message, and is kept as it is when republished. `--reader-artifact` reads with it.
+  - The lint profile (`$COIL.lint-profile`, built by `build-lint-profile` in a child, checked by digest) gives each analysis's checkers compiled. `lint --verbose` says each analysis.
+- `--meta-opt=2/3` works again: `load_into` roots every function it loads by name.
+
 Left, by size:
-1. **Compile-time code ahead of time**: `build-provider` (a reader's image + metadata, `--reader-artifact`, digests) and the lint profile cache (`$COIL.lint-profile`) both need compile-time code built into a loadable image. The JIT links `coil.host.*` to the compiler's own addresses; an artifact needs the compiler to export those operations under stable names (or our image format loaded by our loader), and the meta runtime's state installed in it.
-2. **Program queries** that need recorded lookups: `meta/dependencies`/`dependents` (the reference records at its six declaration lookups and field reads, with `(struct T-dyn)` for a dyn), `field-uses`, `cast-structs`, `definition-declaration`, `program-modules`, `module-header`, `module-impls`, `code-definition-form`, `code-resolved-uses`.
-3. **Inline LLVM IR as LLVM reads it**: a grammar for the IR subset (replacing inline-ir.loom's tokenizer), LLVM's parse messages (`llvm-ir: could not parse IR: "coil_llvm_ir:L:C: error: expected instruction opcode..."`) and the verifier's dominance check; emit-obj leaving the old output on failure.
-4. **Integers wider than 128 bits** (i256 literals, LLVM): CIR holds words and 128-bit values only.
-5. **The wasm backend**; `build-library-state`; debug info at -O2 (per-function `compile-debug!`).
-6. Not applicable: tests that count the reference's internal traces (`frontend.expand.round.resolve` tower generations, `reader.unit.released`/`kept`).
-7. Keep draining `check.loom` into rules; lowering as a language.
+1. **Integers wider than 128 bits** (i256 literals, LLVM): CIR holds words and 128-bit values only.
+2. **The wasm backend**; debug info at -O2 (per-function `compile-debug!`).
+3. Not applicable: tests that count the reference's internal traces (`frontend.expand.round.resolve` tower generations, `reader.unit.released`/`kept`).
+4. Keep draining `check.loom` into rules; lowering as a language.
