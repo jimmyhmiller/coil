@@ -21,6 +21,7 @@ use native.cir as cir;
 use native.cir-ops as cop;
 use rewrite.inline-ir as inline;
 use rewrite.machine as machine;
+use rewrite.inlining as inlining;
 use rewrite.wide as wide;
 use rewrite.lanes-lower as lanes;
 
@@ -30,6 +31,9 @@ record Unit {
   // Code the compiler runs while compiling (a comptime, a metaprogram): its
   // divisions check for zero, which there is a mistake in the program.
   compile_time: bool,
+  // Whether a call of a small :inline (Always) function is lowered as its
+  // body (inlining.logic); the LLVM path leaves inlining to LLVM.
+  leaf_inlining: bool,
   // The function each is lowered into, again and again: what is kept of one
   // is a copy at its size (cir: copy-finished!), without the growing room
   // and the variable tables lowering needed.
@@ -66,7 +70,7 @@ record Trampoline { impl: i64, params: List[i64], ret: i64 }
 record Datum { symbol: i64, bytes: Text, align: i64, writable: bool, pointers: List[i64], pointees: List[i64], exported: bool }
 
 fn new_unit() -> Unit {
-  Unit { compile_time: false, scratch: loom::box(`cir/Func::new`()), names: List[Text](), ids: Map[Text, i64](), funcs: List[Lowered](),
+  Unit { compile_time: false, leaf_inlining: true, scratch: loom::box(`cir/Func::new`()), names: List[Text](), ids: Map[Text, i64](), funcs: List[Lowered](),
          data: List[Datum](), external: List[bool](), strings: Map[Text, i64](),
          entries: List[Func](), entry_symbols: Map[Text, bool](), roots: List[i64]() }
 }
@@ -128,12 +132,18 @@ record Lx {
   tails: Map[i64, bool],
   // Set for the one call being made in tail position.
   tail_now: bool,
+  // Leaf inlining (inlining.logic): how deep inlined bodies are here, what
+  // the function has left of its budget, and the functions being inlined.
+  inline_depth: i64,
+  inline_budget: i64,
+  inline_active: List[Text],
 }
 
 // ---- programs ------------------------------------------------------------------
 
-fn lower_program(c: Compiler) -> Unit {
+fn lower_program(c: Compiler, leaf_inlining: bool) -> Unit {
   let u = new_unit();
+  u.leaf_inlining = leaf_inlining;
   var i = 0;
   while i < len(c.instances) {
     lower_function(u, c, c.instances[i]);
@@ -199,7 +209,8 @@ fn lower_function(u: Unit, c: Compiler, func: Func) {
   cir::reset!(f, own_symbol);
   let lx = Lx { u: u, c: c, f: f, vars: Map[i64, i64](), slots: Map[i64, i64](),
                 jumps: Map[i64, Jump](), cleanups: List[Expr](), flags: Map[i64, i64](),
-                sret: none(), result: func.result, tails: Map[i64, bool](), tail_now: false };
+                sret: none(), result: func.result, tails: Map[i64, bool](), tail_now: false,
+                inline_depth: 0, inline_budget: inlining::leaf_function_budget(), inline_active: List[Text]() };
   let entry = cir::new_block!(f);
   cir::set_block!(f, entry);
   // Machine code: its parameters as C passes them, for a backend that
@@ -574,6 +585,7 @@ fn lower(lx: Lx, e: Expr) -> u32 {
       cir::op2!(f, cop::OP_XOR, cop::T_I64, v, int_const(lx, 1), 0, 0)
     }
     ECall(func, args) => {
+      match leaf_inlined(lx, func, args) { Some(v) => return v, None => {} }
       let tail = lx.tails.has?(loom::handle(e));
       let types = List[Type]();
       for p in func.params { types.push(p.ty); }
@@ -1612,7 +1624,8 @@ fn lower_entry_as(u: Unit, c: Compiler, func: Func, name: Text) {
   let f = loom::box(`cir/Func::new`());
   let lx = Lx { u: u, c: c, f: f, vars: Map[i64, i64](), slots: Map[i64, i64](),
                 jumps: Map[i64, Jump](), cleanups: List[Expr](), flags: Map[i64, i64](),
-                sret: none(), result: func.result, tails: Map[i64, bool](), tail_now: false };
+                sret: none(), result: func.result, tails: Map[i64, bool](), tail_now: false,
+                inline_depth: 0, inline_budget: inlining::leaf_function_budget(), inline_active: List[Text]() };
   let entry = cir::new_block!(f);
   cir::set_block!(f, entry);
   let rclass = if is_void(func.result) or is_never(func.result) { Empty } else { classify(func.result) };
@@ -1754,6 +1767,50 @@ fn static_symbol(u: Unit, named: Text) -> Text {
 }
 
 fn is_none_convention(c: Option[Convention]) -> bool { match c { Some(_) => false, None => true } }
+
+// ---- leaf inlining ------------------------------------------------------------------
+
+// A call of FUNC lowered as its body, when inlining.logic says it is and
+// what it takes and gives are scalars: its arguments evaluated in order,
+// its parameters bound to them, its body lowered in place. None: a call.
+fn leaf_inlined(lx: Lx, func: Func, args: List[Expr]) -> Option[u32] {
+  if not lx.u.leaf_inlining { return None; }
+  // Machine code is its bytes, and a pinned convention its registers: they
+  // are lowered as themselves.
+  match func.machine { Some(_) => return None, None => {} }
+  if not is_none_convention(pinned_convention(lx.c, func.cc)) { return None; }
+  let body = match func.checked { Some(b) => b, None => return None };
+  var active = false;
+  for name in lx.inline_active { if name == func.symbol { active = true; } }
+  if not inlining::inlines?(func, body, lx.inline_depth, lx.inline_budget, active) { return None; }
+  if len(args) != len(func.params) { return None; }
+  for p in func.params { if not inline_scalar?(p.ty) { return None; } }
+  if not (inline_scalar?(func.result) or is_void(func.result)) { return None; }
+  let values = match lower_args(lx, args, true) { Some(vs) => vs, None => return Some(none()) };
+  for i in 0..len(func.params) { bind_scalar(lx, func.params[i], values[i]); }
+  lx.inline_budget -= inlining::body_size(body);
+  lx.inline_active.push(func.symbol);
+  lx.inline_depth += 1;
+  let saved_tail = lx.tail_now;
+  lx.tail_now = false;
+  let v = lower(lx, body);
+  lx.tail_now = saved_tail;
+  lx.inline_depth -= 1;
+  lx.inline_active.truncate(len(lx.inline_active) - 1);
+  Some(v)
+}
+
+// A value one CIR value holds: an integer (a 128-bit one too), a float, a
+// bool, a pointer.
+fn inline_scalar?(t: Type) -> bool {
+  match t {
+    TInt(bits, _) => bits <= 128,
+    TFloat(_) => true,
+    TBool => true,
+    TPtr(_) => true,
+    _ => false,
+  }
+}
 
 // ---- tail calls ---------------------------------------------------------------------
 
