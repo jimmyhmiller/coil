@@ -7,6 +7,7 @@
 here=$(cd "$(dirname "$0")/.." && pwd)
 coil_root=$(cd "$here/../coil" && pwd)
 out_dir=${OUT_DIR:-$(mktemp -d)}
+mkdir -p "$out_dir"
 export COIL_STDLIB="${COIL_STDLIB:-$coil_root/src/stdlib}"
 wrapper="$out_dir/coil"
 cat > "$wrapper" <<EOF
