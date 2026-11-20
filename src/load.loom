@@ -19,6 +19,29 @@ use rewrite.names as names;
 use rewrite.cimport as cimport;
 use rewrite.dispatch as dispatch;
 
+// What a program's modules make: the modules and what indexing, checking
+// and lowering them registers. A cross build has two (Compiler.cross): the
+// program's, and the host's, which code running inside the compiler uses.
+record World {
+  modules: Map[Text, Module],
+  module_order: List[Text],
+  headless: List[Module],
+  instances: List[Func],
+  instance_keys: Map[Text, Func],
+  impls: List[ImplDef],
+  inherent: Map[Text, List[ImplDef]],
+  impl_generation: i64,
+  derivers: Map[Text, Syntax],
+  annotations: Map[Text, Syntax],
+  globals: Map[i64, Global],
+  consts_active: Map[i64, bool],
+  const_values: Map[i64, ConstValue],
+  drop_deps: Map[Text, List[Func]],
+  assertions: List[Assertion],
+  checkers: List[CheckerReg],
+  transforms: List[TransformReg],
+}
+
 record Compiler {
   sources: Sources,
   modules: Map[Text, Module],
@@ -36,6 +59,8 @@ record Compiler {
   // Changes whenever the impls known change (one added, a module's
   // forgotten): what is tabled by the impls is tabled by it.
   impl_generation: i64,
+  // Every generation handed out so far, over every world.
+  generations: i64,
   // The optimization level compile-time code is compiled at (--meta-opt);
   // -1 is the quick native plan.
   meta_level: i64,
@@ -193,12 +218,23 @@ record Compiler {
   target_arch: Text,
   target_os: Text,
   // A cross build: the target's architecture or operating system is not the
-  // host's. Code that runs inside the compiler is then the host's: each
-  // function compile-time code reaches is checked again as HOST_COPIES has
-  // it, in the host phase (HOST_PHASE > 0), where the target is the host.
+  // host's. Code that runs inside the compiler is then the host's: the
+  // program's modules are loaded a second time into a world of their own,
+  // expanded and checked in the host phase (HOST_PHASE > 0), where the
+  // target is the host, and compile-time code is the host world's. The
+  // world not installed is kept in PROGRAM_WORLD or HOST_WORLD.
   cross: bool,
   host_phase: i64,
-  host_copies: Map[Text, Func],
+  program_world: Option[World],
+  host_world: Option[World],
+  // In a cross build's program world, why each module was brought into the
+  // program (an import that names nothing, a template's use at run time),
+  // said beside a mistake its loading meets; and a loading mistake a name's
+  // lookup met (names.logic cannot carry it), for lookup_in to say.
+  load_reasons: Map[Text, Text],
+  import_error: Option[Diag],
+  // The modules being loaded, the innermost last.
+  loading: List[Text],
   // The triple a --target names, "" for the host.
   target: Text,
   // Whether the program is built with the library's debug checks.
@@ -214,6 +250,7 @@ fn new_compiler(stdlib: Text, prelude: bool) -> Compiler {
     declaration_mistakes: Map[Text, bool](),
     expansion_mistakes: Map[Text, bool](),
     impl_generation: 0,
+    generations: 0,
     meta_level: -1,
     sanitizer: "none",
     cheaders: Map[Text, cimport::CHeader](),
@@ -299,7 +336,11 @@ fn new_compiler(stdlib: Text, prelude: bool) -> Compiler {
     target_os: "darwin",
     cross: false,
     host_phase: 0,
-    host_copies: Map[Text, Func](),
+    program_world: None,
+    host_world: None,
+    load_reasons: Map[Text, Text](),
+    import_error: None,
+    loading: List[Text](),
     target: "",
     debug_checks: false,
   }
@@ -512,7 +553,13 @@ fn require_module(c: Compiler, name: Text, at: Syntax) -> Result[Module] {
         for x in modules { if x.name == name { found = x; } }
         found
       };
-      try index_module(c, m);
+      // Its loading is a context of its own (meta.loom: loading_begin).
+      let kept = meta::loading_begin();
+      c.loading.push(name);
+      let indexed = index_module(c, m);
+      c.loading.truncate(len(c.loading) - 1);
+      meta::loading_end(kept);
+      try indexed;
       // The full profile's providers join coil.core once it is read.
       if name == c.core and c.prelude {
         for provider in provider_activation(c) { try require_module(c, provider, at); }
@@ -729,7 +776,17 @@ fn index_module(c: Compiler, m: Module) -> Result[bool] {
        and library_module?(c, imp.module) and not is_true(project_rules::hermetic_namespace(imp.module)) {
       reject "namespace '{imp.module}' is unavailable under stdlib profile 'hermetic'" at imp.at;
     }
-    if imp.module != m.name { try require_module(c, imp.module, imp.at); }
+    if imp.module == m.name { continue; }
+    // In a cross build's program world, a module comes into the program
+    // when its program code names something through the import, as it is
+    // named (import_target); an import that names nothing brings it in now.
+    // (The library's own modules are built from each other as one.)
+    let phased = c.cross and c.host_phase == 0 and not loom::null?(imp.at) and not library_module?(c, m.name);
+    if phased and not imp.all and names_through?(m, imp) { continue; }
+    if phased and not c.modules.has?(imp.module) {
+      c.load_reasons.put(imp.module, "`{m.name}` imports it and names nothing from it");
+    }
+    try loaded_for_program(c, imp.module, imp.at);
   }
   // A macro call whose expansion needs what a later one declares is tried
   // again once the others have run, while any of them still makes progress.
@@ -848,7 +905,7 @@ fn index_form(c: Compiler, m: Module, form: Syntax) -> Result[bool] {
     #(defsum $name $rest...) => index_sum(m, form, name),
     #(deftrait $name $rest...) => index_trait(m, form, name),
     #(impl $rest...) => {
-      c.impl_generation += 1;
+      bump_generation(c);
       c.impls.push(ImplDef { module: m.name, form: form, tparams: List[Text](), bounds: List[Syntax](),
                              trait: None, target: TVoid, methods: List[Func](), state: 0 });
       Ok(true)
@@ -1188,6 +1245,7 @@ fn type_decl?(d: Decl) -> bool {
 
 fn lookup_in(c: Compiler, m: Module, name: Text, at: Syntax, ns: Text) -> Result[Option[Decl]] {
   let found = names::visible(c, m, name, at, ns);
+  match c.import_error { Some(d) => { c.import_error = None; return Err(d); } None => {} }
   match found {
     Some(DValueAlias(target, module, form)) => {
       let owner = try require_module(c, module, target);
@@ -2036,7 +2094,7 @@ fn forget_module(c: Compiler, name: Text) {
     }
   }
   c.impls = kept;
-  c.impl_generation += 1;
+  bump_generation(c);
   let assertions = List[Assertion]();
   for a in c.assertions { if a.module != name { assertions.push(a); } }
   c.assertions = assertions;
@@ -2063,4 +2121,120 @@ fn own_function_named?(c: Compiler, symbol: Text) -> bool {
     },
     None => false,
   }
+}
+
+// ---- worlds ---------------------------------------------------------------------
+
+// A new impl generation: drawn from one count for every world, so two
+// worlds' tables (traits.logic tables by it) never share a key.
+fn bump_generation(c: Compiler) {
+  c.generations += 1;
+  c.impl_generation = c.generations;
+}
+
+fn world_of(c: Compiler) -> World {
+  World { modules: c.modules, module_order: c.module_order, headless: c.headless, instances: c.instances,
+          instance_keys: c.instance_keys, impls: c.impls, inherent: c.inherent, impl_generation: c.impl_generation,
+          derivers: c.derivers, annotations: c.annotations, globals: c.globals, consts_active: c.consts_active,
+          const_values: c.const_values, drop_deps: c.drop_deps, assertions: c.assertions, checkers: c.checkers,
+          transforms: c.transforms }
+}
+
+fn install_world(c: Compiler, w: World) {
+  c.modules = w.modules; c.module_order = w.module_order; c.headless = w.headless; c.instances = w.instances;
+  c.instance_keys = w.instance_keys; c.impls = w.impls; c.inherent = w.inherent;
+  c.impl_generation = w.impl_generation;
+  c.derivers = w.derivers; c.annotations = w.annotations; c.globals = w.globals; c.consts_active = w.consts_active;
+  c.const_values = w.const_values; c.drop_deps = w.drop_deps; c.assertions = w.assertions; c.checkers = w.checkers;
+  c.transforms = w.transforms;
+}
+
+fn empty_world() -> World {
+  World { modules: Map[Text, Module](), module_order: List[Text](), headless: List[Module](), instances: List[Func](),
+          instance_keys: Map[Text, Func](), impls: List[ImplDef](), inherent: Map[Text, List[ImplDef]](), impl_generation: 0,
+          derivers: Map[Text, Syntax](), annotations: Map[Text, Syntax](), globals: Map[i64, Global](),
+          consts_active: Map[i64, bool](), const_values: Map[i64, ConstValue](), drop_deps: Map[Text, List[Func]](),
+          assertions: List[Assertion](), checkers: List[CheckerReg](), transforms: List[TransformReg]() }
+}
+
+// Into the host phase of a cross build: the host world installed. A build
+// for the host itself has one world, and no phase apart.
+fn enter_host(c: Compiler) {
+  if not c.cross { return; }
+  c.host_phase += 1;
+  if c.host_phase != 1 { return; }
+  c.program_world = Some(world_of(c));
+  install_world(c, match c.host_world { Some(w) => w, None => empty_world() });
+}
+
+fn leave_host(c: Compiler) {
+  if not c.cross { return; }
+  if c.host_phase == 1 {
+    c.host_world = Some(world_of(c));
+    match c.program_world { Some(w) => install_world(c, w), None => fail "leaving the host phase with no program world" }
+  }
+  c.host_phase -= 1;
+}
+
+// ---- what is in the program (cross builds) -------------------------------------------
+
+// Whether M's forms name anything through IMP: its alias before a slash, or
+// a name its :use list gives.
+fn names_through?(m: Module, imp: Import) -> bool {
+  for f in m.forms { if names_through_in?(f, imp) { return true; } }
+  false
+}
+
+fn names_through_in?(s: Syntax, imp: Import) -> bool {
+  if loom::syntax_symbol?(s) {
+    let name = loom::syntax_name(s);
+    if imp.alias != "" and starts_with?(name, "{imp.alias}/") { return true; }
+    for u in imp.uses { if u == name { return true; } }
+    return false;
+  }
+  if loom::syntax_list?(s) or loom::syntax_vector?(s) {
+    for item in loom::syntax_items_from(s, 0) { if names_through_in?(item, imp) { return true; } }
+  }
+  false
+}
+
+// The module NAME, loaded, its loading's mistake said with why the module is
+// in the program (load_reasons) when that is known.
+fn loaded_for_program(c: Compiler, name: Text, at: Syntax) -> Result[Module] {
+  match require_module(c, name, at) {
+    Ok(m) => Ok(m),
+    Err(d) => match c.load_reasons.find(name) {
+      Some(why) => {
+        c.load_reasons.put(name, "");
+        if why == "" { Err(d) } else { Err(rd::mk_diag_src(d.source, d.lo, d.hi, "{d.msg}; `{name}` is in the program because {why}")) }
+      }
+      None => Err(d),
+    },
+  }
+}
+
+// The module IMP of M imports, which a lookup of NAME at AT goes through:
+// loaded now in a cross build's program world, with why (a template's use at
+// run time, or M's own). A loading mistake is kept for lookup_in to say.
+fn import_target(c: Compiler, m: Module, imp: Import, name: Text, at: Syntax) -> Option[Module] {
+  match c.modules.find(imp.module) { Some(t) => return Some(t), None => {} }
+  if not c.cross or c.host_phase > 0 { return None; }
+  let written = if imp.alias != "" { "{imp.alias}/{name}" } else { name };
+  let why = match template_macro(c, at) {
+    Some(macro) => "a template in `{macro}` uses `{written}` at run time",
+    None => "`{m.name}` names `{written}`",
+  };
+  c.load_reasons.put(imp.module, why);
+  match loaded_for_program(c, imp.module, at) {
+    Ok(t) => Some(t),
+    Err(d) => { if not is_some_diag(c.import_error) { c.import_error = Some(d); } None }
+  }
+}
+
+fn is_some_diag(d: Option[Diag]) -> bool { match d { Some(_) => true, None => false } }
+
+// The macro whose template wrote AT, by its mark.
+fn template_macro(c: Compiler, at: Syntax) -> Option[Text] {
+  if loom::null?(at) or at.hyg == 0 { return None; }
+  c.mark_macros.find(at.hyg)
 }
