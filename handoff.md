@@ -209,7 +209,7 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 - **Layouts:** `src/layout.logic`, with every layout mistake as a rule.
 - **Bitfields, destructuring, match, defer, operators:** typing rules in `src/forms.judge`.
 
-## coil.jit (2026-11-22, branch `jit`)
+## coil.jit (2026-11-22, on main)
 
 A program that imports `coil.jit` gets this compiler compiled into it. `load.loom: link_compiler` loads the package the compiler was built from (`REWRITE_SOURCE`, or `build/PROFILE/..`) as a dependency. `coil.jit` is its facade, `src/jit-api.loom`: the reference's names and types, written in Loom, which gained `impl T for X { fn … }` and `derive T for X;` for it. The linked compiler's modules count as the toolchain's, not the program's (`engine.loom: user_module?`).
 
@@ -241,17 +241,22 @@ A program that imports `coil.jit` gets this compiler compiled into it. `load.loo
   - a duplicate trait impl is refused as the reference refuses it
   - an alias target is looked up by its own mark
   - a module's definitions are what has a kind
-- **Tests:** `tests/jit-sessions.sh [FIXTURE…]` runs `../coil/tests/jit` as the reference's `jit-static-session.py` does. Hosts compile the compiler from source, so don't edit `src/` while it runs.
-  - 2026-11-22: 50 of 55 pass. The CLI suites are unchanged: run.sh 125 of 125, corpus 18 of 18, self-host still reaches a byte-identical fixpoint.
-  - Failing: adopted_state, dependency_facts, host_environment (last step), retained_code_state, retire_declarations (step 13).
+- **A program's own state** (`main.loom: build_with_state`, `session.loom: adopt`):
+  - `coil build FILE --emit-state STATE` checks FILE as the first submission of a session (code session active, submission 1), lowers every definition of the program's own modules (entry module and those under its roots), links an ordinary executable, and writes the state: `program MODULE ENTRY-SYMBOL NUMBER`, `roots`, then the submissions.
+  - The submission's entry returns a number of the build's own; `jit-session-adopt!` re-checks the submissions with the saved roots and entry module, calls that entry through `dlsym` and refuses (-3) a state whose number differs.
+  - Then every function and def of the state that the process has is bound by `dlsym` (`bind_program`), and static cells too, at publish (`engine.loom: bind_process_cells`).
+  - A function's static cells are named by its unversioned symbol (`Compiler.versioned_from`, `lower.loom: static_base`), and published, so a function defined again keeps them.
+  - Instances of library generics bind to the program's (`session.loom: bind_process_instances`): a session's `type-id` is the program's.
+- **Metaprogram failures in a session** end the worker thread, not the process (`meta.loom: compile_ends`, `Escape` in process word 7); the session rejects the submission with the message.
+- **Retirement:** compile-time code built against a retired struct or sum is built again when next used (`load.loom: retire_types`, `engine.loom: macro?`); a macro that no longer builds is no macro, and its call says to define it again. A retired impl forgets the instances made for its type (`retire_instances`); new ones get symbols of their own (`dispatch.loom: instantiate` through `session_symbol`).
+- **Dependency facts** name definitions as written (`check.loom: dependency_owner`), record struct and sum declarations, matches and const reads, are forgotten on retirement, and a transform before expansion is answered from the accepted state (`meta.loom: told_dependencies`).
+- **Loom lists** iterate through the live list up to the length they had (`rt.coil: ListIter`): a loop whose body grows the list read freed memory before.
+- **Tests:** `tests/jit-sessions.sh [FIXTURE…]` runs `../coil/tests/jit` as the reference's `jit-static-session.py` does, including its adopted-state, namespace-file, source-graph and jit_expose steps. Hosts compile the compiler from source, so don't edit `src/` while it runs.
+  - 2026-11-22 evening: 57 of 57.
 - **Left:**
-  - `--emit-state` and `jit-session-adopt!` (adopted_state)
-  - `code-session-monomorphs`
-  - dependencies of struct declarations (dependency_facts)
-  - a macro compiled against a retired struct stops expanding (retire_declarations step 13)
-  - cimport_header_change
   - `coil repl` on sessions, and the jit-single-form, installed jit-sdk and repl tests
-  - shipped units of `coil.jit` for an installed toolchain
+  - shipped units of `coil.jit` for an installed toolchain (an adopted state that imports coil.jit re-checks the compiler's sources)
+  - a state saves submission texts only: files a program imports are read again from disk when it is adopted
 
 ## Tools in DSLs (2026-11-20)
 
