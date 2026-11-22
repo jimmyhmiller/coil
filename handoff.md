@@ -12,7 +12,7 @@ rewrite starts over with a different architecture.
   - Metaprograms: CIR → the same direct compiler → `rt/jit`, loaded into the compiler's process and called (`src/engine.loom`).
     Code operations are host functions in `src/meta.loom`. There is no interpreter: macros, readers and derivers run as native code.
 - **Languages** (`dsls/`). Each is a lang-kit grammar plus a reader written as a Coil metaprogram.
-  - `dsls/langkit`: vendored lang-kit. Its fixes are listed in its NOTICE.
+  - `dsls/langkit`: vendored lang-kit, unchanged from the upstream commit its NOTICE names. Change it upstream, then copy.
   - `dsls/expr`: the shared expression sublanguage (types, expressions, patterns, `#( )` syntax quotes, `data`/`record`). Its compiler places generated forms on their source line, so Coil errors point into DSL files.
   - `.logic` (`dsls/logic`): relations with ordered clauses.
     - Premises: joins (`x in xs`, `r(..) -> p`, `r(..) ->* p`), `every … satisfies`, `not`, `P = e`, aggregates (`n = sum e for x in xs`).
