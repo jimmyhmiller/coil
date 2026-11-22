@@ -3,7 +3,8 @@
 # run against this compiler: each passes the compiler as COIL, here a
 # wrapper that runs build/debug/rewrite under tests/capped.sh. Prints each
 # suite's passing and failing checks; the full output is kept in OUT_DIR.
-# Usage: tests/reference-harness.sh [SUITE...]   (meta readers projects cli:SECTION ...)
+# Usage: tests/reference-harness.sh [SUITE...]   (meta readers projects cli:SECTION
+#        oracle:diag:SET oracle:corpus:LANE ...)
 here=$(cd "$(dirname "$0")/.." && pwd)
 coil_root=$(cd "$here/../coil" && pwd)
 out_dir=${OUT_DIR:-$(mktemp -d)}
@@ -29,6 +30,15 @@ total_ok=0; total_fail=0
 for suite in $suites; do
   case "$suite" in
     cli:*) script="scripts/tests/fast/cli.sh"; arg=${suite#cli:} ;;
+    # The reference's oracle: its diagnostic goldens and its corpus lanes.
+    oracle:*)
+      log="$out_dir/${suite//:/-}.txt"
+      what=${suite#oracle:}
+      (cd "$coil_root" && COIL="$wrapper" timeout 3600 python3 scripts/oracle.py ${what%%:*} $([ "${what%%:*}" = diag ] && echo gate) ${what#*:} --compiler "$wrapper" > "$log" 2>&1)
+      ok=$(grep -cE '^ *ok ' "$log"); fail=$(grep -cE '^ *FAIL ' "$log")
+      total_ok=$((total_ok + ok)); total_fail=$((total_fail + fail))
+      printf '%-22s %4d ok %4d failed\n' "$suite" "$ok" "$fail"
+      continue ;;
     *) script="scripts/tests/fast/$suite.sh"; arg= ;;
   esac
   log="$out_dir/${suite//:/-}.txt"
