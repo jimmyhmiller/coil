@@ -1,0 +1,129 @@
+#!/bin/bash
+# The reference's coil.jit fixtures (../coil/tests/jit), each built by this
+# compiler into a host program of its own and run, as the reference's
+# scripts/tests/jit-static-session.py runs them: the groups' working
+# directories, namespace roots and arguments are that script's. A host's
+# `coil` on PATH is this compiler, so a session reads the library beside it.
+# Usage: tests/jit-sessions.sh [-j N] [FIXTURE...]
+here=$(cd "$(dirname "$0")/.." && pwd)
+coil_root=$(cd "$here/../coil" && pwd)
+fixtures="$coil_root/tests/jit"
+rewrite="${REWRITE:-$here/build/debug/rewrite}"
+cap="$here/tests/capped.sh"
+jobs=3
+if [ "$1" = "-j" ]; then jobs=$2; shift 2; fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/bin" "$work/results"
+ln -s "$rewrite" "$work/bin/coil"
+export PATH="$work/bin:$PATH"
+unset COIL_NAMESPACE_ROOTS
+
+# The project the "project" group runs in, with a dependency by path.
+project="$work/project"
+mkdir -p "$project/src" "$project/dependency/src"
+printf '[package]\nname = "project-host"\nsource-roots = ["src"]\n[dependencies]\nproject-dependency = { path = "dependency" }\n' > "$project/Coil.toml"
+printf '[package]\nname = "project-dependency"\nsource-roots = ["src"]\n' > "$project/dependency/Coil.toml"
+printf '(module project-dependency.values)\n(defn answer [] (-> i64) 42)\n' > "$project/dependency/src/values.coil"
+printf '(module project-dependency.live-color)\n(import "coil.repl")\n(export value)\n(defn value [] (-> i64) 41)\n(defn __repl_vars [] (-> Code) (coil.repl/var-module))\n' > "$project/dependency/src/live_color.coil"
+printf '(module project-dependency.shapes)\n(defstruct P-v1 [(x i64)])\n(defalias P P-v1)\n(defn get-v1 [(p P)] (-> i64) (.x p))\n(defalias get get-v1)\n' > "$project/dependency/src/shapes.coil"
+printf '(module project-host.user)\n(import "project-dependency.shapes" :as shapes)\n(import "project-dependency.shapes" :use [P])\n(defn old [] (-> i64) (shapes/get (P :x 41)))\n' > "$project/src/user.coil"
+# One whose Coil.toml is not a manifest.
+broken="$work/broken-project"
+mkdir -p "$broken"
+printf '[package]\nname = "broken"\nentrypoint = "main.coil"\n' > "$broken/Coil.toml"
+# The "providers" group's namespace root: a module, and source providers.
+providers="$work/providers"
+mkdir -p "$providers"
+printf '(module retained.dependency)\n(defstruct Point [(x i64)])\n(defn point [] (-> Point) (Point :x 42))\n' > "$providers/dependency.coil"
+printf '(module retained.provider)\n(import "coil.primitive" :as p)\n(defn read-source [(context Code)] (-> Code)\n  (p/code-read (p/code-str (p/code-nth context 2)) context))\n' > "$providers/provider.coil"
+cat > "$providers/entry_provider2.coil" <<'EOF'
+(module entry.provider2)
+(import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
+
+;; Each submission is one `(defn NAME …)`. It gets a fresh identity that is not
+;; retained after publication, NAME is bound to it, and the submission supplies
+;; its own entry.
+(defn read-source [(context Code)] (-> Code)
+  (let [path (p/code-str (p/code-nth context 1))
+        digits (subslice path 5 (- (len path) 1))
+        entry (p/syntax->datum (p/code-symbol `__coil_session_entry_s digits))
+        read (p/code-read (p/code-str (p/code-nth context 2)) context)
+        f (if (and (p/code-list? read) (= (get read 0) `do)) (get read 1) read)
+        name (get f 1)
+        version (p/syntax->datum (p/code-symbol name (p/code-str (p/code-symbol `_v digits))))
+        (mut rest) (p/code-list-new)]
+    (for i (range 2 (len f)) (push! (mut rest) (get f i)))
+    `(do (defn ~version ~@(p/code-list-done (load rest)))
+         (defalias ~name ~version)
+         (defn ~entry [] (-> i64) 0))))
+EOF
+
+# Where each fixture runs, as the reference's groups do.
+group() {
+  case "$1" in
+    repl_import_var|project_context|project_free|defalias_imports) echo project ;;
+    project_manifest_error) echo broken-project ;;
+    static_no_replay|static_reader|designated_entry_revisions) echo providers ;;
+    meta_main) echo meta-main ;;
+    static_session|static_policy|static_dynamic|static_isolation|single_form_proof|retained_declarations|deferred_publication|repair_diagnostics|redefined_signature|qualified_names|session_imports|session_import_meta|import_tolerant_helper) echo sessions ;;
+    *) echo other ;;
+  esac
+}
+
+run_one() {
+  local name=$1 g mod host out=$work/results/$1
+  g=$(group "$name")
+  mod=$(sed -n 's/^(module \([^)]*\)).*/\1/p' "$fixtures/$name.coil" | head -1)
+  host="$work/host_$name.coil"
+  # A fixture's main may take the host's arguments, and give any integer.
+  if grep -q "^(defn main \[(argc" "$fixtures/$name.coil"; then
+    printf '(module jit-host.%s)\n(import "%s" :as f0)\n(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64) (cast i64 (f0/main argc argv)))\n' "$name" "$mod" > "$host"
+  else
+    printf '(module jit-host.%s)\n(import "%s" :as f0)\n(defn main [] (-> i64) (cast i64 (f0/main)))\n' "$name" "$mod" > "$host"
+  fi
+  if ! COIL_NAMESPACE_ROOTS="$fixtures" CAP_SECONDS=900 "$cap" "$rewrite" build "$host" -o "$work/host-$name" --quiet > "$out.log" 2>&1; then
+    echo "FAIL $name: the host does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  local dir=$coil_root roots="" args=""
+  case "$g" in
+    project) dir=$project ;;
+    broken-project) dir=$broken ;;
+    providers) roots=$providers; args=$providers/dependency.coil ;;
+    sessions) roots=$fixtures ;;
+  esac
+  ( cd "$dir" && if [ -n "$roots" ]; then export COIL_NAMESPACE_ROOTS=$roots; fi
+    if [ "$g" = meta-main ]; then export COIL_META_MAIN=1; fi
+    CAP_SECONDS=600 "$cap" "$work/host-$name" $args ) >> "$out.log" 2>&1
+  local status=$?
+  if [ $status -eq 0 ]; then echo "ok   $name"; else echo "FAIL $name: exit $status: $(grep -m1 -i 'error\|panic\|assert' "$out.log" | cut -c1-160)"; fi
+}
+export -f run_one group
+export work fixtures rewrite cap coil_root project broken providers
+
+# source_graph reads a graph from the files it is given, as the reference's
+# script runs it: a graph that loads, one whose dependency does not read,
+# and an entry that is not there.
+source_graph() {
+  local out=$work/results/source_graph host=$work/host_source_graph.coil consumer=$work/consumer
+  printf '(module jit-host.source-graph)\n(import "compiler.features.jit-source-graph" :as f0)\n(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64) (cast i64 (f0/main argc argv)))\n' > "$host"
+  if ! COIL_NAMESPACE_ROOTS="$fixtures" CAP_SECONDS=900 "$cap" "$rewrite" build "$host" -o "$work/host-source-graph" --quiet > "$out.log" 2>&1; then
+    echo "FAIL source_graph: the host does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  mkdir -p "$consumer"
+  printf '(module graph.entry)\n(import "graph.dependency" :as dep)\n(defn main [] (-> i64) (dep/value))\n' > "$consumer/entry.coil"
+  printf '(module graph.dependency)\n(defn value [] (-> i64) 42)\n' > "$consumer/arbitrary-file-name.coil"
+  local status=0
+  (cd / && COIL_NAMESPACE_ROOTS=$consumer "$cap" "$work/host-source-graph" "$consumer/entry.coil") >> "$out.log" 2>&1 || status=1
+  printf '(module graph.dependency)\n(defn value [\n' > "$consumer/arbitrary-file-name.coil"
+  (cd / && COIL_NAMESPACE_ROOTS=$consumer "$cap" "$work/host-source-graph" "$consumer/entry.coil" invalid) >> "$out.log" 2>&1 || status=2
+  (cd / && COIL_NAMESPACE_ROOTS=$consumer "$cap" "$work/host-source-graph" "$consumer/missing.coil" invalid) >> "$out.log" 2>&1 || status=3
+  if [ $status -eq 0 ]; then echo "ok   source_graph"; else echo "FAIL source_graph: step $status"; fi
+}
+export -f source_graph
+
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_')}
+echo "$names" | tr ' ' '\n' | xargs -P "$jobs" -I{} bash -c 'case {} in source_graph) source_graph ;; *) run_one {} ;; esac' | sort > "$work/summary"
+cat "$work/summary"
+echo "$(grep -c '^ok' "$work/summary") passed, $(grep -c '^FAIL' "$work/summary") failed"

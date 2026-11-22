@@ -15,6 +15,9 @@ use rewrite.check *;
 use rewrite.dispatch (ensure_impls, instantiate);
 use rewrite.lower *;
 use rewrite.native *;
+use rewrite.llvm (llvm_module);
+use rewrite.target as targets;
+use rewrite.jit-rules as jit_rules;
 use rewrite.debuginfo as debuginfo;
 use rewrite.meta *;
 use rewrite.host *;
@@ -233,6 +236,124 @@ fn load_into(c: Compiler, funcs: List[Func], loaded_at: Map[Text, i64], compile_
   // keep whether or not anything in the unit calls it.
   for f in fresh { u.roots.push(symbol_id(u, f.symbol) as i64); }
   for f in u.entries { u.roots.push(symbol_id(u, entry_symbol(f)) as i64); }
+  let loaded = try link_unit(c, u, loaded_at, compile_time);
+  for f in fresh {
+    let id = symbol_id(u, f.symbol) as i64;
+    loaded_at.put(f.symbol, jit::address_of(loom::deref(loaded), id) as i64);
+  }
+  for f in u.entries {
+    let name = entry_symbol(f);
+    let id = symbol_id(u, name) as i64;
+    loaded_at.put(name, jit::address_of(loom::deref(loaded), id) as i64);
+  }
+  Ok(true)
+}
+
+// A JIT session's code (session.loom): FUNCS that LOADED_AT does not have
+// yet lowered into a unit, with an entry under each of EXPORTED's C names,
+// compiled and linked into this process. Then LOADED_AT has every function
+// the unit defines, each export, and each static a C name is given to: what
+// later code and the session's host reach by name. The unit's strings and
+// unnamed statics are its own.
+fn load_published(c: Compiler, funcs: List[Func], exported: List[ExportedFunc], loaded_at: Map[Text, i64]) -> Result[Published] {
+  let u = session_unit(c, funcs, exported, loaded_at, true);
+  let imported = imported_by(u, loaded_at);
+  let loaded = try link_unit(c, u, loaded_at, false);
+  let defined = List[Text]();
+  for id in published_ids(u) {
+    defined.push(u.names[id]);
+    loaded_at.put(u.names[id], jit::address_of(loom::deref(loaded), id) as i64);
+  }
+  Ok(Published { image: Some(loaded), library: 0 as Ptr[i8], file: "", defined: defined, imported: imported })
+}
+
+// The same code through LLVM at LEVEL (an Llvm session's): the unit as
+// LLVM IR, compiled by clang into a library of its own that is loaded so
+// the libraries after it bind to what it defines. WORK is the file it is
+// written to, without its extension.
+fn load_published_llvm(c: Compiler, funcs: List[Func], exported: List[ExportedFunc], loaded_at: Map[Text, i64], level: i64, work: Text, exit_hooks: List[i64]) -> Result[Published] {
+  let u = session_unit(c, funcs, exported, loaded_at, false);
+  let imported = imported_by(u, loaded_at);
+  // What it publishes is the process's to bind to; the rest (its strings,
+  // its unnamed statics) is its own.
+  let published = Map[i64, bool]();
+  for id in published_ids(u) { published.put(id, true); u.binding.put(id, 0); }
+  for id in 0..len(u.names) { if not u.external[id] and not published.has?(id) { u.binding.put(id, 1); } }
+  let ll = "{work}.ll";
+  let object = "{work}.o";
+  let library = "{work}.dylib";
+  if not write_file(ll, llvm_module(u)) { reject "cannot write {ll}" at loom::null_syntax(); }
+  let compiled = run_command("clang -c -O{level} -Wno-override-module -target {shell_quote(targets::host_object_triple())} -o {shell_quote(object)} {shell_quote(ll)}");
+  remove_file(ll);
+  if compiled != 0 { reject "clang could not compile the session's code" at loom::null_syntax(); }
+  // With the session's atexit and __cxa_atexit (jit.logic: exit_shim_ir).
+  let shim = "{work}-exits";
+  if not write_file("{shim}.ll", jit_rules::exit_shim_ir()) { reject "cannot write {shim}.ll" at loom::null_syntax(); }
+  let shimmed = run_command("clang -c -Wno-override-module -target {shell_quote(targets::host_object_triple())} -o {shell_quote(shim)}.o {shell_quote(shim)}.ll");
+  remove_file("{shim}.ll");
+  if shimmed != 0 { reject "clang could not compile the session's exit handlers" at loom::null_syntax(); }
+  let linked = run_command("clang -dynamiclib -undefined dynamic_lookup -o {shell_quote(library)} {shell_quote(object)} {shell_quote(shim)}.o");
+  remove_file(object);
+  remove_file("{shim}.o");
+  if linked != 0 { reject "the session's code could not be linked as a library" at loom::null_syntax(); }
+  // RTLD_NOW | RTLD_GLOBAL.
+  let handle = dlopen(c_text(library), (2 | 8) as i32);
+  if (handle as i64) == 0 { reject "the session's library does not load: {from_c(dlerror())}" at loom::null_syntax(); }
+  let slot = dlsym(handle, c_text(jit_rules::exit_hook_slot())) as i64;
+  if slot == 0 { reject "the session's library has no {jit_rules::exit_hook_slot()}" at loom::null_syntax(); }
+  loom::put_word!(slot as Ptr[i64], 0, exit_hooks[0]);
+  loom::put_word!(slot as Ptr[i64], 1, exit_hooks[1]);
+  let defined = List[Text]();
+  for id in published_ids(u) {
+    let at = dlsym(handle, c_text(u.names[id])) as i64;
+    if at == 0 { reject "the session's library has no {u.names[id]}" at loom::null_syntax(); }
+    defined.push(u.names[id]);
+    loaded_at.put(u.names[id], at);
+  }
+  Ok(Published { image: None, library: handle, file: library, defined: defined, imported: imported })
+}
+
+// FUNCS that LOADED_AT does not have yet, lowered into a unit with an entry
+// under each of EXPORTED's C names; NATIVE, for the native backend (whose
+// leaf inlining LLVM leaves to LLVM). Its defs already published are named,
+// never laid out again (lower.loom: Unit.outside).
+fn session_unit(c: Compiler, funcs: List[Func], exported: List[ExportedFunc], loaded_at: Map[Text, i64], native: bool) -> Unit {
+  let u = new_unit();
+  u.outside = loaded_at;
+  u.leaf_inlining = native;
+  for f in funcs { if not loaded_at.has?(f.symbol) { lower_function(u, c, f); } }
+  lower_entries(u, c);
+  for e in exported { lower_entry_as(u, c, e.func, e.symbol, false); }
+  for l in u.funcs { u.roots.push(l.symbol); }
+  u
+}
+
+// What U takes from the code already published, by name.
+fn imported_by(u: Unit, loaded_at: Map[Text, i64]) -> List[Text] {
+  let imported = List[Text]();
+  for i in 0..len(u.names) { if u.external[i] and loaded_at.has?(u.names[i]) { imported.push(u.names[i]); } }
+  imported
+}
+
+// What U publishes: each function it defines, each export, each static a C
+// name is given to, and each def's storage.
+fn published_ids(u: Unit) -> List[i64] {
+  let out = List[i64]();
+  for l in u.funcs { out.push(l.symbol); }
+  for d in u.data { if d.exported { out.push(d.symbol); } }
+  for id in u.defs { out.push(id); }
+  out
+}
+
+// Code a session published: where it is (the native backend's image, or an
+// LLVM session's library and its file), the symbols it defines, and those it
+// takes from code published before it.
+record Published { image: Option[Ptr[val jit::Loaded]], library: Ptr[i8], file: Text, defined: List[Text], imported: List[Text] }
+
+// The unit U compiled and linked into this process: each symbol it does not
+// define bound to code that already ran (LOADED_AT), a host function of
+// meta.loom, or the C library.
+fn link_unit(c: Compiler, u: Unit, loaded_at: Map[Text, i64], compile_time: bool) -> Result[Ptr[val jit::Loaded]] {
   // --meta-opt=2 or 3: compile-time code through the optimizing plan.
   let im = if compile_time and c.meta_level >= 2 { try module_image(u, c.meta_level) } else { try native_image(u, false, List[debuginfo::DebugFunction]()) };
   let outside = List[u64]();
@@ -254,17 +375,7 @@ fn load_into(c: Compiler, funcs: List[Func], loaded_at: Map[Text, i64], compile_
     }
     outside.push(at as u64);
   }
-  let loaded = loom::box(jit::load_image(loom::deref(im), loom::array_of(outside), `fnptr-of`(isa::patch)));
-  for f in fresh {
-    let id = symbol_id(u, f.symbol) as i64;
-    loaded_at.put(f.symbol, jit::address_of(loom::deref(loaded), id) as i64);
-  }
-  for f in u.entries {
-    let name = entry_symbol(f);
-    let id = symbol_id(u, name) as i64;
-    loaded_at.put(name, jit::address_of(loom::deref(loaded), id) as i64);
-  }
-  Ok(true)
+  Ok(loom::box(jit::load_image(loom::deref(im), loom::array_of(outside), `fnptr-of`(isa::patch))))
 }
 
 // Expand a call of the macro F with the syntax ARGS, at SITE.
@@ -716,6 +827,9 @@ fn run_transforms(c: Compiler, before: bool) -> Result[bool] {
       let result = if before { try staged(c, ran, reg.form) } else { ran };
       reg.done = true;
       if try apply_program(c, program, result, reg.form) {
+        // A JIT session's submission given back changed is checked again from
+        // the session's state (session.loom), not here.
+        match c.submission { Some(sub) => if loom::some?(sub.given_back) { return Ok(true); }, None => {} }
         changing = true;
         // What was checked of the program before is of another program.
         forget_checking(c);
@@ -865,6 +979,27 @@ fn apply_program(c: Compiler, program: Syntax, result: Syntax, at: Syntax) -> Re
     let name = loom::syntax_name(loom::syntax_nth(item, 0));
     // A module given back as it was, however rebuilt, is unchanged.
     match given.find(name) { Some(was) => if same_code(was, item) { continue; }, None => {} }
+    // In a JIT session the program is the submission: the whole of what the
+    // transform gave back replaces it.
+    match c.submission {
+      Some(sub) => {
+        // The submission's modules, and each module it loads that the
+        // transform changed; one it gave back as it was loads as it did.
+        let back = List[SubmittedModule]();
+        for x in loom::syntax_items_from(result, start) {
+          let back_name = loom::syntax_name(loom::syntax_nth(x, 0));
+          var submitted = false;
+          for sm in sub.modules { if sm.name == back_name { submitted = true; } }
+          let unchanged = match given.find(back_name) { Some(was) => same_code(was, x), None => false };
+          if unchanged and not submitted { continue; }
+          match env("REWRITE_DUMP_TRANSFORM") { Some(dump) => if dump == back_name { loom::print_error(loom::syntax_source(x)); }, None => {} }
+          back.push(SubmittedModule { name: back_name, forms: loom::syntax_items_from(x, 1) });
+        }
+        sub.given_back = Some(back);
+        return Ok(true);
+      }
+      None => {}
+    }
     if c.trace { loom::print_error("transform changed {name}"); }
     // REWRITE_DUMP_TRANSFORM=MODULE: what a transform made of it, printed.
     match env("REWRITE_DUMP_TRANSFORM") { Some(dump) => if dump == name { loom::print_error(loom::syntax_source(item)); }, None => {} }
@@ -951,6 +1086,24 @@ fn program_code(c: Compiler, own: bool, at: Syntax) -> Result[Syntax] {
   let modules = List[Syntax]();
   let done = Map[i64, Syntax]();
   let active = Map[i64, bool]();
+  match c.submission {
+    Some(sub) => {
+      for sm in sub.modules {
+        let items = List[Syntax]();
+        items.push(loom::make_symbol(sm.name, at));
+        for form in sm.forms { spliced_top_level(try expanded_form(c, form, done, active), items); }
+        modules.push(loom::make_sequence(items, false, at));
+      }
+      for m in loaded_by_submission(c, sub, own) {
+        let items = List[Syntax]();
+        items.push(loom::make_symbol(m.name, at));
+        for form in m.forms { spliced_top_level(try expanded_form(c, form, done, active), items); }
+        modules.push(loom::make_sequence(items, false, at));
+      }
+      return Ok(loom::make_sequence(modules, false, at));
+    }
+    None => {}
+  }
   for name in c.module_order {
     match c.modules.find(name) {
       Some(m) => if not own or user_module?(c, m) {
@@ -963,6 +1116,23 @@ fn program_code(c: Compiler, own: bool, at: Syntax) -> Result[Syntax] {
     }
   }
   Ok(loom::make_sequence(modules, false, at))
+}
+
+// The modules a JIT session's submission SUB loads that its state did not
+// have, the library's too unless OWN: part of the program its transforms see.
+fn loaded_by_submission(c: Compiler, sub: Submission, own: bool) -> List[Module] {
+  let out = List[Module]();
+  for name in c.module_order {
+    if sub.known.has?(name) { continue; }
+    var submitted = false;
+    for sm in sub.modules { if sm.name == name { submitted = true; } }
+    if submitted { continue; }
+    match c.modules.find(name) {
+      Some(m) => if m.state == 2 and (not own or user_module?(c, m)) { out.push(m); },
+      None => {}
+    }
+  }
+  out
 }
 
 // A top-level form as the expanded program has it: a (do form...) a macro
@@ -978,6 +1148,25 @@ fn spliced_top_level(form: Syntax, into: List[Syntax]) {
 // The program as read: each module as (name form...), its forms as written.
 fn read_program_code(c: Compiler, own: bool, at: Syntax) -> Syntax {
   let modules = List[Syntax]();
+  // A JIT session's program is its submission's forms.
+  match c.submission {
+    Some(sub) => {
+      for sm in sub.modules {
+        let items = List[Syntax]();
+        items.push(loom::make_symbol(sm.name, at));
+        for form in sm.forms { items.push(form); }
+        modules.push(loom::make_sequence(items, false, at));
+      }
+      for m in loaded_by_submission(c, sub, own) {
+        let items = List[Syntax]();
+        items.push(loom::make_symbol(m.name, at));
+        for form in m.forms { items.push(form); }
+        modules.push(loom::make_sequence(items, false, at));
+      }
+      return loom::make_sequence(modules, false, at);
+    }
+    None => {}
+  }
   for name in c.module_order {
     match c.modules.find(name) {
       Some(m) => if not own or user_module?(c, m) {
@@ -1052,7 +1241,10 @@ fn source_text(c: Compiler, s: Syntax) -> Text {
 // A module the program's author wrote: not one of the standard library's.
 fn user_module?(c: Compiler, m: Module) -> bool {
   let lib = directory_of(c.stdlib);
-  not (len(m.path) >= len(lib) and loom::slice_text(m.path, 0, len(lib)) == lib)
+  if len(m.path) >= len(lib) and loom::slice_text(m.path, 0, len(lib)) == lib { return false; }
+  // The compiler coil.jit links into a program is the toolchain's, as its
+  // library is.
+  not linked_compiler_path?(c, m.path)
 }
 
 // coil.meta-runtime's cells, given the compiler's callbacks once, before a

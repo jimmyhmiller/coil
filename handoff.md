@@ -209,6 +209,50 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 - **Layouts:** `src/layout.logic`, with every layout mistake as a rule.
 - **Bitfields, destructuring, match, defer, operators:** typing rules in `src/forms.judge`.
 
+## coil.jit (2026-11-22, branch `jit`)
+
+A program that imports `coil.jit` gets this compiler compiled into it. `load.loom: link_compiler` loads the package the compiler was built from (`REWRITE_SOURCE`, or `build/PROFILE/..`) as a dependency. `coil.jit` is its facade, `src/jit-api.loom`: the reference's names and types, written in Loom, which gained `impl T for X { fn … }` and `derive T for X;` for it. The linked compiler's modules count as the toolchain's, not the program's (`engine.loom: user_module?`).
+
+- **Sessions** (`src/session.loom`, rules in `src/jit.logic`). A session keeps the compiler that checked what it accepted.
+  - Each submission is checked in a copy (`load.loom: clone_compiler`), on a thread with the compiler's stack.
+    - Its forms go to the modules it declares, or else to the module the session is in (`jit.session` at first).
+    - Its entry is `(defn* __coil_jit_entry_N [] (-> i64) ENTRY)`.
+  - Publishing lowers the code the session has not published yet.
+    - `engine.loom: load_published` loads it natively. `load_published_llvm` builds it with clang into a library for an Llvm session.
+    - Then the entry runs on the caller's thread. A result of 0 accepts the submission, and its code becomes a generation.
+  - A discarded copy gives back what it changed in shared records (`load.loom: discard_copy`).
+  - Every candidate starts a new impl generation, so process-wide logic tables never answer with a discarded copy's types.
+- **Transforms in a session.** They see the submission's modules plus those it newly loads (`Submission`). Forms a transform gives back are checked again from a fresh copy until the transforms settle.
+  - Indexing before the before-expand transforms is tolerant (`Compiler.tolerant`): a mistake there is raised only if the transforms leave the form as it was.
+  - `code-session-*` give the session's Code state: active, submission, state, stage!, staged-state, rejected-state, condition!.
+- **Redefinition** (load.loom: `declare_name`, `retire`, `retire_impls`, `session_symbol`):
+  - A function redefined without retirement is refused: "static definition … already exists".
+  - An accepted alias may be pointed elsewhere, once per submission.
+  - `retire-*` forms take effect in written order, whatever wrote them.
+  - A function or def whose symbol the state already gave out gets `.vN`.
+  - A session's structs, sums and traits carry a version, and type identity includes it (`types.loom: type_identity`; naming.logic: `versioned_name`), so tables and instances keep two types of one name apart.
+- **Also built:**
+  - generations, tokens and leases, reclaim, `jit-symbol-at`
+  - environment values: check, save/load with header, length and digest, dependencies
+  - `load-project!`, source providers with designated entries, source origins
+  - repairs, the source graph, `set-environment` (the toolchain is the compiler binary's digest unless stamped), `COIL_META_MAIN`
+- **Fixes that also hold outside sessions:**
+  - a struct's alias constructs the struct
+  - a duplicate trait impl is refused as the reference refuses it
+  - an alias target is looked up by its own mark
+  - a module's definitions are what has a kind
+- **Tests:** `tests/jit-sessions.sh [FIXTURE…]` runs `../coil/tests/jit` as the reference's `jit-static-session.py` does. Hosts compile the compiler from source, so don't edit `src/` while it runs.
+  - 2026-11-22: 50 of 55 pass. The CLI suites are unchanged: run.sh 125 of 125, corpus 18 of 18, self-host still reaches a byte-identical fixpoint.
+  - Failing: adopted_state, dependency_facts, host_environment (last step), retained_code_state, retire_declarations (step 13).
+- **Left:**
+  - `--emit-state` and `jit-session-adopt!` (adopted_state)
+  - `code-session-monomorphs`
+  - dependencies of struct declarations (dependency_facts)
+  - a macro compiled against a retired struct stops expanding (retire_declarations step 13)
+  - cimport_header_change
+  - `coil repl` on sessions, and the jit-single-form, installed jit-sdk and repl tests
+  - shipped units of `coil.jit` for an installed toolchain
+
 ## Tools in DSLs (2026-11-20)
 
 - **fmt**: `coil fmt` runs `coil-fmt`, a program of its own built beside the compiler (`[artifacts.coil-fmt]`, entry `dsls/fmt-entry.coil`, glue `src/fmt.loom`). Coil's concrete syntax is `src/cst.syntax` (tokens verbatim, comments kept, the blanks before each element); the layout is `src/format.pretty`, written in the **pretty** language (`dsls/pretty/`): relations decide each form's shape, docs lay it out (`doc NAME(params) = parts;` with "text", `text E`, line/softline/hardline, `nest E { }`, `align { }`, `group [forced [if P]] { }`, `each P { }`, `if P { } else`, `first { when P => { } … otherwise => { } }`, `let x = E;`, calls of other docs). Its renderer is `dsls/pretty/doc.coil` (Wadler's algebra; a group fits when its flat width fits the rest of the line). Output is the reference's byte for byte on all 745 .coil files of the reference tree (`tests/fmt.sh`); the harness fmt section passes 51/52 (the 52nd copies the harness's wrapper script, which finds the real coil-fmt).
