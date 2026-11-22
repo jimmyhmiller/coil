@@ -36,6 +36,7 @@ use rewrite.library as library;
 use rewrite.facts as facts;
 use rewrite.lint as lint;
 use rewrite.repl as repl;
+use rewrite.session as session;
 use rewrite.fuzz as fuzz;
 use rewrite.fuzz-rules as fuzz_rules;
 use rewrite.sanitize as sanitize;
@@ -114,6 +115,9 @@ record Options {
   exe: Text,
   // --emit-header PATH: the C header of the program's exports, written too.
   emit_header: Text,
+  // --emit-state PATH: the program built as a JIT session's first
+  // submission, and the state that session then serves written to PATH.
+  emit_state: Text,
   // check --fix / --diff: the checkers' proposals applied (lint.loom), or
   // previewed; at most MAX_ANALYSES analyses.
   fix: bool,
@@ -216,6 +220,7 @@ fn parse_command_line(argv: List[Text], exe: Text) -> CommandLine {
       }
       else if a == "--suite" and kind == "test" { o.suites.push(v); }
       else if a == "--emit-header" { o.emit_header = v; }
+      else if a == "--emit-state" { o.emit_state = v; }
       else if a == "--lint-param" { o.lint_params.push(v); }
       else if a == "--edits-out" { o.edits_out = v; }
       else if a == "--repl-show" { o.repl_show = v; }
@@ -585,7 +590,7 @@ fn options_for(name: Text, argv: List[Text], exe: Text) -> Options {
             uses: List[Text](), runner_args: List[Text](), test_files: List[Text](),
             profile: "debug", quiet: false, target: "", link_flags: List[Text](), dep_args: List[DepArg](), debug_flag: 0, no_dsym: false, units: List[Text](), artifact: "", reader_artifact: "", lint_profile: "",
             program_args: List[Text](), inputs: List[Text](), project_dir: "", level_given: false, exe: exe,
-            lib: false, shared: false, suites: List[Text](), listed: false, emit_header: "",
+            lib: false, shared: false, suites: List[Text](), listed: false, emit_header: "", emit_state: "",
             fix: false, diff: false, max_analyses: 64, lint_params: List[Text](), edits_out: "", args: argv, repl_show: "", meta_opt: -1, jit: "llvm", coverage: "", sanitize: "none", backend_given: false }
 }
 
@@ -1333,6 +1338,7 @@ fn apply_profile(c: Compiler, o: Options) -> Result[bool] {
 
 // Load the entry, check from its main, and hand the result to the command.
 fn compile(c: Compiler, o: Options) -> Result[i64] {
+  if o.emit_state != "" { return build_with_state(c, o); }
   phase("start");
   let entry = try load_entry(c, o.input);
   phase("load");
@@ -1477,7 +1483,7 @@ fn compile(c: Compiler, o: Options) -> Result[i64] {
   // Checking checks each static assertion's condition; a build also runs it.
   try check_assertions(c);
   if o.command == "check" { return Ok(0); }
-  try run_assertions(c);
+  try run_assertions(c, 0);
   phase("checkers");
   if o.command == "interp" {
     match main {
@@ -1485,6 +1491,13 @@ fn compile(c: Compiler, o: Options) -> Result[i64] {
       None => reject "the program has no main function" at loom::null_syntax(),
     }
   }
+  emit_program(c, o, m, forwarded)
+}
+
+// The checked program C (its entry module M) as the command asks: lowered,
+// and written as IR, an object, a library or an executable, which a run or
+// a test then runs.
+fn emit_program(c: Compiler, o: Options, m: Module, forwarded: List[units::Forwarded]) -> Result[i64] {
   // The native backend lowers small :inline (Always) calls as their bodies,
   // as the reference's does; LLVM IR leaves inlining to LLVM.
   let native_out = (o.backend == "native" and targets::native_target?(o.target))
@@ -1603,6 +1616,103 @@ fn compile(c: Compiler, o: Options) -> Result[i64] {
   }
   if not o.quiet { loom::print_line("wrote {exe}"); }
   Ok(0)
+}
+
+// ---- a program built with its state (--emit-state) ---------------------------------
+
+// The program compiled as the first submission of a JIT session, every
+// definition of its own kept and named so the session a run of it adopts
+// the state in (jit-session-adopt!) links to what it defines; the state that
+// session then serves written to --emit-state's path, with the function that
+// answers this build's number.
+fn build_with_state(c: Compiler, o: Options) -> Result[i64] {
+  if o.lib or o.shared or c.target_arch == "wasm32" or c.target_arch == "wasm64" {
+    reject state_mistake("kind") at loom::null_syntax();
+  }
+  if extension_of(o.input) != ".coil" { reject state_mistake("reader") at loom::null_syntax(); }
+  let text = match read_file(o.input) { Some(t) => t, None => reject "cannot read {o.input}" at loom::null_syntax() };
+  let module = match module_header(text) { Some(n) => n, None => reject state_mistake("module") at loom::null_syntax() };
+  let s = session::new_session(c.exe, "native", 0, false);
+  s.source_name = o.input;
+  s.roots = Some(state_roots(o.input));
+  let identity = build_number();
+  s.program = Some(session::ProgramMark { module: module, symbol: "", identity: identity });
+  if session::prepare(s, text, "{identity}") != 0 { return Ok(1); }
+  let candidate = match s.prepared { Some(x) => x, None => fail "--emit-state: the checked program was not kept" };
+  s.program = Some(session::ProgramMark { module: module, symbol: candidate.entry.symbol, identity: identity });
+  let pc = candidate.compiler;
+  let m = match pc.modules.find(module) { Some(m) => m, None => fail "--emit-state: the program's module is gone" };
+  // Every definition of the program's that runs, whatever main reaches.
+  let roots = List[Func]();
+  for f in state_roots_of(pc, module, state_roots(o.input)) {
+    let reached = try reachable(pc, loom::list_of(f));
+    if not loom::some?(session::compile_time_seed(pc, reached)) { roots.push(f); }
+  }
+  roots.push(candidate.entry);
+  for x in candidate.exported { roots.push(x.func); pc.exported.push(x); }
+  pc.instances = try reachable(pc, roots);
+  let status = try emit_program(pc, o, m, List[units::Forwarded]());
+  if status != 0 { return Ok(status); }
+  if not write_file(o.emit_state, session::state_bytes(s, candidate.history)) { reject "cannot write {o.emit_state}" at loom::null_syntax(); }
+  Ok(0)
+}
+
+fn state_mistake(kind: Text) -> Text {
+  match cli::emit_state_mistake(kind) { Some(m) => m, None => fail "cli.logic says nothing of the --emit-state mistake {kind}" }
+}
+
+// Each function of the program's own modules (its entry ENTRY, and those
+// read from under its namespace ROOTS), and each method of their impls,
+// that is no generic and no metaprogram.
+fn state_roots_of(c: Compiler, entry: Text, roots: List[Text]) -> List[Func] {
+  let out = List[Func]();
+  for name in c.module_order {
+    let m = match c.modules.find(name) { Some(m) => m, None => continue };
+    if not program_module?(c, m, entry, roots) { continue; }
+    for key in m.order {
+      match m.decls.find(key) {
+        Some(DFunc(f)) => if f.kind == "defn" and f.module == m.name and len(f.tparams) == 0 and not f.declared and not metaprogram?(f) {
+          match macro?(c, f) { Ok(false) => out.push(f), _ => {} }
+        },
+        _ => {}
+      }
+    }
+  }
+  for imp in c.impls {
+    match c.modules.find(imp.module) {
+      Some(m) => if program_module?(c, m, entry, roots) and len(imp.tparams) == 0 {
+        for f in imp.methods { if len(f.tparams) == 0 { out.push(f); } }
+      },
+      None => {}
+    }
+  }
+  out
+}
+
+fn program_module?(c: Compiler, m: Module, entry: Text, roots: List[Text]) -> bool {
+  if m.name == entry { return true; }
+  if not user_module?(c, m) or m.path == "" { return false; }
+  let path = canonical_path(m.path);
+  for r in roots { if starts_with?(path, "{r}/") { return true; } }
+  false
+}
+
+// The namespace roots a build with its state scans, canonical: those
+// COIL_NAMESPACE_ROOTS names, or the entry file's directory.
+fn state_roots(input: Text) -> List[Text] {
+  let out = List[Text]();
+  match env("COIL_NAMESPACE_ROOTS") {
+    Some(roots) => for r in split_on(roots, ':', false) { if r != "" { out.push(canonical_path(normalized(absolute(r)))); } },
+    None => {}
+  }
+  if len(out) == 0 { out.push(canonical_path(directory_of(canonical_path(absolute(input))))); }
+  out
+}
+
+// A number of this build's own.
+fn build_number() -> i64 {
+  let mixed = clock::now() * 6364136223846793005 + process_id() * 1442695040888963407;
+  (mixed >> 2) & 4611686018427387903
 }
 
 // ---- code->code runs ------------------------------------------------------------
@@ -1851,36 +1961,6 @@ fn write_object(o: Options, c: Compiler, unit: Unit, asked: Text, path: Text) ->
     return Ok(rename_file(part, path));
   }
   reject "unknown backend {backend}: native or llvm" at loom::null_syntax();
-}
-
-// A static assertion's condition, checked where it is written, as the
-// function `static-assert`.
-fn assertion_condition(c: Compiler, a: Assertion) -> Result[Expr] {
-  let m = try require_module(c, a.module, a.form);
-  let fx = module_fx(c, m, a.form);
-  fx.f.name = "static-assert";
-  match check(fx, loom::syntax_nth(a.form, 1), Some(TBool)) {
-    Ok(e) => Ok(e),
-    Err(d) => Err(if loom::some?(diagnostics::stands_alone(d.msg)) { d } else { types::said_of(d, "in 'static-assert': ") }),
-  }
-}
-
-fn check_assertions(c: Compiler) -> Result[bool] {
-  for a in c.assertions { let _ = try assertion_condition(c, a); }
-  Ok(true)
-}
-
-// Each static-assert's condition, run: a false one stops the build.
-fn run_assertions(c: Compiler) -> Result[bool] {
-  for a in c.assertions {
-    let checked = try assertion_condition(c, a);
-    let held = try run_scalar(c, checked, a.module, a.form, "coil.assert.{fresh_id(c)}");
-    if (held & 1) == 0 {
-      let message = if loom::syntax_count(a.form) > 2 { loom::syntax_string(loom::syntax_nth(a.form, 2)) } else { "static assertion failed" };
-      reject "static assertion failed: {message}" at a.form;
-    }
-  }
-  Ok(true)
 }
 
 // `ID:VALUE`, ID a number from 1, as one argument; None when it is not.

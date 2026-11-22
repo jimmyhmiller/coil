@@ -112,7 +112,7 @@ source_graph() {
     echo "FAIL source_graph: the host does not build: $(grep -m1 error "$out.log")"; return
   fi
   mkdir -p "$consumer"
-  printf '(module graph.entry)\n(import "graph.dependency" :as dep)\n(defn main [] (-> i64) (dep/value))\n' > "$consumer/entry.coil"
+  printf '(module graph.entry)\n(import "coil.jit" :as jit)\n(import "graph.dependency" :as dep)\n(defn main [] (-> i64) (dep/value))\n' > "$consumer/entry.coil"
   printf '(module graph.dependency)\n(defn value [] (-> i64) 42)\n' > "$consumer/arbitrary-file-name.coil"
   local status=0
   (cd / && COIL_NAMESPACE_ROOTS=$consumer "$cap" "$work/host-source-graph" "$consumer/entry.coil") >> "$out.log" 2>&1 || status=1
@@ -123,7 +123,57 @@ source_graph() {
 }
 export -f source_graph
 
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_')}
-echo "$names" | tr ' ' '\n' | xargs -P "$jobs" -I{} bash -c 'case {} in source_graph) source_graph ;; *) run_one {} ;; esac' | sort > "$work/summary"
+# adopted_state is built with --emit-state and run with its state: as it is,
+# with freed memory scribbled over; with the LLVM session; and with the state
+# of another build of the same source, which it must refuse.
+adopted_state() {
+  local out=$work/results/adopted_state dir=$work/adopted status=0
+  mkdir -p "$dir"
+  if ! CAP_SECONDS=900 "$cap" "$rewrite" build "$fixtures/adopted_state.coil" -o "$dir/adopted" --emit-state "$dir/adopted.state" --quiet > "$out.log" 2>&1; then
+    echo "FAIL adopted_state: the program does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  CAP_SECONDS=900 "$cap" "$rewrite" build "$fixtures/adopted_state.coil" -o "$dir/other" --emit-state "$dir/other.state" --quiet >> "$out.log" 2>&1 || status=1
+  MallocScribble=1 MallocPreScribble=1 CAP_SECONDS=600 "$cap" "$dir/adopted" "$dir/adopted.state" >> "$out.log" 2>&1 || status=$((status == 0 ? 2 : status))
+  MallocScribble=1 MallocPreScribble=1 CAP_SECONDS=600 "$cap" "$dir/adopted" "$dir/adopted.state" llvm >> "$out.log" 2>&1 || status=$((status == 0 ? 3 : status))
+  CAP_SECONDS=600 "$cap" "$dir/adopted" "$dir/other.state" foreign >> "$out.log" 2>&1 || status=$((status == 0 ? 4 : status))
+  if [ $status -eq 0 ]; then echo "ok   adopted_state"; else echo "FAIL adopted_state: step $status"; fi
+}
+export -f adopted_state
+
+# namespace_file is built in a project of its own with --emit-state, then run
+# from another directory, with no project environment, on a module file
+# written into that project after the build.
+namespace_file() {
+  local out=$work/results/namespace_file proj=$work/ns-project status=0
+  mkdir -p "$proj"
+  cp "$fixtures/namespace_file.coil" "$proj/app.coil"
+  if ! COIL_NAMESPACE_ROOTS=$proj CAP_SECONDS=900 "$cap" "$rewrite" build "$proj/app.coil" -o "$work/ns-app" --emit-state "$work/ns-app.state" --quiet > "$out.log" 2>&1; then
+    echo "FAIL namespace_file: the program does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  printf '(module ns.helper)\n(defn value [] (-> i64) 1)\n' > "$proj/helper.coil"
+  local helper
+  helper=$(cd "$proj" && pwd -P)/helper.coil
+  (cd / && CAP_SECONDS=600 "$cap" "$work/ns-app" "$work/ns-app.state" "$helper") >> "$out.log" 2>&1 || status=$?
+  if [ $status -eq 0 ]; then echo "ok   namespace_file"; else echo "FAIL namespace_file: exit $status"; fi
+}
+export -f namespace_file
+
+# The demo in the reference's src/examples/jit_expose: its output is its
+# contract.
+jit_expose() {
+  local out=$work/results/jit_expose status=0
+  if ! COIL_NAMESPACE_ROOTS=$coil_root/src/examples CAP_SECONDS=900 "$cap" "$rewrite" build "$coil_root/src/examples/jit_expose/demo.coil" -o "$work/jit-expose-demo" --quiet > "$out.log" 2>&1; then
+    echo "FAIL jit_expose: the demo does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  (cd "$coil_root" && CAP_SECONDS=600 "$cap" "$work/jit-expose-demo") > "$out.out" 2>> "$out.log" || status=1
+  for line in "status 0" "calls = 1" "expects a reference to example.jit-expose.app.Point, got i64" "call to undefined function 'no-such-function'" "the program reads 41"; do
+    grep -qF "$line" "$out.out" || { status=2; echo "missing: $line" >> "$out.log"; }
+  done
+  if [ $status -eq 0 ]; then echo "ok   jit_expose"; else echo "FAIL jit_expose: step $status"; fi
+}
+export -f jit_expose
+
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose}
+echo "$names" | tr ' ' '\n' | xargs -P "$jobs" -I{} bash -c 'case {} in source_graph|adopted_state|namespace_file|jit_expose) {} ;; *) run_one {} ;; esac' | sort > "$work/summary"
 cat "$work/summary"
 echo "$(grep -c '^ok' "$work/summary") passed, $(grep -c '^FAIL' "$work/summary") failed"
