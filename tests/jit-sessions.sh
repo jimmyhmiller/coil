@@ -103,7 +103,7 @@ run_one() {
   if [ $status -eq 0 ]; then echo "ok   $name"; else echo "FAIL $name: exit $status: $(grep -m1 -i 'error\|panic\|assert' "$out.log" | cut -c1-160)"; fi
 }
 export -f run_one group
-export work fixtures rewrite cap coil_root project broken providers
+export work fixtures rewrite cap coil_root project broken providers here
 
 # source_graph reads a graph from the files it is given, as the reference's
 # script runs it: a graph that loads, one whose dependency does not read,
@@ -161,6 +161,27 @@ namespace_file() {
 }
 export -f namespace_file
 
+# held_files: a program's state holds the files its build read. After the
+# build, the module it imports is changed, then removed; a session adopting
+# the state reads it as the build did (tests/jit/held_files.coil).
+held_files() {
+  local out=$work/results/held_files proj=$work/held-project status=0
+  mkdir -p "$proj"
+  cp "$here/tests/jit/held_files.coil" "$proj/app.coil"
+  printf '(module held.helper)\n(const LIMIT 5)\n' > "$proj/helper.coil"
+  if ! COIL_NAMESPACE_ROOTS=$proj CAP_SECONDS=900 "$cap" "$rewrite" build "$proj/app.coil" -o "$work/held-app" --emit-state "$work/held-app.state" --quiet > "$out.log" 2>&1; then
+    echo "FAIL held_files: the program does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  printf '(module held.helper)\n(const LIMIT 9)\n' > "$proj/helper.coil"
+  (cd / && CAP_SECONDS=600 "$cap" "$work/held-app" "$work/held-app.state") >> "$out.log" 2>&1 || status=$?
+  if [ $status -eq 0 ]; then
+    rm "$proj/helper.coil"
+    (cd / && CAP_SECONDS=600 "$cap" "$work/held-app" "$work/held-app.state") >> "$out.log" 2>&1 || status=$((10 + $?))
+  fi
+  if [ $status -eq 0 ]; then echo "ok   held_files"; else echo "FAIL held_files: exit $status"; fi
+}
+export -f held_files
+
 # The demo in the reference's src/examples/jit_expose: its output is its
 # contract.
 jit_expose() {
@@ -176,7 +197,7 @@ jit_expose() {
 }
 export -f jit_expose
 
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose}
-echo "$names" | tr ' ' '\n' | xargs -P "$jobs" -I{} bash -c 'case {} in source_graph|adopted_state|namespace_file|jit_expose) {} ;; *) run_one {} ;; esac' | sort > "$work/summary"
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files}
+echo "$names" | tr ' ' '\n' | xargs -P "$jobs" -I{} bash -c 'case {} in source_graph|adopted_state|namespace_file|jit_expose|held_files) {} ;; *) run_one {} ;; esac' | sort > "$work/summary"
 cat "$work/summary"
 echo "$(grep -c '^ok' "$work/summary") passed, $(grep -c '^FAIL' "$work/summary") failed"
