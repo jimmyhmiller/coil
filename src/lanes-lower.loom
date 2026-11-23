@@ -7,6 +7,7 @@ use rewrite.types *;
 use rewrite.lower *;
 use rewrite.lane-rules *;
 use rewrite.vectors as vectors;
+use rewrite.vector-ir as vir;
 use rewrite.primitive-table as table;
 use rewrite.primitive-rules *;
 use native.cir as cir;
@@ -51,6 +52,10 @@ fn lower_vector(lx: Lx, e: Expr, op: Text, args: List[Expr]) -> u32 {
     match a.ty { TVec(elem, _) => if not found { subject = elem; first_count = vector_lanes(a.ty); found = true; }, _ => {} }
   }
   let count = match e.ty { TVec(_, _) => vector_lanes(e.ty), _ => first_count };
+  // On LLVM, an operation it has vector instructions for is given to it so.
+  if lx.u.vector_ir {
+    match vector_ir(lx, e, rule.name, args, values) { Some(v) => return v, None => {} }
+  }
   let cx = LaneCx { lx: lx, rule: rule, args: args, values: values, result: e.ty, lane: 0, count: count,
                     subject: subject, env: List[Binding](), ranks: Map[Text, List[u32]](), slot: none() };
   // The ranks a meaning asks for, computed before any lane branches, so
@@ -73,6 +78,188 @@ fn lower_vector(lx: Lx, e: Expr, op: Text, args: List[Expr]) -> u32 {
 }
 
 fn lane_type(t: Type) -> Type { match t { TVec(elem, _) => elem, _ => t } }
+
+// ---- as LLVM's vector instructions ---------------------------------------------------
+
+// OP as a function of LLVM IR (vector-ir.logic) the call goes to, when the
+// rules give it for these operands; it reads each vector from memory, and
+// writes a vector result to the slot it is given.
+fn vector_ir(lx: Lx, e: Expr, op: Text, args: List[Expr], values: List[u32]) -> Option[u32] {
+  let u = lx.u;
+  // LLVM's vectors of a power-of-two lane count; others go lane by lane
+  // (its backends do not carry out every operation of, say, 17 i1s).
+  for a in args { if not ir_shape?(a.ty) { return None; } }
+  if not ir_shape?(e.ty) { return None; }
+  let types = List[Text]();
+  for a in args { match ir_type(a.ty) { Some(t) => types.push(t), None => return None } }
+  let rt = match e.ty { TVoid => return None, _ => match ir_type(e.ty) { Some(t) => t, None => return None } };
+  var first: Option[Type] = None;
+  for a in args { match a.ty { TVec(_, _) => if not is_some_type(first) { first = Some(a.ty); }, _ => {} } }
+  let subject = match first { Some(t) => t, None => e.ty };
+  let lane_t = lane_type(subject);
+  let lane = match ir_lane(lane_t) { Some(l) => l, None => return None };
+  let width = match lane_t { TBool => 1, _ => size_of(lane_t) * 8 };
+  let n0 = match subject { TVec(_, _) => vector_lanes(subject), _ => 1 };
+  let signed = match lane_t { TInt(_, s) => s, _ => false };
+  let float = match lane_t { TFloat(_) => true, _ => false };
+  let sfx = ir_suffix(subject);
+  let t0 = if len(types) > 0 { types[0] } else { rt };
+  let t1 = if len(types) > 1 { types[1] } else { "" };
+  let t2 = if len(types) > 2 { types[2] } else { "" };
+  let core = match vir::vector_ir(op, u.arch, t0, t1, t2, rt, lane, width, n0, signed, float, sfx) {
+    Some(b) => b,
+    None => return None,
+  };
+  // Its symbol, by the operation and its operands' and result's types.
+  let shape = loom::text_builder();
+  for a in args { shape.add_text(".{ir_name(a.ty)}"); }
+  let name = "coil.vector.{op}{shape.finish_text()}.{ir_name(e.ty)}";
+  let symbol = symbol_id(u, name);
+  var known = false;
+  for g in u.ir_functions { if g.symbol == symbol as i64 { known = true; } }
+  let vector_result = match e.ty { TVec(_, _) => true, _ => false };
+  if not known {
+    u.external.set_at(symbol as i64, false);
+    let params = List[Text]();
+    let body = loom::text_builder();
+    if vector_result { params.push("i64 %r"); }
+    for k in 0..len(args) {
+      let t = args[k].ty;
+      match t {
+        TVec(TBool, _) => {
+          params.push("i64 %o{k}");
+          let n = vector_lanes(t);
+          let bits = size_of(t) * 8;
+          body.add_text("  %p{k} = inttoptr i64 %o{k} to ptr\n  %w{k} = load i{bits}, ptr %p{k}, align 1\n");
+          if n < bits {
+            body.add_text("  %x{k} = trunc i{bits} %w{k} to i{n}\n  %a{k} = bitcast i{n} %x{k} to {types[k]}\n");
+          } else {
+            body.add_text("  %a{k} = bitcast i{bits} %w{k} to {types[k]}\n");
+          }
+        }
+        TVec(_, _) => {
+          params.push("i64 %o{k}");
+          body.add_text("  %p{k} = inttoptr i64 %o{k} to ptr\n  %a{k} = load {types[k]}, ptr %p{k}, align 1\n");
+        }
+        TFloat(_) => params.push("{types[k]} %a{k}"),
+        TBool => { params.push("i64 %o{k}"); body.add_text("  %a{k} = trunc i64 %o{k} to i1\n"); }
+        TInt(bits, _) => if bits < 64 {
+          params.push("i64 %o{k}");
+          body.add_text("  %a{k} = trunc i64 %o{k} to i{bits}\n");
+        } else { params.push("i64 %a{k}"); },
+        _ => params.push("i64 %a{k}"),
+      }
+    }
+    body.add_text("{core}\n");
+    var ret = "void";
+    match e.ty {
+      TVec(TBool, _) => {
+        let n = vector_lanes(e.ty);
+        let bits = size_of(e.ty) * 8;
+        body.add_text("  %rp = inttoptr i64 %r to ptr\n  %ob = bitcast {rt} %out to i{n}\n");
+        if n < bits {
+          body.add_text("  %ow = zext i{n} %ob to i{bits}\n  store i{bits} %ow, ptr %rp, align 1\n");
+        } else {
+          body.add_text("  store i{n} %ob, ptr %rp, align 1\n");
+        }
+        body.add_text("  ret void");
+      }
+      TVec(_, _) => body.add_text("  %rp = inttoptr i64 %r to ptr\n  store {rt} %out, ptr %rp, align 1\n  ret void"),
+      TFloat(_) => { ret = rt; body.add_text("  ret {rt} %out"); }
+      TBool => { ret = "i64"; body.add_text("  %ox = zext i1 %out to i64\n  ret i64 %ox"); }
+      TInt(bits, s) => {
+        ret = "i64";
+        if bits < 64 {
+          body.add_text("  %ox = {if s { "sext" } else { "zext" }} i{bits} %out to i64\n  ret i64 %ox");
+        } else {
+          body.add_text("  ret i64 %out");
+        }
+      }
+      _ => { ret = "i64"; body.add_text("  ret i64 %out"); }
+    }
+    let joined = loom::text_builder();
+    for k in 0..len(params) { if k > 0 { joined.add_text(", "); } joined.add_text(params[k]); }
+    u.ir_functions.push(IrFunction { symbol: symbol as i64, ret: ret, params: joined.finish_text(), body: body.finish_text() });
+    for d in vir::vector_ir_declares(op, u.arch, t0, t1, lane, signed, float, sfx) {
+      var have = false;
+      for x in u.ir_declares { if x == d { have = true; } }
+      if not have { u.ir_declares.push(d); }
+    }
+  }
+  // The call: the result's slot first, then each operand as lowering holds
+  // it (a vector, its address).
+  let f = lx.f;
+  let call_args = List[u32]();
+  let flags = List[u32]();
+  var slot = none();
+  if vector_result {
+    slot = new_slot(lx, e.ty);
+    zero_fill(f, slot, round_up(size_of(e.ty), 8));
+    call_args.push(slot);
+    flags.push(0 as u32);
+  }
+  for v in values { call_args.push(v); flags.push(0 as u32); }
+  let rtypes = List[u8]();
+  match e.ty {
+    TVec(_, _) => {}
+    TFloat(_) => rtypes.push(cir_type(e.ty) as u8),
+    _ => rtypes.push(cop::T_I64 as u8),
+  }
+  let call = cir::call!(f, symbol, none(), call_args.items, flags.items, rtypes.items, false);
+  if vector_result { Some(slot) } else { Some(cir::call_result(f, call, 0)) }
+}
+
+// A type in the name of the function of IR for an operation: by its
+// signedness too, which LLVM's types do not say.
+fn ir_name(t: Type) -> Text {
+  match t {
+    TVec(elem, _) => "v{vector_lanes(t)}{ir_name(elem)}",
+    TInt(bits, s) => if s { "i{bits}" } else { "u{bits}" },
+    _ => ir_suffix(t),
+  }
+}
+
+fn ir_shape?(t: Type) -> bool {
+  match t {
+    TVec(_, _) => { let n = vector_lanes(t); n > 0 and (n & (n - 1)) == 0 }
+    _ => true,
+  }
+}
+
+fn is_some_type(t: Option[Type]) -> bool { match t { Some(_) => true, None => false } }
+
+// A lane's type as LLVM names it.
+fn ir_lane(t: Type) -> Option[Text] {
+  match t {
+    TBool => Some("i1"),
+    TInt(bits, _) => if bits == 8 or bits == 16 or bits == 32 or bits == 64 { Some("i{bits}") } else { None },
+    TFloat(bits) => if bits == 32 { Some("float") } else if bits == 64 { Some("double") } else { None },
+    _ => None,
+  }
+}
+
+// A value's type in a function of LLVM IR: a vector's as LLVM's vector, a
+// pointer as an address.
+fn ir_type(t: Type) -> Option[Text] {
+  match t {
+    TVec(elem, _) => match ir_lane(elem) { Some(l) => Some("<{vector_lanes(t)} x {l}>"), None => None },
+    TPtr(_) => Some("i64"),
+    _ => ir_lane(t),
+  }
+}
+
+// The suffix LLVM's intrinsics name a type by: v16i8, v4f32; a scalar's
+// own, a pointer p.
+fn ir_suffix(t: Type) -> Text {
+  match t {
+    TVec(elem, _) => "v{vector_lanes(t)}{ir_suffix(elem)}",
+    TFloat(bits) => "f{bits}",
+    TBool => "i1",
+    TInt(bits, _) => "i{bits}",
+    TPtr(_) => "p",
+    _ => "x",
+  }
+}
 
 // ---- meanings ----------------------------------------------------------------------
 

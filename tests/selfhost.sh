@@ -12,8 +12,8 @@ build/debug/rewrite build . -o "$tmp/stage2" || exit 1
 echo "stage 3: stage 2 builds the compiler"
 "$tmp/stage2" build . -o "$tmp/stage3" || exit 1
 # The fixpoint: the objects stage 2 and stage 3 make of the compiler.
-"$tmp/stage2" emit-obj . -o "$tmp/stage2.o" --quiet || exit 1
-"$tmp/stage3" emit-obj . -o "$tmp/stage3.o" --quiet || exit 1
+"$tmp/stage2" emit-obj . -o "$tmp/stage2.o" --backend native --quiet || exit 1
+"$tmp/stage3" emit-obj . -o "$tmp/stage3.o" --backend native --quiet || exit 1
 if cmp -s "$tmp/stage2.o" "$tmp/stage3.o"; then
   echo "fixpoint: stage 2 and stage 3 objects are identical ($(wc -c < "$tmp/stage2.o") bytes)"
 else
