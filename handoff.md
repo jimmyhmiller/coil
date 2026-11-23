@@ -258,6 +258,18 @@ A program that imports `coil.jit` gets this compiler compiled into it. `load.loo
   - shipped units of `coil.jit` for an installed toolchain (an adopted state that imports coil.jit re-checks the compiler's sources)
   - a state saves submission texts only: files a program imports are read again from disk when it is adopted
 
+## Parity against the reference's own tiers (2026-11-22, night)
+
+Measured with the reference's scripts and oracle run against this compiler:
+- `tests/golden.sh [compile|link|no-hang|all] [STEM…]`: the reference's diagnostic goldens through its oracle. 40 of 40.
+- `tests/reference-harness.sh`: its fast-tier shell suites (meta, readers, projects, cli sections) and, as `oracle:diag:SET` / `oracle:corpus:LANE`, its oracle. Fast-tier shell checks: about 555 of 561; corpus lanes native, llvm, safety, native-debug, native-quick and opt3 all pass.
+- `tests/stdlib-suites.sh`: its stdlib test suites, 8 of 8.
+- Its examples workspace (`scripts/tests/fast/examples.py build|test|native|safety|fmt` with `COIL` set to a capped wrapper of this compiler): all pass.
+
+Bugs those found and fixed (beyond diagnostics wording and placement): a list loop that grows its list read freed memory (Loom's ListIter); a store through a raw pointer dropped the old value; `cast` of a reference converted its address; a match arm's sequence pattern was refused; a re-indexed trait put its methods over same-named functions (`keep_types`; the coil.safety build); two declarations a macro named under different marks shared one symbol (`naming.logic: declared_symbol`); a borrow could be returned as a pointer; `(dyn T)` of a trait without trait objects was accepted; unused functions' signatures were never checked; impls that tie were not refused as ambiguous.
+
+Left from those tiers: COIL_TRACE counters the readers suite reads (reader units released or kept, tower generations); integers wider than 128 bits (CIR has 64- and 128-bit integers only); the wasm backend; `coil interp` is a JIT, not the reference's bytecode interpreter, so it does not refuse machine code or wide integers as the interp lane expects; the Linux/x86-64 host.
+
 ## Tools in DSLs (2026-11-20)
 
 - **fmt**: `coil fmt` runs `coil-fmt`, a program of its own built beside the compiler (`[artifacts.coil-fmt]`, entry `dsls/fmt-entry.coil`, glue `src/fmt.loom`). Coil's concrete syntax is `src/cst.syntax` (tokens verbatim, comments kept, the blanks before each element); the layout is `src/format.pretty`, written in the **pretty** language (`dsls/pretty/`): relations decide each form's shape, docs lay it out (`doc NAME(params) = parts;` with "text", `text E`, line/softline/hardline, `nest E { }`, `align { }`, `group [forced [if P]] { }`, `each P { }`, `if P { } else`, `first { when P => { } … otherwise => { } }`, `let x = E;`, calls of other docs). Its renderer is `dsls/pretty/doc.coil` (Wadler's algebra; a group fits when its flat width fits the rest of the line). Output is the reference's byte for byte on all 745 .coil files of the reference tree (`tests/fmt.sh`); the harness fmt section passes 51/52 (the 52nd copies the harness's wrapper script, which finds the real coil-fmt).
