@@ -16,9 +16,110 @@
 (import "coil.io" :as io :use [Writer])
 (import "coil.fmt" :as fmtlib)
 (import "coil.project" :as project)
+(import "coil.thread" :as thread)
+(import "coil.os" :as os)
 
 
-(defn heap [] (-> (dyn Allocator)) (malloc-allocator))
+;;; ---- the heap, and a heap of its own for one piece of work ----------------
+;;; What Loom code allocates comes from the process heap, unless the thread
+;;; that opened an arena (heap-arena-open!) is running: then from the arena,
+;;; which is let go whole when the work is done (heap-arena-free!). Freeing
+;;; anything in it on its own does nothing. Only that thread allocates from
+;;; it, so the backend's worker threads keep the process heap.
+(defstruct HeapArena [(chunk (ptr u8)) (used i64) (cap i64) (chunks (ArrayList (ptr u8))) (sizes (ArrayList i64)) (owner i64)])
+(def HEAP-ARENA (coil.var/var-static i64 0))
+(extern loom.rt.c-free :as "free" :cc (cc/C) [(ptr i8)] (-> void))
+;;; An arena's chunks are mapped from the system and unmapped when it is let
+;;; go, so what it held is the system's again at once (freed to malloc, it
+;;; stayed resident, in regions malloc kept for itself).
+(extern loom.rt.c-mmap :as "mmap" :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
+(extern loom.rt.c-munmap :as "munmap" :cc (cc/C) [(ptr u8) i64] (-> i32))
+
+;;; Private anonymous memory, readable and writable: MAP_PRIVATE|MAP_ANON is
+;;; 0x22 on Linux, 0x1002 on Darwin.
+(defn map-chunk [(size i64)] (-> (ptr u8))
+  (let [p (loom.rt.c-mmap (primitive/cast (ptr u8) 0) size 3 (os/os-pick 0x22 0x1002 0) -1 0)]
+    (when (= (primitive/cast i64 p) -1) (panic "loom.rt: cannot map {} bytes for an arena" size))
+    p))
+
+(defn heap [] (-> (dyn Allocator))
+  (let [a (get HEAP-ARENA)]
+    (if (and (!= a 0) (= (.owner (load (primitive/cast (ptr HeapArena) a))) (thread/current-id)))
+        (primitive/make-dyn alloc/Allocator (primitive/cast (ptr HeapArena) a))
+        (malloc-allocator))))
+
+(defn arena-take! [(a (ptr HeapArena)) (bytes i64) (align i64)] (-> (ptr i8))
+  (let [al (if (< align 1) 1 align)
+        base (primitive/cast i64 (load (field a chunk)))
+        start (& (+ (+ base (load (field a used))) (- al 1)) (- 0 al))]
+    (if (and (!= base 0) (<= (+ (- start base) bytes) (load (field a cap))))
+        (do (store! (field a used) (+ (- start base) bytes))
+            (primitive/cast (ptr i8) start))
+        ;; A chunk of its own: four megabytes, or what one allocation needs,
+        ;; in whole pages.
+        (let [want (+ bytes al)
+              size (& (+ (if (> want 4194304) want 4194304) 16383) (- 0 16384))
+              fresh (map-chunk size)]
+          (push! (field a chunks) fresh)
+          (push! (field a sizes) size)
+          (store! (field a chunk) fresh)
+          (store! (field a cap) size)
+          (let [s (& (+ (primitive/cast i64 fresh) (- al 1)) (- 0 al))]
+            (store! (field a used) (+ (- s (primitive/cast i64 fresh)) bytes))
+            (primitive/cast (ptr i8) s))))))
+
+(impl alloc/Allocator HeapArena
+  (allocate [(self (ptr HeapArena)) (request (ref alloc/AllocRequest))] (-> (Option (ptr i8)))
+    (Some (arena-take! self (load (field request bytes)) (load (field request align)))))
+  (resize [(self (ptr HeapArena)) (memory (ptr i8)) (old (ref alloc/AllocRequest)) (new (ref alloc/AllocRequest))] (-> bool)
+    false)
+  (remap [(self (ptr HeapArena)) (memory (ptr i8)) (old (ref alloc/AllocRequest)) (new (ref alloc/AllocRequest))]
+         (-> (Option (ptr i8)))
+    (let [n (load (field new bytes))
+          o (load (field old bytes))
+          p (arena-take! self n (load (field new align)))]
+      (mem/copy [u8] (primitive/cast (ptr u8) p) (primitive/cast (ptr u8) memory) (if (< o n) o n))
+      (Some p)))
+  (deallocate [(self (ptr HeapArena)) (memory (ptr i8)) (request (ref alloc/AllocRequest))] (-> i64)
+    0))
+
+;;; Whether this thread allocates from an arena now.
+(defn heap-arena? [] (-> bool)
+  (let [a (get HEAP-ARENA)]
+    (and (!= a 0) (= (.owner (load (primitive/cast (ptr HeapArena) a))) (thread/current-id)))))
+
+;;; BYTES aligned to ALIGN from the thread's arena (heap-arena? must hold).
+(defn heap-arena-take [(bytes i64) (align i64)] (-> (ptr i8))
+  (arena-take! (primitive/cast (ptr HeapArena) (get HEAP-ARENA)) bytes align))
+
+;;; An arena for this thread's allocations from here on; what was before it,
+;;; for heap-arena-close! to put back.
+(defn heap-arena-open! [] (-> i64)
+  (let [before (get HEAP-ARENA)
+        a (alloc/box! (malloc-allocator) HeapArena
+                      (HeapArena :chunk (primitive/cast (ptr u8) 0) :used 0 :cap 0
+                                 :chunks (ArrayList::new [(ptr u8)] (malloc-allocator))
+                                 :sizes (ArrayList::new [i64] (malloc-allocator))
+                                 :owner (thread/current-id)))]
+    (set HEAP-ARENA (primitive/cast i64 a))
+    before))
+
+;;; The thread's allocations from the heap again (BEFORE, what open gave):
+;;; the arena, to be freed once nothing looks into it.
+(defn heap-arena-close! [(before i64)] (-> i64)
+  (let [a (get HEAP-ARENA)]
+    (set HEAP-ARENA before)
+    a))
+
+;;; Everything the arena A held, let go.
+(defn heap-arena-free! [(a i64)] (-> void)
+  (let [arena (primitive/cast (ptr HeapArena) a)
+        chunks (field arena chunks)]
+    (for i (range 0 (len chunks)) (loom.rt.c-munmap (get chunks i) (get (field arena sizes) i)))
+    (ArrayList::free! (field arena chunks))
+    (ArrayList::free! (field arena sizes))
+    (loom.rt.c-free (primitive/cast (ptr i8) arena))
+    (do)))
 
 ;;; A constructed Loom value: its data, boxed.
 (defn box [T] [(v T)] (-> (ptr T)) (alloc/box! (heap) T v))
