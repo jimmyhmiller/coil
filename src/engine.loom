@@ -19,6 +19,7 @@ use rewrite.native *;
 use rewrite.llvm (llvm_module);
 use rewrite.target as targets;
 use rewrite.jit-rules as jit_rules;
+use rewrite.engine-rules as engine_rules;
 use rewrite.diagnostics as diagnostics;
 use rewrite.debuginfo as debuginfo;
 use rewrite.meta *;
@@ -258,12 +259,18 @@ fn load_into(c: Compiler, funcs: List[Func], loaded_at: Map[Text, i64], compile_
   let fresh = List[Func]();
   for f in funcs { if not loaded_at.has?(f.symbol) { fresh.push(f); } }
   if len(fresh) == 0 { return Ok(true); }
+  if compile_time and compile_time_route(false, false) == "library" { return load_library_into(c, funcs, fresh, loaded_at); }
   let u = new_unit();
   u.compile_time = compile_time;
   for f in fresh { lower_function(u, c, f); }
   lower_entries(u, c);
-  // Each is found by its name once loaded: what the optimizing plan must
-  // keep whether or not anything in the unit calls it.
+  // What this process lacks, only a library linked with the program's link
+  // flags reaches.
+  if compile_time and compile_time_route(false, undefined_in_process(u, loaded_at) != "") == "library" {
+    release_unit(u);
+    return load_library_into(c, funcs, fresh, loaded_at);
+  }
+  // Each is found by its name once loaded.
   for f in fresh { u.roots.push(symbol_id(u, f.symbol) as i64); }
   for f in u.entries { u.roots.push(symbol_id(u, entry_symbol(f)) as i64); }
   let loaded = try link_unit(c, u, loaded_at, compile_time);
@@ -405,19 +412,15 @@ record Published { image: Option[Ptr[val jit::Loaded]], library: Ptr[i8], file: 
 
 // The unit U compiled and linked into this process: each symbol it does not
 // define bound to code that already ran (LOADED_AT), a host function of
-// meta.loom, or the C library.
+// meta.loom, or the C library. In memory, code is the quick plan's, one
+// function at a time, whatever --meta-opt says (engine.logic: route).
 fn link_unit(c: Compiler, u: Unit, loaded_at: Map[Text, i64], compile_time: bool) -> Result[Ptr[val jit::Loaded]] {
-  // --meta-opt=2 or 3: compile-time code through the optimizing plan; for
-  // the machine this compiler runs on (native.logic: engine_isa).
+  // For the machine this compiler runs on (native.logic: engine_isa).
   let x64 = native_rules::engine_isa(built_arch()) == "x64";
-  // On x86-64, code loaded here is the quick plan's at any --meta-opt: the
-  // optimizing module calls another's symbol by a 32-bit distance, which
-  // cannot reach the C library from where this process maps code, where the
-  // quick plan reaches it through the image's table.
   let im = if x64 {
     try native_x64::x64_native_image(u, false, List[debuginfo::DebugFunction]())
   } else {
-    if compile_time and c.meta_level >= 2 { try module_image(u, c.meta_level) } else { try native_image(u, false, List[debuginfo::DebugFunction]()) }
+    try native_image(u, false, List[debuginfo::DebugFunction]())
   };
   let outside = List[u64]();
   for s in 0..len(loom::deref(im).names) {
@@ -427,21 +430,212 @@ fn link_unit(c: Compiler, u: Unit, loaded_at: Map[Text, i64], compile_time: bool
       at = 0;
     } else if s < len(u.external) and not u.external[s] {
       fail "the metaprogram's {name} was to be compiled here, and has no code"
-    } else if runtime_routine_address(name) != 0 {
-      at = runtime_routine_address(name);
-    } else if starts_with?(name, "coil.host.") {
-      at = host_address(loom::slice_text(name, 10, len(name)));
-      if at == 0 { reject "a metaprogram uses the host operation {name}, which is not implemented" at loom::null_syntax(); }
-    } else if loaded_at.has?(name) {
-      match loaded_at.find(name) { Some(a) => { at = a; } None => {} }
     } else {
-      at = os::dlsym(rtld_default(), c_text(name)) as i64;
-      if at == 0 { reject "a metaprogram calls {name}, which is not defined" at loom::null_syntax(); }
+      at = process_address(name, loaded_at);
+      if at == 0 {
+        if starts_with?(name, "coil.host.") { reject "a metaprogram uses the host operation {name}, which is not implemented" at loom::null_syntax(); }
+        reject "a metaprogram calls {name}, which is not defined" at loom::null_syntax();
+      }
     }
     outside.push(at as u64);
   }
   let patch = if x64 { `fnptr-of`(isa_x64::patch) } else { `fnptr-of`(isa::patch) };
   Ok(loom::box(jit::load_image(loom::deref(im), loom::array_of(outside), patch)))
+}
+
+// Where NAME, which a unit does not define, is in this process: code that
+// already ran (LOADED_AT), the runtime's routines, a host operation, or what
+// the process has; 0 when it has none.
+fn process_address(name: Text, loaded_at: Map[Text, i64]) -> i64 {
+  if runtime_routine_address(name) != 0 { return runtime_routine_address(name); }
+  if starts_with?(name, "coil.host.") { return host_address(loom::slice_text(name, 10, len(name))); }
+  match loaded_at.find(name) { Some(a) => return a, None => {} }
+  os::dlsym(rtld_default(), c_text(name)) as i64
+}
+
+// The first name U leaves to this process that it does not have, "" when
+// it has them all.
+fn undefined_in_process(u: Unit, loaded_at: Map[Text, i64]) -> Text {
+  for id in 0..len(u.names) {
+    if id < len(u.external) and u.external[id] and process_address(u.names[id], loaded_at) == 0 {
+      return u.names[id];
+    }
+  }
+  ""
+}
+
+// ---- compile-time code in a library (engine.logic) ---------------------------------
+
+// The route compile-time code takes: READING, a reader provider's;
+// UNDEFINED, in memory it would call what this process lacks.
+fn compile_time_route(reading: bool, undefined: bool) -> Text {
+  let interp = match env("COIL_META_INTERP") { Some(v) => v, None => "" };
+  let jit = env("COIL_META_JIT");
+  engine_rules::route(reading, engine_rules::interpreted?(interp), loom::some?(jit),
+                      match jit { Some(v) => v, None => "" }, undefined)
+}
+
+// The level compile-time code in a library is compiled at.
+fn library_level(c: Compiler) -> i64 { engine_rules::library_level(c.meta_level, c.opt_level) }
+
+// What ROOTS reach, compiled whole (none of it bound to code already in
+// this process) into a shared library at C's library level, opened, its
+// host operations and syntax filled in and its own meta runtime started:
+// the address of each of WANTED in it, by symbol.
+fn open_library(c: Compiler, roots: List[Func], wanted: List[Text]) -> Result[Map[Text, i64]] {
+  let all = List[Func]();
+  for f in roots { all.push(f); }
+  let install = artifacts::runtime_install(c);
+  match install { Some(f) => all.push(f), None => {} }
+  let funcs = try compile_time_reachable(c, all);
+  let u = new_unit();
+  u.compile_time = true;
+  u.host_slots = true;
+  u.leaf_inlining = false;
+  u.vector_ir = true;
+  enter_host(c);
+  for f in funcs { lower_function(u, c, f); }
+  lower_entries(u, c);
+  leave_host(c);
+  // What is found by name is the library's to export; the rest its own.
+  let exported = Map[Text, bool]();
+  for name in wanted { exported.put(name, true); }
+  match install { Some(f) => exported.put(f.symbol, true), None => {} }
+  for l in u.funcs { if not exported.has?(u.names[l.symbol]) { u.binding.put(l.symbol, 1); } }
+  let level = library_level(c);
+  let flags = loom::text_builder();
+  for f in c.meta_link_flags { flags.add_text(" {shell_quote(f)}"); }
+  let built = try built_library(u, level, flags.finish_text());
+  let handle = try open_private(built.path);
+  // Made for this opening alone, it is gone once open.
+  if not built.kept { remove_file(built.path); }
+  c.meta_libraries.push(handle as i64);
+  try fill_library(handle, u.names, u.syntax_nodes);
+  match install {
+    Some(f) => {
+      let at = dlsym(handle, c_text(f.symbol)) as i64;
+      if at == 0 { reject engine_rules::library_mistake("entry", f.symbol) at loom::null_syntax(); }
+      let words = meta_callbacks();
+      while len(words) < 8 { words.push(0); }
+      invoke(at, words);
+    }
+    None => {}
+  }
+  let out = Map[Text, i64]();
+  for name in wanted {
+    let at = dlsym(handle, c_text(name)) as i64;
+    if at == 0 { reject engine_rules::library_mistake("entry", name) at loom::null_syntax(); }
+    out.put(name, at);
+  }
+  release_unit(u);
+  Ok(out)
+}
+
+// A library made: its file, and whether the cache keeps it.
+record Built { path: Text, kept: bool }
+
+// The library of U, compiled at LEVEL and linked with FLAGS: kept in the
+// cache under what it is, or made in a file of its own when nothing is
+// cached (engine.logic: cache_on?).
+fn built_library(u: Unit, level: i64, flags: Text) -> Result[Built] {
+  let code = llvm_module(u);
+  // REWRITE_DUMP_LIBRARY=DIR keeps each library's code there, by its key.
+  match env("REWRITE_DUMP_LIBRARY") {
+    Some(dir) => { write_file(join_path(dir, "{text_hash(engine_rules::cache_identity(level, flags, code))}.ll"), code); }
+    None => {}
+  }
+  let suffix = targets::shared_library_suffix(built_os());
+  let setting = match env("COIL_META_CACHE") { Some(v) => v, None => "" };
+  let home = match env("HOME") { Some(h) => h, None => "" };
+  if engine_rules::cache_on?(setting) and home != "" {
+    let dir = engine_rules::cache_directory(home);
+    let path = join_path(dir, "{text_hash(engine_rules::cache_identity(level, flags, code))}{suffix}");
+    if path_exists?(path) { return Ok(Built { path: path, kept: true }); }
+    make_directories(dir);
+    // Made beside its place, so putting it there is a rename.
+    let staging = "{path}.{process_id()}.staging";
+    try link_library(code, level, flags, staging);
+    if rename_file(staging, path) { return Ok(Built { path: path, kept: true }); }
+    remove_file(staging);
+    // Another compiler put it there first.
+    if path_exists?(path) { return Ok(Built { path: path, kept: true }); }
+    reject engine_rules::library_mistake("write", path) at loom::null_syntax();
+  }
+  let path = scratch_library("metaprogram{suffix}", loom::zeroed_words(1));
+  try link_library(code, level, flags, path);
+  Ok(Built { path: path, kept: false })
+}
+
+// A file of this process's own in the temporary directory, told from any
+// other this process makes meanwhile by OWNER, the address of something
+// alive while the file is.
+fn scratch_library(name: Text, owner: i64) -> Text {
+  let dir = match env("TMPDIR") { Some(d) => d, None => "/tmp" };
+  join_path(dir, "coil-metaprog-{process_id()}-{owner}-{name}")
+}
+
+// CODE, LLVM IR, compiled by clang at LEVEL into an object and linked as a
+// shared library at PATH with FLAGS, its undefined names the process's.
+fn link_library(code: Text, level: i64, flags: Text, path: Text) -> Result[bool] {
+  let ll = "{path}.ll";
+  let object = "{path}.o";
+  if not write_file(ll, code) { reject engine_rules::library_mistake("write", ll) at loom::null_syntax(); }
+  let compiled = run_command("clang -c -O{level}{targets::pic_flag(built_os())} -Wno-override-module -target {shell_quote(targets::host_object_triple())} -o {shell_quote(object)} {shell_quote(ll)}");
+  remove_file(ll);
+  if compiled != 0 { remove_file(object); reject engine_rules::library_mistake("compile", "") at loom::null_syntax(); }
+  let linked = run_command("cc {targets::shared_library_flags(built_os())} -o {shell_quote(path)} {shell_quote(object)}{flags}");
+  remove_file(object);
+  if linked != 0 { remove_file(path); reject engine_rules::library_mistake("link", "") at loom::null_syntax(); }
+  Ok(true)
+}
+
+// The library at PATH opened as a copy of its own, so what it holds (its
+// statics, its slots) is this opening's and no other's, whoever else has
+// it open; the copy's name is removed once it is open.
+fn open_private(path: Text) -> Result[Ptr[i8]] {
+  let bytes = match read_file(path) { Some(b) => b, None => reject engine_rules::library_mistake("open", "cannot read {path}") at loom::null_syntax() };
+  let copy = scratch_library(base_name(path), loom::zeroed_words(1));
+  if not write_file(copy, bytes) { reject engine_rules::library_mistake("write", copy) at loom::null_syntax(); }
+  // RTLD_NOW | RTLD_LOCAL: bound whole now, its names its own.
+  let handle = dlopen(c_text(copy), 2 as i32);
+  remove_file(copy);
+  if (handle as i64) == 0 { reject engine_rules::library_mistake("open", from_c(dlerror())) at loom::null_syntax(); }
+  Ok(handle)
+}
+
+// A library's slots filled: each host operation's (coil.host-slot.OP, of
+// NAMES) with the operation, each syntax slot (coil.syntax-slot.K) with
+// NODES[K].
+fn fill_library(handle: Ptr[i8], names: List[Text], nodes: List[Syntax]) -> Result[bool] {
+  for name in names {
+    if starts_with?(name, "coil.host-slot.") {
+      let op = loom::slice_text(name, 15, len(name));
+      let slot = dlsym(handle, c_text(name));
+      if (slot as i64) == 0 { reject engine_rules::library_mistake("entry", name) at loom::null_syntax(); }
+      let at = host_address(op);
+      if at == 0 { reject "a metaprogram uses the host operation {op}, which is not implemented" at loom::null_syntax(); }
+      loom::put_word!(slot as Ptr[i64], 0, at);
+    }
+  }
+  for k in 0..len(nodes) {
+    let slot = dlsym(handle, c_text("coil.syntax-slot.{k}"));
+    if (slot as i64) == 0 { reject engine_rules::library_mistake("entry", "coil.syntax-slot.{k}") at loom::null_syntax(); }
+    loom::put_word!(slot as Ptr[i64], 0, nodes[k] as i64);
+  }
+  Ok(true)
+}
+
+// FUNCS, compile-time code, in a library: what LOADED_AT lacks of them, by
+// its address there. A library is whole, so what it reaches that already
+// ran in memory is its own copy.
+fn load_library_into(c: Compiler, funcs: List[Func], fresh: List[Func], loaded_at: Map[Text, i64]) -> Result[bool] {
+  let wanted = List[Text]();
+  for f in fresh { wanted.push(f.symbol); }
+  let addresses = try open_library(c, funcs, wanted);
+  for f in fresh {
+    match addresses.find(f.symbol) { Some(a) => loaded_at.put(f.symbol, a), None => fail "{f.symbol} was not in its library" }
+  }
+  Ok(true)
 }
 
 // Expand a call of the macro F with the syntax ARGS, at SITE.
@@ -469,20 +663,7 @@ fn run_macro(c: Compiler, m: Module, f: Func, args: List[Syntax], site: Syntax) 
     try load_functions(c, try compile_time_reachable(c, roots));
     c.metaprograms_loaded.put(f.symbol, true);
   }
-  // Fixed parameters take one form each; a rest parameter takes the others
-  // as a list.
-  let n = len(f.params);
-  let words = List[i64]();
-  if f.variadic {
-    if len(args) < n - 1 { reject "{f.name} takes at least {n - 1} arguments, found {len(args)}" at site; }
-    for i in 0..(n - 1) { words.push(args[i] as i64); }
-    let rest = List[Syntax]();
-    for i in (n - 1)..len(args) { rest.push(args[i]); }
-    words.push(loom::make_sequence(rest, false, site) as i64);
-  } else {
-    if len(args) != n { reject "{f.name} takes {n} arguments, found {len(args)}" at site; }
-    for a in args { words.push(a as i64); }
-  }
+  let words = try macro_words(f, args, site);
   // More words than registers: through an entry that takes them from
   // memory and calls the macro as its convention says.
   var address = 0;
@@ -503,6 +684,49 @@ fn run_macro(c: Compiler, m: Module, f: Func, args: List[Syntax], site: Syntax) 
     };
   }
   call_metaprogram(c, m.name, f.module, f.name, f.form, address, call_words, site)
+}
+
+// The words metaprogram F is called with on ARGS: fixed parameters take one
+// form each; a rest parameter takes the others as a list.
+fn macro_words(f: Func, args: List[Syntax], site: Syntax) -> Result[List[i64]] {
+  let n = len(f.params);
+  let words = List[i64]();
+  if f.variadic {
+    if len(args) < n - 1 { reject "{f.name} takes at least {n - 1} arguments, found {len(args)}" at site; }
+    for i in 0..(n - 1) { words.push(args[i] as i64); }
+    let rest = List[Syntax]();
+    for i in (n - 1)..len(args) { rest.push(args[i]); }
+    words.push(loom::make_sequence(rest, false, site) as i64);
+  } else {
+    if len(args) != n { reject "{f.name} takes {n} arguments, found {len(args)}" at site; }
+    for a in args { words.push(a as i64); }
+  }
+  Ok(words)
+}
+
+// The reader provider F, of the module M, run on ARGS for SITE: by the
+// route a provider's code takes (engine.logic: route), in a library
+// compiled once for the compilation, or in memory as a macro is.
+fn run_provider(c: Compiler, m: Module, f: Func, args: List[Syntax], site: Syntax) -> Result[Syntax] {
+  if compile_time_route(true, false) != "library" { return run_macro(c, m, f, args, site); }
+  let words = try macro_words(f, args, site);
+  // A provider is given one read context: never more words than registers.
+  if len(words) > 8 { fail "the reader provider {f.name} takes {len(words)} words, more than a library entry is called with" }
+  while len(words) < 8 { words.push(0); }
+  let address = match c.library_entries.find(f.symbol) {
+    Some(a) => a,
+    None => {
+      let roots = List[Func]();
+      roots.push(f);
+      let wanted = List[Text]();
+      wanted.push(f.symbol);
+      let addresses = try open_library(c, roots, wanted);
+      let a = match addresses.find(f.symbol) { Some(a) => a, None => fail "{f.symbol} was not in its library" };
+      c.library_entries.put(f.symbol, a);
+      a
+    }
+  };
+  call_metaprogram(c, m.name, f.module, f.name, f.form, address, words, site)
 }
 
 // Each node of NODE the library's templates placed in the library, placed at
@@ -1429,4 +1653,6 @@ fn runtime_routine_address(name: Text) -> i64 {
 fn unload_meta_images(c: Compiler) {
   for img in c.meta_images { jit::unload!(loom::deref(img as Ptr[val jit::Loaded])); }
   c.meta_images.truncate(0);
+  for h in c.meta_libraries { dlclose(h as Ptr[i8]); }
+  c.meta_libraries.truncate(0);
 }
