@@ -306,6 +306,25 @@ Then the comprehensive tier: `c-abi.py`, `freestanding.py`, `declarative.py`, `c
 
 Left from those tiers: on the Linux host, the ASan/TSan/wasm/RISC-V checks (its toolchain lacks them). Not pursued (decided 2026-11-23): the checks that read only the reference's COIL_TRACE lines (reader units released or kept, tower generations, its library-state cache's `library-state.used`); this compiler's results there match. Not imitated, as they read the reference's internals: extern-prototypes (its dump-load tree), pipeline-differential (its dump-checked/dump-mono), jit-static-session (it builds the reference's own coil.jit unit), project-scan-memory's frontend.load arena trace.
 
+## Native code generation: compile speed and debug builds' code (2026-11-24)
+
+Compile speed (a program of N functions, `bench/gen.sh`; the release compiler; one hyperfine run each):
+- An image named its symbols one by one with `image::symbol!`, which looks for each among those before it: 16000 functions spent most of code generation comparing names. `native.loom: unit_image` gives the image the unit's names under the unit's numbers (each is the unit's once, `symbol_id`); a runtime routine's symbol is looked up once (`routine_symbol`).
+- Each DWARF row named its file by `shown_path`, which asked the file system whether a prelude exists: once per source now (`debuginfo.loom: file_of`).
+- The unit's entries were written twice, the first time to learn where each type's entry would be. A type is referred to before it is written by a forward reference that the writer patches (`dsls/dwarf/rt.coil: forward!`, `resolve!`, `patch-forward!`; `debuginfo.loom: part_ref`, `place`). Same bytes.
+- The object language copied code and sections a byte at a time; whole now (`dsls/object/reader.coil`, `rt.coil: add!`).
+- The quick plan compiles a unit's functions on worker threads, as the reference's backend does a module's (`host.loom: spread`; `native.loom: quick_work`, `compile_quick`, `quick_compile`, x86-64's `x64_quick_compile`): each function into a state of its own, placed in the image in the unit's order, so the object is the same for any number of threads (COIL_NATIVE_SERIAL=1 gives one). At most one thread per 64 functions; one while COIL_CODEGEN_TIMINGS is on, as the reference's generation-threads.
+- 16000 functions: 1.62–1.83 s before, 1.19 s after, reference 1.01 s; 8000: 0.82–0.90 s, 0.63 s, reference 0.52 s. What is left: checking is ~60 ms slower than the reference's (the front end); lowering takes ~60 ms at 16000 (the reference's ~30 ms, which it overlaps with compiling and DWARF on two more threads); dsymutil is the same for both. Lowering in a pipeline with compiling, as the reference does, needs each function's references to later functions known before it compiles (`Unit.external`), and the unit's lists not grown while a worker reads them; not done.
+
+Generated code of a debug build (the reference's own lowering choices, codegen_native.coil):
+- A `(mut x)` local read and written only by load and store! is a variable, not a frame slot (`storage.logic: cell_use`, `cell_in_register?`; `lower.loom: decide_cells`, lazily from the first let of such a local, as scan-let-lazily! does). Its address taken any other way (an argument, take!) keeps it in memory.
+- A local no assignment changes is its value, not a variable (`lower.loom: hold_scalar`): a variable was carried around every loop it was live in.
+- A debugger is told where the quick plan keeps such a local (a location list, DWARF 4 `.debug_loc`; `debug.dwarf: followed_local`; `debuginfo.loom: write_followed`; the plan's `track`/`loc_*`, `Lowered.follow`), or its value when it is a constant, as the reference's dbg-bind! does, instead of storing it to a frame slot at each let. Mutable locals keep their frame copy; parameters theirs. A match's bindings are not told of (the reference does not describe them) and no longer get a frame copy. ELF relocates the list offsets (`native.logic: debug_offsets_relocated?`).
+- A condition that is an and, or or not branches by its parts (`lower.loom: lower_branch`) instead of making a truth value to test; a branch no path reaches ends there (`join_from`).
+- An if or do whose value nothing uses makes none (`lower_statement`): a `when` carried its value through the join.
+- A record or variant is built word by word (`store_parts`): a word of whole integers is made in a register and stored once, zeroes where no field is; the memzero before every construction is gone. No byte is left as the slot held it.
+- hashmap 0.87 s → 0.68 s (reference 0.69 s); logscan 6.43 s → 5.19 s (5.59 s); huffman compress 0.50 s → 0.39 s (0.44 s); coil-stogir-declarative `fuzz 200 1` 0.64 s → 0.50 s (0.53 s). lldb and gdb show the followed locals; `dwarfdump --verify` passes.
+
 ## Compile-time code: memory and libraries (2026-11-23)
 
 As the reference's metaprogram engine routes it (`../coil/src/compiler/meta/metaengine.coil`: meta-engine-setup-mode, me-setup-jit, me-setup-native, meta-build-dylib), with the decisions in `src/engine.logic`:

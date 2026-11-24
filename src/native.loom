@@ -37,17 +37,16 @@ fn timing(backend: Text, started: i64) {
 // is told of in DEBUG: where its code is, which code came from where, and
 // how far its locals are from the frame base.
 fn native_image(u: Unit, near: bool, debug: List[debuginfo::DebugFunction]) -> Result[Ptr[val image::Image]] {
-  let im = loom::box(image::create(loom::heap()));
-  for name in u.names { image::symbol!(im, name); }
-  let copy = image::symbol!(im, "memcpy");
-  let fill = image::symbol!(im, "memset");
-  let shift = image::symbol!(im, "memmove");
-  // 128-bit division: the runtime's routines.
-  let divide = image::symbol!(im, "__divti3");
-  let udivide = image::symbol!(im, "__udivti3");
-  let remainder = image::symbol!(im, "__modti3");
-  let uremainder = image::symbol!(im, "__umodti3");
-  for lowered in u.funcs {
+  let im = unit_image(u);
+  // The functions the quick plan compiles, each on its own: on several
+  // threads, as the reference compiles a module's functions (its
+  // worker_pool), each into a state of its own, then put in the image
+  // here in the unit's order, so the object is the same for any number of
+  // threads.
+  let work = quick_work(u, im, near, false);
+  compile_quick(work, `fnptr-of`(quick_compile));
+  for k in 0..len(u.funcs) {
+    let lowered = u.funcs[k];
     // A trampoline into a Coil body under a pinned convention.
     match lowered.trampoline {
       Some(t) => {
@@ -71,33 +70,7 @@ fn native_image(u: Unit, near: bool, debug: List[debuginfo::DebugFunction]) -> R
                            loom::deref(List[i64]().items), loom::deref(List[i64]().items), isa::ALIGN);
       continue;
     }
-    let cx = loom::box(dst::create(loom::heap()));
-    cx.f = lowered.body;
-    dst::begin!(cx);
-    cx.near_calls = near;
-    cx.near_routines = near;
-    cx.copy_routine = copy + 1;
-    cx.fill_routine = fill + 1;
-    cx.move_routine = shift + 1;
-    cx.divide_routine = divide + 1;
-    cx.udivide_routine = udivide + 1;
-    cx.remainder_routine = remainder + 1;
-    cx.uremainder_routine = uremainder + 1;
-    // The address of what is defined outside the object (a function or data
-    // of a library) is the one the linker's table holds, as the backend's
-    // adapter has it (through-table?).
-    for v in 0..view::value_count(lowered.body) {
-      if view::op(lowered.body, v) == ops::SYM {
-        let named = view::imm(lowered.body, v);
-        if named >= 0 and named < len(u.external) and u.external[named] { dregs::set_outside(cx, (v + 1) as i32, true); }
-      }
-    }
-    // For a debugger: where in the source each piece of code comes from.
-    cx.rows = u.debug;
-    let timed = timing?() and not u.compile_time;
-    let started = if timed { clock::now() } else { 0 };
-    dplans::quick(cx);
-    if timed { timing("native", started); }
+    let cx = work.compiled[k] as Ptr[val dst::State];
     if cx.refusal != 0 {
       return Err(loom::diag(loom::null_syntax(),
                             "the native backend cannot compile {lowered.name} (refusal {cx.refusal})"));
@@ -108,11 +81,21 @@ fn native_image(u: Unit, near: bool, debug: List[debuginfo::DebugFunction]) -> R
       let row_from = List[i64]();
       for i in 0..len(cx.row_at) { row_at.push(cx.row_at[i]); row_from.push(cx.row_from[i]); }
       // How far below the frame register each local's frame object is;
-      // 0 for one nothing reads.
+      // 0 for one nothing reads, or one in none (a followed value).
       let offsets = List[i64]();
-      for v in lowered.vars { offsets.push(0 - dregs::object_distance(cx, (v.slot + 1) as i32)); }
+      for v in lowered.vars { offsets.push(if v.slot < 0 { 0 } else { 0 - dregs::object_distance(cx, (v.slot + 1) as i32) }); }
+      // Where each followed value is from each place in the code it moves
+      // to on: the row it holds from, as an offset in the code (one past
+      // the last row, the end of the code).
+      let places = debuginfo::Places { follow: List[i64](), at: List[i64](), what: List[i64]() };
+      for i in 0..len(cx.loc_row) {
+        let row = cx.loc_row[i];
+        places.follow.push(cx.loc_track[i]);
+        places.at.push(if row < len(cx.row_at) { cx.row_at[row] } else { cx.code_bytes });
+        places.what.push(cx.loc_what[i] as i64);
+      }
       debug.push(debuginfo::DebugFunction { lowered: lowered, address: im.defined[lowered.symbol], size: len(cx.code),
-                                            row_at: row_at, row_from: row_from, offsets: offsets });
+                                            row_at: row_at, row_from: row_from, offsets: offsets, places: places });
     }
   }
   for d in u.data {
@@ -121,6 +104,111 @@ fn native_image(u: Unit, near: bool, debug: List[debuginfo::DebugFunction]) -> R
   }
   Ok(im)
 }
+
+// What the threads compiling a unit's functions by the quick plan share:
+// the unit, read only; whether calls are near (native_image) and the
+// object goes into a shared library (native-x64.loom: x64_image); the
+// image's symbols for the runtime's routines; and for each of the unit's
+// functions the state it was compiled in (0 for one the quick plan does
+// not compile), each written by the one call that compiles it.
+record QuickWork { u: Unit, near: bool, shared: bool, timed: bool, copy: i64, fill: i64, shift: i64, divide: i64,
+                   udivide: i64, remainder: i64, uremainder: i64, compiled: List[i64] }
+
+fn quick_work(u: Unit, im: Ptr[val image::Image], near: bool, shared: bool) -> QuickWork {
+  let work = QuickWork { u: u, near: near, shared: shared, timed: timing?() and not u.compile_time,
+                         copy: image::symbol!(im, "memcpy"), fill: image::symbol!(im, "memset"),
+                         shift: image::symbol!(im, "memmove"),
+                         // 128-bit division: the runtime's routines.
+                         divide: image::symbol!(im, "__divti3"), udivide: image::symbol!(im, "__udivti3"),
+                         remainder: image::symbol!(im, "__modti3"), uremainder: image::symbol!(im, "__umodti3"),
+                         compiled: List[i64]() };
+  for _ in u.funcs { work.compiled.push(0); }
+  work
+}
+
+// Each function of the work's unit, by EACH (the machine's quick_compile).
+fn compile_quick(work: QuickWork, each: fn(Ptr[i8], i64) -> i64) {
+  spread(len(work.u.funcs), quick_threads(len(work.u.funcs), work.timed), each, (work as i64) as Ptr[i8],
+         quick_stack, "the native backend");
+}
+
+// The CIR values LOWERED's debugger follows, as the quick plan is told of
+// them: by number + 1.
+fn followed(lowered: Lowered) -> List[i64] {
+  let out = List[i64]();
+  for v in lowered.follow { out.push(v + 1); }
+  out
+}
+
+// Whether the quick plan compiles LOWERED: neither a trampoline nor machine
+// code, which are written as they are.
+fn quick_compiled?(lowered: Lowered) -> bool { lowered.machine == "" and is_none_trampoline(lowered) }
+
+// Whether symbol NAMED is reached through the linker's table: it is
+// defined outside the object (a function or data of a library), as the
+// backend's adapter has it (through-table?); or, in a shared library, it is
+// not the object's own alone, so may be another's (x64_image).
+fn outside?(work: QuickWork, named: i64) -> bool {
+  let u = work.u;
+  named >= 0 and named < len(u.external) and (u.external[named] or (work.shared and not bound_local?(u, named)))
+}
+
+// Whether symbol ID is the object's own alone (units.logic: binding 1).
+fn bound_local?(u: Unit, id: i64) -> bool {
+  match u.binding.find(id) { Some(b) => b == 1, None => false }
+}
+
+// The function K of the work's unit, by the quick plan, on any thread.
+fn quick_compile(arg: Ptr[i8], k: i64) -> i64 {
+  let work = (arg as i64) as QuickWork;
+  let u = work.u;
+  let lowered = u.funcs[k];
+  if not quick_compiled?(lowered) { return 0; }
+  let cx = loom::box(dst::create(loom::heap()));
+  cx.f = lowered.body;
+  dst::begin!(cx);
+  cx.near_calls = work.near;
+  cx.near_routines = work.near;
+  cx.copy_routine = work.copy + 1;
+  cx.fill_routine = work.fill + 1;
+  cx.move_routine = work.shift + 1;
+  cx.divide_routine = work.divide + 1;
+  cx.udivide_routine = work.udivide + 1;
+  cx.remainder_routine = work.remainder + 1;
+  cx.uremainder_routine = work.uremainder + 1;
+  for v in 0..view::value_count(lowered.body) {
+    if view::op(lowered.body, v) == ops::SYM and outside?(work, view::imm(lowered.body, v)) {
+      dregs::set_outside(cx, (v + 1) as i32, true);
+    }
+  }
+  // For a debugger: where in the source each piece of code comes from, and
+  // where the values it follows are (by CIR number + 1).
+  cx.rows = u.debug;
+  if u.debug and len(lowered.follow) > 0 { cx.track = loom::deref(followed(lowered).items); }
+  let started = if work.timed { clock::now() } else { 0 };
+  dplans::quick(cx);
+  if work.timed { timing("native", started); }
+  work.compiled.set_at(k, cx as i64);
+  0
+}
+
+// How many threads compile COUNT functions by the quick plan: as many as
+// compile a module's (compile_threads), but no more than one for every 64
+// functions, since the plan takes a function a microsecond or two and a
+// thread takes longer to start; and one while each function's time is
+// said (TIMED), so that the records come in the unit's order, as the
+// reference's generation-threads is one while COIL_CODEGEN_TIMINGS is on.
+fn quick_threads(count: i64, timed: bool) -> i64 {
+  if timed { return 1; }
+  let most = count / 64;
+  let n = compile_threads();
+  if most < 1 { 1 } else if most < n { most } else { n }
+}
+
+// A compiling thread's stack: the plan's walks go as deep as a function's
+// graph, which nests as deep as its source; the backend's own compiling
+// threads have this much (adapter/machine.coil: STACK).
+const quick_stack: i64 = 268435456;
 
 // The object, and for a build to be looked at as it runs, its debugging
 // information (debuginfo.loom).
@@ -250,8 +338,8 @@ fn module_image(u: Unit, level: i64) -> Result[Ptr[val image::Image]] {
   }
   // The image: each function the backend compiled, then machine code and
   // trampolines, then the data.
-  let im = loom::box(image::create(loom::heap()));
-  for name in u.names { image::symbol!(im, name); }
+  let im = unit_image(u);
+  let routines = Map[i64, i64]();
   for symbol in order {
     let c = module.compiled[symbol];
     let at = List[i64]();
@@ -260,7 +348,7 @@ fn module_image(u: Unit, level: i64) -> Result[Ptr[val image::Image]] {
     for i in 0..len(c.reloc_at) {
       at.push(c.reloc_at[i]);
       let named = c.reloc_symbol[i];
-      symbols.push(if named >= machine::RUNTIME { image::symbol!(im, machine::routine_name(named - machine::RUNTIME)) } else { named });
+      symbols.push(if named >= machine::RUNTIME { routine_symbol(im, routines, named - machine::RUNTIME, machine::routine_name(named - machine::RUNTIME)) } else { named });
       ops.push(reloc_op(c.reloc_kind[i]));
     }
     image::add_function!(im, symbol, c.code, loom::deref(at.items), loom::deref(symbols.items), loom::deref(ops.items), isa::ALIGN);
@@ -290,6 +378,36 @@ fn module_image(u: Unit, level: i64) -> Result[Ptr[val image::Image]] {
     for i in 0..len(d.pointers) { image::add_pointer!(im, base + d.pointers[i], d.pointees[i]); }
   }
   Ok(im)
+}
+
+// An image whose symbols are the unit's, each under the unit's number for
+// it. The unit names each symbol once (lower.loom: symbol_id), so none is
+// looked for among those before it, as image::symbol! looks for every name
+// it is given: a program of 16000 functions spent most of its code
+// generation comparing names.
+fn unit_image(u: Unit) -> Ptr[val image::Image] {
+  let names = List[Text]();
+  let defined = List[i64]();
+  let in_data = List[bool]();
+  for name in u.names { names.push(name); defined.push(-1); in_data.push(false); }
+  image::Image { code: loom::deref(List[u8]().items), data: loom::deref(List[u8]().items),
+                 names: loom::deref(names.items), defined: loom::deref(defined.items),
+                 in_data: loom::deref(in_data.items), pointer_at: loom::deref(List[i64]().items),
+                 pointer_symbol: loom::deref(List[i64]().items), reloc_at: loom::deref(List[i64]().items),
+                 reloc_symbol: loom::deref(List[i64]().items), reloc_op: loom::deref(List[i64]().items) }
+}
+
+// The image's symbol for the backend's runtime routine numbered ROUTINE,
+// NAME, looked up once per routine (ROUTINES).
+fn routine_symbol(im: Ptr[val image::Image], routines: Map[i64, i64], routine: i64, name: Text) -> i64 {
+  match routines.find(routine) {
+    Some(s) => s,
+    None => {
+      let s = image::symbol!(im, name);
+      routines.put(routine, s);
+      s
+    }
+  }
 }
 
 fn is_none_trampoline(l: Lowered) -> bool { match l.trampoline { Some(_) => false, None => true } }

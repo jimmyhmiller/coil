@@ -13,7 +13,9 @@ use rewrite.types *;
 use rewrite.host (starts_with?);
 use rewrite.abi *;
 use rewrite.ownership as ownership;
-use rewrite.check (expr, plain_value?, computes?);
+use rewrite.check (expr, plain_value?, computes?, expr_children);
+use rewrite.storage as storage;
+use declarative.view as view;
 use rewrite.abi as abi;
 use rewrite.primitive-rules *;
 use rewrite.primitive-table as table;
@@ -41,8 +43,12 @@ record Unit {
   triple: Text,
   // Compiled to be looked at as it runs (debuginfo.loom): each expression's
   // code says where in the source it came from, and each local the program
-  // names is in memory, where a debugger finds it.
+  // names is where a debugger finds it.
   debug: bool,
+  // Whether the backend says where it keeps the values of the locals no
+  // assignment changes, which then need no frame object (the native
+  // backend's quick plan does; LLVM is told of frame objects).
+  debug_follows: bool,
   // For debug information: the sources places are in, the unit's name (the
   // file compiled, as named) and the directory it was compiled in.
   sources: Sources,
@@ -124,13 +130,20 @@ record Lowered { symbol: i64, body: cir::Func, name: Text, results: List[i64], m
                  // whole word). Each C call's result in its body, likewise,
                  // by the call's value. A code generator that types values
                  // as C does (llvm.loom) reads them.
-                 result_flags: i64, c_results: Map[i64, i64] }
+                 result_flags: i64, c_results: Map[i64, i64],
+                 // For a debugger: the CIR values whose places the backend
+                 // follows as it compiles (DebugVar.follow).
+                 follow: List[i64] }
 
 // A local a debugger is told of: its name and type, the frame object it is
 // in, where it is declared, and the CIR values from whose code on it holds
 // its value until its scope ends (END -1: the end of the function). A
-// parameter holds its value throughout.
-record DebugVar { name: Text, ty: Type, slot: i64, at: Syntax, start: i64, end: i64, param: bool }
+// parameter holds its value throughout. A local no assignment changes, as
+// the reference's native lowering describes one (dbg-bind!), is in no frame
+// object (SLOT -1): it is a constant (CONSTANT), or the value the function's
+// FOLLOW-th followed CIR value is, wherever the backend keeps that.
+record DebugVar { name: Text, ty: Type, slot: i64, at: Syntax, start: i64, end: i64, param: bool,
+                  follow: i64, constant: Option[i64] }
 
 // The entry of a function with a Coil body under a pinned convention: it
 // moves the arguments from the registers PARAMS into C's, calls the body
@@ -143,7 +156,7 @@ record Trampoline { impl: i64, params: List[i64], ret: i64 }
 record Datum { symbol: i64, bytes: Text, align: i64, writable: bool, pointers: List[i64], pointees: List[i64], exported: bool }
 
 fn new_unit() -> Unit {
-  Unit { debug: false, sources: new_sources(), debug_name: "", debug_dir: "", binding: Map[i64, i64](), instance_statics: Map[i64, bool](), outside: Map[Text, i64](), defs: List[i64](), cells: List[i64](), arch: host_arch(), os: host_os(), triple: targets::host_object_triple(), compile_time: false, host_slots: false, slots: Map[Text, i64](), syntax_nodes: List[Syntax](), leaf_inlining: true, vector_ir: false, ir_functions: List[IrFunction](), ir_declares: List[Text](), sanitizer: "none", scratch: loom::box(`cir/Func::new`()), names: List[Text](), ids: Map[Text, i64](), funcs: List[Lowered](),
+  Unit { debug: false, sources: new_sources(), debug_name: "", debug_dir: "", binding: Map[i64, i64](), instance_statics: Map[i64, bool](), outside: Map[Text, i64](), defs: List[i64](), cells: List[i64](), arch: host_arch(), os: host_os(), triple: targets::host_object_triple(), compile_time: false, host_slots: false, slots: Map[Text, i64](), syntax_nodes: List[Syntax](), leaf_inlining: true, debug_follows: false, vector_ir: false, ir_functions: List[IrFunction](), ir_declares: List[Text](), sanitizer: "none", scratch: loom::box(`cir/Func::new`()), names: List[Text](), ids: Map[Text, i64](), funcs: List[Lowered](),
          data: List[Datum](), external: List[bool](), strings: Map[Text, i64](),
          entries: List[Func](), entry_symbols: Map[Text, bool](), roots: List[i64]() }
 }
@@ -196,6 +209,14 @@ record Lx {
   // kept in a register; the debugger reads the copy (as the reference's
   // native backend spills a named local's value, never reloading it).
   shadows: Map[i64, i64],
+  // Whether each (mut x) local decided so far is kept in a register though
+  // its address is taken (decide_cells).
+  cells: Map[i64, bool],
+  // The value each local that is never assigned holds (hold_scalar).
+  values: Map[i64, i64],
+  // For a debugger: the CIR values the backend is to say the places of
+  // (Lowered.follow).
+  follow: List[i64],
   jumps: Map[i64, Jump],
   // The cleanups of the defers and owners control is inside, outermost first.
   cleanups: List[Expr],
@@ -241,6 +262,7 @@ fn lower_program(c: Compiler, leaf_inlining: bool) -> Unit {
   u.os = c.target_os;
   if c.target != "" { u.triple = c.target; }
   u.leaf_inlining = leaf_inlining;
+  u.debug_follows = leaf_inlining;
   u.vector_ir = not leaf_inlining;
   u.sanitizer = c.sanitizer;
   var i = 0;
@@ -270,8 +292,55 @@ fn cir_type(t: Type) -> i64 {
 
 fn aggregate?(t: Type) -> bool { not is_scalar(t) and not is_void(t) and not is_never(t) }
 
-// A local needs a slot when it holds an aggregate or its address is taken.
-fn in_memory?(l: Local) -> bool { l.addressed or aggregate?(l.ty) }
+// A local needs a slot when it holds an aggregate or its address is taken,
+// unless that address is only where load and store! find it (Lx.cells).
+fn in_memory?(lx: Lx, l: Local) -> bool {
+  let register = match lx.cells.find(l.id) { Some(r) => r, None => false };
+  (l.addressed and not register) or aggregate?(l.ty)
+}
+
+// Which (mut x) locals bound in BODY, the scope of a let of one that may
+// live in a register, do (storage.logic: cell_in_register?): those each of
+// whose addresses is a load or store! of it (cell_use) where a value is
+// made, not a place. A local is used only in its scope, so the locals bound
+// in BODY are decided too, and a let among them looks no further; a
+// function with no such let is not looked at, as the reference's
+// scan-let-lazily! has it.
+fn decide_cells(lx: Lx, body: Expr) {
+  let uses = Map[i64, i64]();
+  let direct = Map[i64, i64]();
+  let locals = Map[i64, Local]();
+  count_cell_uses(body, false, uses, direct, locals);
+  for l in loom::map_values(locals) {
+    if not lx.cells.has?(l.id) {
+      lx.cells.put(l.id, storage::cell_in_register?(l, count_of(uses, l.id), count_of(direct, l.id)));
+    }
+  }
+}
+
+// In E (a place where PLACE), each use of a local's address, and those of
+// them that are its cell's reads and writes.
+fn count_cell_uses(e: Expr, place: bool, uses: Map[i64, i64], direct: Map[i64, i64], locals: Map[i64, Local]) {
+  match e.kind {
+    EAddr(l) => { uses.put(l.id, count_of(uses, l.id) + 1); locals.put(l.id, l); }
+    // take!'s address of a local: a use no load or store! makes.
+    EMoveOut(l) => { uses.put(l.id, count_of(uses, l.id) + 1); locals.put(l.id, l); }
+    _ => {}
+  }
+  if not place {
+    match storage::cell_use(e) { Some(l) => direct.put(l.id, count_of(direct, l.id) + 1), None => {} }
+  }
+  // What an address is taken of, or assigned, is a place; so is a member
+  // of a place.
+  match e.kind {
+    EAddrOf(p) => count_cell_uses(p, true, uses, direct, locals),
+    EAssign(p, v) => { count_cell_uses(p, true, uses, direct, locals); count_cell_uses(v, false, uses, direct, locals); }
+    EMember(b, _) => count_cell_uses(b, place, uses, direct, locals),
+    _ => for x in expr_children(e) { count_cell_uses(x, false, uses, direct, locals); },
+  }
+}
+
+fn count_of(m: Map[i64, i64], id: i64) -> i64 { match m.find(id) { Some(n) => n, None => 0 } }
 
 fn none() -> u32 { cir::none() }
 
@@ -314,7 +383,8 @@ fn lower_function_as(u: Unit, c: Compiler, func: Func, out: Text, c_entry: bool)
       cir::finish!(empty);
       u.funcs.push(Lowered { symbol: tramp as i64, body: empty, name: out, results: List[i64](), machine: "", returns: true,
                              trampoline: Some(Trampoline { impl: impl_id as i64, params: params, ret: ret }), inline: "",
-                             section: "", at: func.form, vars: List[DebugVar](), result_flags: 0, c_results: Map[i64, i64]() });
+                             section: "", at: func.form, vars: List[DebugVar](), result_flags: 0, c_results: Map[i64, i64](),
+                             follow: List[i64]() });
       u.roots.push(impl_id as i64);
     }
     None => {}
@@ -323,7 +393,7 @@ fn lower_function_as(u: Unit, c: Compiler, func: Func, out: Text, c_entry: bool)
   u.external.set_at(id as i64, false);
   let f = u.scratch;
   cir::reset!(f, own_symbol);
-  let lx = Lx { u: u, c: c, f: f, vars: Map[i64, i64](), slots: Map[i64, i64](), shadows: Map[i64, i64](), c_results: Map[i64, i64](),
+  let lx = Lx { u: u, c: c, f: f, vars: Map[i64, i64](), slots: Map[i64, i64](), shadows: Map[i64, i64](), cells: Map[i64, bool](), values: Map[i64, i64](), follow: List[i64](), c_results: Map[i64, i64](),
                 jumps: Map[i64, Jump](), cleanups: List[Expr](), flags: Map[i64, i64](),
                 sret: none(), result: func.result, tails: Map[i64, bool](), tail_now: false,
                 inline_depth: 0, inline_budget: inlining::leaf_function_budget(), inline_active: List[Text](),
@@ -339,7 +409,8 @@ fn lower_function_as(u: Unit, c: Compiler, func: Func, out: Text, c_entry: bool)
       cir::finish!(f);
       u.funcs.push(Lowered { symbol: id as i64, body: kept_copy(f), name: out, results: result_cir_types(u, func.result),
                              machine: bytes_text(code.bytes), returns: not is_never(func.result), trampoline: None, inline: "", section: "",
-                             at: func.form, vars: List[DebugVar](), result_flags: c_result_flags(u, func.result), c_results: Map[i64, i64]() });
+                             at: func.form, vars: List[DebugVar](), result_flags: c_result_flags(u, func.result), c_results: Map[i64, i64](),
+                             follow: List[i64]() });
       return;
     }
     None => {}
@@ -384,7 +455,8 @@ fn lower_function_as(u: Unit, c: Compiler, func: Func, out: Text, c_entry: bool)
                          machine: "", returns: true, trampoline: None,
                          inline: if reset { "Never" } else { func.inline },
                          section: if reset { machine::reset_section() } else { "" }, at: func.form, vars: lx.debug_vars,
-                         result_flags: if c_entry { c_result_flags(u, func.result) } else { 0 }, c_results: lx.c_results });
+                         result_flags: if c_entry { c_result_flags(u, func.result) } else { 0 }, c_results: lx.c_results,
+                         follow: lx.follow });
   if reset { u.roots.push(id as i64); }
   if own_symbol == "main" { u.roots.push(id as i64); }
 }
@@ -424,19 +496,19 @@ fn receive_param(lx: Lx, p: Local, coil: bool) {
     }
     Scalar => {
       let v = cir::arg_flagged!(f, cop::T_I64, false, param_flags(p.ty));
-      bind_scalar(lx, p, v);
+      bind_scalar(lx, p, v, true);
     }
     Wide => {
       let v = cir::arg_flagged!(f, cop::T_I128, false, 0 as u32);
-      bind_scalar(lx, p, v);
+      bind_scalar(lx, p, v, true);
     }
     Reference => {
       let v = cir::arg_flagged!(f, cop::T_REF, false, 0 as u32);
-      bind_scalar(lx, p, v);
+      bind_scalar(lx, p, v, true);
     }
     Float => {
       let v = cir::arg_flagged!(f, cir_type(p.ty), false, 0 as u32);
-      bind_scalar(lx, p, v);
+      bind_scalar(lx, p, v, true);
     }
     Word => {
       let slot = new_slot(lx, p.ty);
@@ -507,7 +579,19 @@ fn receive_param(lx: Lx, p: Local, coil: bool) {
 fn shown?(lx: Lx, l: Local) -> bool { lx.u.debug and lx.inline_depth == 0 and debug_rules::shown?(l.name, l.mark, l.ty) }
 
 fn note_var(lx: Lx, l: Local, ty: Type, slot: i64, start: i64, param: bool) -> i64 {
-  lx.debug_vars.push(DebugVar { name: l.name, ty: ty, slot: slot, at: l.at, start: start, end: -1, param: param });
+  lx.debug_vars.push(DebugVar { name: l.name, ty: ty, slot: slot, at: l.at, start: start, end: -1, param: param,
+                                follow: -1, constant: None });
+  len(lx.debug_vars) - 1
+}
+
+// Local L, which nothing assigns, holding V, for a debugger: a constant is
+// its value, as the reference's native lowering describes one; another is
+// wherever the backend keeps V (Lowered.follow).
+fn note_value(lx: Lx, l: Local, v: u32, start: i64) -> i64 {
+  let constant = view::op(lx.f, v as i64) == cop::OP_CONST and view::ty(lx.f, v as i64) == cop::T_I64;
+  let follow = if constant { -1 } else { lx.follow.push(v as i64); len(lx.follow) - 1 };
+  lx.debug_vars.push(DebugVar { name: l.name, ty: l.ty, slot: -1, at: l.at, start: start, end: -1, param: false,
+                                follow: follow, constant: if constant { Some(view::imm(lx.f, v as i64)) } else { None } });
   len(lx.debug_vars) - 1
 }
 
@@ -521,21 +605,37 @@ fn debug_address(lx: Lx, p: Local, v: u32) {
   note_var(lx, p, pointer, slot as i64, -1, true);
 }
 
-fn bind_scalar(lx: Lx, l: Local, v: u32) {
-  if in_memory?(l) {
+// A scalar L holding V. A debugger is told of a parameter (TOLD), whose
+// copy in its frame object is made here; a local a match binds is not told
+// of, as the reference's lowering describes only parameters and lets.
+fn bind_scalar(lx: Lx, l: Local, v: u32, told: bool) {
+  if in_memory?(lx, l) {
     let slot = new_slot(lx, l.ty);
     store_value(lx, slot, 0, v, l.ty);
     lx.slots.put(l.id, slot as i64);
   } else {
-    if shown?(lx, l) {
+    if told and shown?(lx, l) {
       let shadow = new_slot(lx, l.ty);
       store_value(lx, shadow, 0, v, l.ty);
       lx.shadows.put(l.id, shadow as i64);
     }
-    let slot = cir::new_var!(lx.f, cir_type(l.ty));
-    cir::def_var!(lx.f, slot, v);
-    lx.vars.put(l.id, slot as i64);
+    hold_scalar(lx, l, v);
   }
+}
+
+// The scalar local L, kept in a register, holding V: a (mut x) local in a
+// variable, which each assignment defines again; any other is V itself, as
+// the reference's native lowering binds a let's name to its value. A
+// variable that no path changes is still carried around each loop it is
+// live in, as many register moves at each turn.
+fn hold_scalar(lx: Lx, l: Local, v: u32) {
+  if not l.mutable {
+    lx.values.put(l.id, v as i64);
+    return;
+  }
+  let slot = cir::new_var!(lx.f, cir_type(l.ty));
+  if v != none() { cir::def_var!(lx.f, slot, v); }
+  lx.vars.put(l.id, slot as i64);
 }
 
 // What C says about a narrow integer parameter: its size, and that it
@@ -624,6 +724,72 @@ fn new_slot(lx: Lx, t: Type) -> u32 {
 }
 
 // BYTES zero bytes at SLOT; nothing for none.
+// A piece of a value being built: VALUE, of type TY, at OFFSET.
+record Piece { offset: i64, value: u32, ty: Type }
+
+// A fresh value of SIZE bytes at SLOT made of PARTS, word by word, as the
+// reference's lowering builds a sum (tl-construct, pack-sum-field!): a word
+// holding only whole integers (a bool, a pointer) is made in a register,
+// each part masked and shifted into place, and stored once, zeroes where no
+// part is; another is zeroed where no part covers it, and its parts stored
+// as they are. No byte is left as the slot held it, so values that are
+// equal are equal byte for byte (a map hashes and compares keys so).
+fn store_parts(lx: Lx, slot: u32, parts: List[Piece], size: i64) {
+  let f = lx.f;
+  let words = round_up(size, 8) / 8;
+  for w in 0..words {
+    let lo = w * 8;
+    let hi = lo + 8;
+    var packable = true;
+    var covered = 0;
+    for p in parts {
+      let n = size_of(p.ty);
+      if n > 0 and p.offset < hi and p.offset + n > lo {
+        if not (word_part?(p.ty) and p.offset >= lo and p.offset + n <= hi) { packable = false; }
+        covered += (if p.offset + n < hi { p.offset + n } else { hi }) - (if p.offset > lo { p.offset } else { lo });
+      }
+    }
+    if packable {
+      var word = none();
+      for p in parts {
+        let n = size_of(p.ty);
+        if n > 0 and p.offset >= lo and p.offset + n <= hi and p.value != none() {
+          let masked = if n < 8 { cir::op2!(f, cop::OP_AND, cop::T_I64, p.value, int_const(lx, (1 << (n * 8)) - 1), 0, 0) } else { p.value };
+          let placed = if p.offset == lo { masked } else { cir::op2!(f, cop::OP_SHL, cop::T_I64, masked, int_const(lx, (p.offset - lo) * 8), 0, 0) };
+          word = if word == none() { placed } else { cir::op2!(f, cop::OP_OR, cop::T_I64, word, placed, 0, 0) };
+        }
+      }
+      cir::store_mem!(f, slot, if word == none() { int_const(lx, 0) } else { word }, lo, 8);
+    } else if covered < 8 {
+      cir::store_mem!(f, slot, int_const(lx, 0), lo, 8);
+    }
+  }
+  // What no word was made of, where it is.
+  for p in parts {
+    if not (word_part?(p.ty) and packed_word?(parts, p.offset / 8)) { store_value(lx, slot, p.offset, p.value, p.ty); }
+  }
+}
+
+// Whether a value of type T is an integer one word holds (a bool, a
+// pointer), which can be shifted into a word with others.
+fn word_part?(t: Type) -> bool {
+  not aggregate?(t) and cir_type(t) == cop::T_I64 and size_of(t) > 0 and size_of(t) <= 8
+}
+
+// Whether word W of a value made of PARTS is made in a register
+// (store_parts): each part in it is an integer wholly inside it.
+fn packed_word?(parts: List[Piece], w: i64) -> bool {
+  let lo = w * 8;
+  let hi = lo + 8;
+  for p in parts {
+    let n = size_of(p.ty);
+    if n > 0 and p.offset < hi and p.offset + n > lo {
+      if not (word_part?(p.ty) and p.offset >= lo and p.offset + n <= hi) { return false; }
+    }
+  }
+  true
+}
+
 fn zero_fill(f: cir::Func, slot: u32, bytes: i64) {
   if bytes > 0 { cir::op1_inst!(f, cop::OP_MEMZERO, cop::T_VOID, slot, bytes, 0); }
 }
@@ -721,13 +887,30 @@ fn result_var(lx: Lx, t: Type) -> u32 {
 // In a build for a debugger, the code made for E says where in the source E
 // is; what its operands make says theirs. A body put in place of a call is
 // where the call is.
-fn lower(lx: Lx, e: Expr) -> u32 {
-  if not lx.u.debug or lx.inline_depth > 0 { return lower_kind(lx, e); }
+fn lower(lx: Lx, e: Expr) -> u32 { lower_as(lx, e, true) }
+
+// E for what it does, its value unused (a form of a do before its last, a
+// loop's body): an if or a do of them makes no value, as the reference's
+// lowering makes none for a statement, where a value both branches give
+// would be carried to the join for nothing.
+fn lower_statement(lx: Lx, e: Expr) { let _ = lower_as(lx, e, false); }
+
+fn lower_as(lx: Lx, e: Expr, wanted: bool) -> u32 {
+  if not lx.u.debug or lx.inline_depth > 0 { return lower_wanted(lx, e, wanted); }
   let outer = lx.f.cur_loc;
   match source_place(e.at) { Some(place) => cir::set_loc!(lx.f, place), None => {} }
-  let v = lower_kind(lx, e);
+  let v = lower_wanted(lx, e, wanted);
   cir::set_loc!(lx.f, outer);
   v
+}
+
+fn lower_wanted(lx: Lx, e: Expr, wanted: bool) -> u32 {
+  if wanted or unreachable?(lx) { return lower_kind(lx, e); }
+  match e.kind {
+    EIf(cond, yes, no) => lower_if(lx, e, cond, yes, no, false),
+    EDo(items) => { for item in items { lower_statement(lx, item); } none() }
+    _ => lower_kind(lx, e),
+  }
 }
 
 // A place in the source as CIR carries it: the source's number and the
@@ -768,34 +951,40 @@ fn lower_kind(lx: Lx, e: Expr) -> u32 {
     },
     ELet(l, value, body) => {
       let v = lower(lx, value);
+      if l.mutable and l.addressed and not lx.cells.has?(l.id) and storage::register_value?(l.ty) { decide_cells(lx, body); }
       if shown?(lx, l) {
         // From its store to the end of its body, the local holds its value:
-        // in memory, or (a scalar) in its variable, with its copy there.
-        let slot = new_slot(lx, l.ty);
+        // in memory; (a scalar) in its variable, with its copy there; or,
+        // when nothing assigns it and the backend says where it keeps it,
+        // its value itself (note_value).
         let start = cir::value_count(f) as i64;
-        store_value(lx, slot, 0, v, l.ty);
-        if in_memory?(l) { lx.slots.put(l.id, slot as i64); }
-        else {
-          lx.shadows.put(l.id, slot as i64);
-          let var_ = cir::new_var!(f, cir_type(l.ty));
-          if v != none() { cir::def_var!(f, var_, v); }
-          lx.vars.put(l.id, var_ as i64);
+        var k = 0;
+        if not in_memory?(lx, l) and not l.mutable and lx.u.debug_follows and v != none() {
+          hold_scalar(lx, l, v);
+          k = note_value(lx, l, v, start);
+        } else {
+          let slot = new_slot(lx, l.ty);
+          store_value(lx, slot, 0, v, l.ty);
+          if in_memory?(lx, l) { lx.slots.put(l.id, slot as i64); }
+          else {
+            lx.shadows.put(l.id, slot as i64);
+            hold_scalar(lx, l, v);
+          }
+          k = note_var(lx, l, l.ty, slot as i64, start, false);
         }
-        let k = note_var(lx, l, l.ty, slot as i64, start, false);
         let result = lower(lx, body);
         let noted = lx.debug_vars[k];
         lx.debug_vars.set_at(k, DebugVar { name: noted.name, ty: noted.ty, slot: noted.slot, at: noted.at, start: noted.start,
-                                           end: cir::value_count(f) as i64, param: false });
+                                           end: cir::value_count(f) as i64, param: false, follow: noted.follow,
+                                           constant: noted.constant });
         return result;
       }
-      if in_memory?(l) {
+      if in_memory?(lx, l) {
         let slot = new_slot(lx, l.ty);
         store_value(lx, slot, 0, v, l.ty);
         lx.slots.put(l.id, slot as i64);
       } else {
-        let slot = cir::new_var!(f, cir_type(l.ty));
-        if v != none() { cir::def_var!(f, slot, v); }
-        lx.vars.put(l.id, slot as i64);
+        hold_scalar(lx, l, v);
       }
       lower(lx, body)
     }
@@ -827,10 +1016,12 @@ fn lower_kind(lx: Lx, e: Expr) -> u32 {
     }
     EDo(items) => {
       var last = none();
-      for item in items { last = lower(lx, item); }
+      for i in 0..len(items) {
+        if i + 1 < len(items) { lower_statement(lx, items[i]); } else { last = lower(lx, items[i]); }
+      }
       last
     }
-    EIf(cond, yes, no) => lower_if(lx, e, cond, yes, no),
+    EIf(cond, yes, no) => lower_if(lx, e, cond, yes, no, true),
     EAnd(left, right) => lower_logic(lx, left, right, true),
     EOr(left, right) => lower_logic(lx, left, right, false),
     ENot(inner) => {
@@ -960,6 +1151,8 @@ fn lower_kind(lx: Lx, e: Expr) -> u32 {
     }
     // An operand that gives no value (it never returns) ends the expression.
     ELoad(pointer) => {
+      // A (mut x) local's cell read: the local (storage.logic: cell_use).
+      match storage::cell_use(e) { Some(l) => if storage::register_value?(l.ty) { return read_local(lx, l); }, None => {} }
       let p = lower(lx, pointer);
       if p == none() { return none(); }
       load_value(lx, p, 0, e.ty)
@@ -988,16 +1181,19 @@ fn lower_kind(lx: Lx, e: Expr) -> u32 {
     ERecord(fields) => {
       let values = match lower_operands(lx, field_values(fields)) { Some(vs) => vs, None => return none() };
       let slot = new_slot(lx, e.ty);
-      zero_fill(f, slot, round_up(size_of(e.ty), 8));
-      for i in 0..len(fields) { store_value(lx, slot, fields[i].offset, values[i], fields[i].value.ty); }
+      let parts = List[Piece]();
+      for i in 0..len(fields) { parts.push(Piece { offset: fields[i].offset, value: values[i], ty: fields[i].value.ty }); }
+      store_parts(lx, slot, parts, size_of(e.ty));
       slot
     }
     EVariant(tag, fields) => {
       let values = match lower_operands(lx, field_values(fields)) { Some(vs) => vs, None => return none() };
       let slot = new_slot(lx, e.ty);
-      zero_fill(f, slot, round_up(size_of(e.ty), 8));
-      cir::store_mem!(f, slot, int_const(lx, tag), 0, 8);
-      for i in 0..len(fields) { store_value(lx, slot, fields[i].offset, values[i], fields[i].value.ty); }
+      // The tag, a whole word.
+      let parts = List[Piece]();
+      parts.push(Piece { offset: 0, value: int_const(lx, tag), ty: i64_type() });
+      for i in 0..len(fields) { parts.push(Piece { offset: fields[i].offset, value: values[i], ty: fields[i].value.ty }); }
+      store_parts(lx, slot, parts, size_of(e.ty));
       slot
     }
     ELowered(v) => v as u32,
@@ -1067,7 +1263,10 @@ fn read_local(lx: Lx, l: Local) -> u32 {
     Some(slot) => load_value(lx, slot as u32, 0, l.ty),
     None => match lx.vars.find(l.id) {
       Some(slot) => cir::use_var!(lx.f, slot as u32),
-      None => fail "lowering a local {l.name} that has no storage",
+      None => match lx.values.find(l.id) {
+        Some(v) => v as u32,
+        None => fail "lowering a local {l.name} that has no storage",
+      },
     },
   }
 }
@@ -1291,30 +1490,65 @@ fn emit_call(lx: Lx, target: u32, callee: u32, values: List[u32], types: List[Ty
   }
 }
 
-fn lower_if(lx: Lx, e: Expr, cond: Expr, yes: Expr, no: Expr) -> u32 {
+// WANTED: the if's value is used (lower_statement).
+fn lower_if(lx: Lx, e: Expr, cond: Expr, yes: Expr, no: Expr, wanted: bool) -> u32 {
   let f = lx.f;
-  let c = lower(lx, cond);
-  // A condition that never gives a value: neither branch runs.
-  if c == none() { return none(); }
   let then_block = cir::new_block!(f);
   let else_block = cir::new_block!(f);
   let join = cir::new_block!(f);
-  let result = result_var(lx, e.ty);
-  cir::condbr!(f, c, then_block, else_block);
+  let result = if wanted { result_var(lx, e.ty) } else { none() };
+  lower_branch(lx, cond, then_block, else_block);
+  // A condition that never gives a value: neither branch runs (each is
+  // lowered as code no path reaches, which is not made).
   cir::set_block!(f, then_block);
-  let a = lower(lx, yes);
-  if not cir::terminated?(f) {
-    if result != none() and a != none() { cir::def_var!(f, result, a); }
-    cir::br!(f, join);
-  }
+  let a = lower_as(lx, yes, wanted);
+  join_from(lx, join, result, a);
   cir::set_block!(f, else_block);
-  let b = lower(lx, no);
-  if not cir::terminated?(f) {
-    if result != none() and b != none() { cir::def_var!(f, result, b); }
-    cir::br!(f, join);
-  }
+  let b = lower_as(lx, no, wanted);
+  join_from(lx, join, result, b);
   cir::set_block!(f, join);
   if result != none() { cir::use_var!(f, result) } else { none() }
+}
+
+// The end of a branch, giving V, goes on to JOIN with V in RESULT; one no
+// path reaches (its condition, or code before, never gave a value) is
+// ended there, adding no way into JOIN.
+fn join_from(lx: Lx, join: u32, result: u32, v: u32) {
+  let f = lx.f;
+  if cir::terminated?(f) { return; }
+  if unreachable?(lx) { cir::unreachable!(f); return; }
+  if result != none() and v != none() { cir::def_var!(f, result, v); }
+  cir::br!(f, join);
+}
+
+// To YES when COND holds, else to NO, as the reference's lowering branches
+// on a condition: an and, an or or a not by where each part goes, never
+// making the truth value they would give; any other condition by its value.
+// A part that never gives a value goes to neither.
+fn lower_branch(lx: Lx, cond: Expr, yes: u32, no: u32) {
+  let f = lx.f;
+  match cond.kind {
+    EAnd(left, right) => {
+      let more = cir::new_block!(f);
+      lower_branch(lx, left, more, no);
+      cir::set_block!(f, more);
+      lower_branch(lx, right, yes, no);
+    }
+    EOr(left, right) => {
+      let more = cir::new_block!(f);
+      lower_branch(lx, left, yes, more);
+      cir::set_block!(f, more);
+      lower_branch(lx, right, yes, no);
+    }
+    ENot(inner) => lower_branch(lx, inner, no, yes),
+    _ => {
+      let c = lower(lx, cond);
+      if cir::terminated?(f) { return; }
+      // No path reaches here: the block ends, going nowhere.
+      if c == none() or unreachable?(lx) { cir::unreachable!(f); return; }
+      cir::condbr!(f, c, yes, no);
+    }
+  }
 }
 
 fn lower_logic(lx: Lx, left: Expr, right: Expr, conjunction: bool) -> u32 {
@@ -1344,7 +1578,7 @@ fn lower_loop(lx: Lx, e: Expr, t: Target, body: Expr) -> u32 {
   lx.jumps.put(t.id, Jump { head: head, exit: exit, result: result, has_result: result != none(), depth: len(lx.cleanups) });
   cir::br!(f, head);
   cir::set_block!(f, head);
-  lower(lx, body);
+  lower_statement(lx, body);
   if not cir::terminated?(f) { cir::br!(f, head); }
   cir::set_block!(f, exit);
   if result != none() { cir::use_var!(f, result) } else { none() }
@@ -1385,12 +1619,12 @@ fn lower_match(lx: Lx, e: Expr, subject: Expr, arms: List[Arm]) -> u32 {
     cir::set_block!(f, body_block);
     for b in arm.binds {
       let v = load_value(lx, s, b.offset, b.local.ty);
-      if in_memory?(b.local) {
+      if in_memory?(lx, b.local) {
         let slot = new_slot(lx, b.local.ty);
         store_value(lx, slot, 0, v, b.local.ty);
         lx.slots.put(b.local.id, slot as i64);
       } else {
-        bind_scalar(lx, b.local, v);
+        bind_scalar(lx, b.local, v, false);
       }
     }
     let v = lower(lx, arm.body);
@@ -1427,6 +1661,17 @@ fn lower_prim(lx: Lx, e: Expr, op: Text, args: List[Expr]) -> u32 {
     };
   }
   if rule.strategy == "cast" { return lower_cast(lx, lower(lx, args[0]), args[0].ty, e.ty); }
+  // A (mut x) local's cell written by store!: the local given the value
+  // (storage.logic: cell_use).
+  match storage::cell_use(e) {
+    Some(l) => if storage::register_value?(l.ty) {
+      let v = lower(lx, args[1]);
+      if v == none() and is_never(args[1].ty) { return none(); }
+      write_local(lx, l, v);
+      return int_const(lx, 0);
+    },
+    None => {}
+  }
   if rule.strategy == "zeroed" {
     let slot = new_slot(lx, e.ty);
     zero_fill(f, slot, round_up(size_of(e.ty), 8));
@@ -2076,7 +2321,7 @@ fn lower_entry_as(u: Unit, c: Compiler, func: Func, name: Text, coil: bool) {
   let id = symbol_id(u, name);
   u.external.set_at(id as i64, false);
   let f = loom::box(`cir/Func::new`());
-  let lx = Lx { u: u, c: c, f: f, vars: Map[i64, i64](), slots: Map[i64, i64](), shadows: Map[i64, i64](), c_results: Map[i64, i64](),
+  let lx = Lx { u: u, c: c, f: f, vars: Map[i64, i64](), slots: Map[i64, i64](), shadows: Map[i64, i64](), cells: Map[i64, bool](), values: Map[i64, i64](), follow: List[i64](), c_results: Map[i64, i64](),
                 jumps: Map[i64, Jump](), cleanups: List[Expr](), flags: Map[i64, i64](),
                 sret: none(), result: func.result, tails: Map[i64, bool](), tail_now: false,
                 inline_depth: 0, inline_budget: inlining::leaf_function_budget(), inline_active: List[Text](),
@@ -2103,7 +2348,8 @@ fn lower_entry_as(u: Unit, c: Compiler, func: Func, name: Text, coil: bool) {
   cir::finish!(f);
   u.funcs.push(Lowered { symbol: id as i64, body: f, name: name, results: result_cir_types(u, func.result),
                          machine: "", returns: true, trampoline: None, inline: "", section: "", at: func.form, vars: List[DebugVar](),
-                         result_flags: if coil { 0 } else { c_result_flags(u, func.result) }, c_results: lx.c_results });
+                         result_flags: if coil { 0 } else { c_result_flags(u, func.result) }, c_results: lx.c_results,
+                         follow: lx.follow });
 }
 
 // Whether C passes FUNC's values, and takes its result, as Coil does: each
@@ -2285,7 +2531,7 @@ fn leaf_inlined(lx: Lx, func: Func, args: List[Expr]) -> Option[u32] {
   lx.inline_depth += 1;
   for i in 0..len(func.params) {
     let p = func.params[i];
-    if inline_scalar?(p.ty) { bind_scalar(lx, p, values[i]); } else { lx.slots.put(p.id, values[i] as i64); }
+    if inline_scalar?(p.ty) { bind_scalar(lx, p, values[i], false); } else { lx.slots.put(p.id, values[i] as i64); }
   }
   lx.inline_budget -= inlining::body_size(body);
   lx.inline_active.push(func.symbol);
