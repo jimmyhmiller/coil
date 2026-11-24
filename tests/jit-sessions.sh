@@ -7,6 +7,9 @@
 # A host compiles this whole compiler into itself, which takes over 4 GB
 # (host_environment, which embeds its environment, about 4.4): hosts are
 # built under a 6 GB ceiling.
+# JIT_BUILD_FLAGS: flags each host and saved-state build adds, so the
+# hosts may be optimized builds through LLVM (with
+# COIL_PARALLEL_CODEGEN_MIN_FUNCTIONS=1, split into partitions).
 # Usage: tests/jit-sessions.sh [-j N] [FIXTURE...]
 here=$(cd "$(dirname "$0")/.." && pwd)
 coil_root=$(cd "$here/../coil" && pwd)
@@ -86,7 +89,7 @@ run_one() {
   else
     printf '(module jit-host.%s)\n(import "%s" :as f0)\n(defn main [] (-> i64) (cast i64 (f0/main)))\n' "$name" "$mod" > "$host"
   fi
-  if ! COIL_NAMESPACE_ROOTS="$fixtures" CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$host" -o "$work/host-$name" --quiet > "$out.log" 2>&1; then
+  if ! COIL_NAMESPACE_ROOTS="$fixtures" CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$host" -o "$work/host-$name" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
     echo "FAIL $name: the host does not build: $(grep -m1 error "$out.log")"; return
   fi
   local dir=$coil_root roots="" args=""
@@ -111,7 +114,7 @@ export work fixtures rewrite cap coil_root project broken providers here
 source_graph() {
   local out=$work/results/source_graph host=$work/host_source_graph.coil consumer=$work/consumer
   printf '(module jit-host.source-graph)\n(import "compiler.features.jit-source-graph" :as f0)\n(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64) (cast i64 (f0/main argc argv)))\n' > "$host"
-  if ! COIL_NAMESPACE_ROOTS="$fixtures" CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$host" -o "$work/host-source-graph" --quiet > "$out.log" 2>&1; then
+  if ! COIL_NAMESPACE_ROOTS="$fixtures" CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$host" -o "$work/host-source-graph" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
     echo "FAIL source_graph: the host does not build: $(grep -m1 error "$out.log")"; return
   fi
   mkdir -p "$consumer"
@@ -132,10 +135,10 @@ export -f source_graph
 adopted_state() {
   local out=$work/results/adopted_state dir=$work/adopted status=0
   mkdir -p "$dir"
-  if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$fixtures/adopted_state.coil" -o "$dir/adopted" --emit-state "$dir/adopted.state" --quiet > "$out.log" 2>&1; then
+  if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$fixtures/adopted_state.coil" -o "$dir/adopted" --emit-state "$dir/adopted.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
     echo "FAIL adopted_state: the program does not build: $(grep -m1 error "$out.log")"; return
   fi
-  CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$fixtures/adopted_state.coil" -o "$dir/other" --emit-state "$dir/other.state" --quiet >> "$out.log" 2>&1 || status=1
+  CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$fixtures/adopted_state.coil" -o "$dir/other" --emit-state "$dir/other.state" --quiet $JIT_BUILD_FLAGS >> "$out.log" 2>&1 || status=1
   MallocScribble=1 MallocPreScribble=1 CAP_SECONDS=600 "$cap" "$dir/adopted" "$dir/adopted.state" >> "$out.log" 2>&1 || status=$((status == 0 ? 2 : status))
   MallocScribble=1 MallocPreScribble=1 CAP_SECONDS=600 "$cap" "$dir/adopted" "$dir/adopted.state" llvm >> "$out.log" 2>&1 || status=$((status == 0 ? 3 : status))
   CAP_SECONDS=600 "$cap" "$dir/adopted" "$dir/other.state" foreign >> "$out.log" 2>&1 || status=$((status == 0 ? 4 : status))
@@ -150,7 +153,7 @@ namespace_file() {
   local out=$work/results/namespace_file proj=$work/ns-project status=0
   mkdir -p "$proj"
   cp "$fixtures/namespace_file.coil" "$proj/app.coil"
-  if ! COIL_NAMESPACE_ROOTS=$proj CAP_SECONDS=900 "$cap" "$rewrite" build "$proj/app.coil" -o "$work/ns-app" --emit-state "$work/ns-app.state" --quiet > "$out.log" 2>&1; then
+  if ! COIL_NAMESPACE_ROOTS=$proj CAP_SECONDS=900 "$cap" "$rewrite" build "$proj/app.coil" -o "$work/ns-app" --emit-state "$work/ns-app.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
     echo "FAIL namespace_file: the program does not build: $(grep -m1 error "$out.log")"; return
   fi
   printf '(module ns.helper)\n(defn value [] (-> i64) 1)\n' > "$proj/helper.coil"
@@ -169,7 +172,7 @@ held_files() {
   mkdir -p "$proj"
   cp "$here/tests/jit/held_files.coil" "$proj/app.coil"
   printf '(module held.helper)\n(const LIMIT 5)\n' > "$proj/helper.coil"
-  if ! COIL_NAMESPACE_ROOTS=$proj CAP_SECONDS=900 "$cap" "$rewrite" build "$proj/app.coil" -o "$work/held-app" --emit-state "$work/held-app.state" --quiet > "$out.log" 2>&1; then
+  if ! COIL_NAMESPACE_ROOTS=$proj CAP_SECONDS=900 "$cap" "$rewrite" build "$proj/app.coil" -o "$work/held-app" --emit-state "$work/held-app.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
     echo "FAIL held_files: the program does not build: $(grep -m1 error "$out.log")"; return
   fi
   printf '(module held.helper)\n(const LIMIT 9)\n' > "$proj/helper.coil"
@@ -186,7 +189,7 @@ export -f held_files
 # contract.
 jit_expose() {
   local out=$work/results/jit_expose status=0
-  if ! COIL_NAMESPACE_ROOTS=$coil_root/src/examples CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$coil_root/src/examples/jit_expose/demo.coil" -o "$work/jit-expose-demo" --quiet > "$out.log" 2>&1; then
+  if ! COIL_NAMESPACE_ROOTS=$coil_root/src/examples CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$coil_root/src/examples/jit_expose/demo.coil" -o "$work/jit-expose-demo" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
     echo "FAIL jit_expose: the demo does not build: $(grep -m1 error "$out.log")"; return
   fi
   (cd "$coil_root" && CAP_SECONDS=600 "$cap" "$work/jit-expose-demo") > "$out.out" 2>> "$out.log" || status=1
