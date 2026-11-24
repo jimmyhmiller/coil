@@ -10,6 +10,7 @@ use rewrite.diag *;
 use rewrite.host *;
 use rewrite.host as host;
 use coil.reader as rd;
+use langkit.peg as peg;
 use coil.project as project;
 use rewrite.project as project_rules;
 use coil.primitive as primitive;
@@ -307,6 +308,12 @@ record Compiler {
   mark_defs: Map[i64, Syntax],
   // The expansion whose result each mark's macro call was in.
   mark_parents: Map[i64, i64],
+  // The expansion each evaluation of a template ran in, by the evaluation's
+  // mark: its site, macro, definition and parent are that expansion's. Marks
+  // are made in order, so it is a list from the first such mark, TEMPLATE_BASE
+  // (0 at a mark that is no template's).
+  template_marks: List[i64],
+  template_base: i64,
   // What each authored name was read as where checking resolved it (call,
   // macro, primitive, value, type, pattern) and the declaration it names:
   // what the source view's references are made of (facts.loom).
@@ -314,6 +321,8 @@ record Compiler {
   compile_time: i64,
   node_roles: Map[i64, Text],
   node_targets: Map[i64, Text],
+  // Each target node_targets holds, once: the text every node naming it holds.
+  target_names: Map[Text, Text],
   source_index: Option[SourceIndex],
   // What checkers said and proposed (facts.loom), and the group a proposal
   // joins.
@@ -397,6 +406,10 @@ record Compiler {
   // which are what a later one may retire.
   taken: Map[Text, bool],
   accepted_impls: i64,
+  // The grammar inline LLVM IR is read with, built when a body is first read
+  // (llvmir.loom: ir_grammar): one for the compilation, as each body is read
+  // where it is checked and again where it is lowered.
+  ir_grammar: Option[Ptr[val peg::Grammar]],
 }
 
 // What a retained JIT session keeps for the metaprograms of its
@@ -420,7 +433,7 @@ record SubmittedModule { name: Text, forms: List[Syntax] }
 
 fn new_compiler(stdlib: Text, prelude: bool) -> Compiler {
   Compiler {
-    sources: Sources { all: List[Source](), library: stdlib },
+    sources: library_sources(stdlib),
     modules: Map[Text, Module](),
     paths: Map[Text, Text](),
     entry: "",
@@ -536,10 +549,13 @@ fn new_compiler(stdlib: Text, prelude: bool) -> Compiler {
     mark_macros: Map[i64, Text](),
     mark_defs: Map[i64, Syntax](),
     mark_parents: Map[i64, i64](),
+    template_marks: List[i64](),
+    template_base: -1,
     body_errors: List[Diag](),
     compile_time: 0,
     node_roles: Map[i64, Text](),
     node_targets: Map[i64, Text](),
+    target_names: Map[Text, Text](),
     source_index: None,
     warnings: List[Warning](),
     edits: List[Edit](),
@@ -577,6 +593,7 @@ fn new_compiler(stdlib: Text, prelude: bool) -> Compiler {
     rebound: Map[Text, bool](),
     taken: Map[Text, bool](),
     accepted_impls: 0,
+    ir_grammar: None,
   }
 }
 
@@ -594,7 +611,7 @@ fn clone_compiler(c: Compiler) -> Compiler {
   let headless = List[Module]();
   for m in c.headless { headless.push(copy_module(m)); }
   Compiler {
-    sources: Sources { all: loom::copy(c.sources.all), library: c.sources.library },
+    sources: Sources { all: loom::copy(c.sources.all), library: c.sources.library, within: c.sources.within, prelude: c.sources.prelude },
     modules: modules,
     paths: loom::copy_map(c.paths),
     entry: c.entry,
@@ -708,9 +725,12 @@ fn clone_compiler(c: Compiler) -> Compiler {
     mark_macros: loom::copy_map(c.mark_macros),
     mark_defs: loom::copy_map(c.mark_defs),
     mark_parents: loom::copy_map(c.mark_parents),
+    template_marks: loom::copy(c.template_marks),
+    template_base: c.template_base,
     compile_time: c.compile_time,
     node_roles: loom::copy_map(c.node_roles),
     node_targets: loom::copy_map(c.node_targets),
+    target_names: loom::copy_map(c.target_names),
     source_index: c.source_index,
     warnings: loom::copy(c.warnings),
     edits: loom::copy(c.edits),
@@ -749,6 +769,7 @@ fn clone_compiler(c: Compiler) -> Compiler {
     rebound: Map[Text, bool](),
     taken: loom::copy_map(c.taken),
     accepted_impls: c.accepted_impls,
+    ir_grammar: c.ir_grammar,
   }
 }
 
@@ -1071,14 +1092,28 @@ fn with_includes(c: Compiler, form: Syntax, dir: Text) -> Result[Syntax] {
       None => reject "include-str: cannot read {path}" at form,
     };
   }
-  let items = List[Syntax]();
-  var changed = false;
-  for item in loom::syntax_items_from(form, 0) {
+  // A form is copied only when an include changed one of its items: most
+  // forms have none, and a list of each node's items was made and kept for
+  // nothing.
+  var items: Option[List[Syntax]] = None;
+  let n = loom::syntax_count(form);
+  for i in 0..n {
+    let item = loom::syntax_nth(form, i);
     let x = try with_includes(c, item, dir);
-    if loom::syntax_id(x) != loom::syntax_id(item) { changed = true; }
-    items.push(x);
+    match items {
+      Some(xs) => xs.push(x),
+      None => if loom::syntax_id(x) != loom::syntax_id(item) {
+        let xs = List[Syntax]();
+        for j in 0..i { xs.push(loom::syntax_nth(form, j)); }
+        xs.push(x);
+        items = Some(xs);
+      },
+    }
   }
-  if changed { Ok(loom::make_sequence(items, loom::syntax_vector?(form), form)) } else { Ok(form) }
+  match items {
+    Some(xs) => Ok(loom::make_sequence(xs, loom::syntax_vector?(form), form)),
+    None => Ok(form),
+  }
 }
 
 fn new_module(name: Text, source: i64, path: Text, forms: List[Syntax]) -> Module {
@@ -3307,21 +3342,28 @@ fn note_reference(c: Compiler, at: Syntax, role: Text, d: Option[Decl]) {
   match d {
     Some(found) => {
       let target = decl_target(found, loom::syntax_name(at));
-      if target != "" { note_target(c, id, target); }
+      // The name made for this reference, given back unless it is kept.
+      if target != "" and not note_target(c, id, target) { loom::release_text(target); }
     }
     None => {}
   }
 }
 
 // The node ID resolves to TARGET; each name keeps the nodes that resolved
-// to it, once each.
-fn note_target(c: Compiler, id: i64, target: Text) {
-  match c.node_targets.find(id) { Some(t) => if t == target { return; }, None => {} }
-  c.node_targets.put(id, target);
-  match c.target_nodes.find(target) {
+// to it, once each. Every node that names one target holds one text of it
+// (target_names). Whether TARGET itself was kept.
+fn note_target(c: Compiler, id: i64, target: Text) -> bool {
+  match c.node_targets.find(id) { Some(t) => if t == target { return false; }, None => {} }
+  let known = c.target_names.find(target);
+  let kept = not loom::some?(known);
+  if kept { c.target_names.put(target, target); }
+  let name = match known { Some(k) => k, None => target };
+  c.node_targets.put(id, name);
+  match c.target_nodes.find(name) {
     Some(ids) => ids.push(id),
-    None => { let ids = List[i64](); ids.push(id); c.target_nodes.put(target, ids); }
+    None => { let ids = List[i64](); ids.push(id); c.target_nodes.put(name, ids); }
   }
+  kept
 }
 
 // AT, a reference of ROLE to what TARGET names, by its qualified name.
@@ -3786,7 +3828,23 @@ fn is_some_diag(d: Option[Diag]) -> bool { match d { Some(_) => true, None => fa
 // The macro whose template wrote AT, by its mark.
 fn template_macro(c: Compiler, at: Syntax) -> Option[Text] {
   if loom::null?(at) or at.hyg == 0 { return None; }
-  c.mark_macros.find(at.hyg)
+  c.mark_macros.find(expansion_mark(c, at.hyg))
+}
+
+// The expansion MARK stands for: a template evaluation's is the expansion it
+// ran in, an expansion's its own.
+fn expansion_mark(c: Compiler, mark: i64) -> i64 {
+  if c.template_base < 0 or mark < c.template_base or mark - c.template_base >= len(c.template_marks) { return mark; }
+  let expansion = c.template_marks[mark - c.template_base];
+  if expansion == 0 { mark } else { expansion }
+}
+
+// MARK is an evaluation of a template in the expansion EXPANSION.
+fn note_template_mark(c: Compiler, mark: i64, expansion: i64) {
+  if c.template_base < 0 { c.template_base = mark; }
+  if mark < c.template_base { fail "template mark {mark} is before the first, {c.template_base}"; }
+  while len(c.template_marks) <= mark - c.template_base { c.template_marks.push(0); }
+  c.template_marks.set_at(mark - c.template_base, expansion);
 }
 
 // ---- a def's parts -------------------------------------------------------------------
