@@ -181,6 +181,8 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - `src/ctypes.syntax` is the grammar of C type names clang prints.
   - `src/cimport.logic` maps C types to Coil.
   - `src/cimport.loom` drives it: clang's JSON tree, its macro dump, and integer folding through enum constants.
+  - Values (2026-11-24, as the reference's cimport-probe routes them): every value a cimport asks for (`:probe` expressions, opaque records' size and alignment, macros by the C type clang gives them) waits until the rest is written (`settle`), then goes to the first of its tiers (`cimport.logic: tiers`, `no_value`): one enum folded in one clang AST dump (`fold_all`; lines clang refuses are dropped and the rest retried), and, for a `:probe` only, one program printing what did not fold (`print_all`; one that does not compile is `; PROBE FAILED`). A header is read once per compile per flags (probe-only or not), and keeps what it folded and typed; the predefined macros are read once per flags. async-rust-debugger's build ran 6 probe programs and now runs none.
+  - Not yet: bitfield probes `(NAME :bits "struct S" "field")`, refused with a clear error.
   - `REWRITE_DUMP_CIMPORT=1` prints the bindings written.
 
 - **Ownership:**
