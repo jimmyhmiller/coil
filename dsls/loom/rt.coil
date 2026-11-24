@@ -23,14 +23,48 @@
 
 ;;; ---- the heap, and a heap of its own for one piece of work ----------------
 ;;; What Loom code allocates comes from the process heap, unless the thread
-;;; that opened an arena (heap-arena-open!) is running: then from the arena,
-;;; which is let go whole when the work is done (heap-arena-free!). Freeing
-;;; anything in it on its own does nothing. Only that thread allocates from
-;;; it, so the backend's worker threads keep the process heap.
+;;; has opened an arena (heap-arena-open!): then from the arena, which is let
+;;; go whole when the work is done (heap-arena-free!). Freeing anything in it
+;;; on its own does nothing. Each thread's arena is its own (the value of a
+;;; pthread key, arena-slot), so the backend's worker threads print their
+;;; partitions in arenas as the main thread prints a whole module.
 ;;; BEFORE: what this thread allocated from when the arena was opened.
 (defstruct HeapArena [(chunk (ptr u8)) (used i64) (cap i64) (chunks (ArrayList (ptr u8))) (sizes (ArrayList i64)) (owner i64)
                       (before i64)])
-(def HEAP-ARENA (coil.var/var-static i64 0))
+(extern loom.rt.c-key-create :as "pthread_key_create" :cc (cc/C) [(ptr i64) (ptr i8)] (-> i32))
+(extern loom.rt.c-key-delete :as "pthread_key_delete" :cc (cc/C) [i64] (-> i32))
+(extern loom.rt.c-getspecific :as "pthread_getspecific" :cc (cc/C) [i64] (-> i64))
+(extern loom.rt.c-setspecific :as "pthread_setspecific" :cc (cc/C) [i64 i64] (-> i32))
+
+;;; The key whose value is each thread's arena, plus one: 0 until a thread
+;;; first allocates from an arena (pthread_key_t is unsigned long on Darwin
+;;; and unsigned int on glibc, where the first key is 0).
+(defn heap-key-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+
+(defn heap-key [] (-> i64)
+  (let [cell (heap-key-cell)
+        k (atomic/read cell)]
+    (if (!= k 0)
+        (- k 1)
+        (let [(mut made) 0]
+          (when (!= (loom.rt.c-key-create (mut made) (primitive/cast (ptr i8) 0)) (: 0 i32))
+            (panic "loom.rt: cannot make the key of threads' arenas"))
+          ;; Another thread may have made one meanwhile: its key is kept.
+          (let [seen (atomic/cas cell 0 (+ made 1))]
+            (if (= seen 0)
+                made
+                (do (loom.rt.c-key-delete made) (- seen 1))))))))
+
+;;; The arena this thread allocates from, or 0.
+(defn arena-slot [] (-> i64)
+  (let [k (atomic/read (heap-key-cell))]
+    (if (= k 0) 0 (loom.rt.c-getspecific (- k 1)))))
+
+(defn set-arena-slot! [(a i64)] (-> void)
+  (when (or (!= a 0) (!= (atomic/read (heap-key-cell)) 0))
+    (loom.rt.c-setspecific (heap-key) a)
+    0)
+  (do))
 (extern loom.rt.c-free :as "free" :cc (cc/C) [(ptr i8)] (-> void))
 ;;; An arena's chunks are mapped from the system and unmapped when it is let
 ;;; go, so what it held is the system's again at once (freed to malloc, it
@@ -46,7 +80,7 @@
     p))
 
 (defn heap [] (-> (dyn Allocator))
-  (let [a (get HEAP-ARENA)]
+  (let [a (arena-slot)]
     (if (and (!= a 0) (= (.owner (load (primitive/cast (ptr HeapArena) a))) (thread/current-id)))
         (primitive/make-dyn alloc/Allocator (primitive/cast (ptr HeapArena) a))
         (malloc-allocator))))
@@ -88,12 +122,12 @@
 
 ;;; Whether this thread allocates from an arena now.
 (defn heap-arena? [] (-> bool)
-  (let [a (get HEAP-ARENA)]
+  (let [a (arena-slot)]
     (and (!= a 0) (= (.owner (load (primitive/cast (ptr HeapArena) a))) (thread/current-id)))))
 
 ;;; BYTES aligned to ALIGN from the thread's arena (heap-arena? must hold).
 (defn heap-arena-take [(bytes i64) (align i64)] (-> (ptr i8))
-  (arena-take! (primitive/cast (ptr HeapArena) (get HEAP-ARENA)) bytes align))
+  (arena-take! (primitive/cast (ptr HeapArena) (arena-slot)) bytes align))
 
 ;;; An arena, empty, this thread's.
 (defn new-heap-arena [] (-> (ptr HeapArena))
@@ -120,10 +154,24 @@
 ;;; An arena for this thread's allocations from here on; what was before it,
 ;;; for heap-arena-close! to put back.
 (defn heap-arena-open! [] (-> i64)
-  (let [before (get HEAP-ARENA)
+  (let [before (arena-slot)
         a (new-heap-arena)]
     (store! (field a before) before)
-    (set HEAP-ARENA (primitive/cast i64 a))
+    (set-arena-slot! (primitive/cast i64 a))
+    before))
+
+;;; The arena A, which heap-arena-close! gave, this thread's to allocate from
+;;; again, emptied but for its first chunk: one piece of work after another in
+;;; the same arena, where an arena for each maps a chunk, faults its pages in
+;;; and unmaps it (an unmap stops every thread of the process to forget it).
+;;; What was before it, for heap-arena-close! to put back.
+(defn heap-arena-reopen! [(a i64)] (-> i64)
+  (let [before (arena-slot)
+        arena (primitive/cast (ptr HeapArena) a)]
+    (heap-arena-empty! arena)
+    (store! (field arena before) before)
+    (store! (field arena owner) (thread/current-id))
+    (set-arena-slot! a)
     before))
 
 ;;; What is allocated from here on outlives the arena this thread allocates
@@ -131,21 +179,21 @@
 ;;; heap-arena-return! (0 when this thread allocates from none).
 (defn heap-arena-leave! [] (-> i64)
   (if (heap-arena?)
-      (let [a (get HEAP-ARENA)]
-        (set HEAP-ARENA (.before (load (primitive/cast (ptr HeapArena) a))))
+      (let [a (arena-slot)]
+        (set-arena-slot! (.before (load (primitive/cast (ptr HeapArena) a))))
         a)
       0))
 
 ;;; Allocation from the arena A again, which heap-arena-leave! left.
 (defn heap-arena-return! [(a i64)] (-> void)
-  (when (!= a 0) (set HEAP-ARENA a))
+  (when (!= a 0) (set-arena-slot! a))
   (do))
 
 ;;; The thread's allocations from the heap again (BEFORE, what open gave):
 ;;; the arena, to be freed once nothing looks into it.
 (defn heap-arena-close! [(before i64)] (-> i64)
-  (let [a (get HEAP-ARENA)]
-    (set HEAP-ARENA before)
+  (let [a (arena-slot)]
+    (set-arena-slot! before)
     a))
 
 ;;; Everything the arena A held, let go.
@@ -437,6 +485,45 @@
 (defn release-text [(t (slice u8))] (-> void)
   (alloc/free-bytes (heap) t 1)
   (do))
+
+;;; ---- files -----------------------------------------------------------------
+(extern loom.rt.c-read :as "read" :cc (cc/C) [i32 (ptr i8) i64] (-> i64))
+(extern loom.rt.c-lseek :as "lseek" :cc (cc/C) [i32 i64 i32] (-> i64))
+
+;;; The bytes of the file at PATH, from the heap: room for the file's size
+;;; taken at once and filled 64 KB at a time, as the reference's loader reads
+;;; a source (source_io.coil: read-fd-exact); None when it cannot be opened or
+;;; read. coil.fs's read-file pushes each byte of 4 KB reads onto a list one at
+;;; a time: the library's 3.7 MB, which every command scans for its modules,
+;;; took 11 ms to read with it.
+(defn read-file-whole [(path (slice u8))] (-> (Option (slice u8)))
+  (let [a (heap)
+        cp (str/to-cstr a path)]
+    (if (= (primitive/cast i64 cp) 0)
+        (None [(slice u8)])
+        (let [fd (os/open cp (os/os-pick (: 524288 i32) (: 16777216 i32) (: 0 i32)))]
+          (alloc/free-bytes a (slice::new [u8] (primitive/cast (ptr u8) cp) (+ (len path) 1)) 1)
+          (if (< fd (: 0 i32))
+              (None [(slice u8)])
+              (let [size (loom.rt.c-lseek fd 0 2)
+                    (mut bytes) (ArrayList::new [u8] a)
+                    buf (primitive/cast (ptr i8) (primitive/alloc-stack (array u8 65536)))
+                    (mut failed) false
+                    (mut reading) true]
+                (loom.rt.c-lseek fd 0 0)
+                (when (> size 0) (reserve! (mut bytes) (+ size 1)))
+                (while reading
+                  (let [n (loom.rt.c-read fd buf 65536)]
+                    (if (> n 0)
+                        (extend! (mut bytes) (primitive/cast (ptr u8) buf) n)
+                        (do (when (or (= n 0) (!= (os/errno) 4))
+                              (set! failed (< n 0))
+                              (set! reading false))
+                            0))))
+                (os/close fd)
+                (if failed
+                    (do (free! (mut bytes)) (None [(slice u8)]))
+                    (Some (into-slice (mut bytes))))))))))
 
 (defn slice-text [(t (slice u8)) (lo i64) (hi i64)] (-> (slice u8))
   (slice/subslice t lo hi))
@@ -858,7 +945,9 @@
   (set MEMO (primitive/cast i64 (memo-tables))))
 
 ;;; How many queries the tables hold: whether a piece of work asked new ones.
-(defn memo-size [] (-> i64) (len (.states (memo))))
+;;; Asking makes no tables: the partitions' threads ask it together.
+(defn memo-size [] (-> i64)
+  (if (= (get MEMO) 0) 0 (len (.states (primitive/cast (ptr Memo) (get MEMO))))))
 
 ;;; TABLE and KEY as one text, in a buffer every call reuses (its tables copy
 ;;; a key they keep): valid until the next call.
@@ -913,9 +1002,9 @@
         (do
           (store! (field a owner) (thread/current-id))
           (push! (field ks frames)
-                 (KeyFrame :before (get HEAP-ARENA) :chunks (len (.chunks (load a))) :chunk (.chunk (load a))
+                 (KeyFrame :before (arena-slot) :chunks (len (.chunks (load a))) :chunk (.chunk (load a))
                            :used (.used (load a)) :cap (.cap (load a))))
-          (set HEAP-ARENA (primitive/cast i64 a))
+          (set-arena-slot! (primitive/cast i64 a))
           (len (.frames ks))))))
 
 ;;; Frame DEPTH given back: the scratch as it was when the frame began, and
@@ -941,7 +1030,7 @@
               (store! (field a used) (.used f))
               (store! (field a cap) (.cap f))))
       (set! (.len (field ks frames)) (- depth 1))
-      (set HEAP-ARENA (.before f))))
+      (set-arena-slot! (.before f))))
   (do))
 
 ;;; KEY, made in frame DEPTH, kept: copied where the outermost query's caller
@@ -951,12 +1040,12 @@
       key
       (let [ks (key-scratch)
             base (.before (get (.frames ks) 0))]
-        (set HEAP-ARENA base)
+        (set-arena-slot! base)
         (let [b (text-builder)]
           (add-text b key)
           (let [kept (finish-text b)]
             (key-scratch-end! depth)
-            (set HEAP-ARENA base)
+            (set-arena-slot! base)
             kept)))))
 
 ;;; An answer computed: a key being made around its query is made in the
@@ -965,7 +1054,7 @@
   (let [ks (key-scratch)
         a (.arena ks)]
     (when (and (> (len (.frames ks)) 0) (= (.owner (load a)) (thread/current-id)))
-      (set HEAP-ARENA (primitive/cast i64 a))))
+      (set-arena-slot! (primitive/cast i64 a))))
   (do))
 
 (defn memo-state [(table (slice u8)) (key (slice u8))] (-> i64)
