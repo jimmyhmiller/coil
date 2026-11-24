@@ -1,0 +1,183 @@
+// How the LLVM backend splits a program's object, as the reference's
+// lower-partitions does (src/compiler/main.coil): the program is written as
+// several modules that clang optimizes and compiles at once, one process
+// each, and the objects are linked together. clang -O3 takes about as long
+// on one module of ours as on one of the reference's; the reference's build
+// is faster because it does eight such pieces in parallel. These rules say
+// whether a build is split, where each definition goes, what a module copies
+// from another, and how each symbol is bound; llvm.loom (partition_plans,
+// llvm_partition) and main.loom (write_objects) carry them out.
+use rewrite.host (text_before?);
+
+// How many modules a program's object is lowered into: eight, when the
+// LLVM backend's object is linked into an executable here, as the
+// reference's build-cmd enables its parallel codegen (set-parallel-codegen!)
+// and build-ir-program takes it up; else one. Kept whole:
+//   - an object made for anything but this link: emit-obj and emit-llvm,
+//     --lib's archive and --shared's library (a library's objects would
+//     define the same hidden names as another's), a prebuilt unit, and
+//     compile-time code (none of these comes here);
+//   - --single-module (or a profile's single-module = true), which asks for it;
+//   - a sanitizer's build, and coil fuzz's coverage, which instrument one
+//     module clang is handed;
+//   - another target than this machine's (--target, WebAssembly included);
+//   - a program with generated modules, whose owners are objects of their own;
+//   - a build with debug information, which one module carries;
+//   - a program of fewer than LEAST functions, where the processes' start
+//     costs more than they save (COIL_PARALLEL_CODEGEN_MIN_FUNCTIONS, else
+//     partition_threshold()).
+relation partition_count(backend: Text, executable: bool, single_module: bool, sanitizer: Text, coverage: bool, cross: bool,
+                         generated: i64, debug: bool, functions: i64, least: i64) -> i64 otherwise 1 {
+  yield 8 when backend == "llvm", executable, not single_module, sanitizer == "none", not coverage, not cross, generated == 0, not debug,
+               functions >= least;
+}
+
+// The reference's COIL_PARALLEL_CODEGEN_MIN_FUNCTIONS default.
+relation partition_threshold() -> i64 otherwise 256 {}
+
+// The order the cut takes functions in. A function is taken right after
+// the first function taken that calls it or takes its address
+// (follows_user?), those it uses in the order it uses them, depth first,
+// from the entries (root_first?); what nothing taken so far uses is taken
+// next by source file, then position in it, then name, as the reference's
+// partition-sort-key orders every function (placed_before?). A contiguous
+// run then keeps a function in its callers' module, where that module's
+// inliner reaches it. The reference's order leaves a generic's instance
+// beside its template, away from the code that uses it: coil.slice's sort,
+// handed logscan's comparison, was a call into another object, and logscan
+// ran in 1.84 s against the single module's 0.81 s (the reference's own
+// build, cut so, in 1.82 s); in call order it runs in 0.83 s. A definition
+// with no place in the source (SOURCE -1) comes first.
+relation placed_before?(source: i64, at: i64, name: Text, other_source: i64, other_at: i64, other_name: Text) -> bool
+  otherwise false {
+  yield source < other_source when source != other_source;
+  yield at < other_at when at != other_at;
+  yield text_before?(name, other_name);
+}
+
+// Whether a function is taken first, before what nothing so far uses: an
+// entry, which no other function uses (main, a C export), so the program
+// is taken in the order it runs from them.
+relation root_first?(users: i64) -> bool otherwise false {
+  yield true when users == 0;
+}
+
+// Whether a function is taken after its first user rather than by its
+// place: any but machine code and a trampoline, which no inliner opens.
+relation follows_user?(machine: bool, trampoline: bool) -> bool otherwise false {
+  yield true when not machine, not trampoline;
+}
+
+// A function's share of a module: one, and one for each instruction of its
+// body as lowered (CIR), which is what LLVM is handed and works through. The
+// reference counts its checked body's expressions, which track the IR it
+// lowers to closely enough to balance eight modules; ours is that IR itself.
+relation partition_weight(instructions: i64) -> i64 otherwise 1 + instructions {}
+
+// Whether the module that has taken LOAD of TOTAL weight is done, and the
+// next one takes what comes next: the k-th takes the contiguous run, in call
+// order, until it weighs its share (TOTAL / PARTS), as the reference cuts its
+// runs to equal weight; the last takes the rest.
+relation partition_after(load: i64, total: i64, current: i64, parts: i64) -> i64 otherwise current {
+  yield current + 1 when current < parts - 1, load * parts >= total;
+}
+
+// Where a function goes once the modules are cut: to the module of the
+// functions that use it (USERS, the module of each), when they are all in
+// one; else where it was cut (HOME). In one module LLVM sees every caller of
+// a local function: it propagates what they all pass it (the allocator
+// pathfind's search is handed, a constant vtable, whose calls then are
+// direct), and inlines one called from a single place whatever its size.
+// Split from its callers, such a function is a call into another object.
+relation users_home(users: List[i64], home: i64) -> i64 otherwise home {
+  yield first when len(users) > 0, first = users[0], every u in users satisfies { u == first };
+}
+
+// Whether a module may take a function its users draw to it, weighing LOAD
+// with it: up to twice its share of the TOTAL. Drawn without a limit, a
+// program's functions gather in its entry's module (everything main alone
+// runs), and the build takes as long as one module's; at twice a share the
+// build is as fast as the cut alone, and wordfreq's code nearly as fast as
+// the single module's (0.236 s cut alone, 0.176 s drawn, 0.168 s one
+// module). Some code stays slower than one module's: huffman's by 9%,
+// logscan's by 8%, pathfind's by 6%; what makes those up is more than a
+// module of its share holds.
+relation holds?(load: i64, total: i64, parts: i64) -> bool otherwise false {
+  yield true when load * parts <= total * 2;
+}
+
+// Which functions their users draw (LOOPING: a loop runs it: it has a loop,
+// is called inside one, or by such a function): what a loop runs is where a
+// program spends its time. The rest stays where it was cut: drawn too, the
+// chain of the generated program of 4000 (each function calling the one
+// before, none looping) gathered in three modules of 1200 functions, which
+// LLVM's inliner took 5 s each to work through. Drawing also what leads to a
+// loop (its callers, and theirs) gained nothing measurable.
+relation drawn?(looping: bool) -> bool otherwise false {
+  yield true when looping;
+}
+
+// The weight up to which a function another module defines is copied into a
+// module that uses it, so that module's own inliner reaches it as a
+// whole-program inliner would. The reference's limit is 25 body
+// expressions, chosen because it picks out the functions that lower to at
+// most 30 instructions; on its own build no copies made the compiler 2.3x
+// slower, 30 instructions was slightly faster than inlining across the whole
+// module first, and 60 cost 30% more to optimize. Here a weight is one more
+// than the instructions lowered (partition_weight), so 31 is those 30.
+// Copying more costs more than it gains here too: copying what a loop runs
+// up to 150 brought wordfreq from 0.236 s to 0.197 s, and difflang's build
+// from 0.83 s to 1.32 s. What a copy uses is copied in turn (DEPTH, the copies
+// it is reached through) under a limit seven tenths of the one before, as
+// ThinLTO decays its import limit (import-instr-evolution-factor): at the
+// full limit each depth, a chain of small functions each calling the next
+// (the generated programs of 1000 and 4000) would be copied whole into the
+// module after it. At -O0 only always-inlined functions are inlined, so no
+// other is worth a copy.
+relation copy_limit(level: i64, depth: i64) -> i64 otherwise copy_limit(level, depth - 1) * 7 / 10 {
+  yield -1 when level == 0;
+  yield 31 when depth == 0;
+}
+
+// Whether a function another module defines is copied into one that uses
+// it (LLVM's available_externally: the copy is for inlining, the owner's
+// definition is the one linked): an ordinary body, small or always inlined,
+// as the reference's codegen-partition-import! and cg-importable? choose.
+// Machine code and a trampoline are bytes in assembly no inliner opens, a
+// function in a section of its own is an entry, and one that is never
+// inlined gains nothing.
+relation copied?(weight: i64, limit: i64, inline: Text, machine: bool, trampoline: bool, sectioned: bool) -> bool
+  otherwise false {
+  yield true when not machine, not trampoline, not sectioned, inline != "Never", weight <= limit or inline == "Always";
+}
+
+// The module that defines a datum: the first whose own functions use it,
+// else the first module. USERS are the modules whose functions use it.
+relation datum_home(users: List[i64]) -> i64 otherwise 0 {
+  yield m when len(users) > 0, m = min u for u in users;
+}
+
+// Whether a module that uses a datum another defines has a copy of it
+// (available_externally, as a function's copy): read-only data, whose
+// contents LLVM then folds where it is read (a vtable's entry, devirtualized
+// and inlined), with one definition of it in the program. A writable datum
+// is declared: its one cell is its home's.
+relation datum_copied?(writable: bool) -> bool otherwise false {
+  yield true when not writable;
+}
+
+// How a definition is bound in its module, BINDING being how the program
+// binds it (units.logic: program_binding; 0 external, 1 local, 2 weak):
+// one local to the program that another module uses (refers to, copies, or
+// calls from assembly) is promoted to one symbol hidden in the program (3),
+// as the reference's llvm-promote-local! makes it; one nothing else uses
+// stays local, so the optimizer still sees all of its callers.
+relation partition_binding(binding: i64, used_elsewhere: bool) -> i64 otherwise binding {
+  yield 3 when binding == 1, used_elsewhere;
+}
+
+// The order the modules' writers and clangs are started in: the heaviest
+// (WEIGHT, its functions and copies), whose clang takes longest, first.
+relation started_before?(weight: i64, other_weight: i64) -> bool otherwise false {
+  yield true when weight > other_weight;
+}

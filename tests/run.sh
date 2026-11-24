@@ -6,7 +6,9 @@
 #   ;; build-error: TEXT  building fails so (static assertions run only then)
 #   ;; flags: ...         extra flags for the rewrite compiler
 # The reference compiler (`coil`) must agree with the expectation; the rewrite
-# must match it with the native backend and, for `expect`, the LLVM backend.
+# must match it with the native backend and, for `expect`, the LLVM backend,
+# both as one module and optimized in partitions (src/partitions.logic), each
+# program split however few functions it has.
 # Usage: tests/run.sh [-q] [NAME-SUBSTRING]
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 rewrite="${REWRITE:-$root/build/debug/rewrite}"
@@ -29,9 +31,10 @@ for t in "$root"/tests/programs/*.coil; do
   if [ -n "$expect" ]; then
     coil build "$t" -o "$tmp/ref" >"$tmp/ref.log" 2>&1 && "$tmp/ref" >"$tmp/ref.out" 2>&1; got=$?
     [ "$got" = "$expect" ] || { ok=0; why="reference exited $got"; }
-    for backend in native llvm; do
+    for backend in native llvm partitions; do
       [ $ok = 1 ] || break
-      if "$cap" $rewrite build "$t" -o "$tmp/$backend" --backend $backend $flags >"$tmp/$backend.log" 2>&1; then
+      lane="--backend $backend"; [ $backend = partitions ] && lane="--backend llvm --release"
+      if COIL_PARALLEL_CODEGEN_MIN_FUNCTIONS=1 "$cap" $rewrite build "$t" -o "$tmp/$backend" $lane $flags >"$tmp/$backend.log" 2>&1; then
         "$tmp/$backend" >"$tmp/$backend.out" 2>&1; got=$?
         [ "$got" = "$expect" ] || { ok=0; why="$backend exited $got"; }
         [ $ok = 0 ] || cmp -s "$tmp/ref.out" "$tmp/$backend.out" || { ok=0; why="$backend printed $(head -c 200 "$tmp/$backend.out" | tr '\n' ' ') instead of $(head -c 200 "$tmp/ref.out" | tr '\n' ' ')"; }

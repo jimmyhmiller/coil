@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run the reference compiler's runtime corpus (../coil/tests/corpus) through the
-# rewrite, natively and through LLVM, comparing stdout and exit status with
+# rewrite, natively and through LLVM (as one module, and optimized in
+# partitions, src/partitions.logic), comparing stdout and exit status with
 # the reference outputs recorded there.
 # Usage: tests/corpus.sh [NAME-SUBSTRING]
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -17,8 +18,9 @@ for t in "$corpus"/*.coil; do
   case "$name" in *"$filter"*) ;; *) continue ;; esac
   want_out="$corpus/reference/$name.stdout"
   want_exit=$(cat "$corpus/reference/$name.exit" 2>/dev/null || echo 0)
-  for backend in native llvm; do
-    if ! "$cap" $rewrite build "$t" -o "$tmp/$name-$backend" --backend $backend >"$tmp/build.log" 2>&1; then
+  for backend in native llvm partitions; do
+    lane="--backend $backend"; [ $backend = partitions ] && lane="--backend llvm --release"
+    if ! COIL_PARALLEL_CODEGEN_MIN_FUNCTIONS=1 "$cap" $rewrite build "$t" -o "$tmp/$name-$backend" $lane >"$tmp/build.log" 2>&1; then
       fail=$((fail+1)); echo "FAIL $name/$backend: build: $(head -2 "$tmp/build.log" | tr '\n' ' ')"; continue
     fi
     # Arguments the corpus list gives a program, after `--`.
