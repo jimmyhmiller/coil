@@ -2,7 +2,8 @@
 # The reference's coil.jit fixtures (../coil/tests/jit), each built by this
 # compiler into a host program of its own and run, as the reference's
 # scripts/tests/jit-static-session.py runs them: the groups' working
-# directories, namespace roots and arguments are that script's. A host's
+# directories, namespace roots and arguments are that script's; then this
+# repository's own (tests/jit: held_files, safety_prelude). A host's
 # `coil` on PATH is this compiler, so a session reads the library beside it.
 # A host compiles this whole compiler into itself, which takes over 4 GB
 # (host_environment, which embeds its environment, about 4.4): hosts are
@@ -185,6 +186,21 @@ held_files() {
 }
 export -f held_files
 
+# This repository's fixtures (tests/jit) that are a host as they are: built
+# and run; exit 0 passes. safety_prelude: a first submission that imports
+# coil.safety, whose transform after expansion rewrites the library's
+# modules the session loads, as Jim's widget host does.
+own_one() {
+  local name=$1 out=$work/results/$1
+  if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/tests/jit/$name.coil" -o "$work/own-$name" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL $name: the host does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  (cd / && CAP_SECONDS=600 "$cap" "$work/own-$name") >> "$out.log" 2>&1
+  local status=$?
+  if [ $status -eq 0 ]; then echo "ok   $name"; else echo "FAIL $name: exit $status: $(head -1 "$out.log" | cut -c1-160)"; fi
+}
+export -f own_one
+
 # The demo in the reference's src/examples/jit_expose: its output is its
 # contract.
 jit_expose() {
@@ -200,7 +216,7 @@ jit_expose() {
 }
 export -f jit_expose
 
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files}
-echo "$names" | tr ' ' '\n' | xargs -P "$jobs" -I{} bash -c 'case {} in source_graph|adopted_state|namespace_file|jit_expose|held_files) {} ;; *) run_one {} ;; esac' | sort > "$work/summary"
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files safety_prelude}
+echo "$names" | tr ' ' '\n' | xargs -P "$jobs" -I{} bash -c 'case {} in source_graph|adopted_state|namespace_file|jit_expose|held_files) {} ;; safety_prelude) own_one {} ;; *) run_one {} ;; esac' | sort > "$work/summary"
 cat "$work/summary"
 echo "$(grep -c '^ok' "$work/summary") passed, $(grep -c '^FAIL' "$work/summary") failed"
