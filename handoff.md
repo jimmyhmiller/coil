@@ -33,13 +33,15 @@ rewrite starts over with a different architecture.
   - `names.logic`: name resolution. `traits.logic`: impl selection. `abi.logic`: AAPCS64 classes. `matching.logic`: match coverage.
   - `conversions.logic`: implicit conversions. `machine.logic`: machine code, pinned conventions, returns-twice. `layout.logic`: struct, bitfield and vector layout.
   - `wide.loom`: 128-bit operations CIR lacks, built from word operations (a candidate for a rewrite language).
-  - `moves.dataflow`: static move checking, the reference's whole-binding pass. It reports:
-    - use after move;
-    - ownership differing between branches, match arms, loop iterations, and loop and block exits;
+  - `moves.dataflow`: static move checking, the reference's ownership pass. It reports:
+    - use after move, of a binding or of a part moved out of it;
+    - ownership (moved, or which parts are moved) differing between branches, match arms, loop iterations, and loop and block exits;
     - defer cleanups that move owners or read moved ones;
-    - moves out of a field, borrow, reference, match binding or temporary;
+    - moves out of a borrow, (ref T) or bound reference, match binding or temporary;
+    - a part moved out of a struct with a Drop of its own, or out of a (mut T) parameter and not given back by return;
     - owners copied out of collections (functions annotated `:collection/copies-element`).
     - elaborate.loom marks those moves (`EMoveFrom`). `ownership.logic` (`moved_from`) says where the value comes from.
+    - A field moved out of an owner, or of what a (mut T) parameter refers to, is a part (`EMovePart`; `ownership.logic`: `part_moved`): a Local of its own on the binding's `parts`, tracked like a binding until `set!` gives it a value again. Lowering gives each part a drop flag, and drops a struct with parts gone field by field (`drop_left`).
   - `forms.judge`: core forms (if, do, not/and/or, let*, loop, block*, break, continue, set!, mut, match). `primitives.prims`.
   - Loom glue: `check.loom` (calls, generics, constructors, quasiquote, primitives), `dispatch.loom`, `lower.loom`, `load.loom`, `types.loom`, `engine.loom`, `meta.loom`, `inline-ir.loom`, `llvm.loom`, `native.loom`, `main.loom`.
 
