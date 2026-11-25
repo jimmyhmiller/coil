@@ -27,7 +27,7 @@ rewrite starts over with a different architecture.
     - The language provides the control flow: `either … or …` and `either for` (paths that join), `loop t`/`block t` with `exit t`/`again t` (iterations and exits that must agree), `guard … leaving …` (steps run at every way out), and `stop`.
     - Where paths meet, the stacks they bring must agree item by item, or the flow's `differing` message is the error.
     - A `start` is an entry: a fresh walk over its steps, answering `Result[bool]`.
-  - `.prims` (`dsls/prims`): the primitive table (operand constraints, result rule, lowering strategy).
+  - `.prims` (`dsls/prims`): the primitive table (operand kinds, result rule, lowering strategy on integers and, after a comma, on floats; `primitive fadd = iadd;` another spelling of one). What each operand kind admits and what a mistake says: `src/operands.logic`.
   - `.loom` (`dsls/loom`): thin host glue (data, functions, externs). It is being drained: semantics belong in the declarative languages.
 - **Compiler sources** (`src/`):
   - `names.logic`: name resolution. `traits.logic`: impl selection. `abi.logic`: AAPCS64 classes. `matching.logic`: match coverage.
