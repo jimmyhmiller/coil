@@ -51,6 +51,7 @@ tests/run.sh [-q] [name]   # differential programs: the reference agrees, then t
 tests/corpus.sh [name]     # ../coil/tests/corpus: stdout and exit status vs the reference outputs
 tests/examples.sh [name] [--backend llvm]   # ../coil/src/examples, built by both compilers and compared
 tests/projects.sh          # tests/projects/*: Coil.toml projects (readers, modules), both compilers
+tests/units.sh             # tests/units/*: a module built with build-unit, a program linking it with --unit, both compilers
 tests/selfhost.sh [--quick]   # the compiler builds itself twice; the objects must match
 tests/real-projects.sh [name]  # nine real projects next to this one, built by both compilers, outputs compared (about 4.5 min)
 tests/test-command.sh      # `rewrite test FILE` against `coil test FILE`, tests passing, failing and panicking
