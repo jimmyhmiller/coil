@@ -22,7 +22,15 @@ prefix=$(cd "$prefix" && pwd)
 for tool in coil-fmt coil-balance; do
   [ -f "$tools/$tool" ] || { echo "no $tools/$tool: build the compiler first" >&2; exit 1; }
 done
-cp "$build/rewrite" "$prefix/bin/coil"
+# An executable goes in as the reference's dev.py install puts one: copied
+# beside its place and renamed over it, never written into it. macOS kills a
+# process run from a file overwritten in place after it last ran.
+place() {
+  local staged
+  staged="$(dirname "$2")/.$(basename "$2").installing-$$"
+  cp "$1" "$staged" && mv -f "$staged" "$2"
+}
+place "$build/rewrite" "$prefix/bin/coil"
 # Its identity, as the reference's install records it: what a prebuilt unit
 # was built by, which a copied or re-signed binary keeps.
 { shasum -a 256 "$prefix/bin/coil" | cut -d' ' -f1
@@ -30,7 +38,7 @@ cp "$build/rewrite" "$prefix/bin/coil"
   echo "date $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   [ -n "$(git -C "$here" status --porcelain 2>/dev/null)" ] && echo dirty || true
 } > "$prefix/bin/coil.toolchain"
-cp "$tools/coil-fmt" "$tools/coil-balance" "$prefix/bin/"
+for tool in coil-fmt coil-balance; do place "$tools/$tool" "$prefix/bin/$tool"; done
 # The native archives the library's bindings link, beside the compiler.
 if [ -d "$coil_root/build/bin/native" ]; then
   rm -rf "$prefix/bin/native"
