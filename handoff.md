@@ -25,6 +25,7 @@ rewrite starts over with a different architecture.
   - `.dataflow` (`dsls/flow`): analyses that follow control through a tree, in the order it runs. (The Stogir backend's manifest already claims `.flow`, so the extension is `.dataflow`.)
     - A flow has one rule per kind of node. It tracks items (`tracking o: T keyed K states a | b`), each in one of its states.
     - The language provides the control flow: `either … or …` and `either for` (paths that join), `loop t`/`block t` with `exit t`/`again t` (iterations and exits that must agree), `guard … leaving …` (steps run at every way out), and `stop`.
+    - `for x in xs by change { … }` takes tracked items in the order they took their states, earliest first (a join keeps the first path's order): "the part moved out first".
     - Where paths meet, the stacks they bring must agree item by item, or the flow's `differing` message is the error.
     - A `start` is an entry: a fresh walk over its steps, answering `Result[bool]`.
   - `.prims` (`dsls/prims`): the primitive table (operand kinds, result rule, lowering strategy on integers and, after a comma, on floats; `primitive fadd = iadd;` another spelling of one). What each operand kind admits and what a mistake says: `src/operands.logic`.
@@ -41,8 +42,10 @@ rewrite starts over with a different architecture.
     - a part moved out of a struct with a Drop of its own, or out of a (mut T) parameter and not given back by return;
     - owners copied out of collections (functions annotated `:collection/copies-element`).
     - elaborate.loom marks those moves (`EMoveFrom`). `ownership.logic` (`moved_from`) says where the value comes from.
-    - A field moved out of an owner, or of what a (mut T) parameter refers to, is a part (`EMovePart`; `ownership.logic`: `part_moved`): a Local of its own on the binding's `parts`, tracked like a binding until `set!` gives it a value again. Lowering gives each part a drop flag, and drops a struct with parts gone field by field (`drop_left`).
+    - A field moved out of an owner, or of what a (mut T) parameter refers to, is a part (`EMovePart`; `ownership.logic`: `part_moved`): a Local of its own on the binding's `parts`, tracked like a binding until `set!` gives it a value again. Lowering gives each part a drop flag, and drops a struct with parts gone field by field (`drop_left`). A use names the part moved out first (`by change`); what a (mut T) parameter refers to, moved out whole, is refused as the reference refuses it, its part "" moved out (`lent_whole`).
   - `forms.judge`: core forms (if, do, not/and/or, let*, loop, block*, break, continue, set!, mut, match). `primitives.prims`.
+    - `(set! PLACE v)` takes a name or a field access for its place; a written read, `(set! (load p) v)`, is a value stored through, as the reference's parse-place reads it.
+  - `conversions.logic`: `unwritten_mut_argument?`: a (mut T) parameter takes `(mut …)` written, or a pointer; a value, literal or borrow passed on as it is, is refused (check.loom: `written_mut`, at every way a call's arguments are checked but a call through a function pointer). An array lent as `(mut a)` for a `(mut (slice T))` is the slice over it (`LentSliceOf`); a trait method call whose receiver's type has a method of its own, an array its slice's, calls that (check.loom: `own_method_instead`), so `(set! xs i v)` of an array is the slice's by-value set!.
   - Loom glue: `check.loom` (calls, generics, constructors, quasiquote, primitives), `dispatch.loom`, `lower.loom`, `load.loom`, `types.loom`, `engine.loom`, `meta.loom`, `inline-ir.loom`, `llvm.loom`, `native.loom`, `main.loom`.
 
 ## Build and test
