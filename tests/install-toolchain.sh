@@ -39,6 +39,10 @@ fi
 rm -rf "$prefix/lib/coil/stdlib" "$prefix/lib/coil/compiler" "$prefix/lib/coil/coil"
 cp -R "$coil_root/src/stdlib" "$prefix/lib/coil/stdlib"
 cp "$coil_root/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
+# The language reference coil guide reads (library.loom: reference_dir).
+rm -rf "$prefix/lib/coil/docs"
+mkdir -p "$prefix/lib/coil/docs"
+cp -R "$coil_root/docs/reference" "$prefix/lib/coil/docs/reference"
 # The SDK: this package's sources, and the backend at ../coil/src/declarative
 # from it, as its Coil.toml names it.
 mkdir -p "$prefix/lib/coil/compiler"
