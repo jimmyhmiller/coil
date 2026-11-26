@@ -148,6 +148,8 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - `cimport` covers functions, structs, unions, all-bitfield structs, enums, typedefs, macros (integers, floats, pointers) and `:probe`. Not yet: `:link`, which is rejected with a clear error.
   - An out-of-range literal's error has the reference's wording but not always its column. The reference reports it at the form whose value is converted (a function's whole body, an ascription's `(:` form). We report it at the literal, because the expected type is pushed down through `do`/`let`/`if`/`block` tails.
   - For the same reason, a body whose tail call returns the wrong type is reported as `expected T, found U` at that call. The reference says `function 'f': body has type U but the declared return type is T`; we say that only when the mismatch is found at the body itself.
+  - A trait object's type, as metaprograms see it: `type-of` answers `(dyn M.Trait)` where the reference answers `(ref M.Trait-dyn)` (and `code-field-type` `M.Trait-dyn`); a written `M.Trait-dyn` or `(ref M.Trait-dyn)` names no type here. `code-dyn-trait` (reflect.logic: `dyn_trait_written`) reads every one of these spellings as the reference does.
+  - What is asked of the checked program in a macro at expansion: the reference answers `code-type-traits` TraitsUnknown and `code-dependencies` NoProgram there (no checker yet); we answer from what is known. `code-dyn-trait` answers `()` there, as the reference does, and model-status is ModelComplete in the checkers after expansion (engine.loom: run_checkers).
 
 ## Measurements (2026-11-19; kept apart from status)
 
