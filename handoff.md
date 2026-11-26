@@ -481,7 +481,7 @@ As the reference's metaprogram engine routes it (`../coil/src/compiler/meta/meta
   - A body's mistyped last form is said at what it expanded to (`fully_expanded`).
   - A library template's head that names no top-level macro is said at the head (`diagnostics.logic: said_at_symbol?`, honoured by `user_placed`).
   - A struct's or sum's field mistakes, and the contains-itself mistake, are placed by span alone (`types.loom: declaration_located`), with no expansion note.
-- **definition-kind / -declaration / -source of impl methods** by symbol (`t.Area$t.P$area`, `inherent$t.P$get`; `meta.loom: impl_method_named`). A method's declaration is named by the symbol's last part. A generic impl's method answers its impl as written, and its source is the impl. `t.main` is NotInProgram. Declarations write a by-value struct, sum or array parameter as `(ref T)`, as the checked signature does (`units.logic: declared_parameter`); build-unit interfaces now do the same, as the reference's do.
+- **definition-kind / -declaration / -source of impl methods** by symbol (`t.Area$t.P$area`, `inherent$t.P$get`; `meta.loom: impl_method_named`). A method's declaration is named by the symbol's last part. A generic impl's method answers its impl as written, and its source is the impl. `t.main` is NotInProgram.
 - **Sweep fixes, each said as the reference says it:**
   - Matching: a non-exhaustive match names every missing variant (`matching.logic: missed_list`, first five then "… and N more"); `(match s)` is "empty match".
   - Functions and calls:
@@ -515,6 +515,7 @@ As the reference's metaprogram engine routes it (`../coil/src/compiler/meta/meta
   - `(+ (: 1 i32) (: 2 i64))`: the reference accepts it.
   - `(let [x (loop (break 1) (break true))] x)`: the reference says "cannot bind 'x' to a void value".
   - build-unit's interface orders a deftrait and its impl differently, and qualifies the impl's trait (`ua.Area`).
+  - A by-value struct, sum or array parameter: the reference's checked signature, and with it `fnptr-of`'s type, definition-declaration and build-unit's `(declare …)`, has `(ref T)` (check.coil: param-ref-type), passed by pointer. Ours keeps `T`, and its fnptr-of thunk takes the C ABI's by-value struct. Writing `(ref T)` in declarations alone broke coil.meta's embed-environment forwarders, which cast fnptr-of to the declared type (jit host_environment), so it was reverted. Matching needs fnptr-of's type and its thunk's ABI changed together.
 
 ## Leftovers O (2026-11-26)
 
