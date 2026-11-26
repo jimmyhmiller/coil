@@ -20,8 +20,10 @@ use rewrite.native *;
 use rewrite.target as targets;
 use rewrite.jit-rules as jit_rules;
 use rewrite.transform-rules as transform_rules;
+use rewrite.expansion as expansion_rules;
 use rewrite.engine-rules as engine_rules;
 use rewrite.diagnostics as diagnostics;
+use rewrite.codeops as codeops;
 use rewrite.debuginfo as debuginfo;
 use rewrite.meta *;
 use rewrite.host *;
@@ -813,6 +815,23 @@ fn place_library_nodes(c: Compiler, node: Syntax, site: Syntax) {
   }
 }
 
+// NODE, of what the expansion OWN gave back, and what it holds, placed at
+// SITE, its call, where they stand there (expansion.logic:
+// stands_at_call?): with no place of their own, or lists the expansion's
+// templates built; and noted as the expansion's where nothing made them.
+fn place_at_call(c: Compiler, node: Syntax, site: Syntax, own: i64) {
+  if loom::null?(node) { return; }
+  let list = loom::syntax_list?(node) or loom::syntax_vector?(node);
+  let made_here = list and node.ctxt != 0 and expansion_mark(c, node.ctxt) == own;
+  if expansion_rules::stands_at_call?(node.lo >= 0, list, made_here) {
+    loom::set_place!(node, site);
+    if list and node.ctxt == 0 { loom::set_made_in!(node, own); }
+  }
+  if list {
+    for i in 0..loom::syntax_count(node) { place_at_call(c, loom::syntax_nth(node, i), site, own); }
+  }
+}
+
 // NODE, of what the transform run RUN gave back, and what it holds, placed
 // at REP where they have no place of their own (transforms.logic:
 // unplaced_output?).
@@ -857,6 +876,7 @@ fn call_metaprogram(c: Compiler, home: Text, module: Text, name: Text, form: Syn
   // bundled library's templates built, whose places are the library's, not
   // the program's.
   let placed = loom::place_unplaced(result as Syntax, site);
+  if not loom::null?(site) { place_at_call(c, placed, site, own); }
   // (A provider artifact's metaprogram has no form here: none of its own.)
   let from_template = not loom::null?(placed) and not loom::null?(form) and placed.source == form.source;
   if not loom::null?(site) and not library_source?(c, site.source) { place_library_nodes(c, placed, site); }
@@ -1188,9 +1208,12 @@ fn run_checkers(c: Compiler, before: bool) -> Result[bool] {
   c.model_status = transform_rules::checker_model(before);
   c.model_hidden = before;
   let held = c.program_held;
+  let source = c.source_held;
   c.program_held = transform_rules::checker_reads_program?(before);
+  c.source_held = transform_rules::checker_reads_source?(before);
   let ran = run_checkers_in(c, before);
   c.program_held = held;
+  c.source_held = source;
   c.model_hidden = false;
   c.model_status = status;
   c.checkers_running = false;
@@ -1318,8 +1341,143 @@ fn run_transforms(c: Compiler, before: bool) -> Result[bool] {
   Ok(true)
 }
 
+// Each function of the entry module M as it is written, then of the
+// program's other modules: every body checked, whatever the one before
+// held. The first mistake, with all of them kept for the report.
+fn check_bodies(c: Compiler, m: Module) -> Result[bool] {
+  // The modules the entry imports first, as they are read before it; then
+  // the entry's own.
+  let order = List[Module]();
+  for module in c.module_order {
+    if module == m.name { continue; }
+    match c.modules.find(module) { Some(other) => if user_module?(c, other) { order.push(other); }, None => {} }
+  }
+  order.push(m);
+  // What each export list names that its module does not publish.
+  for um in order {
+    for d in use_mistakes(c, um) { c.body_errors.push(d); }
+    for d in export_mistakes(c, um) { c.body_errors.push(d); }
+  }
+  // The declarations set up first; their first mistake is said alone.
+  match setup_mistake(c, order) {
+    Some(d) => { c.setup_mistakes.put(diag_key(d), true); c.body_errors.push(d); }
+    None => {}
+  }
+  // The macros compiled as they are defined, before anything expands.
+  for d in stage_macros(c, order) { c.body_errors.push(d); }
+  for um in order {
+    for name in um.order {
+      if let Some(DFunc(f)) = um.decls.find(name) {
+        // In a cross build, a function compile-time code runs is the host's,
+        // checked there: one compile-time code ran, and a compile-time
+        // definition (one that takes or returns Code), whose body always runs
+        // in the compiler, as the reference decides phases by definition.
+        if c.cross {
+          match ensure_signature(c, f) { Ok(_) => {}, Err(d) => { c.body_errors.push(d); continue; } }
+          if c.jitted.has?(f.symbol) or compile_time_signature?(f) { continue; }
+        }
+        match check_function(c, f) {
+          Ok(_) => match check_generic_body(c, f) { Ok(_) => {}, Err(d) => c.body_errors.push(d) },
+          Err(d) => {
+            c.body_errors.push(d);
+            for later in expansion_mistakes_after(c, f) { c.body_errors.push(later); }
+          }
+        }
+      }
+    }
+  }
+  // Each impl's methods too, whether anything calls them or not; a generic
+  // impl's once as itself, as a generic function is.
+  match ensure_impls(c) { Ok(_) => {}, Err(d) => c.body_errors.push(d) }
+  for um in order {
+    for imp in c.impls {
+      if imp.module != um.name { continue; }
+      for method in imp.methods {
+        match check_function(c, method) {
+          Ok(_) => match check_generic_body(c, method) { Ok(_) => {}, Err(d) => c.body_errors.push(d) },
+          Err(d) => {
+            c.body_errors.push(d);
+            for later in expansion_mistakes_after(c, method) { c.body_errors.push(later); }
+          }
+        }
+      }
+    }
+  }
+  match crossing_mistake(c, order) { Some(d) => c.body_errors.push(d), None => {} }
+  if len(c.body_errors) > 0 { return Err(c.body_errors[0]); }
+  Ok(true)
+}
+
+// The program's compile-time code, made to run once it checks: each
+// metaprogram the modules ORDER define, and what it reaches, gives the
+// compiler's operations only what can be given them. The first that does
+// not, as a metaprogram reaches it, is said (codeops.logic:
+// crossing_mistake).
+fn crossing_mistake(c: Compiler, order: List[Module]) -> Option[Diag] {
+  let reached = List[Func]();
+  let seen = Map[Text, bool]();
+  for um in order {
+    for name in um.order {
+      if let Some(DFunc(f)) = um.decls.find(name) {
+        if f.kind == "defn" and len(f.tparams) == 0 and metaprogram?(f) and not seen.has?(f.symbol) { seen.put(f.symbol, true); reached.push(f); }
+      }
+    }
+    for imp in c.impls {
+      if imp.module != um.name { continue; }
+      for f in imp.methods {
+        if len(f.tparams) == 0 and metaprogram?(f) and not seen.has?(f.symbol) { seen.put(f.symbol, true); reached.push(f); }
+      }
+    }
+  }
+  var i = 0;
+  while i < len(reached) {
+    let f = reached[i];
+    match c.code_crossings.find(f.symbol) {
+      Some(at) => return Some(error_at(at, codeops::crossing_mistake())),
+      None => {}
+    }
+    match f.checked {
+      Some(body) => {
+        let found = List[Func]();
+        calls_in(body, found);
+        for g in found {
+          if g.kind == "defn" and not g.declared and not seen.has?(g.symbol) { seen.put(g.symbol, true); reached.push(g); }
+        }
+      }
+      None => {}
+    }
+    i += 1;
+  }
+  None
+}
+
+// The mistakes the program holds as check_bodies finds them, each once,
+// leaving what the compile has found so far as it was.
+fn program_mistakes(c: Compiler) -> List[Diag] {
+  let kept = c.body_errors;
+  c.body_errors = List[Diag]();
+  match c.modules.find(c.entry) { Some(m) => { let _ = check_bodies(c, m); }, None => {} }
+  let found = distinct_errors(c, c.body_errors);
+  c.body_errors = kept;
+  found
+}
+
 fn run_transforms_in(c: Compiler, before: bool) -> Result[bool] {
   if len(c.transforms) == 0 { return Ok(true); }
+  c.handed_mistakes = List[Diag]();
+  match run_transform_passes(c, before) {
+    Ok(b) => { c.handed_mistakes = List[Diag](); Ok(b) }
+    Err(d) => {
+      // What the program the transforms were handed holds, said in place
+      // of their failure when there is more than one (transforms.logic:
+      // failure_said_as_mistakes?).
+      if transform_rules::failure_said_as_mistakes?(len(c.handed_mistakes)) { c.body_errors = c.handed_mistakes; }
+      Err(d)
+    }
+  }
+}
+
+fn run_transform_passes(c: Compiler, before: bool) -> Result[bool] {
   // A transform after expansion reads the checked program: the model is
   // built before the first, and again after one changes the program.
   var stale = not before;
@@ -1353,7 +1511,14 @@ fn run_transforms_in(c: Compiler, before: bool) -> Result[bool] {
         // that reads no model (transforms.logic: modelless?) is told none.
         let modelless = transform_rules::modelless?(pass);
         c.model_hidden = false;
-        if stale or (hidden and not modelless) { try build_model(c); stale = false; hidden = false; }
+        if stale or (hidden and not modelless) {
+          try build_model(c);
+          // What the model's check found, said if the transforms fail; a
+          // pass that reads no model is handed none.
+          c.handed_mistakes = if modelless { List[Diag]() } else { program_mistakes(c) };
+          stale = false;
+          hidden = false;
+        }
         if modelless { c.model_status = "NoModel"; hidden = true; }
         c.model_hidden = modelless;
         // A transform runs from no place in the program: the modules it is
