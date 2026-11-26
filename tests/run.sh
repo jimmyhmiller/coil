@@ -5,6 +5,7 @@
 #   ;; error: TEXT        checking fails with a diagnostic containing TEXT
 #   ;; build-error: TEXT  building fails so (static assertions run only then)
 #   ;; run-error: TEXT    `run` fails so (both compilers; the rewrite's says TEXT)
+#   ;; build-same         building fails, and both compilers say the same, byte for byte
 #   ;; flags: ...         extra flags for the rewrite compiler
 # The reference compiler (`coil`) must agree with the expectation; the rewrite
 # must match it with the native backend and, for `expect`, the LLVM backend,
@@ -29,6 +30,7 @@ for t in "$root"/tests/programs/*.coil; do
   build_error=$(sed -n 's/^;; build-error: //p' "$t" | head -1)
   run_error=$(sed -n 's/^;; run-error: //p' "$t" | head -1)
   flags=$(sed -n 's/^;; flags: //p' "$t" | head -1)
+  build_same=$(grep -c '^;; build-same' "$t")
   ok=1; why=""
   if [ -n "$expect" ]; then
     coil build "$t" -o "$tmp/ref" >"$tmp/ref.log" 2>&1 && "$tmp/ref" >"$tmp/ref.out" 2>&1; got=$?
@@ -48,6 +50,12 @@ for t in "$root"/tests/programs/*.coil; do
     if (cd "$tmp" && coil run "$t" >"$tmp/ref.log" 2>&1); then ok=0; why="reference ran it"; fi
     if (cd "$tmp" && "$cap" $rewrite run "$t" $flags >"$tmp/rw.log" 2>&1); then ok=0; why="rewrite ran it";
     elif ! grep -qF -- "$run_error" "$tmp/rw.log"; then ok=0; why="rewrite said: $(head -1 "$tmp/rw.log")"; fi
+  elif [ "$build_same" != 0 ]; then
+    coil build "$t" -o "$tmp/ref" >"$tmp/ref.log" 2>&1; ref_status=$?
+    "$cap" $rewrite build "$t" -o "$tmp/rw" $flags >"$tmp/rw.log" 2>&1; rw_status=$?
+    if [ $ref_status = 0 ]; then ok=0; why="reference built it";
+    elif [ $rw_status != $ref_status ]; then ok=0; why="rewrite exited $rw_status, the reference $ref_status";
+    elif ! cmp -s "$tmp/ref.log" "$tmp/rw.log"; then ok=0; why="rewrite said: $(head -c 300 "$tmp/rw.log" | tr '\n' ' ') instead of $(head -c 300 "$tmp/ref.log" | tr '\n' ' ')"; fi
   elif [ -n "$build_error" ]; then
     if coil build "$t" -o "$tmp/ref" >"$tmp/ref.log" 2>&1; then ok=0; why="reference built it"; fi
     if "$cap" $rewrite build "$t" -o "$tmp/rw" $flags >"$tmp/rw.log" 2>&1; then ok=0; why="rewrite built it";
