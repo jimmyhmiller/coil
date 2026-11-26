@@ -3,7 +3,8 @@
 # compiler into a host program of its own and run, as the reference's
 # scripts/tests/jit-static-session.py runs them: the groups' working
 # directories, namespace roots and arguments are that script's; then this
-# repository's own (tests/jit: held_files, safety_prelude, checker_reports). A host's
+# repository's own (tests/jit: held_files, safety_prelude, checker_reports,
+# refutable_default). A host's
 # `coil` on PATH is this compiler, so a session reads the library beside it.
 # A host compiles this whole compiler into itself, which takes over 4 GB
 # (host_environment, which embeds its environment, about 4.4): hosts are
@@ -191,6 +192,8 @@ export -f held_files
 # coil.safety, whose transform after expansion rewrites the library's
 # modules the session loads, as Jim's widget host does. checker_reports:
 # what a submission's checkers say is its diagnostic as the reference's.
+# refutable_default: after that prelude, a match with a refutable arm on a
+# library sum, whose lowered catch-all the checker reads (Jim's editor).
 own_one() {
   local name=$1 out=$work/results/$1
   if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/tests/jit/$name.coil" -o "$work/own-$name" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
@@ -217,13 +220,13 @@ jit_expose() {
 }
 export -f jit_expose
 
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files safety_prelude checker_reports}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files safety_prelude checker_reports refutable_default}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
     source_graph|adopted_state|namespace_file|jit_expose|held_files) $1 ;;
-    safety_prelude|checker_reports) own_one $1 ;;
+    safety_prelude|checker_reports|refutable_default) own_one $1 ;;
     *) run_one $1 ;;
   esac
 }
