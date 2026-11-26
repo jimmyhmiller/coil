@@ -4,6 +4,7 @@
 #                         reference's build prints
 #   ;; error: TEXT        checking fails with a diagnostic containing TEXT
 #   ;; build-error: TEXT  building fails so (static assertions run only then)
+#   ;; run-error: TEXT    `run` fails so (both compilers; the rewrite's says TEXT)
 #   ;; flags: ...         extra flags for the rewrite compiler
 # The reference compiler (`coil`) must agree with the expectation; the rewrite
 # must match it with the native backend and, for `expect`, the LLVM backend,
@@ -26,6 +27,7 @@ for t in "$root"/tests/programs/*.coil; do
   expect=$(sed -n 's/^;; expect: //p' "$t" | head -1)
   error=$(sed -n 's/^;; error: //p' "$t" | head -1)
   build_error=$(sed -n 's/^;; build-error: //p' "$t" | head -1)
+  run_error=$(sed -n 's/^;; run-error: //p' "$t" | head -1)
   flags=$(sed -n 's/^;; flags: //p' "$t" | head -1)
   ok=1; why=""
   if [ -n "$expect" ]; then
@@ -42,6 +44,10 @@ for t in "$root"/tests/programs/*.coil; do
         ok=0; why="$backend failed to build: $(head -3 "$tmp/$backend.log" | tr '\n' ' ')"
       fi
     done
+  elif [ -n "$run_error" ]; then
+    if (cd "$tmp" && coil run "$t" >"$tmp/ref.log" 2>&1); then ok=0; why="reference ran it"; fi
+    if (cd "$tmp" && "$cap" $rewrite run "$t" $flags >"$tmp/rw.log" 2>&1); then ok=0; why="rewrite ran it";
+    elif ! grep -qF -- "$run_error" "$tmp/rw.log"; then ok=0; why="rewrite said: $(head -1 "$tmp/rw.log")"; fi
   elif [ -n "$build_error" ]; then
     if coil build "$t" -o "$tmp/ref" >"$tmp/ref.log" 2>&1; then ok=0; why="reference built it"; fi
     if "$cap" $rewrite build "$t" -o "$tmp/rw" $flags >"$tmp/rw.log" 2>&1; then ok=0; why="rewrite built it";
