@@ -1,0 +1,625 @@
+// A match with a refutable arm, as the program after expansion has it.
+//
+// The reference lowers a `(match value arm…)` with a literal arm, or an arm
+// with a variant or literal pattern for a field, into plain single-level
+// matches before it expands the match's arms (expander.coil:
+// lower-refutable-match), so a metaprogram after expansion is handed that
+// lowering. The arms are a pattern matrix, a row per arm, compiled to a
+// decision tree (Maranget, "Compiling pattern matching to good decision
+// trees"): a node tests one position, by a `match` on its variant or a chain
+// of `=` tests of its literals; each row goes on into every branch it can
+// still match; a catch-all, `(_ (primitive/pattern-default …))`, holds the
+// rows that take any value there, and is dropped by the checker when the
+// branches name every variant.
+//
+// A name binds as a plain arm binds it: a field's binder when everything
+// below the branch is its arm's alone, else matched again at its leaf. An arm
+// no leaf reaches can never match; an arm several leaves reach (a `(_ …)`
+// below refutable arms) keeps one copy of its body, which the leaves break
+// out to by the arm's number, its names bound from the scrutinee again.
+//
+// Every symbol the lowering writes is one of coil.binding.match-vocabulary's
+// (VOCAB): a template's, with its scope. What cannot be lowered (a mistake the
+// reference says while lowering) has no lowering here: the match is handed
+// as written, and checking says what is wrong with it.
+use rewrite.model *;
+use rewrite.load (Compiler);
+use rewrite.transform-rules (literal_pattern?, refutable_pattern?);
+use rewrite.engine (lowering_fresh, lowering_label, destructured);
+
+// A test still to make: VALUE against PATTERN.
+record MTest { value: Syntax, pattern: Syntax }
+
+// A name bound at a leaf: PATTERN matches VALUE, which is field FIELD of
+// VARIANT's ARITY fields in PARENT.
+record MBind { pattern: Syntax, value: Syntax, parent: Syntax, variant: Syntax, field: i64, arity: i64 }
+
+// An arm in the matrix: the tests still to make and the names to bind.
+record MRow { idx: i64, tests: List[MTest], binds: List[MBind] }
+
+// A node of the decision tree. REST, none or one, is the catch-all for what
+// no key names, when some row takes any value there.
+data MNode {
+  MLeaf(idx: i64, binds: List[MBind]),
+  MVariants(value: Syntax, arms: List[MArm], rest: List[MNode]),
+  MLiterals(value: Syntax, keys: List[Syntax], subs: List[MNode], rest: List[MNode]),
+}
+
+// A branch for VARIANT, its fields in TEMPS.
+record MArm { variant: Syntax, temps: List[Syntax], sub: MNode }
+
+// A temporary renamed to the name that became its binder.
+record MRename { from: Syntax, to: Syntax }
+
+// A body with the names it binds.
+record Projected { body: Syntax, names: List[Syntax] }
+
+// ---- the vocabulary -----------------------------------------------------------------
+// In coil.binding.match-vocabulary's order.
+relation word(vocab: List[Syntax], name: Text) -> Syntax otherwise vocab[word_index(name)] {}
+
+relation word_index(name: Text) -> i64 otherwise -1 {
+  yield i when names = ["match", "let*", "if", "do", "block*", "break", "=", "_", "fail", "default"],
+               i in 0..len(names), names[i] == name;
+}
+
+// ---- what a pattern is ------------------------------------------------------------
+
+relation wild?(p: Syntax) -> bool otherwise false {
+  yield true when loom::syntax_symbol_is?(p, "_");
+}
+
+// A literal a position is tested against: not a float, which no pattern is.
+relation literal?(p: Syntax) -> bool otherwise false {
+  yield true when literal_pattern?(p), not loom::syntax_float?(p);
+}
+
+// (Variant [patterns…]), or (Variant) for a variant with no fields.
+relation variant?(p: Syntax) -> bool otherwise false {
+  yield true when loom::syntax_list?(p), not loom::syntax_vector?(p), n = loom::syntax_count(p), n >= 1,
+                  loom::syntax_symbol?(loom::syntax_nth(p, 0)),
+                  n == 1 or (n == 2 and loom::syntax_vector?(loom::syntax_nth(p, 1)));
+}
+
+relation fields(p: Syntax) ->* Syntax {
+  yield x when loom::syntax_count(p) == 2, x in loom::syntax_items_from(loom::syntax_nth(p, 1), 0);
+}
+
+relation headed?(p: Syntax, head: Text, n: i64) -> bool otherwise false {
+  yield true when loom::syntax_list?(p), not loom::syntax_vector?(p), loom::syntax_count(p) == n,
+                  loom::syntax_symbol_is?(loom::syntax_nth(p, 0), head);
+}
+
+// (as name pattern).
+relation as?(p: Syntax) -> bool otherwise false {
+  yield true when headed?(p, "as", 3), loom::syntax_symbol?(loom::syntax_nth(p, 1));
+}
+
+relation mut?(p: Syntax) -> bool otherwise false {
+  yield true when headed?(p, "mut", 2);
+}
+
+// A plain name for the whole value.
+relation name?(p: Syntax) -> bool otherwise false {
+  yield true when loom::syntax_symbol?(p), not wild?(p), not literal?(p);
+}
+
+// Whether the pattern binds a name anywhere.
+relation binds?(p: Syntax) -> bool otherwise false {
+  yield true when not wild?(p), not literal?(p), not variant?(p);
+  yield true when variant?(p), f in fields(p), binds?(f);
+}
+
+// The same identifier: spelling and scope.
+relation same_ident?(x: Syntax, y: Syntax) -> bool otherwise false {
+  yield true when loom::syntax_symbol?(x), loom::syntax_symbol?(y), loom::syntax_name(x) == loom::syntax_name(y), x.hyg == y.hyg;
+}
+
+// Equal as data, as patterns are compared: by kind and spelling.
+relation datum_eq?(x: Syntax, y: Syntax) -> bool otherwise false {
+  yield true when loom::syntax_symbol?(x) == loom::syntax_symbol?(y), loom::syntax_int?(x) == loom::syntax_int?(y),
+                  loom::syntax_string?(x) == loom::syntax_string?(y), loom::syntax_text(x) == loom::syntax_text(y);
+}
+
+// What a pattern selects: a variant's name, or the literal itself.
+relation key(p: Syntax) -> Syntax otherwise p {
+  yield loom::syntax_nth(p, 0) when variant?(p);
+}
+
+// ---- an arm -----------------------------------------------------------------------
+
+relation arm_head(arm: Syntax) -> Syntax otherwise loom::syntax_nth(arm, 0) {}
+
+relation body_start(arm: Syntax) -> i64 otherwise 2 {
+  yield 1 when wild?(arm_head(arm)) or literal_pattern?(arm_head(arm));
+}
+
+// The arm's body forms; (do), which yields no value, when it has none.
+relation arm_body(vocab: List[Syntax], arm: Syntax) ->* Syntax {
+  yield x when x in loom::syntax_items_from(arm, body_start(arm));
+  yield #($d) when loom::syntax_count(arm) <= body_start(arm), d = word(vocab, "do");
+}
+
+// Whether an arm is written as no lowering reads it: not a list, or a
+// variant's arm with no pattern vector.
+relation misshapen_arm?(arm: Syntax) -> bool otherwise false {
+  yield true when not loom::syntax_list?(arm);
+  yield true when loom::syntax_vector?(arm);
+  yield true when loom::syntax_count(arm) == 0;
+  yield true when loom::syntax_count(arm) > 0, not wild?(arm_head(arm)), not literal_pattern?(arm_head(arm)),
+                  not (loom::syntax_symbol?(arm_head(arm)) and loom::syntax_count(arm) >= 2
+                       and loom::syntax_vector?(loom::syntax_nth(arm, 1)));
+}
+
+// The test an arm's head makes of the scrutinee.
+relation head_tests(arm: Syntax, scrutinee: Syntax) ->* MTest {
+  yield MTest { value: scrutinee, pattern: arm_head(arm) } when literal_pattern?(arm_head(arm));
+  yield MTest { value: scrutinee, pattern: #($h $v) }
+    when not wild?(arm_head(arm)), not literal_pattern?(arm_head(arm)),
+         h = arm_head(arm), v = loom::syntax_nth(arm, 1);
+}
+
+// ---- a pattern filed against a value ------------------------------------------------
+
+// A pattern no lowering reads: a float, a keyword, or a struct or sequence
+// pattern holding a variant or literal pattern.
+relation pattern_mistake?(p: Syntax) -> bool otherwise false {
+  yield true when not wild?(p), loom::syntax_float?(p);
+  yield true when not wild?(p), loom::syntax_keyword?(p);
+  yield true when as?(p), pattern_mistake?(loom::syntax_nth(p, 2));
+  yield true when not wild?(p), not literal?(p), not variant?(p), not as?(p), not loom::syntax_symbol?(p),
+                  not mut?(p), refutable_pattern?(p);
+  yield true when variant?(p), f in fields(p), pattern_mistake?(f);
+}
+
+// The tests PATTERN makes of VALUE: one when it can fail.
+relation pattern_tests(value: Syntax, p: Syntax) ->* MTest {
+  yield MTest { value: value, pattern: p } when not wild?(p), literal?(p) or variant?(p);
+  yield t when not wild?(p), not literal?(p), not variant?(p), as?(p), t in pattern_tests(value, loom::syntax_nth(p, 2));
+}
+
+// The names PATTERN binds of VALUE, where PROV says what VALUE is a field of.
+relation pattern_binds(value: Syntax, p: Syntax, prov: MBind) ->* MBind {
+  yield MBind { pattern: loom::syntax_nth(p, 1), value: value, parent: prov.parent, variant: prov.variant,
+                field: prov.field, arity: prov.arity }
+    when not wild?(p), not literal?(p), not variant?(p), as?(p);
+  yield b when not wild?(p), not literal?(p), not variant?(p), as?(p),
+               b in pattern_binds(value, loom::syntax_nth(p, 2), prov);
+  yield MBind { pattern: p, value: value, parent: prov.parent, variant: prov.variant, field: prov.field, arity: prov.arity }
+    when not wild?(p), not literal?(p), not variant?(p), not as?(p);
+}
+
+// ---- the matrix -----------------------------------------------------------------------
+
+// Where ROW tests VALUE; -1 when it does not.
+relation test_at(row: MRow, value: Syntax) -> i64 otherwise -1 {
+  yield i when i in 0..len(row.tests), same_ident?(row.tests[i].value, value);
+}
+
+// ROW with its test at AT made into tests of FIELDS against TEMPS: the
+// fields of VARIANT in VALUE.
+relation specialized(row: MRow, at: i64, temps: List[Syntax], fields: List[Syntax], value: Syntax, variant: Syntax) -> MRow {
+  yield MRow { idx: row.idx, tests: specialized_tests(row, at, temps, fields), binds: specialized_binds(row, temps, fields, value, variant) };
+}
+
+relation specialized_tests(row: MRow, at: i64, temps: List[Syntax], fields: List[Syntax]) ->* MTest {
+  yield t when i in 0..len(row.tests), t in test_in_place(row, i, at, temps, fields);
+}
+
+relation test_in_place(row: MRow, i: i64, at: i64, temps: List[Syntax], fields: List[Syntax]) ->* MTest {
+  yield row.tests[i] when i != at;
+  yield t when i == at, k in 0..len(fields), t in pattern_tests(temps[k], fields[k]);
+}
+
+relation specialized_binds(row: MRow, temps: List[Syntax], fields: List[Syntax], value: Syntax, variant: Syntax) ->* MBind {
+  yield b when b in row.binds;
+  yield b when k in 0..len(fields),
+               b in pattern_binds(temps[k], fields[k],
+                                  MBind { pattern: value, value: value, parent: value, variant: variant, field: k, arity: len(fields) });
+}
+
+// The pattern ROW tests VALUE against.
+relation tested(row: MRow, value: Syntax) -> Syntax {
+  yield row.tests[at].pattern when at = test_at(row, value), at >= 0;
+}
+
+// The rows that can still match once VALUE is KEY: those that do not test
+// it as they are, those that test it for KEY with their fields' tests.
+relation selected(rows: List[MRow], value: Syntax, k: Syntax, temps: List[Syntax]) ->* MRow {
+  yield s when r in rows, s in selected_row(r, value, k, temps);
+}
+
+relation selected_row(r: MRow, value: Syntax, k: Syntax, temps: List[Syntax]) ->* MRow {
+  yield r when test_at(r, value) < 0;
+  yield s when at = test_at(r, value), at >= 0, p = r.tests[at].pattern, datum_eq?(key(p), k),
+               specialized(r, at, temps, if variant?(p) { fields(p) } else { List[Syntax]() }, value, k) -> s;
+}
+
+// Whether a row that tests VALUE for K takes another number of fields than
+// N.
+relation arity_mismatch?(rows: List[MRow], value: Syntax, k: Syntax, n: i64) -> bool otherwise false {
+  yield true when r in rows, Some(p) = tested(r, value), datum_eq?(key(p), k), len(if variant?(p) { fields(p) } else { List[Syntax]() }) != n;
+}
+
+// The rows left once VALUE is none of the keys: those that do not test it.
+relation unselected(rows: List[MRow], value: Syntax) ->* MRow {
+  yield r when r in rows, test_at(r, value) < 0;
+}
+
+// The distinct keys the rows test VALUE against, in the order the rows name
+// them.
+relation keys(rows: List[MRow], value: Syntax) ->* Syntax {
+  yield key(p) when i in 0..len(rows), Some(p) = tested(rows[i], value),
+                    not { j in 0..i, Some(q) = tested(rows[j], value), datum_eq?(key(q), key(p)) };
+}
+
+// Whether one position is tested against both variants and literals.
+relation mixed?(rows: List[MRow], value: Syntax, variants: bool) -> bool otherwise false {
+  yield true when r in rows, Some(p) = tested(r, value), variant?(p) != variants;
+}
+
+relation has_key?(keys: List[Syntax], name: Text) -> bool otherwise false {
+  yield true when k in keys, loom::syntax_symbol_is?(k, name);
+}
+
+// The fields the first row testing VALUE for K gives the variant.
+relation arity(rows: List[MRow], value: Syntax, k: Syntax) -> i64 otherwise -1 {
+  yield len(fields(p)) when r in rows, Some(p) = tested(r, value), datum_eq?(key(p), k);
+}
+
+// ---- the decision tree ------------------------------------------------------------
+
+relation compiled(rows: List[MRow]) -> MNode {
+  yield MLeaf(rows[0].idx, rows[0].binds) when len(rows) > 0, len(rows[0].tests) == 0;
+  yield MVariants(value, arms, rest)
+    when len(rows) > 0, len(rows[0].tests) > 0, value = rows[0].tests[0].value, variant?(rows[0].tests[0].pattern),
+         not mixed?(rows, value, true),
+         rest = compiled_rest(unselected(rows, value)), len(rest) == min_one(len(unselected(rows, value))),
+         ks = keys(rows, value),
+         arms = variant_arms(rows, value, ks), len(arms) == len(ks);
+  yield MLiterals(value, ks, subs, rest)
+    when len(rows) > 0, len(rows[0].tests) > 0, value = rows[0].tests[0].value, not variant?(rows[0].tests[0].pattern),
+         not mixed?(rows, value, false),
+         rest = compiled_rest(unselected(rows, value)), len(rest) == min_one(len(unselected(rows, value))),
+         ks = keys(rows, value),
+         len(rest) > 0 or (has_key?(ks, "true") and has_key?(ks, "false") and len(ks) == 2),
+         subs = literal_subs(rows, value, ks), len(subs) == len(ks);
+}
+
+relation min_one(n: i64) -> i64 otherwise 0 {
+  yield 1 when n > 0;
+}
+
+// The catch-all of what no key names, when some row takes any value.
+relation compiled_rest(rows: List[MRow]) ->* MNode {
+  yield n when len(rows) > 0, compiled(rows) -> n;
+}
+
+relation variant_arms(rows: List[MRow], value: Syntax, ks: List[Syntax]) ->* MArm {
+  yield a when k in ks, variant_arm(rows, value, k) -> a;
+}
+
+// The branch for the variant K: its fields fresh temporaries, the rows that
+// take K tested on them.
+relation variant_arm(rows: List[MRow], value: Syntax, k: Syntax) -> MArm {
+  yield MArm { variant: k, temps: temps, sub: sub }
+    when n = arity(rows, value, k), not arity_mismatch?(rows, value, k, n),
+         temps = fresh_temps(n), compiled(selected(rows, value, k, temps)) -> sub;
+}
+
+relation fresh_temps(n: i64) ->* Syntax {
+  yield lowering_fresh("payload") when j in 0..n;
+}
+
+relation literal_subs(rows: List[MRow], value: Syntax, ks: List[Syntax]) ->* MNode {
+  yield n when k in ks, compiled(selected(rows, value, k, List[Syntax]())) -> n;
+}
+
+// The leaves under NODE, in the order the tree holds them.
+relation leaves(node: MNode) ->* MNode {
+  yield node when MLeaf(_, _) = node;
+  yield l when MVariants(_, arms, _) = node, a in arms, l in leaves(a.sub);
+  yield l when MVariants(_, _, rest) = node, r in rest, l in leaves(r);
+  yield l when MLiterals(_, _, subs, _) = node, s in subs, l in leaves(s);
+  yield l when MLiterals(_, _, _, rest) = node, r in rest, l in leaves(r);
+}
+
+relation leaf_idx(leaf: MNode) -> i64 otherwise -1 {
+  yield i when MLeaf(i, _) = leaf;
+}
+
+relation leaf_binds(leaf: MNode) -> List[MBind] otherwise List[MBind]() {
+  yield b when MLeaf(_, b) = leaf;
+}
+
+relation reached(all: List[MNode], idx: i64) -> i64 otherwise 0 {
+  yield n when n = sum (if leaf_idx(l) == idx { 1 } else { 0 }) for l in all;
+}
+
+// ---- the tree as code ----------------------------------------------------------------
+
+// X as RENAMES rename it: the last renaming of it.
+relation renamed(renames: List[MRename], x: Syntax) -> Syntax otherwise x {
+  yield renames[i].to when i in reversed(len(renames)), same_ident?(renames[i].from, x);
+}
+
+relation reversed(n: i64) ->* i64 {
+  yield n - 1 - j when j in 0..n;
+}
+
+// (match value (variant [binders…] body) (_ (primitive/pattern-fail))): a value
+// known to be VARIANT matched again.
+relation rematch(vocab: List[Syntax], value: Syntax, variant: Syntax, binders: List[Syntax], body: Syntax) -> Syntax {
+  yield #($m $value ($variant [$binders...] $body) ($w ($f)))
+    when m = word(vocab, "match"), w = word(vocab, "_"), f = word(vocab, "fail");
+}
+
+// INNER with each of ALIASES bound by matching its parent again; one match
+// binds every name of a parent's distinct fields.
+relation rebound(vocab: List[Syntax], aliases: List[MBind], inner: Syntax) -> Syntax otherwise inner {
+  yield r when len(aliases) > 0, first = aliases[0],
+               rematch(vocab, first.parent, first.variant, slots(vocab, aliases), rebound(vocab, rest_aliases(aliases), inner)) -> r;
+}
+
+// Whether alias I of ALIASES fills its field's slot in the first's match:
+// of the first's parent and variant, its field not filled by one before.
+relation fills?(aliases: List[MBind], i: i64) -> bool otherwise false {
+  yield true when b = aliases[i], first = aliases[0], same_ident?(b.parent, first.parent), datum_eq?(b.variant, first.variant),
+                  not { j in 0..i, c = aliases[j], same_ident?(c.parent, first.parent), datum_eq?(c.variant, first.variant), c.field == b.field };
+}
+
+relation slots(vocab: List[Syntax], aliases: List[MBind]) ->* Syntax {
+  yield slot(vocab, aliases, k) when k in 0..aliases[0].arity;
+}
+
+relation slot(vocab: List[Syntax], aliases: List[MBind], k: i64) -> Syntax otherwise word(vocab, "_") {
+  yield aliases[i].pattern when i in 0..len(aliases), fills?(aliases, i), aliases[i].field == k;
+}
+
+relation rest_aliases(aliases: List[MBind]) ->* MBind {
+  yield aliases[i] when i in 0..len(aliases), not fills?(aliases, i);
+}
+
+// What binding B at a leaf asks of the let* around the body: its pairs.
+relation leaf_pairs(c: Compiler, b: MBind, renames: List[MRename]) ->* Syntax {
+  yield x when mut?(b.pattern), x in [b.pattern, renamed(renames, b.value)];
+  yield x when not name?(b.pattern), not mut?(b.pattern), Some(pairs) = destructured(c, b.pattern, renamed(renames, b.value)),
+               x in pairs;
+}
+
+// The names binding B at a leaf binds.
+relation leaf_names(c: Compiler, b: MBind, renames: List[MRename]) ->* Syntax {
+  yield b.pattern when name?(b.pattern);
+  yield loom::syntax_nth(b.pattern, 1) when mut?(b.pattern);
+  yield n when not name?(b.pattern), not mut?(b.pattern), Some(pairs) = destructured(c, b.pattern, renamed(renames, b.value)),
+               i in 0..len(pairs), i % 2 == 0, n = binder_name(pairs[i]);
+}
+
+relation binder_name(x: Syntax) -> Syntax otherwise x {
+  yield loom::syntax_nth(x, 1) when mut?(x);
+}
+
+// The plain names at a leaf that are no binder of theirs: matched again.
+relation leaf_aliases(binds: List[MBind], renames: List[MRename]) ->* MBind {
+  yield MBind { pattern: b.pattern, value: renamed(renames, b.value), parent: renamed(renames, b.parent), variant: b.variant,
+                field: b.field, arity: b.arity }
+    when b in binds, name?(b.pattern), not same_ident?(b.pattern, renamed(renames, b.value));
+}
+
+// Whether two of NAMES are one identifier.
+relation duplicate?(names: List[Syntax]) -> bool otherwise false {
+  yield true when i in 0..len(names), j in i + 1..len(names), same_ident?(names[i], names[j]);
+}
+
+// BODY with a leaf's bindings: a name that is its field's binder needs
+// nothing, another plain name is matched again, (mut name) and struct or
+// sequence patterns bind as in let.
+relation leaf_body(c: Compiler, vocab: List[Syntax], binds: List[MBind], renames: List[MRename], body: List[Syntax]) -> Syntax {
+  yield rebound(vocab, leaf_aliases(binds, renames), #($l [$pairs...] $body...))
+    when not { b in binds, destructure_fails?(c, b, renames) },
+         names = all_leaf_names(c, binds, renames), not duplicate?(names),
+         pairs = all_leaf_pairs(c, binds, renames), l = word(vocab, "let*");
+}
+
+relation destructure_fails?(c: Compiler, b: MBind, renames: List[MRename]) -> bool otherwise false {
+  yield true when not name?(b.pattern), not mut?(b.pattern), None = destructured(c, b.pattern, renamed(renames, b.value));
+}
+
+relation all_leaf_names(c: Compiler, binds: List[MBind], renames: List[MRename]) ->* Syntax {
+  yield n when b in binds, n in leaf_names(c, b, renames);
+}
+
+relation all_leaf_pairs(c: Compiler, binds: List[MBind], renames: List[MRename]) ->* Syntax {
+  yield x when b in binds, x in leaf_pairs(c, b, renames);
+}
+
+// The temporaries of ARM that become the binder of a name instead: when
+// every leaf below is one row's, and that row's only leaf of the tree
+// (ALL), a field the row names with exactly one plain name.
+relation binder(arm: MArm, all: List[MNode], temp: Syntax) -> Syntax otherwise temp {
+  yield b.pattern
+    when below = leaves(arm.sub), len(below) == 1, reached(all, leaf_idx(below[0])) == 1,
+         binds = leaf_binds(below[0]),
+         uses = sum (if same_ident?(x.value, temp) { 1 } else { 0 }) for x in binds, uses == 1,
+         b in binds, same_ident?(b.value, temp), name?(b.pattern);
+}
+
+relation arm_renames(arm: MArm, all: List[MNode], renames: List[MRename]) ->* MRename {
+  yield r when r in renames;
+  yield MRename { from: t, to: binder(arm, all, t) } when t in arm.temps, not same_ident?(binder(arm, all, t), t);
+}
+
+relation arm_binders(arm: MArm, all: List[MNode]) ->* Syntax {
+  yield binder(arm, all, t) when t in arm.temps;
+}
+
+// NODE as code: a leaf its row's body when it is the row's only leaf, else a
+// break to the shared copy of the body (SHARED).
+relation emitted(c: Compiler, vocab: List[Syntax], node: MNode, arms: List[Syntax], all: List[MNode], shared: Syntax,
+                 renames: List[MRename]) -> Syntax {
+  yield b when MLeaf(idx, binds) = node, reached(all, idx) == 1,
+               leaf_body(c, vocab, binds, renames, arm_body(vocab, arms[idx])) -> b;
+  yield #($k $shared $n) when MLeaf(idx, _) = node, reached(all, idx) != 1,
+                              k = word(vocab, "break"), n = loom::make_int(idx, loom::null_syntax());
+  yield #($m $v $branches... $tail...)
+    when MVariants(value, branches_of, rest) = node, m = word(vocab, "match"), v = renamed(renames, value),
+         branches = emitted_branches(c, vocab, branches_of, arms, all, shared, renames), len(branches) == len(branches_of),
+         tail = emitted_rest(c, vocab, rest, arms, all, shared, renames), len(tail) == len(rest);
+  yield x when MLiterals(value, ks, subs, rest) = node,
+               chain(c, vocab, value, ks, subs, rest, 0, arms, all, shared, renames) -> x;
+}
+
+relation emitted_branches(c: Compiler, vocab: List[Syntax], branches: List[MArm], arms: List[Syntax], all: List[MNode],
+                          shared: Syntax, renames: List[MRename]) ->* Syntax {
+  yield #($variant [$binders...] $sub)
+    when a in branches, variant = a.variant, binders = arm_binders(a, all),
+         emitted(c, vocab, a.sub, arms, all, shared, arm_renames(a, all, renames)) -> sub;
+}
+
+// The catch-all for the variants no arm names, which the checker drops
+// when the named ones are all.
+relation emitted_rest(c: Compiler, vocab: List[Syntax], rest: List[MNode], arms: List[Syntax], all: List[MNode],
+                      shared: Syntax, renames: List[MRename]) ->* Syntax {
+  yield #($w ($d $x)) when r in rest, w = word(vocab, "_"), d = word(vocab, "default"),
+                          emitted(c, vocab, r, arms, all, shared, renames) -> x;
+}
+
+// The literals from I on as a chain of (if (= value key) sub …), ending in
+// the catch-all, or in the last key's sub when there is none (true and
+// false).
+relation chain(c: Compiler, vocab: List[Syntax], value: Syntax, ks: List[Syntax], subs: List[MNode], rest: List[MNode],
+               i: i64, arms: List[Syntax], all: List[MNode], shared: Syntax, renames: List[MRename]) -> Syntax {
+  yield x when len(rest) > 0, i == len(ks), emitted(c, vocab, rest[0], arms, all, shared, renames) -> x;
+  yield x when len(rest) == 0, i == len(ks) - 1, emitted(c, vocab, subs[i], arms, all, shared, renames) -> x;
+  yield #($f ($e $v $k) $yes $no)
+    when i < len(ks), len(rest) > 0 or i < len(ks) - 1,
+         f = word(vocab, "if"), e = word(vocab, "="), v = renamed(renames, value), k = ks[i],
+         emitted(c, vocab, subs[i], arms, all, shared, renames) -> yes,
+         chain(c, vocab, value, ks, subs, rest, i + 1, arms, all, shared, renames) -> no;
+}
+
+// ---- a shared arm's body ---------------------------------------------------------------
+
+// What a field of a variant pattern binds when its arm's body is shared:
+// the binder in the re-match, and what wraps the body.
+record FieldPlan { binder: Syntax, field: Syntax, temp: Syntax }
+
+relation field_plans(vocab: List[Syntax], pattern: Syntax) ->* FieldPlan {
+  yield FieldPlan { binder: f, field: f, temp: f } when f in fields(pattern), name?(f);
+  yield FieldPlan { binder: word(vocab, "_"), field: f, temp: f } when f in fields(pattern), not name?(f), not binds?(f);
+  yield FieldPlan { binder: loom::syntax_nth(f, 1), field: f, temp: loom::syntax_nth(f, 1) }
+    when f in fields(pattern), not name?(f), binds?(f), as?(f);
+  yield FieldPlan { binder: t, field: f, temp: t }
+    when f in fields(pattern), not name?(f), binds?(f), not as?(f), t = lowering_fresh("payload");
+}
+
+// INNER with the names of the variant pattern PATTERN, known to match
+// VALUE, bound as the binders of a match on VALUE.
+relation projected(c: Compiler, vocab: List[Syntax], value: Syntax, pattern: Syntax, inner: Syntax) -> Projected {
+  yield Projected { body: inner, names: List[Syntax]() } when not binds?(pattern);
+  yield Projected { body: r, names: folded.names }
+    when binds?(pattern), plans = field_plans(vocab, pattern), binders = plan_binders(plans),
+         wrapped(c, vocab, plans, 0, Projected { body: inner, names: List[Syntax]() }) -> folded,
+         rematch(vocab, value, loom::syntax_nth(pattern, 0), binders, folded.body) -> r;
+}
+
+relation plan_binders(plans: List[FieldPlan]) ->* Syntax {
+  yield p.binder when p in plans;
+}
+
+// ACC with plan I on wrapped round its body, and those after it round that.
+relation wrapped(c: Compiler, vocab: List[Syntax], plans: List[FieldPlan], i: i64, acc: Projected) -> Projected {
+  yield acc when i == len(plans);
+  yield w when i < len(plans), plan_wrapped(c, vocab, plans[i], acc) -> step, wrapped(c, vocab, plans, i + 1, step) -> w;
+}
+
+relation plan_wrapped(c: Compiler, vocab: List[Syntax], p: FieldPlan, acc: Projected) -> Projected {
+  yield Projected { body: acc.body, names: appended(acc.names, [p.field]) } when name?(p.field);
+  yield acc when not name?(p.field), not binds?(p.field);
+  yield Projected { body: acc.body, names: appended(acc.names, [p.temp]) }
+    when not name?(p.field), binds?(p.field), as?(p.field), sub = loom::syntax_nth(p.field, 2), not binds?(sub);
+  yield Projected { body: inner.body, names: appended(appended(acc.names, [p.temp]), inner.names) }
+    when not name?(p.field), binds?(p.field), as?(p.field), sub = loom::syntax_nth(p.field, 2), binds?(sub), variant?(sub),
+         projected(c, vocab, p.temp, sub, acc.body) -> inner;
+  yield Projected { body: #($l [$pairs...] $b), names: appended(appended(acc.names, [p.temp]), pair_names(pairs)) }
+    when not name?(p.field), binds?(p.field), as?(p.field), sub = loom::syntax_nth(p.field, 2), binds?(sub), not variant?(sub),
+         Some(pairs) = destructured(c, sub, p.temp), l = word(vocab, "let*"), b = acc.body;
+  yield Projected { body: inner.body, names: appended(acc.names, inner.names) }
+    when not name?(p.field), binds?(p.field), not as?(p.field), variant?(p.field),
+         projected(c, vocab, p.temp, p.field, acc.body) -> inner;
+  yield Projected { body: #($l [$f $t] $b), names: appended(acc.names, [loom::syntax_nth(f, 1)]) }
+    when not name?(p.field), binds?(p.field), not as?(p.field), not variant?(p.field), mut?(p.field),
+         f = p.field, t = p.temp, l = word(vocab, "let*"), b = acc.body;
+  yield Projected { body: #($l [$pairs...] $b), names: appended(acc.names, pair_names(pairs)) }
+    when not name?(p.field), binds?(p.field), not as?(p.field), not variant?(p.field), not mut?(p.field),
+         Some(pairs) = destructured(c, p.field, p.temp), l = word(vocab, "let*"), b = acc.body;
+}
+
+relation appended(xs: List[Syntax], ys: List[Syntax]) ->* Syntax {
+  yield x when x in xs;
+  yield y when y in ys;
+}
+
+relation pair_names(pairs: List[Syntax]) ->* Syntax {
+  yield binder_name(pairs[i]) when i in 0..len(pairs), i % 2 == 0;
+}
+
+// Arm ARM, whose leaves are shared, with its names bound from SCRUTINEE.
+relation shared_body(c: Compiler, vocab: List[Syntax], arm: Syntax, scrutinee: Syntax) -> Syntax {
+  yield #($d $body...) when body_start(arm) == 1, d = word(vocab, "do"), body = arm_body(vocab, arm);
+  yield p.body
+    when body_start(arm) == 2, d = word(vocab, "do"), body = arm_body(vocab, arm), h = arm_head(arm), v = loom::syntax_nth(arm, 1),
+         projected(c, vocab, scrutinee, #($h $v), #($d $body...)) -> p, not duplicate?(p.names);
+}
+
+// The shared arms from I on, chosen by the number CHOSEN holds.
+relation dispatch(c: Compiler, vocab: List[Syntax], arms: List[Syntax], shared_rows: List[i64], i: i64, chosen: Syntax,
+                  scrutinee: Syntax) -> Syntax {
+  yield x when i == len(shared_rows) - 1, shared_body(c, vocab, arms[shared_rows[i]], scrutinee) -> x;
+  yield #($f ($e $chosen $n) $yes $no)
+    when i < len(shared_rows) - 1, f = word(vocab, "if"), e = word(vocab, "="),
+         n = loom::make_int(shared_rows[i], loom::null_syntax()),
+         shared_body(c, vocab, arms[shared_rows[i]], scrutinee) -> yes,
+         dispatch(c, vocab, arms, shared_rows, i + 1, chosen, scrutinee) -> no;
+}
+
+// ---- the whole match -----------------------------------------------------------------
+
+relation initial_rows(arms: List[Syntax], scrutinee: Syntax) ->* MRow {
+  yield MRow { idx: i, tests: head_tests(arms[i], scrutinee), binds: List[MBind]() } when i in 0..len(arms);
+}
+
+// Whether a pattern of the arms is one no lowering reads.
+relation arms_misread?(arms: List[Syntax]) -> bool otherwise false {
+  yield true when a in arms, misshapen_arm?(a);
+  yield true when a in arms, not misshapen_arm?(a), not wild?(arm_head(a)), not literal_pattern?(arm_head(a)),
+                  p in loom::syntax_items_from(loom::syntax_nth(a, 1), 0), pattern_mistake?(p);
+}
+
+// The match FORM, (match value arm…) with a refutable arm, lowered with
+// the vocabulary VOCAB.
+relation lowered_match(c: Compiler, form: Syntax, vocab: List[Syntax]) -> Syntax {
+  yield whole
+    when arms = loom::syntax_items_from(form, 2), not arms_misread?(arms),
+         scrutinee = lowering_fresh("scrutinee"),
+         compiled(initial_rows(arms, scrutinee)) -> tree,
+         all = leaves(tree),
+         not { i in 0..len(arms), reached(all, i) == 0 },
+         shared_rows = shared_arms(all, len(arms)),
+         shared = lowering_label(), done = lowering_label(), chosen = lowering_fresh("arm"),
+         emitted(c, vocab, tree, arms, all, shared, List[MRename]()) -> body,
+         value = loom::syntax_nth(form, 1),
+         wrapped_match(c, vocab, arms, shared_rows, scrutinee, value, body, shared, done, chosen) -> whole;
+}
+
+relation shared_arms(all: List[MNode], n: i64) ->* i64 {
+  yield i when i in 0..n, reached(all, i) > 1;
+}
+
+relation wrapped_match(c: Compiler, vocab: List[Syntax], arms: List[Syntax], shared_rows: List[i64], scrutinee: Syntax,
+                       value: Syntax, body: Syntax, shared: Syntax, done: Syntax, chosen: Syntax) -> Syntax {
+  yield #($l [$scrutinee $value] $body) when len(shared_rows) == 0, l = word(vocab, "let*");
+  yield #($l [$scrutinee $value] ($b $done ($l [$chosen ($b $shared ($k $done $body))] $d)))
+    when len(shared_rows) > 0, l = word(vocab, "let*"), b = word(vocab, "block*"), k = word(vocab, "break"),
+         dispatch(c, vocab, arms, shared_rows, 0, chosen, scrutinee) -> d;
+}
