@@ -150,8 +150,20 @@ REWRITE_TRACE=1            # prints each function as it is lowered
   - `cimport` covers functions, structs, unions, all-bitfield structs, enums, typedefs, macros (integers, floats, pointers) and `:probe`. Not yet: `:link`, which is rejected with a clear error.
   - An out-of-range literal's error has the reference's wording but not always its column. The reference reports it at the form whose value is converted (a function's whole body, an ascription's `(:` form). We report it at the literal, because the expected type is pushed down through `do`/`let`/`if`/`block` tails.
   - For the same reason, a body whose tail call returns the wrong type is reported as `expected T, found U` at that call. The reference says `function 'f': body has type U but the declared return type is T`; we say that only when the mismatch is found at the body itself.
-  - A trait object's type, as metaprograms see it: `type-of` answers `(dyn M.Trait)` where the reference answers `(ref M.Trait-dyn)` (and `code-field-type` `M.Trait-dyn`); a written `M.Trait-dyn` or `(ref M.Trait-dyn)` names no type here. `code-dyn-trait` (reflect.logic: `dyn_trait_written`) reads every one of these spellings as the reference does.
-  - What is asked of the checked program in a macro at expansion: the reference answers `code-type-traits` TraitsUnknown and `code-dependencies` NoProgram there (no checker yet); we answer from what is known. `code-dyn-trait` answers `()` there, as the reference does, and model-status is ModelComplete in the checkers after expansion (engine.loom: run_checkers).
+  - A trait object is the struct `TRAIT-dyn`, as the reference has it (2026-11-25):
+    - It is written `Trait-dyn`, `M.Trait-dyn`, `alias/Trait-dyn` or `(dyn Trait)`; a name ending in `-dyn` is looked up as its trait (names.logic: `trait_object_trait`; types.loom: `trait_object_type`).
+    - It is said `M.Trait-dyn` in messages and reflection. A parameter or immutable binding of one is `(ref M.Trait-dyn)`, as for a struct (conversions.logic: `seen_local`, `by_address?`, `by_reference?`).
+    - `type-of` answers a local read as the reference's checker sees it (`seen_type`), and a place in `(set! x …)`/`(mut x)` too. A borrow or pointer made a trait object is that object at its node (check.loom: `converted`).
+    - A borrow of a trait object is read, and so is a pointer to one, where one is wanted. A receiver that reaches one is coerced as the reference coerces it (conversions.logic: `object_reached`, `receiver_object`).
+    - Not done: the vtable struct `Trait-vtable` as a type, and the object's fields: `(.data r)`/`(.v r)` give "field access needs a pointer" where the reference says "struct 'M.Ring-dyn' has no field 'v'".
+    - Not done: `(+ r 1)` for a dyn `r` says "does not implement 'Add'" where the reference says "argument to '+' has type i64 but expected Self".
+    - The reference accepts a trait's method called on another trait's object (it dispatches through the wrong vtable; filed in coil-bugs). We refuse it.
+  - A macro running at expansion has no checked program to ask (codeops.logic: `unchecked_answer`, counted by engine.loom: `expand`). `code-type-traits` answers TraitsUnknown, `model-status` NoModel, `code-dyn-trait` `()`, and the program queries (`code-dependencies`, `program-modules`, `definition-*`, `module-*`, `code-*-uses`, `code-cast-structs`, `code-path`, `code-reference-form`) NoProgram. This holds in a JIT session too, as the reference answers there. A session's BeforeExpand transforms still read the accepted state.
+  - Found on the way, not yet matched:
+    - A struct field given for a scalar parameter, `(ti (.b x))`, is said `(ref M.Box1)`, where the reference says `M.Box1` (check.loom: `adapt_at`, the place rule).
+    - `(tb 5)` for a `(ref Box1)` parameter says "expected M.Box1, found i64" where the reference says "argument 1 to 'M.tb' expects a reference to M.Box1, got i64".
+    - `type-of` of the nodes a library macro such as `when` made: the reference answers their own types (`void` for the `if`), placed in the bundled `control.coil`; we answer the call's type, at the call.
+  - A JIT session's metaprogram reports are not yet said as the reference says them. The reference prints each report to stderr as it is made, keeps every one in the submission's diagnostic (identical ones too) and ends with "error: compilation failed: checker reported error(s) above". We keep distinct ones and end with "N errors" (session.loom: `said`).
 
 ## Measurements (2026-11-19; kept apart from status)
 
