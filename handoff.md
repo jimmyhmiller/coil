@@ -470,6 +470,52 @@ As the reference's metaprogram engine routes it (`../coil/src/compiler/meta/meta
 - **deftrait without [Self …].** Said with the set-up (`check.loom: setup_mistake`, `Compiler.unread_traits`) after impls of other modules' traits are held to them; with a transform or checker registered anywhere read so far (`transforms.logic: registers_metaprogram?`, `unread_trait_declared?`) it declares nothing, so `(impl Get P …)` is coil.core's Get, as the reference's workspace leaves an unreadable header out.
 - Not matched: `definitions-of-kind` lists every declaration of every module (the reference: the program's checked functions). (The model's mistakes, the `:use` mistake beside a set-up mistake, and `(defstruct Q x)` beside an impl mismatch: closed in "Leftovers O".)
 
+## Leftovers P (2026-11-26): set-up and reading order, macro result places, a 504-probe sweep
+
+- **Types defined twice** are set-up mistakes, not index-time refusals. `load.loom: declared_twice` keeps the first declaration and records the mistake on `Module.twice`. `check.loom: twice_mistake` says it, in the order `diagnostics.logic: twice_step` gives: structs (a trait object's vtable among them), then sums, then traits. It is part of `setup_mistake`, so it is said together with the `:use` and export mistakes. A sum meeting a struct of its name is the sum's mistake, whichever is written first. A variant declared in two sums still stops resolution, alone.
+- **Reading mistakes** (stage 2) are said first. `Module.stray` is now a list of Diags: a top-level form that is not a list, and "unknown top-level form 'H'" for a call inside a top-level `(do …)` that no macro takes. `Compiler.within_top_do` tracks that; outside a do, the same call is still "top-level macro … is not in scope". Others: an impl's type parameter its target never mentions (`declarations.logic: impl_parameter_mistake`), a deftrait member that is not a list (`trait_method_misread`), imports written wrong (`import_misread`, as loader.coil's process-import reads them), and `.field` with other than one receiver.
+- **No model** for a program that does not read or set up (`engine.loom: unset_up?`, `Compiler.model_unread`). A checked transform then sees model-status NoModel and NoProgram from its queries. `transforms.logic: reads_program?` now takes whether there is a model.
+- **Where a macro's result stands.** The reference stamps a template's lists at the call, while its atoms keep their places. `engine.loom: call_metaprogram` no longer moves the expansion's top node to the call. Effects:
+  - `` `"s `` and `` `true `` are said where the template has them.
+  - code-symbol's datum is made with no place (`meta.loom`) and stands at the call, noted (`made_in`).
+  - A body's mistyped last form is said at what it expanded to (`fully_expanded`).
+  - A library template's head that names no top-level macro is said at the head (`diagnostics.logic: said_at_symbol?`, honoured by `user_placed`).
+  - A struct's or sum's field mistakes, and the contains-itself mistake, are placed by span alone (`types.loom: declaration_located`), with no expansion note.
+- **definition-kind / -declaration / -source of impl methods** by symbol (`t.Area$t.P$area`, `inherent$t.P$get`; `meta.loom: impl_method_named`). A method's declaration is named by the symbol's last part. A generic impl's method answers its impl as written, and its source is the impl. `t.main` is NotInProgram. Declarations write a by-value struct, sum or array parameter as `(ref T)`, as the checked signature does (`units.logic: declared_parameter`); build-unit interfaces now do the same, as the reference's do.
+- **Sweep fixes, each said as the reference says it:**
+  - Matching: a non-exhaustive match names every missing variant (`matching.logic: missed_list`, first five then "… and N more"); `(match s)` is "empty match".
+  - Functions and calls:
+    - `&` gathers only a macro's forms; a plain function takes those parameters one each.
+    - Explicit type arguments are told apart from values by `bracket_value?`; an unknown one is "type argument: …". Too few are counted after the call's arguments, and a method is named `T::m`.
+    - A generic construction with no place to infer from says "cannot infer" instead of panicking in layout.
+    - Values: a value no Callable impl takes is "value of type 'X' is not callable"; a function pointer called as a value goes through Callable's parameter pack (`Called.ThroughPack`).
+    - A named call missing a parameter is "function 'M.f' is missing parameter :p".
+    - `Type::m`: "no trait 'M.T' declares method" when some trait declares m, else "'T::m' names no trait method …".
+    - A qualified call by a module's own name is said as written.
+  - Bodies and forms:
+    - An empty do as a body, and a block*'s result, are said as do results.
+    - An ascribed i64-sized literal that does not fit is said of the ascription; a literal past 64 bits, where it is written.
+    - A field assignment's mismatch is "store! value has type …".
+    - `~@` of something that is not a list stops the expansion.
+    - A nested `(defn …)` is refused whatever wrote it.
+    - An anonymous fn with no context is said of its form alone.
+  - Declarations and names:
+    - A void or never field is refused.
+    - A generic type's arguments are resolved before its unknown head (and `unknown_type_mistake` agrees).
+    - "Did you mean" also searches impl methods by symbol (`ArrayList$new`) and never suggests an empty name (`..`).
+    - Import hints never point into the toolchain's SDK (`names.logic: toolchain_module?`).
+- **Sweep statistics:** 504 probe programs (scratch: `leftovers-p/sweep`, `sweep2`; generators `gen.py`, `gen2.py`). Against main's build (f62a9bd), 460 matched; now 496 (the 8 left are listed below). Parity tests: 30 new (`tests/parity/`, e.g. `checker-sayings`, `definition-queries-impl-methods`, `macro-template-atoms-keep-places`, `struct-twice-with-use-mistake`).
+- **Leftovers 1–5 of the task:** (1) twice + :use: matched. (2) `push!` after a failed `ArrayList::new` is a reference bug, filed in coil-bugs (cxgw3ah4rgs): `ty-str` prints TError as `( )`, and the consequence is not counted. Not copied. (3) The misused `for`: already matched on main; a parity test was added. (4) Template positions: matched (above). (5) definition-kind of t.main, main and methods: matched.
+- **Not matched, found here:**
+  - Upstream 612a22fb (drop flags; owned by another agent). Its effects: the moves probes ow03/ow18/ow19; parity move-parts*, out-param-*, uninit-placement and program-definition-lists (the reference no longer lists coil.fmt's `fmt--spelled?`/`fmt--field-place?`, a side effect of its check-cache key change). Not touched here.
+  - 612a22fb also lets `(consume (uninit [Owner]))` through; filed in coil-bugs (cxiu2ucqpku). Ours keeps refusing it.
+  - A def whose value is a call: "a def's value is laid out when the program is linked … (comptime …) computes one" (check.coil: static-link-parts). Ours accepts it.
+  - An unused trait method's unknown result type: the reference accepts it; ours refuses.
+  - An extern declared after a defn of its name: the reference says "'t.two' is declared more than once" at the extern.
+  - `(+ (: 1 i32) (: 2 i64))`: the reference accepts it.
+  - `(let [x (loop (break 1) (break true))] x)`: the reference says "cannot bind 'x' to a void value".
+  - build-unit's interface orders a deftrait and its impl differently, and qualifies the impl's trait (`ua.Area`).
+
 ## Leftovers O (2026-11-26)
 
 - **A failed transform's program says every mistake.** The reference's model check goes on past each mistake (check.coil: `recover_statements`, `do-synth-recorded`, `recover-children!`, `attempt-synth`); `program_mistakes` now checks so (`Compiler.recover_bodies`). Every form goes through `check.loom: recovering_check`: a failing form is typed `TError` (model.loom), what it entered left (scope, targets, pending breaks), its mistake said once unless a form typed TError before failed it (`Recovery.errors`, the reference's `error_count`; a borrow of one counts), and its parts that bind nothing checked still (`src/recovery.logic: recovered_parts`). TError is anything it is given to (conversions.logic `coercion`/`argument`, an if condition), laid out as a word, never instantiated with (dispatch.loom `instantiate`). Attempts (a check whose failure is answered another way) set recovery aside: `attempt`, `attempted`, `attempt_check(_as)`; the sites are the literal-argument retries, `method_fallback` when one may apply (`falls_back?`), `inferred_argument`, the named-argument retry, a break's value, an if's other branch, a macro's Code arguments, the receiver peer, words and alloc-static operands, a constant's literal. A recovering body says its first mistake as the function's and the rest after (`Compiler.recovered`, engine.loom `body_mistakes`), is not checked for ownership (the reference's model validates none: a program with only move errors hands the transform's own failure) and is not kept as checked. The judge compiler gains `judged?` (whether a head has rules of its own). 24+25 probes (scratch rec*.coil) match; parity tests `transform-failure-*`.
