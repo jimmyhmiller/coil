@@ -7,8 +7,12 @@
 #   ;; run-error: TEXT    `run` fails so (both compilers; the rewrite's says TEXT)
 #   ;; build-same         building fails, and both compilers say the same, byte for byte
 #   ;; flags: ...         extra flags for the rewrite compiler
-# The reference compiler (`coil`) must agree with the expectation; the rewrite
-# must match it with the native backend and, for `expect`, the LLVM backend,
+#   ;; refused: TEXT      a reference bug (filed in coil-bugs) not copied: the
+#                         reference accepts it, the rewrite refuses it saying TEXT
+#   ;; refused-at: L:C    ... at line L, column C
+# The reference compiler (`coil`) must agree with the expectation (but for
+# `refused`); the rewrite must match it with the native backend and, for
+# `expect`, the LLVM backend,
 # both as one module and optimized in partitions (src/partitions.logic), each
 # program split however few functions it has.
 # Usage: tests/run.sh [-q] [NAME-SUBSTRING]
@@ -30,6 +34,8 @@ for t in "$root"/tests/programs/*.coil; do
   build_error=$(sed -n 's/^;; build-error: //p' "$t" | head -1)
   run_error=$(sed -n 's/^;; run-error: //p' "$t" | head -1)
   flags=$(sed -n 's/^;; flags: //p' "$t" | head -1)
+  refused=$(sed -n 's/^;; refused: //p' "$t" | head -1)
+  refused_at=$(sed -n 's/^;; refused-at: //p' "$t" | head -1)
   build_same=$(grep -c '^;; build-same' "$t")
   ok=1; why=""
   if [ -n "$expect" ]; then
@@ -60,6 +66,14 @@ for t in "$root"/tests/programs/*.coil; do
     if coil build "$t" -o "$tmp/ref" >"$tmp/ref.log" 2>&1; then ok=0; why="reference built it"; fi
     if "$cap" $rewrite build "$t" -o "$tmp/rw" $flags >"$tmp/rw.log" 2>&1; then ok=0; why="rewrite built it";
     elif ! grep -qF -- "$build_error" "$tmp/rw.log"; then ok=0; why="rewrite said: $(head -1 "$tmp/rw.log")"; fi
+  elif [ -n "$refused" ]; then
+    # A reference bug filed in coil-bugs, not copied: the reference accepts
+    # the program, and the rewrite refuses it, saying REFUSED (at REFUSED_AT,
+    # LINE:COL, when given).
+    if ! coil check "$t" >"$tmp/ref.log" 2>&1; then ok=0; why="reference refused it too: $(head -1 "$tmp/ref.log")"; fi
+    if "$cap" $rewrite check "$t" $flags >"$tmp/rw.log" 2>&1; then ok=0; why="rewrite accepted it";
+    elif ! grep -qF -- "$refused" "$tmp/rw.log"; then ok=0; why="rewrite said: $(head -1 "$tmp/rw.log")";
+    elif [ -n "$refused_at" ] && ! grep -qF -- "$name.coil:$refused_at" "$tmp/rw.log"; then ok=0; why="rewrite said it at: $(grep -- '-->' "$tmp/rw.log" | head -1)"; fi
   elif [ -n "$error" ]; then
     if coil check "$t" >"$tmp/ref.log" 2>&1; then ok=0; why="reference accepted it"; fi
     if "$cap" $rewrite check "$t" $flags >"$tmp/rw.log" 2>&1; then ok=0; why="rewrite accepted it";
