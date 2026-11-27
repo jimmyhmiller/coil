@@ -483,6 +483,7 @@ As the reference's metaprogram engine routes it (`../coil/src/compiler/meta/meta
 - Probes: scratch `leftovers-r/` (p1 literal fits ×11 contexts, p2 literal matches, p3/p4 borrows and pointers in every position, p5 void/dyn/slices, p6 sum arms/cond/blocks, p7 set! and store! places): 1186 of them, all match the reference; with leftovers-p/q's (1019), 2202 of 2205 match, the 3 others differing as before this branch (two recovery-mode error counts, one environment).
 - Reference bug filed (coil-bugs cz10tmyucpn): a literal that does not fit is truncated silently inside a literal if, match or arithmetic converted to a narrower type; the rewrite refuses it (above).
 - Verified: diag 39/40 (names: worktree path), parity 601/601, run.sh 159/159, corpus 27/27, jit 61/61, stdlib 8/8, test-command 6/6, projects 5/5, units 1/1, dsl-fmt clean, real-projects 10/12 (coil-factory pair, known), selfhost fixpoint; Jim: coil test 187/187, session_test 18/18, jimc_test 14/14.
+- With the refusal (610280b): diag 39/40, parity 597/597, run.sh 172/172 (14 `refused`), corpus 27/27, jit 61/61, stdlib 8/8, dsl-fmt clean, real-projects 10/12 (coil-factory pair; term-rewriting's suite failed one test under load, passes alone).
 
 ## Leftovers Q (2026-11-26): pointers to by-value aggregates, def values, trait signatures, doubled names, ascribed literals, exits
 
