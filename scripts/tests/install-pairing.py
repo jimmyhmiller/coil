@@ -51,6 +51,24 @@ with tempfile.TemporaryDirectory(prefix="coil-install-pairing-") as raw:
     toolchain_stamp.stamp_path(source).write_text(f"{toolchain_stamp.digest()}\ncommit {parent}\n")
     older = install(source, dest)
     assert older.returncode != 0 and "refusing to downgrade" in older.stderr, older
+    # So is a build that diverged from it, and one over a commit this checkout
+    # has never seen: either would take away what the installed compiler has.
+    sibling = subprocess.run(["git", "-C", str(ROOT), "commit-tree", "HEAD~1^{tree}", "-p", "HEAD~2",
+                              "-m", "install-pairing: a sibling of HEAD~1"],
+                             text=True, capture_output=True, check=True).stdout.strip()
+    toolchain_stamp.stamp_path(dest).write_text(f"{toolchain_stamp.digest()}\ncommit {parent}\n")
+    toolchain_stamp.stamp_path(source).write_text(f"{toolchain_stamp.digest()}\ncommit {sibling}\n")
+    diverged = install(source, dest)
+    assert diverged.returncode != 0 and "refusing to downgrade" in diverged.stderr, diverged
+    toolchain_stamp.stamp_path(dest).write_text(f"{toolchain_stamp.digest()}\ncommit {'f' * 40}\n")
+    unknown = install(source, dest)
+    assert unknown.returncode != 0 and "refusing to downgrade" in unknown.stderr, unknown
+    # A build that contains the installed commit replaces it.
+    toolchain_stamp.stamp_path(dest).write_text(f"{toolchain_stamp.digest()}\ncommit {parent}\n")
+    toolchain_stamp.stamp_path(source).write_text(f"{toolchain_stamp.digest()}\ncommit {head}\n")
+    newer = install(source, dest)
+    assert newer.returncode == 0, newer
+    toolchain_stamp.stamp_path(source).write_text(f"{toolchain_stamp.digest()}\ncommit {parent}\n")
     allowed = subprocess.run([sys.executable, str(ROOT / "scripts/dev.py"), "install", "--allow-downgrade",
                               "--source", str(source), "--dest", str(dest), "--no-warm-unit"],
                              cwd=ROOT, text=True, capture_output=True, timeout=600)

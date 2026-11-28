@@ -132,11 +132,13 @@ def verify_toolchain_pair(binary: Path) -> str:
 
 
 def refuse_downgrade(new_stamp: str, destination: Path, allow: bool) -> None:
-    """Refuse to replace an installed compiler with an older one.
+    """Refuse to replace an installed compiler with one that lacks its commits.
 
-    Both stamps name the commit they were built from. Installing a build whose
-    commit is a strict ancestor of the installed one silently rolls every user of
-    `coil` back; it needs `--allow-downgrade`.
+    Both stamps name the commit they were built from. A build installs over the
+    installed compiler only when it contains that commit. One that does not -- an
+    ancestor, a branch that diverged from it, or a commit this checkout has never
+    seen -- silently takes away changes every user of `coil` already has, and needs
+    `--allow-downgrade`.
     """
     installed_stamp = toolchain_stamp.stamp_path(destination)
     if allow or not installed_stamp.is_file():
@@ -145,12 +147,12 @@ def refuse_downgrade(new_stamp: str, destination: Path, allow: bool) -> None:
     old_commit = toolchain_stamp.stamp_commit(installed_stamp.read_text())
     if not new_commit or not old_commit or new_commit == old_commit:
         return
-    older = subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", new_commit, old_commit],
-                           capture_output=True).returncode == 0
-    if older:
+    contains = subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", old_commit, new_commit],
+                              capture_output=True).returncode == 0
+    if not contains:
         raise SystemExit(
-            f"install: {destination} is {old_commit[:12]}, newer than this build ({new_commit[:12]}); "
-            "refusing to downgrade. Pass --allow-downgrade to install it anyway")
+            f"install: {destination} is {old_commit[:12]}, which this build ({new_commit[:12]}) does not "
+            "contain; refusing to downgrade. Rebase onto it, or pass --allow-downgrade to install anyway")
 
 
 def install_library(prefix: Path) -> Path:
