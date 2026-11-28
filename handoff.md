@@ -209,6 +209,16 @@ REWRITE_TRACE=1            # prints each function as it is lowered
 
   For comparison, `coil build` of this project (the reference compiling the rewrite) takes 10.8 s.
 
+## Measurements (2026-11-28; kept apart from status)
+
+Release compiler (`coil build --release`, build/release/rewrite at 8771996) against the installed reference (a0b22467), both reading the installed library; aarch64-darwin, on a machine other sessions were loading (load average 8 to 40, at times 200), so each case is the median of 5 runs (3 for --release, 2 for the self build) with the two compilers alternating, CPU time (user + sys) beside wall, and peak RSS the largest seen. Scripts and raw JSON: the session scratchpad's perf/ (measure.py, compile.sh, runtime.sh).
+
+- **Compile** (geometric mean, ours / reference): corpus build ×0.94 wall, ×0.86 memory (comptime 0.42 s against 2.37 s, 232 MB against 753 MB; the rest ×1.0–1.35 slower, 0.02–0.07 s); corpus --release ×0.86 wall, ×1.06 memory; examples build ×0.77 wall, ×0.90 memory; examples --release ×0.78, ×1.06; examples check ×0.28 wall, ×0.51 memory (but statemachine, below); difflang build 0.60 s against 0.65 s (304 MB against 263 MB), --release 0.90 s against 0.95 s (406 MB against 289 MB), check 0.63 s against 0.37 s (411 MB against 254 MB).
+- **statemachine check: 13.5 s and 2.4 GB against 1.1 s and 349 MB.** Its tests import coil.test.compile, so coil.jit: this compiler checks its own sources (the declarative backend's a64 and x64 plans among them) where the reference links its shipped unit (lib/coil/units/…/coil.compiler.jit_api). Shipped coil.jit units are the open item under coil.jit.
+- **Generated code** (CPU time, ours / reference): debug builds ×0.91 (logscan over 15 MB 5.57 s against 6.16 s, mandelbrot 2000² 6.81 against 7.37, wordfreq 5 MB 0.61 against 0.78, huffman 15 MB 0.38 against 0.43, difflang selftest 1.83 against 1.84); release ×0.66 (logscan 0.81 against 1.82, wordfreq 0.05 against 0.10, huffman 0.05 against 0.12, mandelbrot 1.60 against 1.72, difflang selftest 0.74 against 0.76). Program memory the same. huffman's and mandelbrot's outputs byte-identical.
+- **The compiler building itself** (a copy of this repository): debug 22.5 s and 4.25 GB against the reference's 91 s and 3.52 GB; --release 20.8 s and 4.81 GB against 72.6 s and 3.65 GB. Peak memory was 2.75 GB on 2026-11-24: grown since, not in Leftovers Y (09cb88d's build peaks at 4.30 GB, HEAD's at 4.28).
+- **Found while measuring, fixed (8771996)**: every build of the logscan example ran out of memory (over 20 GB in 7 s): its regex patterns compile to a chain of `(ior (if ..) (ior ..))`, and an arithmetic literal's check doubled per level.
+
 ## Where things are
 
 - **cimport:**
