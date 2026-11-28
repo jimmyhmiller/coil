@@ -3,7 +3,8 @@
 # reference and by the rewrite: exit status and output must agree. A project
 # with a tests directory is also tested (`coil test`) by both. One with a
 # file provider (MODULE FUNCTION) is also run through the reader artifact
-# each compiler builds of that provider (build-provider, --reader-artifact).
+# each compiler builds of that provider (build-provider, --reader-artifact);
+# one with a file emit-state is also built with --emit-state and run.
 here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
@@ -30,6 +31,15 @@ for dir in "$here"/tests/projects/*/; do
     if [ $r -ne $m ]; then echo "FAIL $name artifact: exit $m, want $r"; head -5 "$tmp/mine.out"; fail=$((fail + 1)); continue; fi
     if ! cmp -s "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $name artifact: output differs"; fail=$((fail + 1)); continue; fi
     echo "ok   $name artifact"; pass=$((pass + 1))
+  fi
+  if [ -f "$dir/emit-state" ]; then
+    # Built as a state's program: checked as a session's first submission,
+    # its imports read with the project's readers and modules.
+    (cd "$dir" && coil build -o "$tmp/ref-state" --emit-state "$tmp/ref.state" > /dev/null 2>&1 && "$tmp/ref-state" > "$tmp/ref.out" 2>&1); r=$?
+    (cd "$dir" && "$cap" "$rewrite" build . -o "$tmp/mine-state" --emit-state "$tmp/mine.state" > "$tmp/mine.out" 2>&1 && "$tmp/mine-state" > "$tmp/mine.out" 2>&1); m=$?
+    if [ $r -ne $m ]; then echo "FAIL $name emit-state: exit $m, want $r"; head -5 "$tmp/mine.out"; fail=$((fail + 1)); continue; fi
+    if ! cmp -s "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $name emit-state: output differs"; fail=$((fail + 1)); continue; fi
+    echo "ok   $name emit-state"; pass=$((pass + 1))
   fi
   [ -d "$dir/tests" ] || continue
   (cd "$dir" && coil test > "$tmp/ref.out" 2>&1); r=$?
