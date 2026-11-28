@@ -218,6 +218,8 @@ toss: T-0
 keep:
 hand: T-0-given
 finish: F-0 mt_drops_target.Res-0
+boom:
+arm:
 part: mt_drops_target.Two-1
 some: mt_drops_target.Res-0
 main: mt_drops_target.Res-0 mt_drops_target.Res-0 mt_drops_target.Res-0
