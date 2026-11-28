@@ -472,6 +472,26 @@ As the reference's metaprogram engine routes it (`../coil/src/compiler/meta/meta
 - **deftrait without [Self …].** Said with the set-up (`check.loom: setup_mistake`, `Compiler.unread_traits`) after impls of other modules' traits are held to them; with a transform or checker registered anywhere read so far (`transforms.logic: registers_metaprogram?`, `unread_trait_declared?`) it declares nothing, so `(impl Get P …)` is coil.core's Get, as the reference's workspace leaves an unreadable header out.
 - Not matched: `definitions-of-kind` lists every declaration of every module (the reference: the program's checked functions). (The model's mistakes, the `:use` mistake beside a set-up mistake, and `(defstruct Q x)` beside an impl mismatch: closed in "Leftovers O".)
 
+## Leftovers Y (2026-11-27, late): line programs on the reference's corpus
+
+The JIT suite after Leftovers X's export fix: 61 of 61. Then `tests/debuginfo.sh` over `../coil/tests/corpus` (9 programs at -O0 and -O2, 18 runs, all failing; 3355 differing rows, 2714 once functions only named differently are paired by their entry place). Found and fixed:
+
+- **An and, or or not tested by an if** (`lower.loom: lower_branch`) said nothing of where it is: its code was said to be its first operand's. Each now says where it is before its parts, as the reference's `tl-expr` places the if it reads it as. `(and a b c)` nests to the right (`check.loom: all_of`, `any_of`), as `parse-logic` reads it, so the places run and, a, and, b, c.
+- **A let's later bindings and its body** were placed back at the let (each binding an `ELet` at the let form, the body a do there), so every binding on a later line moved the row. The reference places only each value and each body form (`tl-let`); `debuginfo.logic: let_rest_placed?`, `lower.loom: lower_let_rest`.
+- **The library's own forms lost their places** (`engine.loom: place_library_nodes`): normalizing a match the program reads as code (a checker handed the whole program, the library's modules included) ran coil.binding's normalize-match-arm, then re-placed every library-source list of what it gave back at the arm, the arm body the library wrote included. Those are the nodes the library's functions are checked from, so a later lowering (and any message) said `fmt.uhex-digits`'s calls were at its match arm. Now only the lists the run built (syntax ids past the run's mark) are re-placed (`expansion.logic: library_list_at_site?`); the macro-expansion call site takes the same mark. `tests/debuginfo/checker-library.coil`.
+- **An exhaustive match** is one switch on the tag, each variant to the first arm taking it, a last wildcard arm the default, else a block no value reaches (`matching.logic: switched?`, `lower.loom: lower_switched_match`), as the reference's `tl-match`: the last arm is no longer tested and trapped. Arms with nested pattern tests (`arm.checks`, which the reference's EMatch does not have) are still tested in turn.
+- **A call that never returns** ends in a trap said to be at the call below -O2 (`debuginfo.logic: diverging_call?`, `never_end_placed?`; `lower.loom: never_returned`, `Lx.never_at`), where the reference's checker follows it with an empty loop at the call (`check.coil: diverge-never-call`). We keep the trap: a never function that returns stops instead of spinning.
+- Tests: `tests/debuginfo/conditions-lets.coil`, `never-matches.coil`, `checker-library.coil` (each fails on the build before this, passes now); `tests/debuginfo.sh` 10 of 10.
+
+After them the corpus differs in 2437 rows (all 18 runs still fail). What is left, sampled function by function, is code the two compilers make differently, not places said differently:
+- **Debug builds' code made faster on purpose (74e2425)**: an and/or condition branches by its parts, where the reference makes the truth value, so its `false` arm's code (a row at a multi-line and's place) does not exist here; a record or variant is built in place word by word (no tag store at the `Some`, no copy of the payload record at its place, field stores not at each field); a `(mut x)` read and written only by load and store! is a register with a DWARF location list, not a frame slot with a shadow store at the store!'s place.
+- At -O2, which rows survive the backend's optimizer follows from those.
+- Function sets: anonymous functions and hygiene-scoped methods named from the reference's counters (`$anon$N` against `fn__N`, `$scope30105@`), and in `machine_code` the reference's `print-str` has no symbol, no subprogram and no rows (in a small program it is named): unexplained, not filed.
+
+- **Found on the way, a typing difference**: comptime's `borrowed-len__slice_i64` was `__arr2_i64` here. A bounded parameter bound to an array its bound does not take is the array's slice when the slice meets it (`generics.logic: borrowed_binding`, as `check.coil: bounds-borrow-arrays!`): the library's Len is the slice's, so `(len xs)` of every `(array T N)` is one instance. That needed an array given for a shared borrow of a slice to be lent as its slice (`conversions.logic: LentSlice`), which a written `(ref (slice T))` parameter also refused for an array a let holds ("argument 1 … has type (ref (array i64 3)) but expected a reference to (slice i64)", where the reference accepts it). `tests/programs/array-bound-as-slice.coil`, `array-lent-as-slice.coil`.
+
+Measuring: `tests/debuginfo.sh ../coil/tests/corpus/*.coil` (the script shows the first 20 differing rows per run).
+
 ## Leftovers X (2026-11-27): impl targets as written, :lower staging, reading order, read contexts, -O2 debug information
 
 Leftovers W (cf21199) was on a worktree branch and is now on main with its handoff (above). Then:
@@ -493,7 +513,7 @@ Leftovers W (cf21199) was on a worktree branch and is now on main with its hando
 - **Not matched**:
   - An impl of a generic type applied to too few arguments that no method signature names: refused here, accepted by the reference (filed, czej2n75jdn).
   - Spellings the reference makes from its own counters: a template's raw `$scope…@…` identifier, a suggestion between names of two expansions, binding-of's numbers.
-  - Code: an exhaustive match's last arm is tested here and the match ends in a trap; the reference falls into the last arm. The order functions are laid out in, and the line table's file numbers (the reference lists every loaded source).
+  - Code: the order functions are laid out in, and the line table's file numbers (the reference lists every loaded source). (An exhaustive match's last arm: matched in Leftovers Y.)
   - A bare `(F Callable)` bound: the reference crashes; here "body has type void", not a good message either.
   - coil-factory: the reference no longer builds it (`json_schema.validate.check-schema-at expects 6 args, got 5`); its test suite agrees.
 
