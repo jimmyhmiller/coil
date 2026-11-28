@@ -1,0 +1,543 @@
+# Coil projects
+
+A single file needs no setup: `coil run hello.coil`. Once a program has more
+than one file, dependencies, native libraries or tests, give it a `Coil.toml`.
+
+## Your first project
+
+```sh
+coil new hello        # hello/Coil.toml and hello/src/main.coil
+cd hello
+coil run              # build and run the package
+```
+
+`coil new` writes the minimal manifest:
+
+```toml
+[package]
+name  = "hello"
+entry = "src/main.coil"
+```
+
+`entry` is a file path, relative to `Coil.toml`, and defaults to `src/main.coil`;
+every command refuses one that names no file, a module name included. `main`
+returns an `i64`, which becomes the process exit code. `coil new` also writes a
+`.gitignore` covering `/build` (outputs) and `/.coil` (caches).
+
+## Commands
+
+Every project command reads the same `Coil.toml`. `coil run`, `build` and `check`
+also accept a project directory, `coil run .` or `coil run ../other`. The command
+runs in DIR, but it is still the command you typed where you stand: a relative path
+in any other argument is read from your directory, and `run` starts the program
+there. A directory with no `Coil.toml` is an error, not a project.
+
+```sh
+coil run                    # build and run the package; args after -- go to the program
+coil build                  # a debug build: -O0, DWARF, build/debug/<package-name>
+coil build --release        # an optimized build: -O3, no DWARF, build/release/<package-name>
+coil build --profile safe   # a [profile.safe] build, build/safe/<package-name>
+coil check                  # typecheck the entry graph and every test file; no codegen
+coil test                   # run the test suites (see TESTING.md)
+coil fmt --write            # format the project's sources
+coil lint                   # run the project's lint rules
+coil verify                 # fmt check + lint + check + link + test, in one go
+coil install                # build, then install as ~/.local/bin/<package-name>
+coil install --root DIR     # install as DIR/bin/<package-name>
+```
+
+`coil check` never links, so it cannot catch a missing library; `coil verify`
+links, so it validates `[link]` and `[cc]`. The install root is
+`--root`, then `COIL_INSTALL_ROOT`, then `~/.local`.
+
+Naming a file inside a project changes only the entry point. `coil build src/tool.coil` uses the same dependencies, native
+inputs and metaprograms as a bare `coil build`, and writes
+`build/debug/tool`. Outside a project, a file is compiled on its own.
+
+## Manifest reference
+
+| Section | Keys | Purpose |
+|---|---|---|
+| `[package]` | `name`, `entry`, `source-roots`, `exclude`, `casefold` | What the package is and where its source lives |
+| `[workspace]` | `name`, `members` | A root that groups several packages (replaces `[package]`) |
+| `[project]` | `path` | Point this directory at a package or workspace in another one (the only section) |
+| `[dependencies]` | `NAME = { path … }` or `{ git … }` | Other Coil packages |
+| `[build]` | `out`, `optimization`, `target`, `debug`, `jit` | Defaults for the package executable |
+| `[profile.NAME]` | `inherits`, `optimization`, `debug`, `debug-checks`, `single-module`, `jit`, `use` | A named build configuration (`--profile NAME`) |
+| `[run]` | `args` | Arguments `coil run` passes to the program |
+| `[artifacts.NAME]` | `kind`, `entry`, `out`, `optimization`, link keys | Extra objects and executables |
+| `[link]` | `libs`, `frameworks`, `search-paths`, `objects`, `flags` | Native link inputs |
+| `[cc]` | `sources`, `include-dirs`, `flags` | C sources compiled and linked in |
+| `[native-dependencies]` | `NAME = { pkg-config … }` or `{ flags-command … }` | Discovered native libraries |
+| `[test]`, `[test.suites.NAME]` | `roots`, `suffixes`, `default` | Test discovery (see TESTING.md) |
+| `[lint]` | `rules` | Extra lint rule files |
+| `[metaprograms]` | `use` | Metaprogram namespaces applied to every compile |
+| `[readers]` | `".ext" = "namespace"` | Reader metaprogram for a file suffix |
+| `[modules]` | `"namespace" = "path"` | Map a non-Coil file to a module name |
+| `[manifest.providers]` | `section = "namespace"` | Let a library own a manifest section |
+| `[language]` | `stdlib`, `prelude`, `core-providers` | Choose the standard-library profile |
+
+Coil rejects unknown sections and keys, so a typo fails the build.
+
+### Package keys
+
+```toml
+[package]
+name = "app"
+entry = "src/main.coil"
+source-roots = ["src", "tests"]      # default: src/ and tests/, or the package dir
+exclude = ["src/generated/*", "tests/fixtures"]
+```
+
+Imports name modules, not files. Coil indexes every `.coil` file under the
+source roots, and `(import "app.db.user")` finds the file that begins with
+`(module app.db.user)`, wherever it sits. Put fixtures and standalone repro
+programs under `exclude` so they are neither indexed nor linted.
+
+### Build keys
+
+```toml
+[build]
+out = "build/app"          # the executable's path from Coil.toml, in every profile
+optimization = 2           # the -O level of a release build; an explicit -O flag wins
+target = "wasm32-unknown-unknown"
+debug = true               # DWARF in every profile, release builds included
+jit = "native"             # coil.jit without LLVM; same as --jit=native
+
+[run]
+args = ["--verbose"]
+```
+
+## Dependencies
+
+```toml
+[dependencies]
+local_math  = { path = "../local-math" }
+local_math2 = "../local-math"                   # shorthand for { path = … }
+remote_math = { git = "https://example.com/math.git", tag = "v1.2.0" }
+pinned      = { git = "https://example.com/math.git", sha = "0123456789abcdef0123456789abcdef01234567" }
+mono_pkg    = { git = "https://example.com/mono.git", branch = "main", subdir = "packages/math" }
+```
+
+- The dependency name is a local handle. You import the modules the
+  dependency declares, e.g. `(import "local_math.numeric")`.
+- A git dependency takes exactly one of `sha` (a full 40- or 64-digit commit),
+  `tag`, or `branch`. Coil resolves a tag or branch to a commit on every
+  invocation, so it tracks the repository.
+- `subdir` selects a package inside the checkout. It must be a
+  repository-relative directory containing a `Coil.toml`.
+- A dependency with a `Coil.toml` brings along its own source roots,
+  exclusions, dependencies and native inputs. Coil composes a package once, even
+  when a diamond or a cycle reaches it twice.
+
+### Prebuilt dependencies
+
+```toml
+[dependencies]
+engine = { path = "../engine", prebuilt = true }
+```
+
+Coil compiles a prebuilt dependency once into `.coil/units/<backend>/<name>`
+and links it from then on, recompiling only when its sources, the compiler or
+the build options change. Consumers compile against a small interface instead
+of the dependency's whole source. The dependency's manifest needs an `entry`
+naming the module to prebuild; without one, Coil prints a note and compiles it
+from source. Only the names the module makes public go into the interface: the
+ones its `(export …)` lists, or with no export list every name it declares, one
+its metaprograms generate included. Its traits, impls and annotation keys go in
+too. A concrete impl, whether written, derived or generated by the module's
+metaprograms, forwards to the unit's own compiled methods, so carrying it never
+pulls the module's imports into the interface. A generic impl or derive the
+module writes is copied as source, and so is a constant: it is computed again
+where the interface is compiled, calling the unit's own compiled functions. A
+runtime `def` stays in the unit's object and the interface declares it, so the
+unit and its consumers share its one copy: a `Var` the consumer sets is the one
+the unit's functions read. A `:reexport` import is carried as written, so a consumer sees exactly the names
+it passes on from source; the re-exported module is compiled by the consumer
+(from source, or as its own unit), like any module the interface names. A unit
+has no process entry: the module's `main` is an ordinary function, public as
+`engine/main` exactly as when the module is imported from source, and the
+consumer's own `main` stays its entry.
+`build-unit` refuses a module whose metaprograms generate a public generic
+function, macro, computed constant or generic impl, one with a `def` that
+carries annotations (`:params`), and one that registers a checker or transform,
+rather than ship an interface that silently lacks them.
+
+To build and use a unit by hand:
+
+```sh
+coil build-unit engine/src/engine.coil -o build/engine-unit
+coil build app.coil --unit build/engine-unit
+```
+
+A unit links only into a build that uses the same backend (`--backend`); a
+mismatch is an error that names both. The installed toolchain ships `coil.jit`
+as a prebuilt unit, which is why importing it builds quickly.
+
+## A project in a subdirectory
+
+When the package lives in a subdirectory, say `app/`, a `Coil.toml` beside it
+that holds only a `[project]` section points there:
+
+```toml
+[project]
+path = "app"
+```
+
+Every project command run in that directory (`run`, `build`, `check`, `test`,
+`fmt`, `lint`, `verify`, `install`) works on the package in `app/`, exactly as
+`coil run app` does. The command is still the one you typed: a relative path in
+it is read from where you typed it, `run` starts the program there, and an output
+is reported by its absolute path. `coil test` selectors that are not `.coil`
+files still match paths inside the package.
+
+`path` names a directory with its own `Coil.toml`, a package or a workspace. The
+pointing file can have no other section, and nothing beside it is part of the
+project. A pointer may not point at another pointer, be a dependency, or be a
+workspace member; name the package it points at instead.
+
+## Workspaces
+
+A repository with several packages declares a workspace root instead of a
+package:
+
+```toml
+[workspace]
+name    = "tools"
+members = ["packages/*", "apps/*"]
+```
+
+```text
+Coil.toml                         [workspace] name = "tools"
+packages/parser/Coil.toml         [package] name = "parser"          (library: no entry)
+packages/parser/src/syntax.coil   (module tools.parser.syntax)
+apps/cli/Coil.toml                [package] name = "cli", entry = "src/main.coil"
+apps/cli/src/main.coil            (module tools.cli.main) (import "tools.parser.syntax")
+```
+
+- `members` lists member directories relative to the root. An entry with `*`
+  is a pattern: it takes every matching directory that holds a `Coil.toml` and
+  skips any other (a `docs/` beside the packages). An entry without `*` names
+  one member, and it is an error if that directory has no `Coil.toml`.
+- Each member's modules are named `<workspace>.<package>.<more>`. Package
+  `parser` owns `tools.parser.syntax`, and a module named exactly
+  `tools.parser` is an error, reported at its path.
+- Members import each other with no dependency declarations.
+- `[dependencies]` at the workspace root are every member's, with their native
+  code; a member's own `[dependencies]` are added to them. A dependency a member
+  names itself is the member's.
+- `check`, `lint`, `fmt` and `test` at the root fan out over every member,
+  each run in the member's directory; `test` runs each member's own tests and
+  fails if any member's tests fail or do not compile. `build` and `run` fan out
+  over the members that declare an `entry`. A member without one is a library,
+  compiled through whoever imports it. Each member gets the command line as you
+  typed it at the root: its paths are read from the root, and `run` passes the
+  program arguments after `--` and starts each program in the root.
+- A `tests/` directory at the workspace root is indexed too, without being a
+  package.
+
+## Linking native code
+
+### Add a system library
+
+```toml
+[link]
+libs = ["m", "curl"]            # -lm -lcurl
+search-paths = ["/opt/local/lib"]
+frameworks = ["Cocoa"]          # macOS
+objects = ["vendor/fast.o"]
+flags = ["-Wl,-dead_strip"]
+```
+
+For a one-off build, `coil build app.coil -lm --link-flag -Wl,-dead_strip`
+does the same from the command line.
+
+### Discover a library with pkg-config or a config tool
+
+```toml
+[native-dependencies]
+libcurl = { pkg-config = "libcurl" }
+llvm    = { flags-command = "llvm-config --ldflags --libs --system-libs" }
+```
+
+A `flags-command`'s whitespace-separated stdout is passed to the linker. A
+failing provider stops the build that needed it.
+
+### Compile C sources into the program
+
+```toml
+[cc]
+sources = ["native/app.c"]
+include-dirs = ["native"]
+flags = ["-std=c11", "-Wall"]
+```
+
+Objects are cached under `.coil/build/native/` and rebuilt only when a source,
+header or flag changes. Declare the C functions with `extern` or generate the
+declarations with `cimport`.
+
+### Which programs link what
+
+A dependency's `[link]`, `[cc]` and `[native-dependencies]` apply only to
+programs that import one of its modules. Two programs in one package
+can therefore link different libraries. Your own package's native inputs
+always apply to its own executable. If you declare `extern`s for a
+dependency's C symbols without importing any of its modules, the link fails
+and names the dependency; import something from it, or add the library to your
+own `[link]`.
+
+## Extra artifacts
+
+A package can build more than its main executable:
+
+```toml
+[artifacts.runtime]
+kind  = "object"                  # a relocatable object, like `coil emit-obj`
+entry = "src/runtime.coil"
+out   = "build/runtime.o"
+
+[artifacts.helper]
+kind  = "executable"              # a second, separately linked program
+entry = "src/helper/main.coil"
+out   = "build/helper"
+optimization = 2
+libs = ["m"]                      # link keys, same meaning as in [link]
+native-dependencies = ["zlib"]    # names from [native-dependencies]
+```
+
+A bare `coil build` or `coil run` builds every artifact, in manifest order,
+before the package executable. `coil build FILE`, `coil install` and
+`coil test` build none. Artifacts share the package's source roots,
+dependencies, target and metaprograms, but not its link inputs. An executable
+artifact links only what it lists, plus what its own imports need. A native
+dependency named by an artifact belongs to that artifact alone, which keeps
+apart two libraries that define the same symbols. Object artifacts are not
+linked, so link keys on them are errors. Output paths are relative to the
+manifest and must all differ.
+
+## Build profiles
+
+A profile is a named build configuration. As with Cargo, `debug` is the default
+(`-O0` with DWARF, by the native backend where it compiles for the target) and
+`release` is what `--release` selects (`-O3`, no DWARF); a `[profile.NAME]`
+section defines another, or adds to one of those two.
+
+```toml
+[profile.safe]
+inherits = "release"          # start from release or debug (the default)
+use = ["coil.safety"]         # metaprograms added to [metaprograms] use
+
+[profile.checked]
+inherits = "debug"            # DWARF symbols
+debug-checks = true           # the library's invariant checks
+optimization = 1
+```
+
+`single-module = true` (`--single-module` on the command line) has the LLVM
+backend optimize the program as one module on one thread. By default it splits
+a program of 256 or more functions into eight partitions and optimizes them in
+parallel; a call from one partition into another is inlined only when the
+callee is small. Building the compiler, one module takes about 3x as long and
+the code it produces is about 12% faster.
+
+```toml
+[profile.dist]
+inherits = "release"
+single-module = true          # slowest to build, fastest code
+```
+
+```sh
+coil build --profile safe   # build/safe/<package-name>
+coil test --profile safe    # the tests, built under coil.safety
+```
+
+- `--profile NAME` selects one for `build`, `run`, `check`, `test`, `lint` and
+  `install`; `--release` is `--profile release`. With neither, `debug`.
+- The output goes to `build/<NAME>/`.
+- `debug` starts at `-O0`; `release`, and a profile that starts from it, at
+  `[build] optimization` (`-O3` unless it says). A profile's own `optimization`
+  replaces either, and a flag on the command line (`-O2`) still wins. `[build]
+  debug = true` gives every profile DWARF. `jit` works like `optimization`, and
+  `--jit=` wins over both.
+- A profile inherits everything its `inherits` names, and its own keys take
+  precedence. A profile with no `inherits` starts from `release`.
+- Only the package's own profiles apply; a dependency's are ignored. Outside a
+  project `--profile` is an error.
+
+## Metaprograms for the whole project
+
+```toml
+[metaprograms]
+use = ["myproj.gcauto", "httptap"]
+```
+
+Each namespace is imported into every compile the project runs: `build`,
+`run`, `check`, `test` and `lint`. A library can ship a checker or a transform,
+and a consumer turns it on with one line. The command-line form is
+`--use NAME`, and a profile's `use` adds to the list for the builds that select
+it. See the language guide's metaprogram section for writing one.
+
+## Reading other file formats as modules
+
+A reader metaprogram turns a non-Coil file into Coil forms, so it can be
+imported like any module.
+
+```toml
+[readers]
+".json" = "myproj.readers.json"
+
+[modules]
+"myproj.data.people" = "src/data/people.json"
+```
+
+```text
+(module myproj.readers.json)
+(import "coil.primitive" :as primitive)
+
+(reader-provider "myproj.readers.json" read-json)
+
+;;; `context` is (read-context PATH SOURCE ROLE INPUTS ARGS (read-package MANIFEST)).
+(defn read-json [(context Code)] (-> Code)
+  (let [source (primitive/code-nth context 2)]
+    ...))   ; return one form, or (do FORM...)
+```
+
+- A file becomes a module only through a `[modules]` entry, or through a
+  `coil-module: NAME` marker on its first line (anything before the marker is
+  treated as the guest language's comment leader). Configuring a suffix does
+  not turn every matching file into a module. A dependency's `entry` may also
+  be named by its reader: when a namespace is found nowhere else, Coil reads
+  each dependency's reader-served entry once and uses the one whose output
+  declares `(module NAME)`.
+- Reader modules are read by Coil's ordinary reader. Their output may omit
+  `(module …)`; the loader supplies the indexed name.
+- A reader that reads files of its own (a C reader's sources and headers)
+  lists them in its output as `(depends-on "path" ...)`, absolute or relative
+  to the file being read. They key a prebuilt unit like its sources do, so
+  editing one rebuilds the unit; a missing file is a load error. `include-str`
+  files key units the same way.
+- Different suffixes can use different readers, and one program may import
+  several guest languages. A compilation compiles its readers once, together,
+  so readers that share modules share that work, and each provider's helpers
+  stay its own. The first reading compiles all of them to native code, and
+  every later reading calls that code. They are compiled apart from the
+  program they read into, and what compiling them took is freed once that code
+  exists, unless a reader reflects on its own program (`code-field-count`,
+  `definition-source` and the other semantic operations), which keeps it. A
+  provider precompiled with `coil build-provider` may not reflect.
+- A provider can hand text to the built-in configurable s-expression reader:
+  ``(primitive/code-read source `(reader-config :unquote #\, :splice #\@))``.
+- `--use NAME` on the command line can install a reader for the entry file
+  itself.
+- Repeating a suffix, mapping one file to two names, or naming a module with no
+  `reader-provider` is an error.
+
+`[package] casefold = "<module>"` marks one module whose import ASCII-folds
+the importing file's identifiers, for case-insensitive guest languages.
+
+## Custom manifest sections
+
+```toml
+[manifest.providers]
+c = "myproj.readers.c"
+
+[c.raylib]
+sources = ["vendor/raylib/src/raylib.c"]
+include-paths = ["vendor/raylib/src"]
+```
+
+A provider claims a section and every `[section.*]` below it. Coil does not
+check the keys inside a claimed section; they belong to the provider. A reader
+finds its manifest with `(read-context-manifest context)` from `coil.meta`: the
+`Coil.toml` of the package that owns the file being read, so a dependency's
+reader gets the dependency's sections whether the dependency is prebuilt or
+compiled from inside its consumer. Resolve relative paths in a section against
+that manifest's directory. (`COIL_MANIFEST_PATH` still names the consumer's
+manifest for older providers.) An unclaimed unknown section is still an error.
+
+## Choosing the standard library
+
+By default every module sees the full standard library, and `coil.core` is
+implicitly imported. `[language]` narrows that for embedded or sandboxed code.
+
+### Hermetic: the language foundation without the host
+
+```toml
+[language]
+stdlib = "hermetic"
+```
+
+Only the environment-free namespaces are admitted: `coil.primitive`,
+`coil.control`, `coil.try`, `coil.result`, `coil.match`, `coil.iter`,
+`coil.derive`, `coil.dyn`, `coil.var`, `coil.async`, `coil.atomic`,
+`coil.simd`, `coil.cc`, `coil.fail` and `coil.assert.hermetic`. Importing anything else
+is an error, anywhere in the program. So are native dependencies and `[link]`
+inputs. A failed assertion prints nothing: it calls the handler the program
+installed with `coil.fail/set-handler!`, if any, and traps. `stdlib = "full"`
+is the default, spelled out.
+
+### Supplying your own ambient names
+
+A module offers names to the implicit `coil.core` with `provide-core`:
+
+```text
+(module platform.core)
+(defn platform-answer [] (-> i64) 42)
+(provide-core [platform-answer])
+```
+
+```toml
+[language]
+stdlib = "hermetic"
+core-providers = ["platform.core"]
+
+[dependencies]
+platform = { path = "../platform" }
+```
+
+Only the root manifest's `core-providers` list activates a provider;
+dependencies cannot add ambient names. The list is ordered, and a later entry
+overrides an earlier one. Root providers outrank the profile's own, so a board
+can replace `println`, or supply its own `assert-eq` fault handler under the
+hermetic profile. An overridden definition stays reachable by its qualified
+name.
+
+### No bundled library at all
+
+```toml
+[language]
+stdlib = false
+prelude = "platform.prelude"
+
+[dependencies]
+platform = { path = "../platform" }
+```
+
+`stdlib = false` removes the bundled prelude and every bundled namespace.
+`prelude` is then required: its public names become every module's implicit
+import. Language syntax, the built-in types and the compiler primitives remain.
+The choice covers the whole program, so a dependency cannot bring back
+`coil.io` or anything else.
+
+## Updating the toolchain
+
+`coil update` downloads a complete compiler-and-library toolchain, verifies it,
+and atomically switches `~/.local/bin/coil` to it.
+
+```sh
+export COIL_UPDATE_URL=https://example.com/coil/v1/channels/nightly.json
+coil update
+coil update --rollback      # switch back to the previous toolchain
+```
+
+| Variable | Meaning |
+|---|---|
+| `COIL_UPDATE_URL` | Absolute HTTPS URL of the channel manifest (schema v1) |
+| `COIL_UPDATE_HEADERS` | Extra request headers, one `Name: value` per line |
+| `COIL_UPDATE_HEADERS_FILE` | The same, read from a file (use one or the other) |
+| `COIL_UPDATE_CA_FILE` | CA bundle for a private endpoint |
+
+Toolchains are unpacked under `~/.local/lib/coil/toolchains/nightly/<commit>`.
+Coil checks the download's size and SHA-256 before extraction, and runs the new
+compiler's `--version` before switching. Headers go only to the
+manifest's own origin; redirects and cross-origin artifacts are refused.

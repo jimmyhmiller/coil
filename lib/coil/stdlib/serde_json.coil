@@ -1,0 +1,718 @@
+; JSON backend for coil.serde — a Serializer over any io Writer and a
+; Deserializer over coil.json's zero-copy token tape.
+;
+;   (import "coil.serde"      :use *)
+;   (import "coil.serde.json" :use *)
+;   (to-json x (stdout))                       ; serialize to any Writer
+;   (to-json-str a x)                          ; -> (Result (slice u8) SerError)
+;   (to-json-indented x (stdout) 2)            ; pretty: a line per element, 2-space indent
+;   (from-json [T] a src)                      ; parse + decode -> (Result T DeError)
+;
+; Decoded strings are zero-copy views of `src` when escape-free, otherwise
+; unescaped into the decode allocator — either way they BORROW; an arena per
+; decode is the recommended pattern. Floats print as the shortest text that reads
+; back as the same double (`0.1`, not `0.10000000000000001`);
+; NaN/inf are Unrepresentable (JSON has no representation). `ser-bytes` /
+; `de-bytes` are unsupported in JSON — (slice u8) is a string here.
+;
+; Strings are UTF-8 on both sides. JSON text is UTF-8 (RFC 8259 §8.1) and
+; coil.json rejects malformed sequences, so a string or map key that is not
+; well-formed UTF-8 (RFC 3629: shortest form, no surrogates, <= U+10FFFF) is
+; Unrepresentable rather than written out as invalid JSON; nothing is written
+; for that string. Arbitrary binary data needs an encoding of its own (base64,
+; an array of numbers). Every string `from-json` decodes is well-formed.
+;
+; Number parsing uses the `strtod` that coil.serde declares; import it from
+; there rather than redeclaring it.
+(module coil.serde.json)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.alloc" :use *)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.arraylist" :use *)
+(import "coil.io" :use *)
+(import "coil.fmt" :use *)
+(import "coil.json" :as json)
+(import "coil.serde" :use *)
+(import "coil.control" :use *)
+(import "coil.result" :use *)
+(import "coil.try" :use *)
+
+; ============================ serializer ====================================
+;;; comma[d] = 1 -> the next element/key at nesting depth d needs a ',' first.
+;;; `indent` is the spaces per level of pretty output, 0 for compact.
+(defstruct JsonSer [(w (ptr Writer)) (depth i64) (comma (array u8 66)) (indent i64)])
+
+;;; In pretty output, a line break and the indent of the current depth.
+(defn js-newline [(p (ptr JsonSer))] (-> (Result i64 SerError))
+  (if (= (.indent p) 0)
+      (Ok 0)
+      (try (do
+             (try! (js-byte p 10))
+             (for _ (range 0 (* (.depth p) (.indent p))) (try! (js-byte p 32)))
+             (Ok 0)))))
+
+(defn js-io [(r (Result i64 IoError))] (-> (Result i64 SerError))
+  (match r
+    (Err [_] (Err (ser-err (WriteFailed))))
+    (Ok [n] (Ok n))))
+
+(defn js-byte [(p (ptr JsonSer)) (b i64)] (-> (Result i64 SerError))
+  (js-io (write-byte (load (field p w)) (primitive/cast u8 b))))
+
+(defn js-str [(p (ptr JsonSer)) (s (slice u8))] (-> (Result i64 SerError))
+  (js-io (print-str (load (field p w)) s)))
+
+(defn js-open [(p (ptr JsonSer)) (ch i64)] (-> (Result i64 SerError))
+  (if (>= (load (field p depth)) 64)
+      (Err (ser-err (TooDeep)))
+      (try (do
+             (try! (js-byte p ch))
+             (store! (field p depth) (+ (load (field p depth)) 1))
+             (store! (primitive/index (field p comma) (load (field p depth)))
+                     (: 0 u8))
+             (Ok 0)))))
+
+(defn js-close [(p (ptr JsonSer)) (ch i64)] (-> (Result i64 SerError))
+  (try (let [had-elements (= (primitive/cast i64 (load (primitive/index (field p comma) (.depth p)))) 1)]
+         (store! (field p depth) (- (load (field p depth)) 1))
+         ; an empty container stays `[]`; a full one closes on its own line
+         (when had-elements (try! (js-newline p)))
+         (try! (js-byte p ch))
+         (Ok 0))))
+
+;;; the comma before every element/key but the level's first, then in pretty
+;;; output the element's own line
+(defn js-sep [(p (ptr JsonSer))] (-> (Result i64 SerError))
+  (let [slot (primitive/index (field p comma) (load (field p depth)))]
+    (try (do
+           (if (= (primitive/cast i64 (load slot)) 1)
+               (try! (js-byte p #\,))
+               (do (store! slot (: 1 u8)) 0))
+           (js-newline p)))))
+
+(defn js-hexdig [(n i64)] (-> i64)
+  (if (< n 10) (+ n 48) (+ n 87)))
+
+;;; Length of the well-formed UTF-8 sequence starting at s[i] (1..4), or 0 when
+;;; the bytes there are not one (RFC 3629 §4 table: the lead byte and the range
+;;; of the SECOND byte exclude overlongs, surrogates and code points > U+10FFFF).
+(defn js-utf8-len [(s (slice u8)) (i i64)] (-> i64)
+  (let [n (len s)
+        b0 (primitive/cast i64 (get s i))
+        need (cond (< b0 128) 1
+                   (and (>= b0 194) (<= b0 223)) 2
+                   (and (>= b0 224) (<= b0 239)) 3
+                   (and (>= b0 240) (<= b0 244)) 4
+                   :else 0)
+        lo2 (cond (= b0 224) 160 (= b0 240) 144 :else 128)
+        hi2 (cond (= b0 237) 159 (= b0 244) 143 :else 191)
+        (mut ok) (and (> need 0) (<= (+ i need) n))
+        (mut k) 1]
+    (while (and (load ok) (< (load k) need))
+      (let [b (primitive/cast i64 (get s (+ i (load k))))
+            lo (if (= (load k) 1) lo2 128)
+            hi (if (= (load k) 1) hi2 191)]
+        (if (and (>= b lo) (<= b hi))
+            (store! k (+ (load k) 1))
+            (store! ok false))))
+    (if (load ok) need 0)))
+
+;;; Is every byte of `s` part of a well-formed UTF-8 sequence?
+(defn js-utf8-valid? [(s (slice u8))] (-> bool)
+  (let [n (len s)
+        (mut i) 0
+        (mut ok) true]
+    (while (and (load ok) (< (load i) n))
+      (let [k (js-utf8-len s (load i))]
+        (if (= k 0)
+            (store! ok false)
+            (store! i (+ (load i) k)))))
+    (load ok)))
+
+;;; "s" with JSON escaping: " \ and control bytes (named escapes, else \u00XX).
+;;; Malformed UTF-8 is Unrepresentable, checked before any byte is written.
+(defn js-esc [(p (ptr JsonSer)) (s (slice u8))] (-> (Result i64 SerError))
+  (try (do
+         (when (not (js-utf8-valid? s))
+           (return-from :try (Err (ser-err (Unrepresentable)))))
+         (try! (js-byte p #\"))
+         (let [n (len s)]
+           (for [i 0 n]
+             (let [c (primitive/cast i64 (get s i))]
+               (cond (= c 34)
+                       (do (try! (js-byte p #\\)) (try! (js-byte p #\")) 0)
+                     (= c 92)
+                       (do (try! (js-byte p #\\)) (try! (js-byte p #\\)) 0)
+                     (= c 10)
+                       (do (try! (js-byte p #\\)) (try! (js-byte p #\n)) 0)
+                     (= c 9)
+                       (do (try! (js-byte p #\\)) (try! (js-byte p #\t)) 0)
+                     (= c 13)
+                       (do (try! (js-byte p #\\)) (try! (js-byte p #\r)) 0)
+                     (= c 8)
+                       (do (try! (js-byte p #\\)) (try! (js-byte p #\b)) 0)
+                     (= c 12)
+                       (do (try! (js-byte p #\\)) (try! (js-byte p #\f)) 0)
+                     (< c 32)
+                       (do
+                         (try! (js-str p "\\u00"))
+                         (try! (js-byte p (js-hexdig (primitive/ishr c 4))))
+                         (try! (js-byte p (js-hexdig (primitive/iand c 15))))
+                         0)
+                     :else (do (try! (js-byte p c)) 0)))))
+         (js-byte p #\"))))
+
+(defn js-key [(p (ptr JsonSer)) (k (slice u8))] (-> (Result i64 SerError))
+  (try (do
+         (try! (js-sep p))
+         (try! (js-esc p k))
+         (try! (js-byte p #\:))
+         (if (= (.indent p) 0) (Ok 0) (js-byte p 32)))))
+
+(defn js-finite? [(x f64)] (-> bool)
+  (if (primitive/fcmp-eq x 0.0)
+      true
+      (not (primitive/fcmp-eq (primitive/fdiv 1.0 x) 0.0))))
+
+(impl Serializer JsonSer
+  (ser-null [(s (ptr JsonSer))] (-> (Result i64 SerError)) (js-str s "null"))
+  (ser-bool [(s (ptr JsonSer)) (v bool)]
+            (-> (Result i64 SerError))
+            (js-str s (if v "true" "false")))
+  (ser-i64 [(s (ptr JsonSer)) (v i64)]
+           (-> (Result i64 SerError))
+           (js-io (print-i (load (field s w)) v)))
+  (ser-u64 [(s (ptr JsonSer)) (v i64)]
+           (-> (Result i64 SerError))
+           (js-io (print-u (load (field s w)) v)))
+  (ser-f64 [(s (ptr JsonSer)) (v f64)]
+           (-> (Result i64 SerError))
+           (if (not (primitive/fcmp-eq v v))
+               (Err (ser-err (Unrepresentable)))  ; NaN
+               (if (not (js-finite? v))
+                   (Err (ser-err (Unrepresentable)))  ; +/- inf
+                   ; shortest round-trip text; it always has a '.' or an
+                   ; exponent, so it reads back as a float (and -0.0 as -0.0)
+                   (js-io (write-f64-shortest (load (field s w)) v)))))
+  (ser-str [(s (ptr JsonSer)) (v (slice u8))]
+           (-> (Result i64 SerError))
+           (js-esc s v))
+  (ser-bytes [(s (ptr JsonSer)) (v (slice u8))]
+             (-> (Result i64 SerError))
+             (Err (ser-err (Unrepresentable))))
+  (seq-begin [(s (ptr JsonSer)) (len i64)]
+             (-> (Result i64 SerError))
+             (js-open s #\[))
+  (seq-elem [(s (ptr JsonSer))] (-> (Result i64 SerError)) (js-sep s))
+  (seq-end [(s (ptr JsonSer))] (-> (Result i64 SerError)) (js-close s #\]))
+  (map-begin [(s (ptr JsonSer)) (len i64)]
+             (-> (Result i64 SerError))
+             (js-open s #\{))
+  (map-key [(s (ptr JsonSer)) (k (slice u8))]
+           (-> (Result i64 SerError))
+           (js-key s k))
+  (map-end [(s (ptr JsonSer))] (-> (Result i64 SerError)) (js-close s #\}))
+  (struct-begin [(s (ptr JsonSer)) (name (slice u8)) (nfields i64)]
+                (-> (Result i64 SerError))
+                (js-open s #\{))
+  (field-key [(s (ptr JsonSer)) (name (slice u8))]
+             (-> (Result i64 SerError))
+             (js-key s name))
+  (struct-end [(s (ptr JsonSer))] (-> (Result i64 SerError)) (js-close s #\}))
+  (variant-unit [(s (ptr JsonSer)) (sum (slice u8)) (tag (slice u8))]
+                (-> (Result i64 SerError))
+                (js-esc s tag))
+  (variant-begin [(s (ptr JsonSer))
+                  (sum (slice u8))
+                  (tag (slice u8))
+                  (nfields i64)]
+                 (-> (Result i64 SerError))
+                 (try (do
+                        (try! (js-open s #\{))
+                        (try! (js-key s tag))
+                        (js-open s #\{))))
+  (variant-end [(s (ptr JsonSer))]
+               (-> (Result i64 SerError))
+               (try (do
+                      (try! (js-close s #\}))
+                      (js-close s #\})))))
+
+; ============================ deserializer ==================================
+;;; A cursor over the token tape. `at` indexes the CURRENT value token; every
+;;; de-* consumes the value it decodes (advances past its whole subtree). `stk`
+;;; holds enclosing container token indices for struct/map/variant framing.
+(defstruct JsonDe
+  [(doc json/Doc) (at i64) (alc (dyn Allocator)) (stk (array i64 64)) (sp i64)])
+
+(defn jd-tok [(p (ptr JsonDe))] (-> json/Token)
+  (json/token (load (field p doc)) (load (field p at))))
+
+;;; Where the current value starts in the input: a string's opening quote, not its
+;;; first character. -1 once the cursor is past the last token.
+(defn jd-off [(p (ptr JsonDe))] (-> i64)
+  (if (>= (.at p) (json/token-count (.doc p)))
+      -1
+      (let [t (jd-tok p)]
+        (if (json/is-string? t) (- (.start t) 1) (.start t)))))
+
+;;; skip one token and its complete subtree (coil.json's preorder-tape walk,
+;;; reimplemented over its exported surface)
+(defn jd-skip [(d json/Doc) (i i64)] (-> i64)
+  (let [t (json/token d i)
+        k (json/kind t)]
+    (if (or (= k 4) (= k 5))  ; JSON-ARRAY / JSON-OBJECT
+        (let [(mut at) (+ i 1)
+              total
+                (if (= k 5)
+                    (* (json/child-count t) 2)
+                    (json/child-count t))]
+          (for [n 0 total]
+            (store! at (jd-skip d (load at))))
+          (load at))
+        (+ i 1))))
+
+(defn jd-adv! [(p (ptr JsonDe))] (-> i64)
+  (store! (field p at) (jd-skip (load (field p doc)) (load (field p at)))))
+
+(defn jd-push! [(p (ptr JsonDe)) (v i64)] (-> (Result i64 DeError))
+  (if (>= (load (field p sp)) 64)
+      (Err (de-err (NestedTooDeep) (jd-off p) "nesting too deep"))
+      (do
+        (store! (primitive/index (field p stk) (load (field p sp))) v)
+        (store! (field p sp) (+ (load (field p sp)) 1))
+        (Ok 0))))
+
+(defn jd-pop! [(p (ptr JsonDe))] (-> i64)
+  (store! (field p sp) (- (load (field p sp)) 1))
+  (load (primitive/index (field p stk) (load (field p sp)))))
+
+(defn jd-top [(p (ptr JsonDe))] (-> i64)
+  (load (primitive/index (field p stk) (- (load (field p sp)) 1))))
+
+; ---- string unescaping ------------------------------------------------------
+(defn jd-has-esc? [(s (slice u8))] (-> bool)
+  (let [n (len s)
+        (mut found) false]
+    (for [i 0 n]
+      (when (= (primitive/cast i64 (get s i)) 92)
+        (store! found true)
+        0))
+    (load found)))
+
+;;; Decode the ENCODED string bytes `raw`, which start at input offset `off`
+;;; (escapes validated by the parser): zero-copy when escape-free, else unescaped
+;;; into `a`. Surrogate pairs combine; a lone surrogate is BadString, located at
+;;; its escape.
+(defn jd-unescape [(a (dyn Allocator)) (raw (slice u8)) (off i64)] (-> (Result (slice u8)
+                                                                               DeError))
+  (match (json/unescape a raw off)
+    (Ok [decoded] (Ok decoded))
+    (Err [e] (Err (de-err (BadString) (json/error-offset e) "lone UTF-16 surrogate")))))
+
+;;; unescape-aware key comparison (keys sit ENCODED in the tape)
+(defn jd-key-eq [(p (ptr JsonDe)) (keytok json/Token) (want (slice u8))] (-> (Result bool
+                                                                                     DeError))
+  (let [raw (json/string-text (load (field p doc)) keytok)]
+    (if (not (jd-has-esc? raw))
+        (Ok (= raw want))
+        (try (let [decoded
+                     (try! (jd-unescape (load (field p alc))
+                                        raw
+                                        (load (field keytok start))))]
+               (Ok (= decoded want)))))))
+
+; ---- number parsing ---------------------------------------------------------
+;;; strict i64: an optional '-' and digits only ('.'/'e' -> not an integer);
+;;; accumulates negative so i64 MIN parses; overflow -> IntOutOfRange.
+(defn jd-int [(text (slice u8)) (off i64)] (-> (Result i64 DeError))
+  (try (let [n (len text)
+             _ (when (not (jd-int-text? text))
+                 (return-from :try
+                                (Err (de-err (ExpectedInt)
+                                             off
+                                             "number is not an integer"))))
+             neg (= (primitive/cast i64 (get text 0)) 45)
+             (mut acc) 0
+             (mut i)
+               (if (= (primitive/cast i64 (get text 0)) 45)
+                   1
+                   0)]
+         (while (< (load i) n)
+           (let [c (primitive/cast i64 (get text (load i)))]
+             (if (and (>= c 48) (<= c 57))
+                 (let [d (- c 48)]
+                   (if (< (load acc)
+                          (primitive/idiv (+ -9223372036854775808 d) 10))
+                       (return-from :try
+                                      (Err (de-err (IntOutOfRange)
+                                                   off
+                                                   "integer overflows i64")))
+                       (do
+                         (store! acc (- (* (load acc) 10) d))
+                         (store! i (+ (load i) 1))
+                         0)))
+                 (return-from :try
+                                (Err (de-err (ExpectedInt)
+                                             off
+                                             "number is not an integer"))))))
+         (if neg
+             (Ok (load acc))
+             (if (= (load acc) -9223372036854775808)
+                 (Err (de-err (IntOutOfRange) off "integer overflows i64"))
+                 (Ok (- 0 (load acc))))))))
+
+;;; strict u64 (result carried as i64 bits); '-' and non-digits rejected.
+(defn jd-uint [(text (slice u8)) (off i64)] (-> (Result i64 DeError))
+  (try (let [n (len text)
+             _ (when (not (jd-int-text? text))
+                 (return-from :try
+                                (Err (de-err (ExpectedInt)
+                                             off
+                                             "number is not an integer"))))
+             (mut acc) 0
+             (mut i) 0]
+         (when (= (primitive/cast i64 (get text 0)) 45)
+           (return-from :try
+                          (Err (de-err (IntOutOfRange)
+                                       off
+                                       "negative number for unsigned field"))))
+         (while (< (load i) n)
+           (let [c (primitive/cast i64 (get text (load i)))]
+             (if (and (>= c 48) (<= c 57))
+                 (let [d (- c 48)
+                       limit (primitive/udiv (primitive/isub -1 d) 10)]
+                   (if (> (primitive/cast u64 (load acc))
+                          (primitive/cast u64 limit))
+                       (return-from :try
+                                      (Err (de-err (IntOutOfRange)
+                                                   off
+                                                   "integer overflows u64")))
+                       (do
+                         (store! acc (+ (* (load acc) 10) d))
+                         (store! i (+ (load i) 1))
+                         0)))
+                 (return-from :try
+                                (Err (de-err (ExpectedInt)
+                                             off
+                                             "number is not an integer"))))))
+         (Ok (load acc)))))
+
+(defn jd-float [(p (ptr JsonDe)) (text (slice u8))] (-> f64)
+  (let [n (len text)
+        memory
+          (match (alloc [i8] (load (field p alc)) (+ n 1))
+            (Some [m] m)
+            (None []
+                  (do
+                    (oom-at c"JSON float buffer" (+ n 1))
+                    (slice::new (primitive/cast (ptr i8) 0) 0))))
+        buf (data memory)]
+    (for [i 0 n]
+      (store! (primitive/index buf i) (primitive/cast i8 (get text i))))
+    (store! (primitive/index buf n) (: 0 i8))
+    (let [v (strtod buf (primitive/cast (ptr (ptr i8)) 0))]
+      (alloc/free [i8] (load (field p alc)) memory)
+      v)))
+
+; ---- the Deserializer impl --------------------------------------------------
+(defn jd-expect [(p (ptr JsonDe)) (k i64) (kind DeErrorKind) (what (slice u8))] (-> (Result json/Token
+                                                                                    DeError))
+  (let [t (jd-tok p)]
+    (if (= (json/kind t) k)
+        (Ok t)
+        (Err (de-err kind (jd-off p) what)))))
+
+;;; is this number token's text integral (no '.' / 'e')?
+(defn jd-int-text? [(s (slice u8))] (-> bool)
+  (let [n (len s)
+        (mut isint) true]
+    (for [i 0 n]
+      (let [c (primitive/cast i64 (get s i))]
+        (when (or (= c 46)
+                  (or (= c 101) (= c 69)))
+          (store! isint false)
+          0)))
+    (load isint)))
+
+;;; does this number token read as an i64? An integer outside i64 peeks as a
+;;; float, so a dynamic reader (JVal) keeps it as the nearest f64; a typed i64
+;;; field still calls de-i64 and reports the overflow.
+(defn jd-i64-text? [(s (slice u8))] (-> bool)
+  (and (jd-int-text? s)
+       (match (jd-int s 0)
+         (Ok [_] true)
+         (Err [e] (match (.kind e) (IntOutOfRange [] false) (_ true))))))
+
+(impl Deserializer JsonDe
+  (de-kind [(d (ptr JsonDe))]
+           (-> i64)
+           (let [t (jd-tok d)
+                 k (json/kind t)]
+             (cond (= k 0) SD-K-NULL
+                   (= k 1) SD-K-BOOL
+                   (= k 2)
+                     (if (jd-i64-text? (json/number-text (load (field d doc)) t))
+                         SD-K-INT
+                         SD-K-FLOAT)
+                   (= k 3) SD-K-STR
+                   (= k 4) SD-K-SEQ
+                   (= k 5) SD-K-MAP
+                   :else SD-K-OTHER)))
+  (de-null? [(d (ptr JsonDe))]
+            (-> bool)
+            (if (json/is-null? (jd-tok d))
+                (do (jd-adv! d) true)
+                false))
+  (de-bool [(d (ptr JsonDe))]
+           (-> (Result bool DeError))
+           (try (let [t
+                        (try! (jd-expect d
+                                         1
+                                         (ExpectedBool)
+                                         ""))]
+                  (jd-adv! d)
+                  (Ok (json/bool t)))))
+  (de-i64 [(d (ptr JsonDe))]
+          (-> (Result i64 DeError))
+          (try (let [t
+                       (try! (jd-expect d
+                                        2
+                                        (ExpectedInt)
+                                        ""))
+                     v
+                       (try! (jd-int (json/number-text (load (field d doc)) t)
+                                     (load (field t start))))]
+                 (jd-adv! d)
+                 (Ok v))))
+  (de-u64 [(d (ptr JsonDe))]
+          (-> (Result i64 DeError))
+          (try (let [t
+                       (try! (jd-expect d
+                                        2
+                                        (ExpectedInt)
+                                        ""))
+                     v
+                       (try! (jd-uint (json/number-text (load (field d doc)) t)
+                                      (load (field t start))))]
+                 (jd-adv! d)
+                 (Ok v))))
+  (de-f64 [(d (ptr JsonDe))]
+          (-> (Result f64 DeError))
+          (try (let [t
+                       (try! (jd-expect d
+                                        2
+                                        (ExpectedFloat)
+                                        ""))
+                     v (jd-float d (json/number-text (load (field d doc)) t))]
+                 ; strtod saturates an out-of-range literal (1e999) to +-inf,
+                 ; which no JSON serializer can write back
+                 (when (not (js-finite? v))
+                   (return-from :try
+                                  (Err (de-err (BadNumber)
+                                               (load (field t start))
+                                               "number out of f64 range"))))
+                 (jd-adv! d)
+                 (Ok v))))
+  (de-str [(d (ptr JsonDe))]
+          (-> (Result (slice u8) DeError))
+          (try (let [t
+                       (try! (jd-expect d
+                                        3
+                                        (ExpectedString)
+                                        ""))
+                     s
+                       (try! (jd-unescape (load (field d alc))
+                                          (json/string-text (load (field d doc))
+                                                            t)
+                                          (load (field t start))))]
+                 (jd-adv! d)
+                 (Ok s))))
+  (de-bytes [(d (ptr JsonDe))]
+            (-> (Result (slice u8) DeError))
+            (Err (de-err (Unsupported) (jd-off d) "JSON has no bytes type")))
+  (de-seq-begin [(d (ptr JsonDe))]
+                (-> (Result i64 DeError))
+                (try (let [t
+                             (try! (jd-expect d
+                                              4
+                                              (ExpectedSeq)
+                                              ""))]
+                       ; arrays count toward the same 64-level limit as the
+                       ; serializer's, and as maps/structs here
+                       (try! (jd-push! d (load (field d at))))
+                       (store! (field d at) (+ (load (field d at)) 1))  ; first element (or past, if empty)
+                       (Ok (json/child-count t)))))
+  (de-seq-end [(d (ptr JsonDe))]
+              (-> (Result i64 DeError))
+              (do (jd-pop! d) (Ok 0)))  ; count-driven: decoding the last element already advanced past
+  (de-map-begin [(d (ptr JsonDe))]
+                (-> (Result i64 DeError))
+                (try (let [t
+                             (try! (jd-expect d
+                                              5
+                                              (ExpectedMap)
+                                              ""))]
+                       (try! (jd-push! d (load (field d at))))
+                       (Ok (json/child-count t)))))
+  (de-map-key [(d (ptr JsonDe)) (n i64)]
+              (-> (Result (slice u8) DeError))
+              (try (let [ki (json/object-key (load (field d doc)) (jd-top d) n)
+                         kt (json/token (load (field d doc)) ki)]
+                     (jd-unescape (load (field d alc))
+                                  (json/string-text (load (field d doc)) kt)
+                                  (load (field kt start))))))
+  (de-map-value [(d (ptr JsonDe)) (n i64)]
+                (-> (Result i64 DeError))
+                (do
+                  (store! (field d at)
+                          (json/object-value (load (field d doc)) (jd-top d) n))
+                  (Ok 0)))
+  (de-map-end [(d (ptr JsonDe))]
+              (-> (Result i64 DeError))
+              (do
+                (store! (field d at) (jd-skip (load (field d doc)) (jd-pop! d)))
+                (Ok 0)))
+  (de-struct-begin [(d (ptr JsonDe)) (name (slice u8))]
+                   (-> (Result i64 DeError))
+                   (try (let [t (try! (jd-expect d 5 (ExpectedObject) name))]
+                          (try! (jd-push! d (load (field d at))))
+                          (Ok (json/child-count t)))))
+  (de-field [(d (ptr JsonDe)) (name (slice u8))]
+            (-> (Result bool DeError))
+            (try (let [doc (load (field d doc))
+                       obj (jd-top d)
+                       t (json/token doc obj)
+                       n (json/child-count t)
+                       (mut found) false]
+                   (for [i 0 n]
+                     (when (not (load found))
+                       (let [ki (json/object-key doc obj i)]
+                         (when (try! (jd-key-eq d (json/token doc ki) name))
+                           (store! (field d at) (+ ki 1))
+                           (store! found true)
+                           0))
+                       0))
+                   (Ok (load found)))))
+  (de-struct-end [(d (ptr JsonDe))]
+                 (-> (Result i64 DeError))
+                 (do
+                   (store! (field d at)
+                           (jd-skip (load (field d doc)) (jd-pop! d)))
+                   (Ok 0)))
+  (de-variant [(d (ptr JsonDe))]
+              (-> (Result (slice u8) DeError))
+              (let [t (jd-tok d)]
+                (cond (json/is-string? t)  ; unit variant: a bare tag string
+                        (try (let [tag
+                                     (try! (jd-unescape (load (field d alc))
+                                                        (json/string-text (load (field d
+                                                                                       doc))
+                                                                          t)
+                                                        (load (field t start))))]
+                               ; Stay ON the string: a payload variant's
+                               ; de-struct-begin then sees a string and fails,
+                               ; instead of decoding whatever token follows it
+                               ; (or reading past the end of the tape). A unit
+                               ; variant reads nothing more, so `at` is still on
+                               ; the tag when de-variant-end steps past it.
+                               (try! (jd-push! d -1))
+                               (Ok tag)))
+                      (json/is-object? t)  ; {"Tag": payload}
+                        (if (!= (json/child-count t) 1)
+                            (Err (de-err (ExpectedVariant)
+                                         (jd-off d)
+                                         "expected exactly one variant tag"))
+                            (try (let [obj (load (field d at))
+                                       ki
+                                         (json/object-key (load (field d doc))
+                                                          obj
+                                                          0)
+                                       kt (json/token (load (field d doc)) ki)
+                                       tag
+                                         (try! (jd-unescape (load (field d alc))
+                                                            (json/string-text (load (field d
+                                                                                           doc))
+                                                                              kt)
+                                                            (load (field kt
+                                                                         start))))]
+                                   (try! (jd-push! d obj))
+                                   (store! (field d at) (+ ki 1))
+                                   (Ok tag))))
+                      :else
+                        (Err (de-err (ExpectedVariant)
+                                     (jd-off d)
+                                     "expected a variant (string or 1-key object)")))))
+  (de-variant-end [(d (ptr JsonDe))]
+                  (-> (Result i64 DeError))
+                  (let [v (jd-pop! d)
+                        doc (load (field d doc))]
+                    (if (>= v 0)
+                        ; {"Tag": payload}: a unit variant reads nothing, leaving
+                        ; `at` on the payload. Only `null` may stand for "no
+                        ; payload"; anything else is data the variant would drop.
+                        (let [payload (+ (json/object-key doc v 0) 1)]
+                          (if (and (= (load (field d at)) payload)
+                                   (not (json/is-null? (json/token doc payload))))
+                              (Err (de-err (ExpectedVariant)
+                                           (.start (json/token doc payload))
+                                           "unit variant has a payload"))
+                              (do
+                                (store! (field d at) (jd-skip doc v))
+                                (Ok 0))))
+                        (do
+                          (store! (field d at) (+ (load (field d at)) 1))  ; past the bare tag
+                          (Ok 0)))))
+  (de-alloc [(d (ptr JsonDe))]
+            (-> (dyn Allocator))
+            (load (field d alc)))
+  (de-offset [(d (ptr JsonDe))] (-> i64) (jd-off d)))
+
+; ============================ conveniences ==================================
+;;; Serialize `x` as JSON to any Writer.
+(defn to-json [(T Serialize)] [(x T) (w (ptr Writer))] (-> (Result i64 SerError))
+  (to-json-indented x w 0))
+
+;;; Serialize `x` as JSON to any Writer, each element and member on its own line,
+;;; indented `indent` spaces per level (0 is `to-json`'s compact form).
+(defn to-json-indented [(T Serialize)] [(x T) (w (ptr Writer)) (indent i64)] (-> (Result i64 SerError))
+  (let [js (primitive/alloc-stack JsonSer)]
+    (store! js (primitive/zeroed JsonSer))
+    (store! (field js w) w)
+    (store! (field js indent) (if (< indent 0) 0 indent))
+    (ser x (primitive/make-dyn Serializer js))))
+
+;;; Serialize `x` to a string allocated from `a`, which the caller frees with `a`.
+;;; On failure nothing stays allocated.
+(defn to-json-str [(T Serialize)] [(a (dyn Allocator)) (x T)] (-> (Result (slice u8) SerError))
+  (to-json-str-indented a x 0))
+
+;;; `to-json-str` with `to-json-indented`'s layout: two spaces is `(to-json-str-indented a x 2)`.
+(defn to-json-str-indented [(T Serialize)] [(a (dyn Allocator)) (x T) (indent i64)] (-> (Result (slice u8) SerError))
+  (let [g (primitive/alloc-stack GrowBuf)
+        w (primitive/alloc-stack Writer)]
+    (grow-writer w g a)
+    (grow-result g (to-json-indented x w indent))))
+
+;;; Parse + decode one complete JSON document into a T.
+(defn from-json [(T Deserialize)] [(a (dyn Allocator)) (src (slice u8))] (-> (Result T
+                                                                                     DeError))
+  (match (json/parse a src)
+    (Err [pe]
+         (Err (if (= (json/error-code pe) 11)
+                  (de-err (NestedTooDeep) (json/error-offset pe) "nesting too deep")
+                  (de-err (Malformed) (json/error-offset pe) "invalid JSON"))))
+    (Ok [doc]
+        (let [dd (primitive/alloc-stack JsonDe)
+              slot (primitive/alloc-stack T)]
+          (store! dd (primitive/zeroed JsonDe))
+          (store! (field dd doc) doc)
+          (store! (field dd at) 0)
+          (store! (field dd alc) a)
+          (let [r (de slot (primitive/make-dyn Deserializer dd))]
+            ; decoded values borrow `src` or `a`, never the tape
+            (json/doc-free! (mut (field dd doc)))
+            (match r
+              (Err [e] (Err e))
+              (Ok [_] (Ok (load slot)))))))))

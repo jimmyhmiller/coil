@@ -1,0 +1,858 @@
+(module coil.lint.modernize)
+(import "coil.primitive" :as primitive)
+(import "coil.meta" :as meta)
+
+; Where to look and what a name resolves to — see names.coil. `mz-head?` is only
+; for core syntax and for names that no longer resolve to anything.
+(import "coil.lint.names" :as names)
+
+; Project-default modernization lint. These rewrites preserve types and evaluation
+; order: integer Eq/Ord is implemented for every width, and load/store!/field are
+; direct coil.core aliases of the same lowering operations.
+;
+; It does not walk the program. Each rule starts from the forms the compiler filed
+; under what the rule is about: the calls resolved to a primitive or operator
+; (names/ln-calls-of), the references to a type (meta/references-to), and the
+; forms headed by core syntax or by a name that resolves to nothing any more
+; (meta/forms-headed). What a rule needs to know about one such form — its type,
+; the impl or `let` around it — it asks about that form.
+(defn mz-head? [(f Code) (name Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (and (not (primitive/code-vector? f))
+            (and (> (primitive/code-count f) 0)
+                 (primitive/code-eq (primitive/code-nth f 0) name)))))
+
+; A metal comparison contextually types integer literals to the other operand's
+; width, and so an operation on literals alone (names/ln-literal-typed?). Trait
+; dispatch happens before that coercion, so preserve the inferred width explicitly
+; when translating `icmp-*` to a clean operator. A literal already defaulting to
+; i64 needs nothing; the ascription is `:`, so the rewrite does not keep the
+; module tied to coil.primitive.
+(defn mz-cmp-arg [(arg Code) (ty Code)] (-> Code)
+  (if (or (= ty `:unknown) (= ty `i64) (not (names/ln-literal-typed? arg)))
+      arg
+      (mz-ascribe-lead arg ty)))
+
+;;; A context-typed operation with its LEADING literal ascribed `ty`:
+;;; `(primitive/ishl 1 3)` as `(primitive/ishl (: 1 u32) 3)`, which types the whole
+;;; operation, rather than an ascription wrapped around it that would outlast the
+;;; operation's own rewrite to `<<`.
+(defn mz-ascribe-lead [(arg Code) (ty Code)] (-> Code)
+  (if (primitive/code-list? arg)
+      `(~(get arg 0) ~(mz-ascribe-lead (get arg 1) ty) ~(get arg 2))
+      `(: ~arg ~ty)))
+
+;;; A cast of a literal is an ascription. `(cast u32 126)`, `(primitive/cast u32
+;;; 126)` and `(: 126 u32)` check to the same conversion of the same literal
+;;; (check.coil's `coerce-lit`), but only the ascription refuses a literal its type
+;;; cannot hold. So the rewrite is made only where the cast keeps the value: an
+;;; integer literal in the range of a standard integer type, or a float literal to
+;;; f32 or f64. There the conversion cannot truncate, nor fail coil.safety's
+;;; checked `cast`. `(primitive/cast u8 -1)`, which is a cast for its truncation,
+;;; keeps it; so does an integer literal cast to a float, which wants a float
+;;; literal instead. A cast to the literal's own default type, `(cast i64 5)` or
+;;; `(cast f64 1.5)`, is the bare literal: wherever that cast compiles, the
+;;; literal alone takes the same type. `_` when `f` is not such a cast.
+(defn mz-literal-cast-replacement [(f Code)] (-> Code)
+  (if (= (primitive/code-count f) 3)
+      (let [ty (primitive/code-nth f 1)
+            x (primitive/code-nth f 2)]
+        (cond (not (mz-literal-keeps-value? x ty)) `_
+              (= ty (if (primitive/code-int? x) `i64 `f64)) x
+              :else `(: ~x ~ty)))
+      `_))
+
+(defn mz-literal-keeps-value? [(x Code) (ty Code)] (-> bool)
+  (cond (primitive/code-int? x) (mz-int-in-range? (primitive/code-int x) ty)
+        (primitive/code-float? x) (or (= ty `f32) (= ty `f64))
+        :else false))
+
+(defn mz-int-in-range? [(n i64) (ty Code)] (-> bool)
+  (cond (= ty `i8) (and (>= n -128) (<= n 127))
+        (= ty `i16) (and (>= n -32768) (<= n 32767))
+        (= ty `i32) (and (>= n -2147483648) (<= n 2147483647))
+        (or (= ty `i64) (= ty `i128)) true
+        (= ty `u8) (and (>= n 0) (<= n 255))
+        (= ty `u16) (and (>= n 0) (<= n 65535))
+        (= ty `u32) (and (>= n 0) (<= n 4294967295))
+        (or (= ty `u64) (= ty `u128)) (>= n 0)
+        :else false))
+
+;;; The type the checker inferred for F, if it inferred one.
+(defn mz-type-of [(f Code)] (-> (Option Code))
+  (match (primitive/type-of f)
+    (primitive/TypeIs [t] (Some t))
+    (primitive/TypeUnknown [] (None [Code]))))
+
+;;; The type an integer comparison compares: its first operand that is not
+;;; context-typed (a literal takes its width from the other side).
+(defn mz-cmp-type [(f Code)] (-> (Option Code))
+  (let [a (get f 1)]
+    (mz-type-of (if (names/ln-literal-typed? a) (get f 2) a))))
+
+(defn mz-std-int? [(ty Code)] (-> bool)
+  (or (= ty `i8) (= ty `i16)
+      (= ty `i32) (= ty `i64)
+      (= ty `u8) (= ty `u16)
+      (= ty `u32) (= ty `u64)))
+
+;;; Does the operator the comparison `kind` (1-6) becomes exist for `ty`? The
+;;; prelude implements Eq and Ord for the eight standard integer widths and for
+;;; pointers, and Eq for bool; an `i7` or `i128` compare has no operator and keeps
+;;; its primitive. (A suggestion that does not compile reverts the whole round.)
+(defn mz-cmp-supported? [(kind i64) (ty Code)] (-> bool)
+  (or (mz-std-int? ty)
+      (mz-head? ty `ptr)
+      (and (<= kind 2) (= ty `bool))))
+
+;;; Inside `(impl Eq i8 (= … (icmp-eq a b)))` the primitive IS `=` on i8.
+(defn mz-defines-cmp? [(impl-form Code) (ty Code)] (-> bool)
+  (and (mz-head? impl-form `impl)
+       (let [at (if (primitive/code-vector? (get impl-form 1)) 2 1)
+             trait (get impl-form at)]
+         (and (or (= trait `Eq) (= trait `Ord))
+              (< (+ at 1) (len impl-form))
+              (= (get impl-form (+ at 1)) ty)))))
+
+;;; The `impl` form F is in, or `_`.
+(defn mz-impl-around [(f Code)] (-> Code)
+  (block :found
+    (for up (iter (names/ln-ancestors f))
+      (when (mz-head? up `impl) (break :found up)))
+    `_))
+
+; 1-6 are the integer comparisons, each the primitive it rewrites.
+(defn mz-compares [] (-> Code)
+  `((1 coil.primitive.icmp-eq) (2 coil.primitive.icmp-ne) (3 coil.primitive.icmp-lt)
+    (4 coil.primitive.icmp-le) (5 coil.primitive.icmp-gt) (6 coil.primitive.icmp-ge)))
+
+;;; The operator a comparison rewrite inserts, and the spellings that can say it,
+;;; plainest first (see `names/ln-spelling-at`).
+(defn mz-compare-target [(kind i64)] (-> (slice u8))
+  (cond (= kind 2) "coil.core.!="
+        (= kind 3) "coil.core.<"
+        (= kind 4) "coil.core.<="
+        (= kind 5) "coil.core.>"
+        (= kind 6) "coil.core.>="
+        :else "coil.core.="))
+
+(defn mz-compare-spellings [(kind i64)] (-> Code)
+  (cond (= kind 2) `(!= coil.core.!=)
+        (= kind 3) `(< Ord::< coil.core.<)
+        (= kind 4) `(<= Ord::<= coil.core.<=)
+        (= kind 5) `(> Ord::> coil.core.>)
+        (= kind 6) `(>= Ord::>= coil.core.>=)
+        :else `(= Eq::= coil.core.=)))
+
+;;; `_` when no spelling of the operator reaches it at `f`.
+(defn mz-replacement [(f Code) (kind i64)] (-> Code)
+  (let [op (names/ln-spelling-at f (mz-compare-spellings kind) (mz-compare-target kind))]
+    (if (= op `_)
+        `_
+        (match (mz-cmp-type f)
+          (Some [ty]
+            `(~op ~(mz-cmp-arg (primitive/code-nth f 1) ty)
+                  ~(mz-cmp-arg (primitive/code-nth f 2) ty)))
+          (None [] `_)))))
+
+; The collection traits are the public vocabulary; the representation-specific
+; functions remain available for implementing those traits and for low-level
+; code that genuinely needs a representation operation. Calls may carry an
+; explicit type-argument vector, so take operands from the tail instead of from
+; fixed positions.
+(defn mz-collections [] (-> Code)
+  ; Len, Get, and Code equality, which has the same whole-tree equality semantics
+  ; as Eq Code
+  `((1 coil.primitive.code-count) (3 coil.primitive.code-nth) (7 coil.primitive.code-eq)))
+
+; `code-list-push!` deliberately is not a leaf rewrite. It mutates through a
+; by-value handle, while Push requires a mutable place; changing the call alone
+; would reject an immutable binding.
+(defn mz-tail-arg [(f Code) (from-end i64)] (-> Code)
+  (primitive/code-nth f (- (primitive/code-count f) from-end)))
+
+;;; The trait method (or function) a collection rewrite inserts, and the spellings
+;;; that can say it, plainest first (see `names/ln-spelling-at`).
+(defn mz-collection-target [(kind i64)] (-> (slice u8))
+  (cond (= kind 1) "coil.core.len"
+        (= kind 3) "coil.core.get"
+        :else "coil.core.="))
+
+(defn mz-collection-spellings [(kind i64)] (-> Code)
+  (cond (= kind 1) `(len Len::len)
+        (= kind 3) `(get Get::get)
+        :else `(= Eq::=)))
+
+;;; `_` when no spelling of the method reaches it at `f`.
+(defn mz-collection-replacement [(f Code) (kind i64)] (-> Code)
+  (let [op (names/ln-spelling-at f (mz-collection-spellings kind) (mz-collection-target kind))]
+    (cond (= op `_) `_
+          (= kind 1) `(~op ~(mz-tail-arg f 1))
+          (= kind 3) `(~op ~(mz-tail-arg f 2) ~(mz-tail-arg f 1))
+          :else `(~op ~(mz-tail-arg f 2) ~(mz-tail-arg f 1)))))
+
+; These names were briefly auto-referred from coil.core. Static storage is now an
+; explicitly low-level primitive; stack storage needs the whole-expression migration
+; below, and heap ownership needs box/typed allocation rather than a token rewrite.
+(defn mz-ambient-replacement [(f Code)] (-> Code)
+  (cond (mz-alloc-head? f `static)
+          `(primitive/alloc-static ~(primitive/code-nth f 1))
+        (mz-head? f `iand)
+          `(primitive/iand ~(primitive/code-nth f 1) ~(primitive/code-nth f 2))
+        (mz-head? f `ior)
+          `(primitive/ior ~(primitive/code-nth f 1) ~(primitive/code-nth f 2))
+        (mz-head? f `ixor)
+          `(primitive/ixor ~(primitive/code-nth f 1) ~(primitive/code-nth f 2))
+        (mz-head? f `ishl)
+          `(primitive/ishl ~(primitive/code-nth f 1) ~(primitive/code-nth f 2))
+        (mz-head? f `ishr)
+          `(primitive/ishr ~(primitive/code-nth f 1) ~(primitive/code-nth f 2))
+        (mz-head? f `udiv)
+          `(primitive/udiv ~(primitive/code-nth f 1) ~(primitive/code-nth f 2))
+        (mz-head? f `urem)
+          `(primitive/urem ~(primitive/code-nth f 1) ~(primitive/code-nth f 2))
+        (mz-head? f `fcmp-eq)
+          `(primitive/fcmp-eq ~(primitive/code-nth f 1)
+                              ~(primitive/code-nth f 2))
+        (mz-head? f `fcmp-ne)
+          `(primitive/fcmp-ne ~(primitive/code-nth f 1)
+                              ~(primitive/code-nth f 2))
+        (mz-head? f `fcmp-lt)
+          `(primitive/fcmp-lt ~(primitive/code-nth f 1)
+                              ~(primitive/code-nth f 2))
+        (mz-head? f `fcmp-le)
+          `(primitive/fcmp-le ~(primitive/code-nth f 1)
+                              ~(primitive/code-nth f 2))
+        (mz-head? f `fcmp-gt)
+          `(primitive/fcmp-gt ~(primitive/code-nth f 1)
+                              ~(primitive/code-nth f 2))
+        (mz-head? f `fcmp-ge)
+          `(primitive/fcmp-ge ~(primitive/code-nth f 1)
+                              ~(primitive/code-nth f 2))
+        :else `0))
+
+; `(stack T)` / `(static T)` / `(heap T)` take exactly ONE argument, so a form with
+; any other arity is not the ambient allocator being called and must not be rewritten.
+; Without this, `(heap)` — an ordinary zero-arg call to a function someone named
+; `heap` — was rewritten to `(alloc/heap u8)`, silently turning a bump-arena base
+; address into a fresh one-byte allocation and SIGBUS-ing at run time
+; (src/experiments/gc-dialect/arena.coil).
+(defn mz-alloc-head? [(f Code) (name Code)] (-> bool)
+  (and (mz-head? f name) (= (primitive/code-count f) 2)))
+
+(defn mz-ambient? [(f Code)] (-> bool)
+  (or (mz-alloc-head? f `static)
+      (or (mz-head? f `iand)
+          (mz-head? f `ior)
+          (mz-head? f `ixor)
+          (mz-head? f `ishl)
+          (mz-head? f `ishr)
+          (mz-head? f `udiv)
+          (mz-head? f `urem)
+          (mz-head? f `fcmp-eq)
+          (mz-head? f `fcmp-ne)
+          (mz-head? f `fcmp-lt)
+          (mz-head? f `fcmp-le)
+          (mz-head? f `fcmp-gt)
+          (mz-head? f `fcmp-ge))))
+
+; Serde's original four derive entry points were replaced by the registry-backed
+; `(derive Trait... Type)` form. Keep this migration in the default lint profile:
+; otherwise an old derive is unknown during lint's post-fix validation, which makes
+; the transactional fixer roll back the repair that would have made it valid.
+;
+; Spelling-matched on purpose, not an oversight of the resolver above: these macros
+; no longer exist in any module, so there is no owner for `ln-is?` to resolve them
+; against. The only thing left to recognize is the old text.
+(defn mz-legacy-derive? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (and (>= (primitive/code-count f) 2)
+            (or (mz-head? f `derive-serde)
+                (or (mz-head? f `derive-serde-sum)
+                    (or (mz-head? f `derive-serialize)
+                        (mz-head? f `derive-deserialize)))))))
+
+;;; A growable Code list, not `(~x ~@(self …)): re-splicing the recursion's
+;;; result copies the suffix at every level — quadratic in the tail length
+;;; (docs/design/META_MEMORY.md).
+(defn mz-code-tail [(f Code) (i i64) (n i64)] (-> Code)
+  (let [out (primitive/code-list-new)
+        (mut k) i]
+    (loop (if (>= (load k) n)
+              (break)
+              (do
+                (primitive/code-list-push! out (primitive/code-nth f (load k)))
+                (store! k (primitive/iadd (load k) 1)))))
+    (primitive/code-list-done out)))
+
+;;; `or` is a variadic short-circuiting syntax form. Nested `or` operands preserve
+;;; exactly the same left-to-right evaluation order when spliced into their parent,
+;;; so collapse the whole connected tree in one suggestion instead of making the
+;;; transactional fixer rediscover one binary layer per round.
+(defn mz-nested-or? [(f Code)] (-> bool)
+  (and (mz-head? f `or)
+       (mz-or-child? f 1 (primitive/code-count f))))
+
+(defn mz-or-child? [(f Code) (i i64) (n i64)] (-> bool)
+  (if (>= i n)
+      false
+      (or (mz-head? (primitive/code-nth f i) `or)
+          (mz-or-child? f (+ i 1) n))))
+
+(defn mz-flatten-or-into [(f Code) (out CodeBuilder)] (-> CodeBuilder)
+  (mz-flatten-or-tail f out 1 (primitive/code-count f)))
+
+(defn mz-flatten-or-tail [(f Code) (out CodeBuilder) (i i64) (n i64)] (-> CodeBuilder)
+  (if (>= i n)
+      out
+      (let [operand (primitive/code-nth f i)]
+        (do
+          (if (mz-head? operand `or)
+              (mz-flatten-or-into operand out)
+              (primitive/code-list-push! out operand))
+          (mz-flatten-or-tail f out (+ i 1) n)))))
+
+(defn mz-flatten-or [(f Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    ; The one final splice is semantically important as well as linear-time: it
+    ; marks the reused operands as transported author syntax, so suggestion
+    ; rendering preserves spellings such as `` `icmp-lt `` verbatim.
+    `(or ~@(primitive/code-list-done (mz-flatten-or-into f out)))))
+
+;;; The bitwise operators are variadic too (`(| a b c)` folds to `(| (| a b) c)`),
+;;; and on the standard integer types they are associative, so a nested chain of
+;;; one of them is the same value flattened, its operands evaluated in the same
+;;; order. Not `+ - *`: `-` is not associative, and under coil.safety `+` and `*`
+;;; check each intermediate result, so regrouping changes which one can overflow.
+;;; Nor a user type's `BitOr`, which promises no associativity.
+;;; The core operator `f` calls (`coil.core.|`, `&` or `^`), in any spelling that
+;;; reaches it, or `_`.
+(defn mz-bitwise-op [(f Code)] (-> Code)
+  (if (or (not (primitive/code-list? f)) (primitive/code-vector? f) (= (len f) 0)
+          (not (primitive/code-sym? (get f 0))))
+      `_
+      (match (meta/source-binding (get f 0))
+        (primitive/BindsGlobal [r]
+          (if (or (= r `coil.core.|) (= r `coil.core.&) (= r `coil.core.^)) r `_))
+        (_ `_))))
+
+;;; Does `f` call a bitwise operator on a standard integer type with an operand
+;;; that calls the same one?
+(defn mz-nested-bitwise? [(f Code)] (-> bool)
+  (let [op (mz-bitwise-op f)]
+    (and (not (= op `_))
+         (match (mz-type-of f) (Some [t] (mz-std-int? t)) (None [] false))
+         (block :found
+           (for [i 1 (primitive/code-count f)]
+             (let [x (primitive/code-nth f i)]
+               (when (= (mz-bitwise-op x) op)
+                 (break :found true))))
+           false))))
+
+(defn mz-flatten-bitwise-into [(f Code) (op Code) (out CodeBuilder)] (-> CodeBuilder)
+  (for [i 1 (primitive/code-count f)]
+    (let [x (primitive/code-nth f i)]
+      (if (= (mz-bitwise-op x) op)
+          (mz-flatten-bitwise-into x op out)
+          (primitive/code-list-push! out x))))
+  out)
+
+(defn mz-flatten-bitwise [(f Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    `(~(primitive/code-nth f 0)
+      ~@(primitive/code-list-done (mz-flatten-bitwise-into f (mz-bitwise-op f) out)))))
+
+(defn mz-trait-spec [(trait Code) (f Code)] (-> Code)
+  (let [n (primitive/code-count f)]
+    (if (= n 2) trait `(~trait ~@(mz-code-tail f 2 n)))))
+
+(defn mz-derive-replacement [(f Code)] (-> Code)
+  (let [target (primitive/code-nth f 1)]
+    (cond (or (mz-head? f `derive-serde) (mz-head? f `derive-serde-sum))
+            `(derive ~(mz-trait-spec `Serialize f)
+                     ~(mz-trait-spec `Deserialize f)
+                     ~target)
+          (mz-head? f `derive-serialize)
+            `(derive ~(mz-trait-spec `Serialize f) ~target)
+          :else `(derive ~(mz-trait-spec `Deserialize f) ~target))))
+
+;;; Stack cells: `(alloc/stack T)` is the legacy spelling of `primitive/alloc-stack`,
+;;; and both migrate to a mutable local (see the general stack-cell migration below).
+;;; One rewrite per fixer round keeps binding identity and source spans simple; the
+;;; transactional fixer recompiles before applying the next one. coil.alloc no
+;;; longer defines `stack`, so a legacy call resolves to nothing: it is recognized
+;;; by its spelling, through the module's own imports of coil.alloc (`legacy`, the
+;;; heads mz-legacy-stack-heads lists).
+(defn mz-legacy-stack-call? [(f Code) (legacy Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (not (primitive/code-vector? f))
+       (= (primitive/code-count f) 2)
+       (block :found
+         (for h (iter legacy) (when (= (get f 0) h) (break :found true)))
+         false)))
+
+(defn mz-stack-call? [(f Code) (legacy Code)] (-> bool)
+  (or (mz-legacy-stack-call? f legacy)
+      (and (primitive/code-list? f)
+           (= (primitive/code-count f) 2)
+           (names/ln-calls? f "coil.primitive.alloc-stack"))))
+
+;;; How module M can spell coil.alloc's old `stack`: under each alias it imports
+;;; coil.alloc as, bare when it refers the name, and fully qualified.
+(defn mz-legacy-stack-heads [(m Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (primitive/code-list-push! out `coil.alloc/stack)
+    (for record (iter (names/ln-view (meta/imports m)))
+      (when (= (meta/import-target record) `coil.alloc)
+        (let [f (meta/import-node record)]
+          (when (names/ln-has-clause? f `:as)
+            (primitive/code-list-push! out (primitive/code-symbol (names/ln-clause f `:as) "/stack"))
+            0)
+          (when (and (names/ln-has-clause? f `:use)
+                     (let [uses (names/ln-clause f `:use)]
+                       (or (= uses `*)
+                           (and (primitive/code-vector? uses)
+                                (block :named
+                                  (for u (iter uses) (when (= u `stack) (break :named true)))
+                                  false)))))
+            (primitive/code-list-push! out `stack)
+            0))
+        0))
+    (primitive/code-list-done out)))
+
+; `set!` and `store!` are core names — auto-referred into every module — so their
+; spelling is universal; the coil.primitive spelling resolves.
+(defn mz-store? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (= (primitive/code-count f) 3)
+       (or (mz-head? f `set!)
+           (mz-head? f `store!)
+           (names/ln-calls? f "coil.primitive.store!"))))
+
+(defn mz-mentions-binding? [(f Code) (target Code) (bid i64)] (-> bool)
+  (if (primitive/code-sym? f)
+      (or (and (!= bid 0) (= (primitive/binding-of f) bid))
+          (primitive/code-eq f target))
+      (if (primitive/code-list? f)
+          (mz-kid-mentions-binding? f target bid 0 (primitive/code-count f))
+          false)))
+
+(defn mz-kid-mentions-binding? [(f Code)
+                                (target Code)
+                                (bid i64)
+                                (i i64)
+                                (n i64)] (-> bool)
+  (if (>= i n)
+      false
+      (if (mz-mentions-binding? (primitive/code-nth f i) target bid)
+          true
+          (mz-kid-mentions-binding? f target bid (+ i 1) n))))
+
+(defn mz-target-symbol? [(f Code) (target Code) (bid i64)] (-> bool)
+  (and (primitive/code-sym? f)
+       (if (!= bid 0)
+           (= (primitive/binding-of f) bid)
+           (primitive/code-eq f target))))
+
+;;; ---- general stack-cell migration -------------------------------------------
+;;;
+;;;   (let [… x (primitive/alloc-stack T) …] (store! x v) body…)
+;;;   -> (let [… (mut x) v …] body′…)
+;;;
+;;; A mutable local IS frame storage with an address, so a stack cell becomes one
+;;; whenever every use of the cell has a local spelling: `(load x)` is `x`, a store
+;;; is `(set! x v)`, field access `(.f x)` reads the local in place, and handing
+;;; the cell to a function or extern is `(mut x)`, which passes the local's address
+;;; as the pointer. Without an initializing store the local starts `(zeroed T)`.
+;;; Any other use (the cell as a value, in `field`/`index`, as a direct macro or
+;;; special-form operand, captured by a `fn`, inside a template) keeps the cell.
+;;;
+;;; A cell never runs Drop and a local does, so a type that owns anything keeps its
+;;; cell: one that implements Drop, holds a field or variant that does, or that
+;;; the lint cannot see into (asked of the checked program via code-type-traits).
+
+(defn mz-scalar-type? [(ty Code)] (-> bool)
+  (and (primitive/code-sym? ty)
+       (let [s (primitive/code-sym ty)]
+         (or (= s "bool") (= s "isize") (= s "usize")
+             (and (> (len s) 1)
+                  (let [c (cast i64 (get s 0))]
+                    (or (= c 105) (= c 117) (= c 102))))))))  ; i… u… f…
+
+(defn mz-traits-have? [(traits Code) (name (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (when (primitive/code-list? traits)
+      (for [i 0 (len traits)]
+        (when (and (primitive/code-sym? (get traits i))
+                   (= (primitive/code-sym (get traits i)) name))
+          (set! found true))))
+    found))
+
+;;; May a value of type `ty` (a type as type-of reports it) own something?
+;;; Unknown answers yes.
+(defn mz-owner? [(ty Code) (depth i64)] (-> bool)
+  (cond (> depth 8) true
+        (mz-scalar-type? ty) false
+        (and (primitive/code-list? ty) (> (len ty) 0)
+             (or (mz-head? ty `ptr) (mz-head? ty `slice) (mz-head? ty `fnptr)
+                 (mz-head? ty `ref) (mz-head? ty `mut)))
+          false
+        (and (mz-head? ty `array) (= (len ty) 3)) (mz-owner? (get ty 1) (+ depth 1))
+        :else
+          (match (primitive/code-type-traits ty)
+            (primitive/TraitsUnknown [] true)
+            (primitive/TraitsAre [traits]
+              (cond (mz-traits-have? traits "coil.core.Drop") true
+                    (mz-traits-have? traits "coil.core.Copy") false
+                    (not (primitive/code-sym? ty)) true
+                    :else
+                      (match (primitive/code-type-shape ty)
+                        (primitive/StructShape []
+                          (let [(mut owns) false]
+                            (for [i 0 (primitive/code-field-count ty)]
+                              (when (mz-owner? (primitive/code-field-qtype ty i) (+ depth 1))
+                                (set! owns true)))
+                            owns))
+                        (primitive/SumShape []
+                          (let [(mut owns) false]
+                            (for [v 0 (primitive/code-variant-count ty)]
+                              (for [i 0 (primitive/code-variant-fields ty v)]
+                                (when (mz-owner? (primitive/code-variant-field-type ty v i) (+ depth 1))
+                                  (set! owns true))))
+                            owns))
+                        (primitive/UnknownShape [] true)))))))
+
+(defn mz-special-form? [(f Code)] (-> bool)
+  (or (mz-head? f `if) (mz-head? f `do) (mz-head? f `when) (mz-head? f `unless)
+      (mz-head? f `cond) (mz-head? f `case) (mz-head? f `let) (mz-head? f `let*)
+      (mz-head? f `loop) (mz-head? f `while) (mz-head? f `for) (mz-head? f `block)
+      (mz-head? f `return-from) (mz-head? f `break) (mz-head? f `continue)
+      (mz-head? f `and) (mz-head? f `or) (mz-head? f `not) (mz-head? f `match)
+      (mz-head? f `scope) (mz-head? f `defer) (mz-head? f `set!) (mz-head? f `:)
+      (mz-head? f `quote) (mz-head? f `mut) (mz-head? f `defn) (mz-head? f `defn*)))
+
+(defn mz-field-access? [(f Code)] (-> bool)
+  (and (primitive/code-list? f) (not (primitive/code-vector? f)) (> (len f) 1)
+       (primitive/code-sym? (get f 0))
+       (let [s (primitive/code-sym (get f 0))]
+         (and (> (len s) 1) (= (cast i64 (get s 0)) 46)))))  ; `.f` / `..`
+
+;;; `f` with its children from `from` rewritten. A form none of whose children
+;;; mention the cell comes back as the original syntax, untouched, so the fix
+;;; rebuilds only the path down to each use.
+(defn mz-symbols-of [(pattern Code) (out CodeBuilder)] (-> i64)
+  (cond (primitive/code-sym? pattern) (do (primitive/code-list-push! out pattern) 0)
+        (primitive/code-list? pattern)
+          (do (for [i 0 (len pattern)] (mz-symbols-of (get pattern i) out)) 0)
+        :else 0))
+
+(defn mz-mentions-spelling? [(f Code) (name Code)] (-> bool)
+  (cond (primitive/code-sym? f) (= f name)
+        (primitive/code-list? f)
+          (let [(mut found) false]
+            (for [i 0 (len f)] (when (mz-mentions-spelling? (get f i) name) (set! found true)))
+            found)
+        :else false))
+
+;;; Does `value` mention a name that a binder at `from`, `from + 2`, … introduces?
+(defn mz-mentions-later-binder? [(value Code) (binds Code) (from i64)] (-> bool)
+  (let [names (primitive/code-list-new)
+        (mut j) from]
+    (while (< j (len binds))
+      (mz-symbols-of (get binds j) names)
+      (set! j (+ j 2)))
+    (let [done (primitive/code-list-done names)
+          (mut found) false]
+      (for [i 0 (len done)]
+        (when (mz-mentions-spelling? value (get done i)) (set! found true)))
+      found)))
+
+(defn mz-cell-rewrite-kids [(f Code) (target Code) (bid i64)
+                            (ok (ptr bool)) (from i64) (as-call bool)] (-> Code)
+  (if (not (mz-mentions-binding? f target bid))
+      f
+      (let [out (primitive/code-list-new)]
+        (for [i 0 (len f)]
+          (let [kid (get f i)]
+            (primitive/code-list-push! out
+              (cond (< i from) kid
+                    ; the author's own occurrence, so a comment written in front
+                    ; of the use stays in front of it
+                    (mz-target-symbol? kid target bid)
+                      (if as-call `(mut ~kid) (do (store! ok false) kid))
+                    :else (mz-cell-rewrite kid target bid ok)))))
+        (let [done (primitive/code-list-done out)]
+          (if (primitive/code-vector? f) `[~@done] `(~@done))))))
+
+;;; `f` with every use of the cell `target` in its local spelling; clears `ok` at
+;;; a use that has none.
+(defn mz-cell-rewrite [(f Code) (target Code) (bid i64) (ok (ptr bool))] (-> Code)
+  (cond (mz-target-symbol? f target bid) (do (store! ok false) f)
+        (not (primitive/code-list? f)) f
+        (primitive/code-vector? f) (mz-cell-rewrite-kids f target bid ok 0 false)
+        (or (mz-head? f `quasiquote) (mz-head? f `fn))
+          (do (when (mz-mentions-binding? f target bid) (store! ok false)) f)
+        ; `(load x)` is `x`: the author's `x` inside it, which sits where the load
+        ; did, so the comments in front of the load stay in front of what
+        ; replaces it rather than leading the next node the rewrite keeps.
+        (and (= (len f) 2)
+             (names/ln-calls? f "coil.primitive.load")
+             (mz-target-symbol? (get f 1) target bid))
+          (get f 1)
+        ; A `(set! x v)` whose value needs nothing is already the local's
+        ; spelling: kept as the author's node, with whatever trails it.
+        (and (mz-store? f) (mz-target-symbol? (get f 1) target bid))
+          (let [value (mz-cell-rewrite (get f 2) target bid ok)]
+            (if (and (= (names/ln-head-text f) "set!")
+                     (primitive/code-eq value (get f 2)))
+                f
+                `(set! ~(get f 1) ~value)))
+        (and (mz-field-access? f) (mz-target-symbol? (get f 1) target bid))
+          (mz-cell-rewrite-kids f target bid ok 2 false)
+        (or (names/ln-calls? f "coil.primitive.field")
+            (names/ln-calls? f "coil.primitive.index"))
+          (mz-cell-rewrite-kids f target bid ok 1 false)
+        (or (names/ln-macro-call? f) (mz-special-form? f)
+            (not (primitive/code-sym? (get f 0))))
+          (mz-cell-rewrite-kids f target bid ok 0 false)
+        ; A function or extern parameter takes `(mut x)` as the pointer; so does
+        ; `cast`. `call-ptr`, a constructor, a trait method, a macro (a `defn`
+        ; returning Code, whose expansion decides what the operand becomes) or
+        ; anything the checker did not resolve does not, so the cell stays.
+        :else
+          (mz-cell-rewrite-kids f target bid ok 1
+                                (match (primitive/code-decl f)
+                                  (primitive/Declared [_ kind qname signature]
+                                    (match kind
+                                      (primitive/FunctionDecl [] (not (= (get signature 1) `code)))
+                                      (primitive/ExternDecl [] true)
+                                      (primitive/PrimitiveDecl [] (= qname `coil.primitive.cast))
+                                      (_ false)))
+                                  (_ false)))))
+
+;;; Does `value`, bound alone, have type `ty`? Its checked type is no answer: in
+;;; the store it was typed by the cell, so `[1 2]` stored into an `(array u32 2)`
+;;; checked as one, and bound alone it is `(array i64 2)`. Literals, arithmetic,
+;;; `if` and generic calls all take their type from context like that; a local
+;;; does not, and a bare literal has its default type.
+(defn mz-type-standalone? [(value Code) (ty Code)] (-> bool)
+  (cond (primitive/code-int? value) (primitive/code-eq ty `i64)
+        (primitive/code-float? value) (primitive/code-eq ty `f64)
+        (primitive/code-sym? value)
+          (and (mz-local-at? value value)
+               (match (mz-type-of value) (Some [t] (= t ty)) (None [] false)))
+        :else false))
+
+;;; The migration of the let `f` whose binding `bi` is a stack cell, or `_`.
+(defn mz-migrate-cell [(f Code) (binds Code) (bi i64)] (-> Code)
+  (match (mz-type-of (get binds (+ bi 1)))
+    (None [] `_)
+    (Some [cell-type] (mz-migrate-cell-of f binds bi cell-type))))
+
+(defn mz-migrate-cell-of [(f Code) (binds Code) (bi i64) (cell-type Code)] (-> Code)
+  (let [target (get binds bi)
+        bid (primitive/binding-of target)
+        alloc (get binds (+ bi 1))]
+    (if (or (not (mz-head? cell-type `ptr)) (mz-owner? (get cell-type 1) 0)
+            (not (primitive/code-sym? target)))
+        `_
+        (let [elem-type (get cell-type 1)
+              written (get alloc 1)
+              first (get f 2)
+              ; the store's value becomes the cell's binding, so it may not read
+              ; the cell, nor a name bound after the cell in this let
+              initialized (and (mz-store? first)
+                               (mz-target-symbol? (get first 1) target bid)
+                               (not (mz-mentions-binding? (get first 2) target bid))
+                               (not (mz-mentions-later-binder? (get first 2) binds (+ bi 2))))
+              value (if initialized (get first 2) `_)
+              init (cond (not initialized) `(zeroed ~written)
+                         (mz-type-standalone? value elem-type) value
+                         :else `(: ~value ~written))
+              (mut ok) true
+              out-binds (primitive/code-list-new)]
+          (for [i 0 (len binds)]
+            (primitive/code-list-push! out-binds
+              (cond (= i bi) `(mut ~target)
+                    (= i (+ bi 1)) init
+                    (and (> i (+ bi 1)) (= (% (- i bi) 2) 1))
+                      (mz-cell-rewrite (get binds i) target bid (mut ok))
+                    :else (get binds i))))
+          (let [body (primitive/code-list-new)]
+            (for [i (if initialized 3 2) (len f)]
+              (primitive/code-list-push! body (mz-cell-rewrite (get f i) target bid (mut ok))))
+            (if ok
+                `(~(get f 0) [~@(primitive/code-list-done out-binds)]
+                  ~@(primitive/code-list-done body))
+                `_))))))
+
+(defn mz-stack-binding-index [(binds Code) (legacy Code) (i i64) (n i64)] (-> i64)
+  (if (>= (+ i 1) n)
+      -1
+      (if (and (primitive/code-sym? (primitive/code-nth binds i))
+               (mz-stack-call? (primitive/code-nth binds (+ i 1)) legacy))
+          i
+          (mz-stack-binding-index binds legacy (+ i 2) n))))
+
+;;; Is NAME, written as a call head at NODE, a local there?
+(defn mz-local-at? [(node Code) (name Code)] (-> bool)
+  (match (primitive/resolve-at node name)
+    (primitive/ResolvesLocal [] true)
+    (_ false)))
+
+; ---- the rules, each from what it is about ---------------------------------
+
+;;; The form whose element 1 holds X, when X sits at an odd index there (a
+;;; binding's value), as `(LET BINDS INDEX)`; `()` otherwise.
+(defn mz-binding-site [(x Code)] (-> Code)
+  (let [up (names/ln-enclosing x)]
+    (if (and (= (primitive/code-count up) 2)
+             (primitive/code-vector? (get up 0))
+             (= (% (primitive/code-int (get up 1)) 2) 1))
+        (let [outer (names/ln-enclosing (get up 0))]
+          (if (and (= (primitive/code-count outer) 2) (= (primitive/code-int (get outer 1)) 1))
+              `(~(get outer 0) ~(get up 0) ~(get up 1))
+              `()))
+        `())))
+
+;;; Is X written where an expression goes? Not as a `(name Type)` binder of a
+;;; struct's fields or a function's parameters, whose vector holds declarations:
+;;; in a vector, only a `let` binding's value is one.
+(defn mz-expression? [(x Code)] (-> bool)
+  (let [up (names/ln-parent x)]
+    (or (not (primitive/code-vector? up))
+        (let [site (mz-binding-site x)]
+          (and (= (len site) 3) (or (mz-head? (get site 0) `let) (mz-head? (get site 0) `let*)))))))
+
+;;; The stack cell X opens, migrated to a mutable local; true when it suggested
+;;; one. Only a `let`'s first stack binding moves in a round.
+(defn mz-stack-cell! [(x Code) (legacy Code)] (-> bool)
+  (let [site (mz-binding-site x)]
+    (and (= (len site) 3)
+         (let [f (get site 0)
+               binds (get site 1)
+               bi (- (primitive/code-int (get site 2)) 1)]
+           (and (or (mz-head? f `let) (mz-head? f `let*))
+                (>= (primitive/code-count f) 3)
+                (= (mz-stack-binding-index binds legacy 0 (primitive/code-count binds)) bi)
+                (let [replacement (mz-migrate-cell f binds bi)]
+                  (and (not (= replacement `_))
+                       (do (names/ln-suggest f
+                                             "a stack cell whose every use has a local spelling is a mutable local"
+                                             replacement)
+                           true))))))))
+
+(defn mz-stack-cells! [] (-> i64)
+  (for x (iter (names/ln-calls-of `coil.primitive.alloc-stack))
+    (when (= (primitive/code-count x) 2) (mz-stack-cell! x `()) 0))
+  (for m (iter (names/ln-user-modules))
+    (let [legacy (mz-legacy-stack-heads m)]
+      (for h (iter legacy)
+        (for x (iter (names/ln-view (meta/forms-headed m h)))
+          (when (and (mz-legacy-stack-call? x legacy) (mz-expression? x) (not (mz-stack-cell! x legacy)))
+            (names/ln-suggest x
+                              "legacy alloc/stack could not be migrated to an initialized local safely; preserve it only as explicit unsafe primitive storage"
+                              `(primitive/alloc-stack ~(get x 1)))
+            0)))))
+  0)
+
+;;; Names coil.core once referred into every module and no longer does: a call of
+;;; one resolves to nothing, so the compiler files it under its head.
+(defn mz-ambients! [] (-> i64)
+  (for m (iter (names/ln-user-modules))
+    (for h (iter `(static iand ior ixor ishl ishr udiv urem fcmp-eq fcmp-ne fcmp-lt fcmp-le fcmp-gt fcmp-ge))
+      (for f (iter (names/ln-view (meta/forms-headed m h)))
+        (when (and (mz-ambient? f) (mz-expression? f))
+          (names/ln-suggest f "qualify the operation from its owning module" (mz-ambient-replacement f))
+          0)))
+    (for h (iter `(derive-serde derive-serde-sum derive-serialize derive-deserialize))
+      (for f (iter (names/ln-view (meta/forms-headed m h)))
+        (when (mz-legacy-derive? f)
+          (names/ln-suggest f "use the registry-backed derive form" (mz-derive-replacement f))
+          0))))
+  0)
+
+(defn mz-compares! [] (-> i64)
+  (for entry (iter (mz-compares))
+    (let [kind (primitive/code-int (get entry 0))]
+      (for f (iter (names/ln-calls-of (get entry 1)))
+        (when (and (= (primitive/code-count f) 3)
+                   (match (mz-cmp-type f)
+                     (Some [ty] (and (mz-cmp-supported? kind ty)
+                                     (not (mz-defines-cmp? (mz-impl-around f) ty))))
+                     (None [] false)))
+          (let [replacement (mz-replacement f kind)]
+            (unless (= replacement `_)
+              (names/ln-suggest f "use the clean integer comparison operator" replacement)
+              0))
+          0))))
+  0)
+
+;;; Not inside an `impl`, where these are what the trait methods are made of.
+(defn mz-collections! [] (-> i64)
+  (for entry (iter (mz-collections))
+    (let [kind (primitive/code-int (get entry 0))]
+      (for f (iter (names/ln-calls-of (get entry 1)))
+        (when (= (mz-impl-around f) `_)
+          (let [replacement (mz-collection-replacement f kind)]
+            (unless (= replacement `_)
+              (names/ln-suggest f "use the collection trait method" replacement)
+              0))
+          0))))
+  0)
+
+;;; `(ptr Allocator)`: each reference to coil.alloc's Allocator as a type, in the
+;;; form around it.
+(defn mz-allocator-ptrs! [] (-> i64)
+  (for r (iter (names/ln-view (meta/references-to `coil.alloc.Allocator)))
+    (when (= (meta/reference-role r) `:type)
+      (let [up (names/ln-enclosing (meta/reference-node r))]
+        (when (and (= (primitive/code-count up) 2)
+                   (= (primitive/code-int (get up 1)) 1)
+                   (mz-head? (get up 0) `ptr)
+                   (= (primitive/code-count (get up 0)) 2))
+          (names/ln-suggest (get up 0) "allocators are object-safe trait values"
+                            `(dyn ~(get (get up 0) 1)))
+          0))
+      0))
+  0)
+
+(defn mz-literal-casts! [] (-> i64)
+  (for f (iter (names/ln-calls-of `coil.primitive.cast))
+    (let [replacement (mz-literal-cast-replacement f)]
+      (unless (= replacement `_)
+        (names/ln-suggest f "a literal its type holds needs no cast" replacement)
+        0)))
+  0)
+
+;;; A connected `or` tree is rewritten whole, from its root: the `or` whose parent
+;;; is no `or`.
+(defn mz-nested-ors! [] (-> i64)
+  (for m (iter (names/ln-user-modules))
+    (for f (iter (names/ln-view (meta/forms-headed m `or)))
+      (when (and (mz-nested-or? f) (not (mz-head? (names/ln-parent f) `or)))
+        (names/ln-suggest f "`or` is variadic; flatten nested disjunctions" (mz-flatten-or f))
+        0)))
+  0)
+
+;;; The same for a chain of one bitwise operator, from its root.
+(defn mz-nested-bitwise! [] (-> i64)
+  (for op (iter `(coil.core.| coil.core.& coil.core.^))
+    (for f (iter (names/ln-calls-of op))
+      (when (and (mz-nested-bitwise? f) (not (= (mz-bitwise-op (names/ln-parent f)) op)))
+        (names/ln-suggest f "bitwise operators are variadic; flatten the nested chain" (mz-flatten-bitwise f))
+        0)))
+  0)
+
+(defn modernize-core-ops [(modules Code)] (-> Code)
+  (mz-stack-cells!)
+  (mz-ambients!)
+  (mz-compares!)
+  (mz-collections!)
+  (mz-allocator-ptrs!)
+  (mz-literal-casts!)
+  (mz-nested-ors!)
+  (mz-nested-bitwise!)
+  `0)
+
+(checker modernize-core-ops)

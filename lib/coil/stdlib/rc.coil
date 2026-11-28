@@ -1,0 +1,181 @@
+(module coil.rc)
+(export Rc WeakRc
+        RcBlock)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.result" :use *)
+
+; Thread-confined reference counting. The allocation retains the exact allocator
+; capability that created it; no release path consults a global allocator.
+(defstruct RcBlock [T]
+  [(strong i64)
+   (weak i64)  ; includes one implicit weak reference while strong > 0
+   (lease alloc/AllocatorLease)
+   (value T)])
+
+(defstruct Rc [T] [(block (ptr (RcBlock T)))])
+
+(defstruct WeakRc [T] [(block (ptr (RcBlock T)))])
+
+(impl [T] (Rc T)
+  ;;; A shared owner of `value`, allocated from `lease`, or None when the
+  ;;; allocator is exhausted.
+  (new-in [(lease alloc/AllocatorLease) (value T)] (-> (Option (Rc T)))
+    (match (alloc/lease-raw-alloc lease
+                                  (alloc/AllocRequest
+                                    :type-id (alloc/type-id [(RcBlock T)])
+                                    :count 1
+                                    :bytes (primitive/sizeof (RcBlock T))
+                                    :align (primitive/alignof (RcBlock T))))
+      (None []
+            ; Consume both affine parameters on both control-flow arms. On failure the
+            ; locals fall out of scope normally; on success they move into the block.
+            (let [failed-lease lease
+                  failed-value value]
+              (None [(Rc T)])))
+      (Some [raw]
+            (let [block (primitive/cast (ptr (RcBlock T)) raw)
+                  block-lease lease
+                  block-value value]
+              (store! (field block strong) 1)
+              (store! (field block weak) 1)
+              (store! (field block lease) block-lease)
+              (store! (field block value) block-value)
+              (Some (Rc :block block))))))
+
+  ;;; `Rc::new-in` with the malloc allocator.
+  (new [(value T)] (-> (Option (Rc T)))
+    (Rc::new-in (alloc/malloc-allocator-lease) value))
+
+  ;;; `Rc::new-in` for callers that cannot recover from an exhausted allocator: it
+  ;;; aborts with a diagnostic instead of returning None, as `box!` does.
+  (new-in! [(lease alloc/AllocatorLease) (value T)] (-> (Rc T))
+    (match (Rc::new-in lease value)
+      (Some [owner] owner)
+      (None []
+            (do
+              (alloc/oom-at c"Rc::new-in!" (primitive/sizeof (RcBlock T)))
+              (Rc :block (primitive/cast (ptr (RcBlock T)) 0))))))
+
+  ;;; `Rc::new` that aborts on an exhausted allocator instead of returning None.
+  (new! [(value T)] (-> (Rc T))
+    (Rc::new-in! (alloc/malloc-allocator-lease) value))
+
+  ;;; Adopt the strong reference `into-raw` gave up. Each pointer `into-raw`
+  ;;; returned must be adopted exactly once.
+  (from-raw-unsafe [(value (ptr T))] (-> (Rc T))
+    (Rc :block
+          (primitive/cast (ptr (RcBlock T))
+                          (primitive/isub (primitive/cast i64 value)
+                                          (primitive/offsetof (RcBlock T) value)))))
+
+  (borrow [(owner (ref (Rc T)))] (-> (ptr T))
+    (field (load (field owner block)) value))
+
+  (strong-count [(owner (ref (Rc T)))] (-> i64)
+    (load (field (load (field owner block)) strong)))
+
+  (weak-count [(owner (ref (Rc T)))] (-> i64)
+    ; Do not expose the implicit weak reference.
+    (primitive/isub (load (field (load (field owner block)) weak)) 1))
+
+  ; Mutable access is available only when no other strong or weak capability can
+  ; acquire access to the payload.
+  (get-mut [(owner (mut (Rc T)))] (-> (Option (ptr T)))
+    (let [block (load (field owner block))]
+      (if (and (= (load (field block strong)) 1)
+               (= (load (field block weak)) 1))
+          (Some (field block value))
+          (None [(ptr T)]))))
+
+  (downgrade [(owner (ref (Rc T)))] (-> (WeakRc T))
+    (let [block (load (field owner block))]
+      (store! (field block weak) (primitive/iadd (load (field block weak)) 1))
+      (WeakRc :block block)))
+
+  ; Consume one uniquely-owned handle and return its payload. On failure ownership
+  ; is returned to the caller unchanged.
+  (try-unwrap [(owner (Rc T))] (-> (Result T (Rc T)))
+    (let [held (manually-drop owner)
+          block (load (field (field held value) block))]
+      (if (!= (load (field block strong)) 1)
+          (Err [T (Rc T)] (manually-drop-into-inner held))
+          (let [value (take! [T] (field block value))]
+            (store! (field block strong) 0)
+            (forget (release-weak block))
+            (forget held)
+            (Ok [T (Rc T)] value)))))
+
+  ; Like Rust's into_inner: failure releases this strong handle and returns None.
+  (into-inner [(owner (Rc T))] (-> (Option T))
+    (match (try-unwrap owner)
+      (Ok [value] (Some value))
+      (Err [shared] (let [released shared] (None [T])))))
+
+  ; Raw conversion is an explicit ownership escape. The returned pointer carries
+  ; exactly one strong reference; `Rc::from-raw-unsafe` must adopt it exactly once.
+  (into-raw [(owner (Rc T))] (-> (ptr T))
+    (let [held (manually-drop owner)
+          value (field (load (field (field held value) block)) value)]
+      (forget held)
+      value)))
+
+(impl [T] (WeakRc T)
+  (upgrade [(owner (ref (WeakRc T)))] (-> (Option (Rc T)))
+    (let [block (load (field owner block))]
+      (if (= (load (field block strong)) 0)
+          (None [(Rc T)])
+          (do
+            (store! (field block strong)
+                    (primitive/iadd (load (field block strong)) 1))
+            (Some (Rc :block block)))))))
+
+(defn free-block [T] [(block (ptr (RcBlock T)))] (-> i64)
+  ; Move the capability into stack ownership before its containing storage is freed.
+  ; The local lease is dropped only after lease-raw-free returns.
+  (let [lease (take! [alloc/AllocatorLease] (field block lease))]
+    (alloc/lease-raw-free lease
+                          (primitive/cast (ptr i8) block)
+                          (alloc/AllocRequest
+                            :type-id (alloc/type-id [(RcBlock T)])
+                            :count 1
+                            :bytes (primitive/sizeof (RcBlock T))
+                            :align (primitive/alignof (RcBlock T))))))
+
+(defn release-weak [T] [(block (ptr (RcBlock T)))] (-> i64)
+  (let [next (primitive/isub (load (field block weak)) 1)]
+    (store! (field block weak) next)
+    (if (= next 0) (free-block block) 0)))
+
+(impl [T] Clone (Rc T)
+  (clone [(self (ref (Rc T)))]
+         (-> (Rc T))
+         (let [block (load (field self block))]
+           (store! (field block strong)
+                   (primitive/iadd (load (field block strong)) 1))
+           (Rc :block block))))
+
+(impl [T] Drop (Rc T)
+  (drop [(self (mut (Rc T)))]
+        (-> void)
+        (let [block (load (field self block))
+              next (primitive/isub (load (field block strong)) 1)]
+          (store! (field block strong) next)
+          (when (= next 0)
+            ; Moving the payload into this nested scope invokes its generic drop glue
+            ; before the implicit weak reference can free the control block.
+            (let [value (take! [T] (field block value))] 0)
+            (forget (release-weak block))))))
+
+(impl [T] Clone (WeakRc T)
+  (clone [(self (ref (WeakRc T)))]
+         (-> (WeakRc T))
+         (let [block (load (field self block))]
+           (store! (field block weak)
+                   (primitive/iadd (load (field block weak)) 1))
+           (WeakRc :block block))))
+
+(impl [T] Drop (WeakRc T)
+  (drop [(self (mut (WeakRc T)))]
+        (-> void)
+        (forget (release-weak (load (field self block))))))

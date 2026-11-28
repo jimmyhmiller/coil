@@ -5,7 +5,7 @@
 # differential tests and the corpus.
 here=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
-export COIL_STDLIB="${COIL_STDLIB:-$here/../coil/src/stdlib}"
+export COIL_STDLIB="${COIL_STDLIB:-$here/lib/coil/stdlib}"
 cd "$here"
 echo "stage 2: build/debug/rewrite builds the compiler"
 build/debug/rewrite build . -o "$tmp/stage2" || exit 1

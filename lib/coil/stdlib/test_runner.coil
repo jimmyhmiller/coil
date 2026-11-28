@@ -1,0 +1,745 @@
+(module coil.test-runner)
+(import "coil.primitive" :as primitive)
+(import "coil.io" :use *)
+(import "coil.fmt" :use *)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.alloc" :as alloc :use *)
+(import "coil.os" :as os)
+(import "coil.temp" :as temp)
+(import "coil.args" :as coil.args)
+(import "coil.phase" :as phase)
+(import "coil.cc" :as cc)
+
+; ============================ the test runner ===============================
+; A `[(prog Code)] -> Code` TRANSFORM. It receives the whole program as modules
+; ((name form…) …) and, for the FIRST module that defines ≥1 `coil-test$…` and has no
+; `main`, APPENDS a `main` that runs each test in a forked child. Registering this
+; transform (by importing this module) is what turns a file of `deftest`s into a
+; runnable test binary — `coil test` just builds+runs it.
+
+;;; the name symbol of a `(defn coil-test$… …)` form, else `() (an empty list).
+(defn tr-test-name [(f Code)] (-> Code)
+  (if (and (primitive/code-list? f)
+           (and (>= (primitive/code-count f) 2)
+                (and (primitive/code-eq (primitive/code-nth f 0) `defn*)
+                     (and (primitive/code-sym? (primitive/code-nth f 1))
+                          (tr-is-test-sym? (primitive/code-nth f 1))))))
+      (primitive/code-nth f 1)
+      `()))
+
+(defn tr-is-test-sym? [(s Code)] (-> bool)
+  (starts-with (primitive/code-str s) "coil-test$"))
+
+;;; count the test defns in a module (its forms are m[1..])
+(defn tr-count [(m Code) (i i64) (n i64)] (-> i64)
+  (if (>= i n)
+      0
+      (primitive/iadd (if (primitive/code-list? (tr-test-name (primitive/code-nth m
+                                                                                  i)))
+                          0
+                          1)
+                      (tr-count m (primitive/iadd i 1) n))))
+
+;;; does the module already define a `main`? (idempotence + respect a user's own main)
+(defn tr-has-main? [(m Code) (i i64) (n i64)] (-> bool)
+  (if (>= i n)
+      false
+      (let [f (primitive/code-nth m i)]
+        (if (and (primitive/code-list? f)
+                 (and (>= (primitive/code-count f) 2)
+                      (and (primitive/code-eq (primitive/code-nth f 0) `defn*)
+                           (primitive/code-eq (primitive/code-nth f 1) `main))))
+            true
+            (tr-has-main? m (primitive/iadd i 1) n)))))
+
+;;; Count tests across every module in a combined project test build.
+(defn tr-all-count [(ms Code) (i i64) (n i64)] (-> i64)
+  (if (>= i n)
+      0
+      (let [m (primitive/code-nth ms i)]
+        (+ (tr-count m 1 (primitive/code-count m))
+           (tr-all-count ms (primitive/iadd i 1) n)))))
+
+;;; Runtime-selected count expressions. Discovery still happens in the transform,
+;;; while the command-line filters are evaluated by the generated executable.
+(defn tr-module-selected-count [(m Code) (i i64) (n i64)] (-> Code)
+  (if (>= i n)
+      `0
+      (let [nm (tr-test-name (primitive/code-nth m i))]
+        (if (primitive/code-list? nm)
+            (tr-module-selected-count m (primitive/iadd i 1) n)
+            (let [full (primitive/code-str nm)
+                  disp (subslice [u8] full 10 (len full))]
+              `(+ (test-count-selected-one ~disp)
+                  ~(tr-module-selected-count m (primitive/iadd i 1) n)))))))
+
+(defn tr-all-selected-count [(ms Code) (i i64) (n i64)] (-> Code)
+  (if (>= i n)
+      `0
+      (let [m (primitive/code-nth ms i)]
+        `(+ ~(tr-module-selected-count m 1 (primitive/code-count m))
+            ~(tr-all-selected-count ms (primitive/iadd i 1) n)))))
+
+;;; Append every element of list `xs` onto the growable list `out`. The walkers
+;;; below build with code-list-new/push! instead of `(~x ~@(self …)) — that
+;;; shape re-splices the recursion's suffix at every level, which is quadratic
+;;; in the module/test count (docs/design/META_MEMORY.md).
+(defn tr--push-each [(out CodeBuilder) (xs Code)] (-> CodeBuilder)
+  (let [(mut i) 0]
+    (loop (if (>= (load i) (primitive/code-count xs))
+              (break)
+              (do
+                (primitive/code-list-push! out (primitive/code-nth xs (load i)))
+                (set! i (primitive/iadd (load i) 1)))))
+    out))
+
+;;; Calls for one module, using qualified names so a single harness can invoke tests
+;;; that retain the imports and private helper definitions of their source module.
+(defn tr-qualified-calls [(m Code) (i i64) (n i64)] (-> Code)
+  (let [out (primitive/code-list-new)
+        (mut k) i]
+    (loop (if (>= (load k) n)
+              (break)
+              (let [nm (tr-test-name (primitive/code-nth m (load k)))
+                    _p
+                      (if (primitive/code-list? nm)
+                          out
+                          (let [full (primitive/code-str nm)
+                                disp
+                                  (subslice [u8] full 10 (len full))
+                                ; Test discovery intentionally reconstructs an
+                                ; already-declared qualified global by name.
+                                ; hygiene: discovery intentionally targets the module's public test declaration.
+                                qname
+                                  (primitive/syntax->datum (primitive/code-symbol (primitive/code-str (primitive/code-nth m
+                                                                                                                          0))
+                                                                                  "."
+                                                                                  (primitive/code-str nm)))]
+                            (primitive/code-list-push! out
+                                                       `(test-run-one ~disp
+                                                                      (coil.primitive/fnptr-of ~qname)))))]
+                (store! k (primitive/iadd (load k) 1)))))
+    (primitive/code-list-done out)))
+
+(defn tr-all-calls [(ms Code) (i i64) (n i64)] (-> Code)
+  (let [out (primitive/code-list-new)
+        (mut k) i]
+    (loop (if (>= (load k) n)
+              (break)
+              (let [m (primitive/code-nth ms (load k))]
+                (do
+                  (tr--push-each out
+                                 (tr-qualified-calls m
+                                                     1
+                                                     (primitive/code-count m)))
+                  (store! k (primitive/iadd (load k) 1))))))
+    (primitive/code-list-done out)))
+
+(defn tr-local-calls [(m Code) (i i64) (n i64)] (-> Code)
+  (let [out (primitive/code-list-new)
+        (mut k) i]
+    (loop (if (>= (load k) n)
+              (break)
+              (let [nm (tr-test-name (primitive/code-nth m (load k)))
+                    _p
+                      (if (primitive/code-list? nm)
+                          out
+                          (let [full (primitive/code-str nm)
+                                disp
+                                  (subslice [u8] full 10 (len full))]
+                            (primitive/code-list-push! out
+                                                       `(test-run-one ~disp
+                                                                      (coil.primitive/fnptr-of ~nm)))))]
+                (store! k (primitive/iadd (load k) 1)))))
+    (primitive/code-list-done out)))
+
+;;; append the synthesized main to a module
+;;;
+;;; It takes argc/argv and hands them to `coil.args` before running anything. That
+;;; is what makes a test binary configurable from its own command line — without
+;;; it, `main` is the only place the arguments exist and a library like
+;;; `coil.prop` has no way to see them, which is why its knobs used to be
+;;; environment variables. Nothing here reads the arguments; it only publishes
+;;; them.
+;;;
+;;; `envp` is main's third C argument. Every test runs in a spawned process
+;;; (test-run-one), and posix_spawn wants the child environment explicitly, so the
+;;; runner has to keep the one it was started with. Taking it from the C runtime is
+;;; portable; reaching for `environ` is a per-platform special case.
+(defn tr-emit-local-main [(m Code)] (-> Code)
+  ; hygiene: the synthesized entry declaration intentionally belongs to the
+  ; selected test module, not to coil.test-runner's definition context.
+  (let [main-name (primitive/datum->syntax (primitive/code-nth m 0) "main")]
+    `(~@m (defn* ~main-name [(argc i32)
+                             (argv (ptr (ptr i8)))
+                             (envp (ptr (ptr i8)))] (-> i64)
+            (test-publish-args! argc argv)
+            (test-publish-env! envp)
+            (test-run-begin ~(tr-module-selected-count m
+                                                       1
+                                                       (primitive/code-count m)))
+            ~@(tr-local-calls m 1 (primitive/code-count m))
+            (test-run-end)))))
+
+(defn tr-project-harness-module? [(m Code)] (-> bool)
+  (primitive/code-eq (primitive/code-nth m 0) `coil_project_test_harness))
+
+(defn tr-has-project-harness? [(ms Code) (i i64) (n i64)] (-> bool)
+  (if (>= i n)
+      false
+      (or (tr-project-harness-module? (primitive/code-nth ms i))
+          (tr-has-project-harness? ms (primitive/iadd i 1) n))))
+
+(defn tr-project-mods [(ms Code) (i i64) (n i64)] (-> Code)
+  (let [out (primitive/code-list-new)
+        (mut k) i]
+    (loop (if (>= (load k) n)
+              (break)
+              (let [m (primitive/code-nth ms (load k))
+                    _p
+                      (if (tr-project-harness-module? m)
+                          (let [; hygiene: the entry declaration intentionally belongs to the project harness module.
+                                main-name
+                                  (primitive/datum->syntax (primitive/code-nth m
+                                                                               0)
+                                                           "main")]
+                            (primitive/code-list-push! out
+                                                       `(~@m (defn* ~main-name [(argc i32)
+                                                                                (argv (ptr (ptr i8)))
+                                                                                (envp (ptr (ptr i8)))] (-> i64)
+                                                               (test-publish-args! argc
+                                                                                   argv)
+                                                               (test-publish-env! envp)
+                                                               (test-run-begin ~(tr-all-selected-count ms
+                                                                                                       0
+                                                                                                       n))
+                                                               ~@(tr-all-calls ms
+                                                                               0
+                                                                               n)
+                                                               (test-run-end)))))
+                          (primitive/code-list-push! out m))]
+                (store! k (primitive/iadd (load k) 1)))))
+    (primitive/code-list-done out)))
+
+;;; Is form `f` the runner's own `main`, one this transform already emitted? Its
+;;; body begins by publishing the command line (`tr-emit-local-main`).
+(defn tr-runner-main? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (and (>= (primitive/code-count f) 5)
+            (and (primitive/code-eq (primitive/code-nth f 0) `defn*)
+                 (and (primitive/code-eq (primitive/code-nth f 1) `main)
+                      (let [opening (primitive/code-nth f 4)]
+                        (and (primitive/code-list? opening)
+                             (and (> (primitive/code-count opening) 0)
+                                  (primitive/code-eq (primitive/code-nth opening 0)
+                                                     `test-publish-args!)))))))))
+
+;;; Does module `m` (its forms are m[1..]) already hold the runner's main?
+(defn tr-has-runner? [(m Code)] (-> bool)
+  (let [(mut found) false
+        (mut i) 1]
+    (while (and (not found) (< i (primitive/code-count m)))
+      (set! found (tr-runner-main? (primitive/code-nth m i)))
+      (set! i (+ i 1)))
+    found))
+
+;;; Form `f` with every symbol `main` renamed `coil-test-program$main`, each
+;;; keeping its own occurrence's hygiene context.
+(defn tr-rename-main-in [(f Code)] (-> Code)
+  (cond (primitive/code-sym? f)
+          (if (primitive/code-eq f `main)
+              ; hygiene: a renamed occurrence stays in its own context
+              (primitive/datum->syntax f "coil-test-program$main")
+              f)
+        (or (primitive/code-list? f) (primitive/code-vector? f))
+          (let [out (primitive/code-list-new)
+                (mut i) 0]
+            (loop (if (>= i (primitive/code-count f))
+                      (break)
+                      (do
+                        (primitive/code-list-push! out (tr-rename-main-in (primitive/code-nth f i)))
+                        (set! i (+ i 1)))))
+            (primitive/code-list-like f (primitive/code-list-done out)))
+        :else f))
+
+;;; Module `m` with its own `main`, and every use of it, renamed out of the
+;;; runner's way: under `coil test` the program is the tests, and the module's
+;;; main is an ordinary function, as every test module's is in a project's
+;;; combined harness.
+(defn tr-rename-own-main [(m Code)] (-> Code)
+  (if (tr-has-main? m 1 (primitive/code-count m))
+      (let [out (primitive/code-list-new)
+            (mut i) 1]
+        (primitive/code-list-push! out (primitive/code-nth m 0))
+        (loop (if (>= i (primitive/code-count m))
+                  (break)
+                  (do
+                    (primitive/code-list-push! out (tr-rename-main-in (primitive/code-nth m i)))
+                    (set! i (+ i 1)))))
+        (primitive/code-list-done out))
+      m))
+
+;;; walk the modules; emit main into the first one that defines tests (threaded
+;;; `emitted` flag, so exactly one main is ever added even if several do). A main
+;;; of that module's own is renamed first, so `coil test` of a file that is also a
+;;; program runs its tests rather than the program.
+(defn tr-mods [(ms Code) (i i64) (n i64) (emitted bool)] (-> Code)
+  (let [out (primitive/code-list-new)
+        (mut k) i
+        (mut em) emitted]
+    (loop (if (>= (load k) n)
+              (break)
+              (let [m (primitive/code-nth ms (load k))
+                    wants
+                      (and (not (load em))
+                           (> (tr-count m 1 (primitive/code-count m)) 0))
+                    _p
+                      (if wants
+                          (do
+                            (store! em true)
+                            (primitive/code-list-push! out
+                                                       (tr-emit-local-main (tr-rename-own-main m))))
+                          (primitive/code-list-push! out m))]
+                (store! k (primitive/iadd (load k) 1)))))
+    (primitive/code-list-done out)))
+
+;;; Has the runner's main already been emitted into some module? Then the program
+;;; has been through this transform, which leaves it as it is.
+(defn tr-any-runner? [(ms Code) (i i64) (n i64)] (-> bool)
+  (if (>= i n)
+      false
+      (or (tr-has-runner? (primitive/code-nth ms i))
+          (tr-any-runner? ms (primitive/iadd i 1) n))))
+
+;;; With a project harness, only the harness module's main is the program's entry
+;;; (every test module's own main is an ordinary function), so only a main there
+;;; stops the runner from emitting one. Without one, the first module that defines
+;;; tests gets the runner's main, its own main renamed aside.
+(defn tr-run [(modules Code)] (-> Code)
+  (let [n (primitive/code-count modules)]
+    (if (tr-any-runner? modules 0 n)
+        `(do ~@modules)
+        (if (tr-has-project-harness? modules 0 n)
+            (if (tr-harness-has-main? modules 0 n)
+                `(do ~@modules)
+                `(do ~@(tr-project-mods modules 0 n)))
+            `(do ~@(tr-mods modules 0 n false))))))
+
+(defn tr-harness-has-main? [(ms Code) (i i64) (n i64)] (-> bool)
+  (if (>= i n)
+      false
+      (let [m (primitive/code-nth ms i)]
+        (or (and (tr-project-harness-module? m)
+                 (tr-has-main? m 1 (primitive/code-count m)))
+            (tr-harness-has-main? ms (primitive/iadd i 1) n)))))
+
+; Test discovery needs expanded `defn*` forms, not a checked semantic model.
+; Run at that boundary so compiling a test does not resolve and typecheck the
+; entire program speculatively before the authoritative check.
+; It reads and changes only the program's own modules: the library has no tests.
+(transform tr-run :phase (phase/AfterExpand) :modules (phase/OwnModules))
+
+; ============================ runtime (linked into the test binary) =========
+;;; Publish the runner's own command line for any library that wants to read it.
+;;;
+;;; A one-line wrapper rather than a direct `coil.args/init!` in the expansion,
+;;; because a macro expansion lands in the CALLER's scope: the caller `:use *`s
+;;; coil.assert (that is what `coil test` arranges) and knows nothing about
+;;; coil.args, so a qualified name there does not resolve.
+(defn test-publish-args! [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (coil.args/init! argc argv))
+
+; `next` is the index of the test whose turn it is: the synthesized main calls
+; test-run-one once per test in source order, so the counter names them for the
+; `--coil-test-only` handoff without the transform having to number anything.
+(const TEST-JOBS-CAP 256)
+
+(defstruct TestJob [(pid i32) (name (slice u8))])
+
+(defstruct TestState
+  [(total i64) (passed i64) (failed i64) (next i64) (jobs i64) (active i64)])
+
+(defn test-state [] (-> (ptr TestState))
+  (primitive/alloc-static TestState))
+
+(defn test-jobs [] (-> (ptr (array TestJob TEST-JOBS-CAP)))
+  (primitive/alloc-static (array TestJob TEST-JOBS-CAP)))
+
+;;; Bytewise substring matching is deliberate: test names are source identifiers,
+;;; and filters are literal substrings rather than patterns or locale-aware text.
+(defn test-name-contains? [(name (slice u8)) (filter (slice u8))] (-> bool)
+  (let [nn (len name)
+        fn (len filter)
+        (mut i) 0
+        (mut found) (= fn 0)]
+    (loop (if (or (load found) (> (primitive/iadd (load i) fn) nn))
+              (break)
+              (let [(mut j) 0
+                    (mut same) true]
+                (loop (if (or (not (load same)) (>= (load j) fn))
+                          (break)
+                          (if (= (get name
+                                      (primitive/iadd (load i) (load j)))
+                                 (get filter (load j)))
+                              (set! j (primitive/iadd (load j) 1))
+                              (set! same false))))
+                (if (load same)
+                    (set! found true)
+                    (set! i (primitive/iadd (load i) 1))))))
+    (load found)))
+
+;;; Repeated filters combine by OR. A missing value is rejected here so the runner
+;;; cannot silently turn a typo into a broad, green test run.
+(defn test-selected? [(name (slice u8))] (-> bool)
+  (let [n (coil.args/count)
+        (mut i) 1
+        (mut saw) false
+        (mut selected) false]
+    (loop (if (or (load selected) (>= (load i) n))
+              (break)
+              (if (= (coil.args/nth (load i)) "--filter")
+                  (do
+                    (set! saw true)
+                    (when (>= (primitive/iadd (load i) 1) n)
+                      (let [w (stderr)]
+                        (fmt w "coil test: --filter needs a substring\n"))
+                      (os/_exit 2)
+                      0)
+                    (when (test-name-contains? name
+                                               (coil.args/nth (primitive/iadd (load i)
+                                                                              1)))
+                      (store! selected true)
+                      0)
+                    (set! i (primitive/iadd (load i) 2)))
+                  (set! i (primitive/iadd (load i) 1)))))
+    (if (load saw) (load selected) true)))
+
+(defn test-count-selected-one [(name (slice u8))] (-> i64)
+  (if (test-selected? name) 1 0))
+
+(extern signal :cc (cc/C) [i32 (fnptr (cc/C) [i32] i64)] (-> (fnptr (cc/C) [i32] i64)))
+
+;;; SIGINT (2) to SIG_IGN (1).
+(defn test-ignore-sigint! [] (-> i64)
+  (signal (: 2 i32)
+          (primitive/cast (fnptr (cc/C) [i32] i64) (primitive/cast (ptr i8) 1)))
+  0)
+
+(defn test-run-begin [(n i64)] (-> i64)
+  ; A test process inherits the compiler driver's project configuration so its
+  ; own runtime can use it. A `coil` launched by a test must discover its project
+  ; afresh instead of mistaking that inherited configuration for its own.
+  (when (test-child?)
+    (match (os/set-env! (alloc/malloc-allocator) "COIL_TEST_CHILD" "1" true)
+      (Ok [_] 0)
+      (Err [_]
+           (do
+             (fmt (stderr) "coil test: cannot mark test environment\n")
+             (os/_exit 2)
+             0)))
+    0)
+  (let [s (test-state)]
+    (set! (.total s) n)
+    (set! (.passed s) 0)
+    (set! (.failed s) 0)
+    (set! (.next s) 0)
+    (set! (.active s) 0)
+    (let [jobs (coil.args/int "--jobs" 1)]
+      (when (<= jobs 0)
+        (let [w (stderr)] (fmt w "coil test: --jobs needs a positive count\n"))
+        (os/_exit 2)
+        0)
+      (when (> jobs TEST-JOBS-CAP)
+        (let [w (stderr)]
+          (fmt w
+               "coil test: --jobs {} exceeds this runner's limit of {}\n"
+               jobs
+               TEST-JOBS-CAP))
+        (os/_exit 2)
+        0)
+      (set! (.jobs s) jobs)))
+  ; Under `coil fuzz` a Ctrl-C belongs to the campaign: its supervisor stops the
+  ; workers and prints what the campaign found and covered. The runner must outlive
+  ; that, or the report is written after the shell prompt has come back.
+  (when (and (coil.args/has? "--fuzz") (not (test-child?)))
+    (test-ignore-sigint!)
+    0)
+  ; A child prints nothing of its own: its whole output is whatever its one test says,
+  ; so the parent's transcript reads as one run rather than N nested ones.
+  (unless (or (or (test-child?) (coil.args/has? "--list"))
+              (= n 0))
+    (let [w (stdout)]
+      (fmt w "\nrunning {} test{}\n" n (if (= n 1) "" "s")))
+    0)
+  0)
+
+;;; decode a waitpid status (same encoding driver.coil::wait-code decodes): a terminating
+;;; signal in the low 7 bits, else the exit code in the high byte. 0 iff the child ran the
+;;; test and exited 0 — any nonzero (a failed assert's SIGABRT, a segfault, a nonzero exit)
+;;; is a failure.
+(defn test-wait-code [(st i64)] (-> i64)
+  (let [sig (primitive/iand st 127)]
+    (if (!= sig 0)
+        (primitive/iadd 128 sig)
+        (primitive/iand (primitive/udiv st 256) 255))))
+
+;; ── one process per test, via posix_spawn ────────────────────────────────────
+;; Each test runs in its OWN process so that a failed assert (SIGABRT) or a genuine
+;; crash reports as one failing test instead of ending the run. Threads cannot do this:
+;; both signals are process-wide, so the first failure would take every remaining test
+;; with it, and tests that deliberately abuse memory would corrupt their neighbours.
+;;
+;; The process comes from posix_spawn — the runner RE-EXECS ITSELF with
+;; `--coil-test-only N` — and specifically NOT from fork(). fork() in a process with
+;; more than one thread hands the child an address space whose locks are held by
+;; threads that do not exist in it, and libSystem's own atfork child handler is the
+;; first thing to walk into that:
+;;
+;;   fork -> libSystem_atfork_child -> _notify_fork_child -> _os_alloc_once -> _os_once
+;;        -> _os_once_gate_wait -> _os_once_gate_corruption_abort   (SIGKILL)
+;;   "BUG IN CLIENT OF LIBPLATFORM: os_once_t is corrupt"
+;;
+;; That killed roughly one child per few hundred tests in a project whose test binaries
+;; link a Go c-archive and CoreFoundation — a test binary is multithreaded far more
+;; often than it looks, and none of it is under this runner's control. Retrying such a
+;; child would have papered over it while leaving the other half of the same hazard in
+;; place: a child that inherits a HELD lock deadlocks inside the test instead of dying.
+;; posix_spawn has neither problem, because it builds a fresh process image and runs no
+;; atfork handlers at all. It lives in coil.os (`os/spawn`), which is also where the
+;; property runner reaches for it — extern declarations are not deduplicated across
+;; modules, so the declaration has to be in exactly one place.
+;;
+;; The cost is an exec per test rather than a fork: ~2ms for an ordinary test binary,
+;; ~12ms for a fat one that initialises a Go runtime at startup. `coil test --jobs N`
+;; keeps up to N of these isolated child processes active from one compiled runner.
+
+;;; Returned instead of a wait code when the spawn itself failed. Negative, so it can
+;;; never collide with a real child status (0..255, or 128+signal).
+(const TEST-SPAWN-FAILED -1)
+
+;;; The flag that turns this binary into "run exactly one test and exit".
+(const TEST-ONLY-FLAG coil.args/TEST-ONLY-FLAG)
+
+;;; The environment, captured from `main`'s third argument and published to coil.os,
+;;; where every spawner in the library reads it. A test that reads an environment knob
+;;; (coil.prop's, or anything a CI job sets) must see the one this process was started
+;;; with, and a property child spawned from inside a test needs the same.
+(defn test-publish-env! [(envp (ptr (ptr i8)))] (-> i64)
+  (os/publish-envp! envp))
+
+;;; -1 in the parent; the index of the one test to run in a spawned child.
+(defn test-only-index [] (-> i64)
+  (coil.args/int TEST-ONLY-FLAG -1))
+
+(defn test-child? [] (-> bool)
+  (>= (test-only-index) 0))
+
+;;; Room for the runner's own arguments plus the two this adds and the NULL terminator.
+;;; A test runner's command line is a handful of diagnostic flags; a program that manages
+;;; to exceed this is doing something this code should refuse to guess about.
+(const TEST-ARGV-CAP 64)
+
+(defn test-child-argv [] (-> (ptr (array (ptr i8) TEST-ARGV-CAP)))
+  (primitive/alloc-static (array (ptr i8) TEST-ARGV-CAP)))
+
+(defn test-index-digits [] (-> (ptr (array u8 24)))
+  (primitive/alloc-static (array u8 24)))
+
+;;; `n` as a NUL-terminated decimal string in a static buffer. Only ever called with a
+;;; test index, so it need not handle negatives.
+(defn test-index-cstr [(n i64)] (-> (ptr i8))
+  (let [buf (primitive/cast (ptr u8) (test-index-digits))
+        (mut v) n
+        (mut len) 0]
+    (loop (do
+            (set! (primitive/index buf (load len))
+                  (primitive/cast u8
+                                  (primitive/iadd 48
+                                                  (primitive/urem (load v) 10))))
+            (set! len (primitive/iadd (load len) 1))
+            (set! v (primitive/udiv (load v) 10))
+            (if (= (load v) 0) (break) 0)))
+    (set! (primitive/index buf (load len)) (: 0 u8))
+    ; digits came out least-significant first; reverse them in place.
+    (let [(mut i) 0
+          (mut j) (primitive/isub (load len) 1)]
+      (loop (if (>= (load i) (load j))
+                (break)
+                (let [t (load (primitive/index buf (load i)))]
+                  (set! (primitive/index buf (load i))
+                        (load (primitive/index buf (load j))))
+                  (set! (primitive/index buf (load j)) t)
+                  (set! i (primitive/iadd (load i) 1))
+                  (set! j (primitive/isub (load j) 1))))))
+    (primitive/cast (ptr i8) buf)))
+
+;;; This binary's own argv, plus `--coil-test-only INDEX`. The child needs the whole
+;;; original command line: `coil test` forwards runner flags (`--cases`, `--seed`, …) and
+;;; a property test in the child reads them from its own argv.
+;;;
+;;; The strings are the ones this process was started with. `args/nth` slices point into
+;;; that argv block, where each entry is already NUL-terminated, so they are handed
+;;; straight to the child with nothing copied.
+(defn test-build-child-argv! [(index i64)] (-> (ptr (ptr i8)))
+  (let [av (primitive/cast (ptr (ptr i8)) (test-child-argv))
+        n (coil.args/count)]
+    (when (> (primitive/iadd n 3) TEST-ARGV-CAP)
+      (let [w (stderr)]
+        (fmt w
+             "coil test: cannot spawn a test process: {} arguments exceeds the {} this runner carries\n"
+             n
+             TEST-ARGV-CAP))
+      (abort)
+      0)
+    (let [(mut i) 0]
+      (loop (if (>= (load i) n)
+                (break)
+                (do
+                  (set! (primitive/index av (load i))
+                        (primitive/cast (ptr i8)
+                                        (data (coil.args/nth (load i)))))
+                  (set! i (primitive/iadd (load i) 1)))))
+      (set! (primitive/index av n) (test-literal-cstr TEST-ONLY-FLAG))
+      (set! (primitive/index av (primitive/iadd n 1)) (test-index-cstr index))
+      (set! (primitive/index av (primitive/iadd n 2))
+            (primitive/cast (ptr i8) 0)))
+    av))
+
+;;; `--coil-test-only` as a C string. The literal is already NUL-terminated in the
+;;; binary's constant data, so this hands over its bytes without an allocator. Named
+;;; test-* like everything else here: `coil test` arranges `:use *` of this module into
+;;; the file under test, so a general-sounding name would collide with the user's own.
+(defn test-literal-cstr [(s (slice u8))] (-> (ptr i8))
+  (primitive/cast (ptr i8) (data s)))
+
+;;; Spawn this binary to run test `index`; return its pid, or -1 when spawning fails.
+(defn test-spawn-start [(index i64)] (-> i64)
+  (let [av (test-build-child-argv! index)
+        pid (os/spawn (load (primitive/index av 0)) av (os/spawn-envp))]
+    (if (< pid 0) TEST-SPAWN-FAILED pid)))
+
+;;; Record one finished test and print its verdict.
+(defn test-report! [(name (slice u8)) (code i64)] (-> i64)
+  (let [s (test-state)
+        w (stdout)]
+    (fmt w "test {} ... " name)
+    (if (= code 0)
+        (do (set! (.passed s) (primitive/iadd (.passed s) 1)) (fmt w "ok\n") 0)
+        (do
+          (set! (.failed s) (primitive/iadd (.failed s) 1))
+          (if (= code TEST-SPAWN-FAILED)
+              (fmt w "FAILED (could not start a test process)\n")
+              (if (> code 128)
+                  (fmt w "FAILED (signal {})\n" (primitive/isub code 128))
+                  (fmt w "FAILED\n")))
+          0))))
+
+;;; Wait for whichever active child finishes first, report it, and remove its slot.
+;;; Waiting for a specific/oldest pid would leave CPUs idle whenever that test is slow
+;;; and later children have already completed.
+(defn test-wait-any! [] (-> i64)
+  (let [s (test-state)
+        stp (primitive/alloc-stack i32)]
+    (if (= (.active s) 0)
+        0
+        (do
+          (set! stp 0)
+          (let [pid (os/waitpid -1 stp 0)
+                n (.active s)
+                jobs (primitive/cast (ptr TestJob) (test-jobs))
+                (mut found) -1
+                (mut i) 0]
+            (loop (if (>= (load i) n)
+                      (break)
+                      (do
+                        (when (= (load (field (primitive/index jobs (load i))
+                                              pid))
+                                 pid)
+                          (store! found (load i))
+                          (break))
+                        (set! i (primitive/iadd (load i) 1)))))
+            (if (< (load found) 0)
+                (do
+                  (test-report! "<unknown child>" TEST-SPAWN-FAILED)
+                  (set! (.active s) 0)
+                  0)
+                (do
+                  (let [slot (primitive/index jobs (load found))]
+                    (test-report! (.name slot)
+                                  (test-wait-code (primitive/cast i64
+                                                                  (load stp)))))
+                  (let [(mut j) (load found)]
+                    (loop (if (>= (primitive/iadd (load j) 1) n)
+                              (break)
+                              (do
+                                (set! (primitive/index jobs (load j))
+                                      (load (primitive/index jobs
+                                                             (primitive/iadd (load j)
+                                                                             1))))
+                                (set! j (primitive/iadd (load j) 1))))))
+                  (set! (.active s) (primitive/isub n 1))
+                  0)))))))
+
+(defn test-enqueue! [(name (slice u8)) (index i64)] (-> i64)
+  (let [s (test-state)]
+    (when (>= (load (field s active)) (load (field s jobs))) (test-wait-any!) 0)
+    (let [pid (test-spawn-start index)]
+      (if (= pid TEST-SPAWN-FAILED)
+          (test-report! name TEST-SPAWN-FAILED)
+          (let [slot
+                  (primitive/index (primitive/cast (ptr TestJob) (test-jobs))
+                                   (.active s))]
+            (set! (.pid slot) (primitive/cast i32 pid))
+            (set! (.name slot) name)
+            (set! (.active s) (primitive/iadd (.active s) 1)))))
+    0))
+
+;;; One call per test, in source order, from the synthesized `main`. In the parent that
+;;; means "spawn a process for test i"; in a child it means "run test i if it is mine".
+(defn test-run-one [(name (slice u8)) (fp (fnptr (cc/C) [] i64))] (-> i64)
+  (let [s (test-state)
+        index (.next s)]
+    (set! (.next s) (primitive/iadd index 1))
+    (if (not (test-selected? name))
+        0
+        (if (test-child?)
+            ; THE CHILD: run the one test this process exists for, then leave. A failed
+            ; assert aborts before the exit; a crash dies with its own signal. Either way
+            ; the parent reads the outcome from the exit status. `_exit` skips atexit, so
+            ; the test's temporary files are removed here first (one that aborted leaves
+            ; them to the next coil.temp sweep).
+            (if (= index (test-only-index))
+                (do (primitive/call-ptr fp) (temp/cleanup!) (os/_exit 0) 0)
+                0)
+            (if (coil.args/has? "--list")
+                (let [w (stdout)] (fmt w "{}\n" name) 0)
+                (test-enqueue! name index))))))
+
+(defn test-run-end [] (-> i64)
+  ; Reaching here as a child means `--coil-test-only` named a test that does not exist:
+  ; the child would otherwise exit 0 and be recorded as a test that passed without
+  ; running. Say which index, since that is the whole content of the mistake.
+  (when (test-child?)
+    (let [w (stderr)]
+      (fmt w
+           "coil test: no test with index {} in this binary\n"
+           (test-only-index)))
+    (os/_exit 2)
+    0)
+  (loop (if (= (.active (test-state)) 0) (break) (test-wait-any!)))
+  (let [s (test-state)
+        w (stdout)
+        p (.passed s)
+        f (.failed s)]
+    (if (= (.total s) 0)
+        (do (fmt (stderr) "coil test: 0 tests matched\n") 1)
+        (if (coil.args/has? "--list")
+            0
+            (do
+              (fmt w
+                   "\ntest result: {}. {} passed; {} failed\n"
+                   (if (= f 0) "ok" "FAILED")
+                   p
+                   f)
+              (if (> f 0) 1 0))))))

@@ -1,0 +1,2183 @@
+# The Coil Language
+
+Coil is a low-level, ahead-of-time compiled language with Lisp syntax. It has
+structs, sum types with exhaustive `match`, Rust-style traits, explicit
+allocators, and a macro system that is ordinary Coil run at compile time. The
+compiler is written in Coil.
+
+Each section opens with a program you can run with `coil run FILE.coil`, followed
+by the output it prints. `scripts/docs/check-guide-examples.py` compiles and runs
+every complete program here; run it after you change an example.
+
+⚠ marks a trap. [Gotchas](#gotchas) collects them all.
+
+Other references:
+
+| Topic | Where |
+|---|---|
+| Projects, `Coil.toml`, dependencies, workspaces | [PROJECTS.md](PROJECTS.md) · `coil guide project` |
+| `coil test`, property tests, fuzzing | [TESTING.md](TESTING.md) · `coil guide testing` |
+| Debug checks, sanitizers, debugging allocators | [DEBUGGING.md](DEBUGGING.md) · `coil guide debugging` |
+| The REPL and the in-process JIT | [STATEFUL_JIT.md](STATEFUL_JIT.md) · `coil guide jit` |
+| WebAssembly | [WASM.md](WASM.md) · `coil guide wasm` |
+| Metaprogram details | [METAPROGRAMS.md](METAPROGRAMS.md) |
+| One namespace's API | `coil namespace coil.arraylist` |
+
+## Tour
+
+```coil
+(module example.tour)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+
+(defstruct Point [(x i64) (y i64)])
+(derive Debug Point)
+
+(impl Point
+  (manhattan [(p Point)] (-> i64) (+ (abs (.x p)) (abs (.y p)))))
+
+(defn abs [(n i64)] (-> i64) (if (< n 0) (- n) n))
+
+(defsum Shape
+  (Circle [(radius i64)])
+  (Rect [(width i64) (height i64)]))
+
+(defn area [(s Shape)] (-> i64)
+  (match s
+    (Circle [r] (* 3 (* r r)))
+    (Rect [w h] (* w h))))
+
+(defn main [] (-> i64)
+  (let [p (Point :x 3 :y -4)
+        (mut areas) (ArrayList::new [i64] (malloc-allocator))]
+    (push! (mut areas) (area (Circle 2)))
+    (push! (mut areas) (area (Rect :width 2 :height 5)))
+    (println "{:?} is {} blocks away" p (manhattan p))
+    (for a areas (println "area {}" a))
+    (free! (mut areas))
+    0))
+```
+
+```output
+(Point :x 3 :y -4) is 7 blocks away
+area 12
+area 10
+```
+
+- Every form is `(operation argument…)`. The last expression of a body is its value.
+- `main` returns an `i64`, which becomes the process exit status.
+- A type follows the name it describes: `(x i64)`, `(-> i64)`.
+- `len`, `get` and `push!` are trait methods, and `for` walks anything
+  `Iterable`, so they work on any collection that implements them.
+- Definitions may appear in any order within a file.
+
+## Values and types
+
+| Type | Examples |
+|---|---|
+| Signed and unsigned integers of any width: `i8`, `i32`, `i64`, `u8`, `u64`, `i7`… | `42`, `-1`, `0xFF`, `0b1010`, `0o17`, `1_000_000` |
+| Floats: `f32`, `f64` | `1.5`, `2e10` |
+| `bool` | `true`, `false` |
+| Characters (an integer byte value) | `#\a`, `#\space`, `#\newline`, `#\tab`, `#\u41` |
+| Strings: `(slice u8)`, UTF-8, static storage | `"hello\n"`, `"\x1f603;"` |
+| C strings: `(ptr i8)`, NUL-terminated | `c"hello"` |
+| Keywords: `Keyword`; `{}` and `{:?}` print one as written | `:fast` |
+| `(ptr T)`, `(slice T)`, `(array T N)`, `(fnptr (cc/C) [Args…] R)` | |
+
+An integer literal takes its width from context. A literal that does not fit its
+type is a compile error. One too big for an `i64`, up to 128 bits, needs that
+context: `(: 18446744073709551615 u64)`. A hex, octal or binary literal is a bit
+pattern, so `0xFFFFFFFFFFFFFFFF` fills an `i64` as `-1`. The 128-bit integers,
+`i128` and `u128`, are supported by the LLVM and native backends; the wasm
+backend and `coil interp` refuse a program that computes with them, with an error
+at the first place it does, and so does the interpreted metaprogram engine
+(`COIL_META_INTERP=1`) for a macro or `comptime` that computes with them.
+A string's escapes are `\n \t \r \0 \" \\` and `\xHEX;`, hex digits closed by
+`;` naming a Unicode scalar (written as UTF-8; in a `c"…"` string at most one
+byte). Any other escape is an error.
+
+`(: EXPR TYPE)` states a type where context doesn't supply one:
+
+```coil
+(module example.values)
+(defn main [] (-> i64)
+  (let [small (: 200 u8)
+        big (cast i64 small)
+        ratio (/ (cast f64 big) 3.0)]
+    (println "{} {} {}" small big ratio)
+    0))
+```
+
+```output
+200 200 66.666667
+```
+
+`(cast T x)` converts between integers, floats and pointers. Between `f64` and an
+integer it converts the *number* (truncating); it never reinterprets bits.
+
+A literal needs no cast: write `(: 126 u32)`, not `(cast u32 126)`. The ascription
+refuses a literal its type cannot hold, where a cast would keep its low bits, and
+`coil lint --fix` rewrites the one to the other.
+
+Floats compare with IEEE `=`: NaN equals nothing, not even itself, and `-0.0`
+equals `0.0`. So `(= x x)` is false for a NaN `x`, and `!=` is true whenever either
+side is NaN.
+
+`coil.math` has the float functions, for `f32` and `f64` alike: `sqrt`, `abs`,
+`floor`, `ceil`, `trunc`, `round` (ties away from zero), `round-even`, `min`, `max`,
+`mul-add`, `copysign`, the trigonometric and hyperbolic functions with `atan2`, `exp`,
+`exp2`, `log`, `log2`, `log10` and `pow`, and the `f64` constants `pi`, `tau` and `e`:
+
+```coil
+(module example.math)
+(import "coil.math" :as math)
+
+(defn main [] (-> i64)
+  (let [angle (math/atan2 1.0 -1.0)
+        side (: 2.0 f32)]
+    (println "{} {} {}" (math/sqrt side) (math/floor -2.5) (/ angle math/pi))
+    (println "{}" (math/round (* (cast f32 math/tau) 10.0)))
+    0))
+```
+
+```output
+1.414214 -3.0 0.75
+63.0
+```
+
+`(- x)` negates (the `Neg` trait), and `+ - * /` and the bitwise operators take
+any number of operands, folding left: `(+ a b c)` is `(+ (+ a b) c)`.
+
+## Bindings and control flow
+
+```coil
+(module example.control)
+(defn classify [(n i64)] (-> (slice u8))
+  (cond (< n 0) "negative"
+        (= n 0) "zero"
+        :else "positive"))
+
+(defn main [] (-> i64)
+  (let [limit 5
+        (mut total) 0]
+    (for i (range 0 limit)
+      (set! total (+ total i)))
+    (println "total={} sign={}" total (classify total))
+    (println "{}" (case total 10 "ten" 11 "eleven" "other"))
+    (let [found (block :search
+                  (for i (range 1 100)
+                    (when (= (% i 7) 0) (return-from :search i)))
+                  -1)]
+      (println "first multiple of 7: {}" found))
+    0))
+```
+
+```output
+total=10 sign=positive
+ten
+first multiple of 7: 7
+```
+
+- `let` binds in sequence. A plain name is immutable; `(mut name)` is a mutable
+  cell, written with `(set! name value)`. For plain data (no `Drop`) the cell is a
+  copy, even of a parameter or another local: `(let [(mut c) r] …)` never changes
+  `r`. To alias a place instead, write it as `(mut place)`.
+- `(if test then else)` requires both branches, and they must have the same type.
+- `(do a b c)` runs forms in order and yields the last.
+- `cond` takes flat test/value pairs; `:else` is always true. `case` compares one
+  value against keys with `=`, and a lone final clause is the default.
+- `when` evaluates its body if the test holds; `unless` if it fails.
+- `for x coll` walks anything `Iterable`, and `(range lo hi)` is half-open. The
+  binding may be a pattern: `(for (Point :x x) points …)`. Over a slice, an array
+  or a list, `x` is a copy of each element; `(for (ref x) coll)` lends each one
+  where it lies instead (see Ownership).
+  `while`, `loop` with `(break value)` and `(continue)`, and labelled
+  `(block :name … (return-from :name value))` cover everything else.
+- There is no `return`; a function's value is its last expression.
+- `(comment …)` discards its body, which is read but never resolved or run: a
+  place to keep forms you send to the REPL one at a time. It is `(do)` wherever it
+  stands, at top level or in an expression.
+
+A form whose value nothing uses is a statement, so `when`, loops, and `if` or
+`match` arms of different types all work in a `void` function.
+
+`(defer cleanup)` guards the forms after it in the body it is written in: the body
+of a function, `let`, `do`, `loop`, `block` or match arm, or of anything that
+expands to one, such as `when`, `for` and `try`. Once control has reached the
+`defer`, `cleanup` runs whenever control leaves that body: by falling off the end,
+by `return-from`, by `break` or `continue` to a loop outside it, or through a macro
+such as `try!` that leaves it. `scope` is a `block` to hang defers on.
+
+```coil
+(module example.defer)
+(defsum Fault (Missing))
+
+(defn find [(key i64)] (-> (Result i64 Fault))
+  (if (= key 1) (Ok 10) (Err (Missing))))
+
+(defn lookup [(key i64)] (-> (Result i64 Fault))
+  (try
+    (println "open {}" key)
+    (defer (println "close {}" key))
+    (Ok (+ (try! (find key)) 1))))
+
+(defn main [] (-> i64)
+  (let [(mut log) 1]
+    (scope :work
+      (defer (set! log (* log 10)))
+      (defer (set! log (+ log 2)))
+      (return-from :work 0))
+    (println "{}" log))
+  (for key (range 1 3)
+    (match (lookup key)
+      (Ok [v] (println "found {}" v))
+      (Err [_] (println "missing {}" key))))
+  0)
+```
+
+```output
+30
+open 1
+close 1
+found 11
+open 2
+close 2
+missing 2
+```
+
+- Cleanups run last-registered first, and an inner body's before an outer one's.
+  They interleave with the drops of owners by where each began: an owner bound
+  before a `defer` is dropped after its cleanup runs.
+- A value leaving the body is computed before the cleanups run, so
+  `(return-from :s n)` delivers `n` as it was, whatever a cleanup then does to it.
+- A `defer` that control never reached registers nothing. One with no forms after
+  it is an error, as is one in a value position such as an `if` branch.
+- A cleanup cannot `break` or `continue` out of itself, and cannot move an owner;
+  it may read one, provided the body has not moved it first.
+
+### Panics and never
+
+`(panic "fmt" args…)` formats its message like `println`, writes it to stderr with
+where the panic was written and a stack trace, and aborts. `(unreachable)` is a
+panic saying control reached code the program's logic rules out, and takes an
+optional message the same way:
+
+```coil
+(module example.panic)
+(defsum Light (Red) (Green))
+
+(defn parse-digit [(c u8)] (-> i64)
+  (if (and (>= c #\0) (<= c #\9))
+      (- (cast i64 c) #\0)
+      (panic "not a digit: {}" c)))
+
+(defn next [(l Light) (blocked bool)] (-> Light)
+  (match l
+    (Red [] (if blocked (unreachable "red while blocked") (Green)))
+    (Green [] (Red))))
+
+(defn main [] (-> i64)
+  (println "{}" (parse-digit #\7))
+  (match (next (Red) false) (Green [] (println "green")) (Red [] (println "red")))
+  0)
+```
+
+```output
+7
+green
+```
+
+```text
+panic: not a digit: 120
+  at app.coil:6:7
+stack trace:
+…
+```
+
+Neither returns, so their type is `never`, which fits wherever a value of any type
+is wanted: the `if` above is an `i64`, and no dummy value is needed after a panic.
+A function that does not return declares `(-> never)`, and its body must end in
+something that does not return either: a panic, another `never` call, or a `loop`
+with no `break`. `never` is only a return type; a parameter, field or binding
+can't have it. A C function that does not return can be declared the same way,
+`(extern abort :cc (cc/C) [] (-> never))`.
+
+### Destructuring
+
+`let` bindings and function parameters accept patterns:
+
+```coil
+(module example.destructuring)
+(defstruct Point [(x i64) (y i64)])
+
+(defn sum-pair [([a b] (slice i64))] (-> i64) (+ a b))
+
+(defn main [] (-> i64)
+  (let [[first second & rest] [10 20 30 40]
+        (Point :x px) (Point :x 1 :y 2)]
+    (println "{} {} {} {}" first second (len rest) px)
+    (println "{}" (sum-pair [3 4]))
+    0))
+```
+
+```output
+10 20 2 1
+7
+```
+
+- `[a b & rest :as all]` matches a prefix of an array, slice or Code list. `&`
+  binds the remainder, `:as` binds the whole value, and `_` ignores an element.
+- `(Point :x px)` selects any subset of a struct's fields, and patterns nest.
+  `(as whole (Point :x x))` names the whole struct.
+
+## Functions
+
+```coil
+(module example.functions)
+(import "coil.cc" :as cc)
+(defn move [(x i64) (dx i64) (scale i64)] (-> i64)
+  (+ x (* dx scale)))
+
+(defn largest [(T Ord)] [(a T) (b T)] (-> T)
+  (if (> a b) a b))
+
+(defn apply-twice [(f (fnptr (cc/C) [i64] i64)) (x i64)] (-> i64)
+  (f (f x)))
+
+(defn main [] (-> i64)
+  (println "{}" (move 1 2 3))
+  (println "{}" (move :scale 3 :x 1 :dx 2))
+  (println "{} {}" (largest 3 9) (largest 2.5 1.0))
+  (println "{}" (apply-twice (fn [n] (* n n)) 3))
+  (println "{}" (fold (fn [acc n] (+ acc n)) 0 (map (fn [n] (* n 2)) (range 0 4))))
+  0)
+```
+
+```output
+7
+7
+9 2.5
+81
+12
+```
+
+- A generic function lists its type parameters before its parameters: `[T]`, or
+  `[(T Ord)]` to require a trait. Calls infer type arguments, or you can write
+  them: `(largest [i64] 3 9)`.
+- Any call may name its arguments, `(move :scale 3 :x 1 :dx 2)`. A call is either
+  all positional or all named, and Coil evaluates arguments left to right as
+  written.
+- `(fn [x] body)` is an anonymous function. Its parameter types come from the
+  expected function-pointer type or `Callable` bound. It cannot capture locals; use
+  `coil.closure/defclosure` when you need an environment.
+- `(fnptr-of name)` takes a named function's address; `(fnptr-of Type::method)`
+  takes an inherent method's. You call a value of `fnptr`
+  type like a function. For a generic function, write the type arguments as a call
+  does, `(fnptr-of largest [i64])`, or take it where a function pointer type is
+  expected and they are inferred from it. Inside a generic function the type
+  arguments may be its own type parameters, `(fnptr-of hash-key [K])`, and an
+  anonymous function there may use them too.
+- A C function pointer that takes a struct or sum by value, `(fnptr (cc/C) [Point]
+  i64)`, passes it by value as C does. A Coil function takes it by reference, so
+  `fnptr-of` or `(fn …)` reaches it through a by-value entry, also when inference
+  supplies the pointer type.
+
+### Compile-time value parameters
+
+A type parameter declared `(const N TYPE)` is a value known at compile time: an
+integer, `bool` or `Keyword`. It sizes arrays and makes types distinct:
+
+```coil
+(module example.quantities)
+(defstruct Quantity [(const Unit Keyword)] [(value f64)])
+
+(defn add [(const U Keyword)] [(a (Quantity U)) (b (Quantity U))] (-> (Quantity U))
+  (Quantity :value (+ (.value a) (.value b))))
+
+(defn length [T (const N i64)] [(xs (array T N))] (-> i64) N)
+
+(defn main [] (-> i64)
+  (let [a (: (Quantity :value 1.5) (Quantity :meters))
+        b (: (Quantity :value 2.0) (Quantity :meters))]
+    (println "{} {}" (.value (add a b)) (length [1 2 3]))
+    0))
+```
+
+```output
+3.5 3
+```
+
+`(Quantity :meters)` and `(Quantity :feet)` are different types, so passing one
+where the other is expected is a type error. Type positions don't compute:
+`(array T (+ N 1))` is not a type.
+
+An array length can name an integer constant instead:
+
+```coil
+(module example.lengths)
+(const MAX-CODE-LEN 32)
+(const SLOTS (+ MAX-CODE-LEN 1))
+(const RING (- SLOTS 25))
+
+(defstruct Table [(counts (array u32 SLOTS)) (ring (array i64 RING))])
+
+(defn length [T (const N i64)] [(xs (array T N))] (-> i64) N)
+
+(defn main [] (-> i64)
+  (let [t (zeroed Table)]
+    (println "{} {} {}" (length (.counts t)) (length (.ring t)) (sizeof Table))
+    0))
+```
+
+```output
+33 8 200
+```
+
+Such a constant gets its value before the program's types are checked, folded
+from its initializer, which must be integer arithmetic on literals and other
+constants. Its value must be a non-negative integer.
+
+A generic argument can name a constant too: with `(const LANES 4)`,
+`(width [(const LANES)])` is `(width [(const 4)])` and `(Lanes (const LANES))` is
+`(Lanes 4)`. An integer constant folds as for a length; a `bool` or
+keyword constant must be written as its value (or come from a macro that expands
+to one).
+
+### Annotations
+
+Declarations take typed `:key value` annotations between the name and the
+parameter list. `defannotation` declares a key and its value type; metaprograms
+read them.
+
+```coil
+(module example.annotations)
+(defsum Route (Get [(path (slice u8))]) (Post [(path (slice u8))]))
+(defannotation :http/route Route)
+
+(defn list-users :http/route (Get "/users") [] (-> i64) 0)
+
+(defn square :inline (Always) [(x i64)] (-> i64) (* x x))
+
+(defn main [] (-> i64) (square (list-users)))
+```
+
+`:inline` (`Always`, `Hint`, `Never`) is built in. So is `:params`, which names the
+parameters of a callable `def`.
+
+## Structs
+
+```coil
+(module example.structs)
+(defstruct Point [(x i64) (y i64)])
+(defstruct Rect [(origin Point) (size Point)])
+
+(defn area [(r Rect)] (-> i64)
+  (* (.x (.size r)) (.y (.size r))))
+
+(defn grow! [(r (mut Rect)) (by i64)] (-> void)
+  (set! (.x (.size r)) (+ (.x (.size r)) by))
+  (set! (.. r size y) (+ (.. r size y) by)))
+
+(defn main [] (-> i64)
+  (let [(mut r) (Rect :origin (Point :x 0 :y 0) :size (Point :x 2 :y 3))]
+    (grow! (mut r) 1)
+    (println "{}" (area r))
+    0))
+```
+
+```output
+12
+```
+
+- Construct with `:field value` pairs in any order, giving each field exactly
+  once.
+- `(.field v)` reads a field, `(.. v a b)` is shorthand for `(.b (.a v))`, and
+  `(set! (.field v) x)` writes one. Reading a field of a call result works too;
+  writing one is an error, since the temporary would be discarded.
+- A parameter's type decides how it passes. `(r Rect)` is an immutable
+  reference, so passing a big struct never copies it. `(r (mut Rect))` is a
+  mutable reference, and the caller passes `(mut place)`. `(r (ptr Rect))` is a
+  raw pointer.
+- `[1 2 3]` is an `(array i64 3)`. Where Coil expects a `(slice T)`, it borrows the
+  array as one.
+- `[]` is empty, so it takes its type from where it stands: a parameter, a return
+  type or an ascription that asks for a `(slice T)` (one of length 0) or an
+  `(array T 0)`. With nothing to say, write `(: [] (slice i64))`.
+- `(zeroed T)`, `(sizeof T)`, `(alignof T)` and `(offsetof T field)` are
+  compile-time.
+
+### Field defaults
+
+`(name T :default VALUE)` is a field a construction may leave out:
+
+```coil
+(module example.defaults)
+(defsum Visibility
+  (Visible)
+  (Hidden))
+
+(defstruct Particle
+  [(x i64)
+   (y i64)
+   (hue i64 :default 20)
+   (seen Visibility :default (Visible))])
+
+(defn main [] (-> i64)
+  (let [p (Particle :x 1 :y 2)
+        q (Particle :x 1 :y 2 :hue 300)]
+    (println "{} {}" (.hue p) (.hue q))
+    0))
+```
+
+```output
+20 300
+```
+
+- VALUE is any expression. It is computed at each construction that leaves
+  the field out, after the values the construction gives, and means what it
+  means in the struct's module, whatever module constructs the struct.
+- It is checked where a construction takes it, against the field's type.
+- It cannot read the struct's other fields.
+- A positional construction, `(Particle 1 2 20 (Visible))`, gives every field.
+- A construction that names no field is the struct's name alone: `(Settings)`
+  when every field has a default, and `(Unit)` for a struct with no fields.
+- A field with a default is a field like any other: a pattern, `derive` and
+  reflection see it.
+
+### Hidden fields
+
+`:hidden [(name T INIT)…]`, before a struct's fields, gives it storage it
+carries and does not declare. Each hidden field has a name, a type and the
+value it starts with. Nothing that works from a struct's fields sees them:
+
+```coil
+(module example.hidden)
+(defstruct Reading
+  :hidden [(uses i64 0)]
+  [(celsius f64)])
+
+(derive Debug Reading)
+
+(defn read! [(r (ptr Reading))] (-> f64)
+  (store! (hidden r uses) (+ (load (hidden r uses)) 1))
+  (.celsius r))
+
+(defn main [] (-> i64)
+  (let [(mut r) (Reading :celsius 21.5)]
+    (read! (mut r))
+    (read! (mut r))
+    (println "{:?} read {} times, {} bytes" r (load (hidden (mut r) uses)) (sizeof Reading))
+    0))
+```
+
+```output
+(Reading :celsius 21.5) read 2 times, 16 bytes
+```
+
+- `(hidden PLACE NAME)` is the hidden field's place, as `(field PLACE NAME)` is a
+  field's. No other form reaches it: `(.uses r)` and `(field r uses)` say the
+  struct has no such field.
+- A construction fills each hidden field from its initializer and cannot name
+  one. The initializer is checked where the struct is declared, against the
+  field's type, and means what it means in the struct's module. It cannot
+  mention the struct's own type parameters: a generic struct's hidden field
+  starts the same at every instance.
+- A pattern is complete without it, and reflection does not report it, so
+  `derive` and a macro that walks a struct's fields see the fields the struct
+  declares. Derived `Eq` and `Hash` do not compare it, and a derived `clone`,
+  being a construction, initializes it.
+- Hidden names are apart from field names: a struct may have a field and a
+  hidden field of one name.
+- It is part of the value: `sizeof` counts it, a copy copies it, and
+  `(zeroed T)` zeroes it without running the initializer. Hidden fields are
+  laid out after the declared ones, in the order written, so a pointer to the
+  struct is still a pointer to its first declared field.
+
+### Computed fields
+
+When a type has no field named `name`, `(.name x)` looks for an impl on the marker
+type `(Field X :name)`. You then read and write the computed field like a stored
+one:
+
+```coil
+(module example.fields)
+(defstruct Celsius [(degrees f64)])
+
+(impl FieldGet (Field Celsius :fahrenheit)
+  (get-field [(self (Field Celsius :fahrenheit)) (c Celsius)] (-> f64)
+    (+ 32.0 (* 1.8 (.degrees c)))))
+
+(impl FieldSet (Field Celsius :fahrenheit)
+  (set-field! [(self (Field Celsius :fahrenheit)) (c (mut Celsius)) (f f64)] (-> i64)
+    (set! (.degrees c) (/ (- f 32.0) 1.8))
+    0))
+
+(defn main [] (-> i64)
+  (let [(mut t) (Celsius :degrees 100.0)]
+    (println "{}" (.fahrenheit t))
+    (set! (.fahrenheit t) 32.0)
+    (println "{}" (.degrees t))
+    0))
+```
+
+```output
+212.0
+0.0
+```
+
+## Sum types and match
+
+```coil
+(module example.exprs)
+(import "coil.alloc" :as alloc :use [arena-allocator])
+
+(defsum Expr
+  (Num [(value i64)])
+  (Add [(left (ptr Expr)) (right (ptr Expr))])
+  (Negate [(inner (ptr Expr))]))
+
+(defn eval [(e (ptr Expr))] (-> i64)
+  (match (load e)
+    (Num [n] n)
+    (Add [l r] (+ (eval l) (eval r)))
+    (Negate [x] (- (eval x)))))
+
+(defn describe [(e Expr)] (-> (slice u8))
+  (match e
+    (Num [_] "a number")
+    (_ "an operation")))
+
+(defn main [] (-> i64)
+  (let [a (arena-allocator 1024)
+        two (alloc/box! a Expr (Num 2))
+        five (alloc/box! a Expr (Num 5))
+        sum (Add :left two :right (alloc/box! a Expr (Negate five)))]
+    (println "{} is {}" (eval (alloc/box! a Expr sum)) (describe sum))
+    0))
+```
+
+```output
+-3 is an operation
+```
+
+- `match` must be exhaustive; a missing variant is a compile error that names it.
+  A final `(_ body)` arm covers every variant not already listed.
+- Payload fields bind positionally, `(Add [l r] …)`, and each position accepts a
+  full pattern, such as `(Located [(Point :x x)] …)`.
+- Construct a variant positionally or by name: `(Num 2)`,
+  `(Add :left a :right b)`.
+- A recursive sum holds its children behind `(ptr …)`.
+
+Use `defsum` for a closed set of shapes: states, messages, syntax trees, errors.
+When you add a variant, the compiler flags each `match` that misses it. Use a
+struct with an integer `kind` field only when you need a fixed binary layout.
+
+### Patterns
+
+An arm can test more than the outer variant. A payload position may hold another
+variant pattern, `(Err [(NotFound [path])] …)`, or a literal, `(Open [1] …)`, and
+a whole arm may be a literal: an integer, a character, a string, `true` or
+`false`. An arm whose patterns fail passes the value on to the next arm.
+
+```coil
+(module example.patterns)
+(import "coil.io" :as io :use [IoError])
+
+(defsum Cell (Open [(cost i64)]) (Wall))
+
+(defn describe [(c (Option Cell))] (-> (slice u8))
+  (match c
+    (Some [(Open [1])] "cheap")
+    (Some [(Open [n])] (if (> n 5) "dear" "fair"))
+    (Some [(Wall)] "blocked")
+    (None [] "off the map")))
+
+(defn digit [(n i64)] (-> (slice u8))
+  (match n
+    (0 "zero")
+    (1 "one")
+    (_ "many")))
+
+(defn errno [(e IoError)] (-> i64)
+  (match e
+    (Errno [code] code)
+    (_ -1)))
+
+(defn main [] (-> i64)
+  (println "{} {} {}" (describe (Some (Open 1))) (describe (Some (Wall))) (describe (None)))
+  (println "{} {}" (digit 0) (digit 7))
+  (match (Some 41)
+    (Some [(mut n)] (set! n (+ n 1)) (println "{}" n))
+    (None []))
+  (println "{}" (errno (io/Errno 2)))
+  0)
+```
+
+```output
+cheap blocked off the map
+zero many
+42
+2
+```
+
+- Exhaustiveness looks inside: the three `Some` arms above cover `Some` between
+  them, so `describe` needs no `(_ …)` arm. A missing case is an error naming the
+  variant no arm reaches, and an arm that earlier arms already cover is an error
+  too.
+- Literals never cover their type, so integers and strings need a `(_ …)` arm;
+  `true` and `false` together cover a `bool`. Floats are not patterns.
+- `(Wall)` is the nullary variant pattern, the same as `(Wall [])`.
+- `(mut n)` binds a mutable copy of the field, as it does in `let`; `(as e (Err
+  [x]))` names the whole value while testing it.
+- A variant of the scrutinee's own sum needs no import in a pattern: `errno`
+  matches `Errno` having imported only `IoError` (building one still takes the
+  qualified `io/Errno`).
+- Payload names bind as in any arm: a payload of a named value is a reference to
+  it, so a nested pattern moves nothing out of the scrutinee.
+- An arm may have no body, `(None [])`. It yields no value, so it is allowed only
+  where the match is used as a statement.
+
+`if-let`, `when-let` and `while-let` test one pattern against one value:
+
+```coil
+(module example.iflet)
+
+(defn port [(o (Option i64))] (-> i64)
+  (if-let [(Some [p]) o] p 8080))
+
+(defn main [] (-> i64)
+  (println "{} {}" (port (Some 80)) (port (None)))
+  (when-let [(Ok [n]) (: (Ok 3) (Result i64 i64))] (println "ok {}" n))
+  (let [(mut it) (range 0 4)
+        (mut sum) 0]
+    (while-let [(Some [x]) (next (mut it))] (set! sum (+ sum x)))
+    (println "{}" sum))
+  0)
+```
+
+```output
+80 8080
+ok 3
+6
+```
+
+Each is a `match` with that arm and a catch-all, so the pattern's names are in
+scope only where it matched. `when-let` yields 0 when the value does not match,
+like `when`, and `while-let` stops at the first value that does not.
+
+### Option, Result and try
+
+`(Option T)` is `(Some v)` or `(None)`. `(Result T E)` is `(Ok v)` or `(Err e)`.
+Both are ambient, and so are `try` and its forms. Inside `(try …)`, `(try! r)`
+unwraps an `Ok` or returns the `Err`, and `(try? o)` does the same for `Option`:
+
+```coil
+(module example.parsing)
+
+(defsum ParseError (Empty) (NotADigit [(at i64)]))
+
+(defn parse [(s (slice u8))] (-> (Result i64 ParseError))
+  (if (empty? s)
+      (Err (Empty))
+      (let [(mut n) 0 (mut bad) -1]
+        (for i (range 0 (len s))
+          (let [c (get s i)]
+            (if (and (>= c #\0) (<= c #\9))
+                (set! n (+ (* n 10) (- (cast i64 c) #\0)))
+                (when (< bad 0) (set! bad i)))))
+        (if (< bad 0) (Ok n) (Err (NotADigit bad))))))
+
+(defn add-strings [(a (slice u8)) (b (slice u8))] (-> (Result i64 ParseError))
+  (try (Ok (+ (try! (parse a)) (try! (parse b))))))
+
+(defn show [(r (Result i64 ParseError))] (-> void)
+  (match r
+    (Ok [v] (println "ok {}" v))
+    (Err [(NotADigit [at])] (println "bad digit at {}" at))
+    (Err [_] (println "empty"))))
+
+(defn main [] (-> i64)
+  (show (add-strings "12" "30"))
+  (show (add-strings "12" "3x"))
+  (show (add-strings "" "1"))
+  0)
+```
+
+```output
+ok 42
+bad digit at 1
+empty
+```
+
+A nested variant pattern such as `(Err [(NotADigit [at])] …)` matches only when
+the inner variant does; otherwise matching moves on to the next arm. The rest of
+`coil.try` is ambient as well: `(try-or! r fallback)` yields the `Ok` value or
+leaves the enclosing `try` with `fallback`, and `some-or!` and `ensure!` do the
+same for an `Option` and a condition. `coil.result`
+has the combinators: `unwrap-or`, `opt-map`, `res-map`, `map-err`,
+`and-then`, `ok-or`, `some?`, `ok?`. The predicates borrow their argument; the
+others consume it, so an owner passes through: `(map-err r (fn [e] (Wrapped e)))`
+moves `r`'s `Ok` value into the result. A `fn` given to one may leave the type
+it returns for its body to decide.
+
+## Traits
+
+```coil
+(module example.traits)
+
+(defstruct Vec2 [(x i64) (y i64)])
+
+(impl Add Vec2
+  (+ [(a Vec2) (b Vec2)] (-> Vec2)
+    (Vec2 :x (+ (.x a) (.x b)) :y (+ (.y a) (.y b)))))
+
+(impl Display Vec2
+  (display-fmt [(v Vec2) (f (ptr Formatter))] (-> i64)
+    (fmt (writer f) "<{}, {}>" (.x v) (.y v))
+    0))
+
+(deftrait Area [Self]
+  (area [(self Self)] (-> i64)))
+
+(impl Area Vec2
+  (area [(v Vec2)] (-> i64) (* (.x v) (.y v))))
+
+(defn total-area [(T Area)] [(a T) (b T)] (-> i64)
+  (+ (area a) (area b)))
+
+(defn main [] (-> i64)
+  (let [a (Vec2 :x 1 :y 2)
+        b (Vec2 :x 3 :y 4)]
+    (println "{} + {} = {}" a b (+ a b))
+    (println "{}" (total-area a b))
+    0))
+```
+
+```output
+<1, 2> + <3, 4> = <4, 6>
+14
+```
+
+- `(deftrait Name [Self] (method [(self Self) …] (-> R)) …)` declares a trait;
+  `(impl Trait Type (method …))` implements it.
+- Operators are trait methods. `+ - * / %` are `Add Sub Mul Div Rem`, `=`/`!=` are
+  `Eq`, `< <= > >=` are `Ord`, and `& | ^ << >>` are `BitAnd`…`Shr`. An `impl` gives
+  your type the operator.
+- Collection operations are traits too: `Len` (`len`), `Get` (`get`), `Set`
+  (three-argument `set!`), `Push` (`push!`), `Pop` (`pop!`), `Iterable` (`iter`) and
+  `Iterator` (`next`). `empty?` works on anything with `Len`.
+- `Display` (`{}`) and `Debug` (`{:?}`) are ambient; implement `display-fmt` or
+  `debug-fmt`, or `derive Debug`.
+- Any type can have an impl, including `(ptr T)`, `(slice T)`, `(array T N)`,
+  function pointers, and one specific instance like `(Pair i64 i64)`.
+
+### Methods without a trait
+
+An `impl` with no trait attaches methods to a type. When a method's first
+parameter is the type (or a `ptr`/`mut` to it), you pass that value first. Call a
+method with no such parameter as `Type::name`:
+
+```coil
+(module example.counter)
+(defstruct Counter [(count i64) (step i64)])
+
+(impl Counter
+  (new [(step i64)] (-> Counter) (Counter :count 0 :step step))
+  (tick! [(c (mut Counter))] (-> i64) (set! (.count c) (+ (.count c) (.step c))) (.count c))
+  (value [(c Counter)] (-> i64) (.count c)))
+
+(defn main [] (-> i64)
+  (let [(mut c) (Counter::new 5)]
+    (tick! (mut c))
+    (tick! (mut c))
+    (println "{}" (value c))
+    0))
+```
+
+```output
+10
+```
+
+A free function with the method's name keeps every call it accepts. A call it
+rejects (wrong argument count, an argument that does not convert, an unmet bound)
+goes to the method of that name on the first argument's type, so a `count` method
+works although `coil.iter.count` is always in scope. When neither fits, the error
+is the function's, with a note on why the method did not fit either:
+
+```coil
+(module example.bag)
+(defstruct Bag [(items i64)])
+(impl Bag (count [(b Bag)] (-> i64) (.items b)))
+
+(defn main [] (-> i64)
+  (println "{} {}" (count (Bag :items 3)) (count (range 0 5)))
+  0)
+```
+
+```output
+3 5
+```
+
+A method from a trait with the same name is still reachable as `Trait::method`.
+`Type` and `Trait` are looked up as a type position looks them up, so the name
+must be in scope where the call is written: declared in the module, imported, or
+written through an alias as `alias/Type::name`.
+
+### Generic impls, bounds and specialization
+
+```coil
+(module example.specialization)
+(defstruct Pair [A B] [(first A) (second B)])
+
+(deftrait Describe [Self] (describe [(x Self)] (-> (slice u8))))
+
+(impl [A B] Describe (Pair A B) (describe [(p (Pair A B))] (-> (slice u8)) "a pair"))
+(impl Describe (Pair i64 i64) (describe [(p (Pair i64 i64))] (-> (slice u8)) "two integers"))
+
+(impl [(T Eq)] Eq (Pair T T)
+  (= [(a (Pair T T)) (b (Pair T T))] (-> bool)
+    (and (= (.first a) (.first b)) (= (.second a) (.second b)))))
+
+(defn main [] (-> i64)
+  (println "{}" (describe (Pair :first 1 :second true)))
+  (println "{}" (describe (Pair :first 1 :second 2)))
+  (println "{}" (= (Pair :first 1 :second 2) (Pair :first 1 :second 2)))
+  0)
+```
+
+```output
+a pair
+two integers
+true
+```
+
+- Type parameters go first, `(impl [A B] …)`, and take bounds the same way `defn`
+  does: `[(T Eq)]`. Coil checks a bound where code uses the impl.
+- When several impls match, the most specific one wins. Coil reports two
+  overlapping impls, neither more specific, at the first use of the overlap.
+- Bounds can constrain associated types: `[(I (Iterator i64))]` means "an iterator
+  whose item is `i64`".
+- A trait can require others: `(deftrait Pet [Self] :requires [Animal] …)`. Every
+  impl of `Pet` must be accompanied by one of `Animal`, so a type parameter bounded
+  by `Pet` can call `Animal`'s methods and be passed where `Animal` is required.
+- A blanket impl implements a trait for every type that satisfies its bounds:
+  `(impl [(T Hash Eq)] Key T …)`. Any other impl that accepts a type is more
+  specific, so it wins. A trait can have one blanket impl, whose bounds can't
+  include the trait itself. A type parameter bounded by `Hash` and `Eq` has `Key`
+  through it, so `(defn f [(K Hash Eq)] [(k K)] …)` can call Key's methods on `k`.
+
+```coil
+(module example.blanket)
+(deftrait Shape [Self] (area [(s Self)] (-> i64)))
+(defstruct Square [(side i64)])
+(impl Shape Square (area [(s Square)] (-> i64) (* (.side s) (.side s))))
+
+; every Shape displays as its area; integers keep their own Display
+(impl [(T Shape)] Display T
+  (display-fmt [(s T) (f (ptr Formatter))] (-> i64)
+    (fmt (writer f) "area {}" (area s))
+    0))
+
+(defn main [] (-> i64)
+  (println "{} {}" (Square :side 3) 12)
+  0)
+```
+
+```output
+area 9 12
+```
+- Method calls see through `ptr` and `mut`, so `(len p)` on a `(ptr (ArrayList T))`
+  finds the list's `len`.
+
+⚠ You can't implement a trait for a reference type `(mut T)`. Implement it for `T`.
+
+### Deriving
+
+```coil
+(module example.deriving)
+
+(defstruct Point [(x i64) (y i64)])
+(derive Debug Eq Hash Clone Point)
+
+(defsum Event
+  (Login [(user (slice u8)) (token (slice u8))])
+  (Logout [(user (slice u8))]))
+(derive (Debug (variant Login (field token (skip)))) Event)
+
+(defn main [] (-> i64)
+  (println "{:?} {}" (Point :x 1 :y 2) (= (Point :x 1 :y 2) (Point :x 1 :y 2)))
+  (println "{:?}" (Login :user "ada" :token "secret"))
+  (println "{:#?}" (Point :x 1 :y 2))
+  0)
+```
+
+```output
+(Point :x 1 :y 2) true
+(Login :user "ada")
+(Point
+  :x 1
+  :y 2
+)
+```
+
+`derive` is a library macro. Each derivable trait registers its own generator, and
+you can register one for your own trait; see [Custom derives](#custom-derives).
+Derivers ship with `Eq`, `Hash`, `Clone`, `Copy`, `Debug`,
+`Arbitrary` (from `coil.prop`) and `Serialize`/`Deserialize` (from `coil.serde`).
+
+### Trait objects
+
+`(dyn Trait)` pairs a pointer with a generated vtable, so one function can accept
+values of different types at run time. The trait's methods take `(self (ptr Self))`,
+and a `(mut local)` or a `(ptr T)` converts to `(dyn Trait)` wherever one is
+expected:
+
+```coil
+(module example.speak)
+
+(deftrait Speak [Self] (speak [(self (ptr Self))] (-> (slice u8))))
+
+(defstruct Dog [(age i64)])
+(defstruct Cat [(lives i64)])
+(impl Speak Dog (speak [(self (ptr Dog))] (-> (slice u8)) "woof"))
+(impl Speak Cat (speak [(self (ptr Cat))] (-> (slice u8)) "meow"))
+
+(defn introduce [(animal (dyn Speak))] (-> i64)
+  (println "{}" (speak animal))
+  0)
+
+(defn main [] (-> i64)
+  (let [(mut dog) (Dog :age 3)
+        (mut cat) (Cat :lives 9)]
+    (introduce (mut dog))
+    (introduce (mut cat))
+    0))
+```
+
+```output
+woof
+meow
+```
+
+An immutable borrow does not convert, because a trait method may write through
+its `(ptr Self)`.
+
+A trait has trait objects only when every method takes `(ptr Self)` first and
+mentions `Self` nowhere else, and the trait has no parameters but `Self`. A
+trait whose method takes `Self` by value, or returns it, is used through generics
+only, and `(dyn Trait)` names no type. A metaprogram asks this of a `deftrait`
+form, even one for a trait that does not exist yet, with
+`(primitive/code-deftrait-dyn? FORM)`.
+
+### Callable values
+
+A type that implements `Callable` can be called like a function. Dispatch is
+static, and the call inlines:
+
+```coil
+(module example.callable)
+(defstruct Scale [(factor i64)])
+
+(impl Callable Scale
+  (call [(self Scale) (x i64)] (-> i64) (* (.factor self) x)))
+
+(defn main [] (-> i64)
+  (let [triple (Scale :factor 3)]
+    (println "{}" (triple 14))
+    0))
+```
+
+```output
+42
+```
+
+A value whose type is a parameter bounded by `Callable` is called the same way:
+`(defn apply [(F (Callable i64 i64))] [(f F) (x i64)] (-> i64) (f x))`.
+
+`coil.var/Var` is a shared, updatable cell. A `Var` holding a function pointer is
+callable; the REPL builds hot reload on it. `coil.closure/defclosure`
+generates a callable closure type with a captured environment.
+
+## Memory and ownership
+
+Coil has no garbage collector and no ambient heap. Storage is one of three kinds:
+
+- **Locals.** `(let [(mut x) value] …)` is initialized frame storage.
+- **Allocator-owned.** Every allocating API takes a `(dyn Allocator)` argument, so
+  the caller chooses the strategy.
+- **Static.** `(def name value)` is a module-level global.
+
+```coil
+(module example.memory)
+(import "coil.alloc" :as alloc :use [malloc-allocator arena-allocator])
+(import "coil.arraylist" :use [ArrayList])
+
+(defstruct Node [(value i64) (next (ptr Node))])
+
+(defn main [] (-> i64)
+  (let [heap (malloc-allocator)
+        node (alloc/box! heap Node (Node :value 7 :next (cast (ptr Node) 0)))]
+    (println "boxed {}" (.value node))
+    (alloc/destroy heap node))
+
+  ; An arena frees everything at once when it is released.
+  (let [scratch (arena-allocator 4096)
+        (mut xs) (ArrayList::new [i64] scratch)]
+    (push! (mut xs) 1)
+    (push! (mut xs) 2)
+    (println "{} items" (len xs)))
+
+  (let [(mut ys) (ArrayList::new [i64] (malloc-allocator))]
+    (push! (mut ys) 3)
+    (println "{:?}" (pop! (mut ys)))
+    (free! (mut ys)))
+  0)
+```
+
+```output
+boxed 7
+2 items
+(Some 3)
+```
+
+| Allocator | Use |
+|---|---|
+| `(malloc-allocator)` | general purpose, process lifetime |
+| `(arena-allocator cap)` | bump allocation, freed together |
+| `coil.scratch` | segmented arena with marks and reset, for temporaries |
+| `coil.region` | tracks each allocation; closing frees what's left |
+| `coil.debug-allocator`, `coil.guardalloc` | leak, double-free and overflow detection ([DEBUGGING.md](DEBUGGING.md)) |
+
+`alloc/box!` allocates one initialized value (it aborts on exhaustion; `alloc/box`
+returns an `Option`). The typed APIs are `alloc/alloc`, `alloc/free`,
+`alloc/reallocate` and `alloc/destroy`.
+
+⚠ `(ptr T)` is a raw pointer: nothing checks its lifetime. Don't return a pointer
+to a local.
+
+### Ownership: Drop and Clone
+
+Most types are plain data. A type that implements `Drop` becomes an **owner**.
+Coil destroys an owner exactly once, when it goes out of scope, and assigning or
+passing it moves it:
+
+```coil
+(module example.files)
+(defstruct File [(name (slice u8))])
+
+(impl Drop File
+  (drop [(self (mut File))] (-> void)
+    (println "closing {}" (.name self))))
+
+(defn consume [(f File)] (-> i64)
+  (println "using {}" (.name f))
+  0)
+
+(defn main [] (-> i64)
+  (let [a (File :name "a.txt")
+        b (File :name "b.txt")]
+    (consume b)
+    (println "end of scope"))
+  0)
+```
+
+```output
+using b.txt
+closing b.txt
+end of scope
+closing a.txt
+```
+
+- Using a moved value is a compile error. `(clone x)` duplicates through `Clone`,
+  which `derive` can generate.
+- `(set! x v)` gives a moved `x` a value again, and it can be used from there on.
+  The value may be what moved it: `(set! x (f x))` moves `x` into `f` and keeps
+  what `f` returns.
+- A field can be moved out of a struct on its own: `(consume (.a pair))` leaves
+  `pair` with `a` gone and the rest there. Until `(set! (.a pair) v)` gives it a
+  value again, `(.a pair)` and `pair` as a whole can't be used; `(.b pair)` can. A
+  struct with a part gone is dropped field by field, the gone part skipped. A
+  struct with a `Drop` of its own keeps its fields: its drop would run without the
+  part. What a `(mut T)` parameter refers to, or a field of it, can be moved out
+  too, and must be given a value again before the function returns: the caller
+  owns it.
+- A parameter written `(out T)` is a `(mut T)` whose place holds nothing when
+  the function is called: the function must give it a value (`(set! slot v)`)
+  before reading it or returning. The caller passes `(mut place)` for a variable,
+  or a part of one, that holds nothing -- whose value was moved, or made with
+  `(let [x (uninit [T])] …)` -- and it holds a value once the call returns. A
+  variable made with `uninit` is not read, nor dropped, until it is given one.
+- `(mut x)` and `(ref x)` lend x without giving it up, so they can't fill a
+  parameter that takes an owner by value. Pass `x` to move it, or `(clone x)`.
+- A generic parameter is an owner exactly when its instance is: `(o (Option T))`
+  consumes an `(Option File)` and copies an `(Option i64)`, as `(x T)` does.
+- An owner, or a part of one, may be moved on some of the ways to a join and
+  not on others: the branches of an `if` or `match`, the exits of a `block`,
+  `try` or `loop` (its end, each `break` or `return-from`, each `try!` that
+  fails). After the join it counts as moved, and can't be used until `set!`
+  gives it a value again. On the ways that did not move it, it is still dropped
+  where it would have been, at the end of its scope or when `set!` replaces it:
+  a flag set at run time says whether it is there, as Rust's drop flags do. A
+  loop must start each iteration with what it began with. A path that leaves --
+  a `break`, a `(-> never)` call -- never reaches the code after it, so what it
+  moved does not count where the paths join.
+
+```coil
+(module example.someways)
+(defstruct File [(name (slice u8))])
+
+(impl Drop File
+  (drop [(self (mut File))] (-> void)
+    (println "closing {}" (.name self))))
+
+(defn consume [(f File)] (-> i64)
+  (println "using {}" (.name f))
+  0)
+
+(defn maybe-use [(now bool)] (-> i64)
+  (let [f (File :name (if now "now.txt" "later.txt"))]
+    (when now (consume f))
+    (println "done")
+    0))
+
+(defn main [] (-> i64)
+  (maybe-use true)
+  (maybe-use false))
+```
+
+```output
+using now.txt
+closing now.txt
+done
+done
+closing later.txt
+```
+- A trait that takes `Self` by value lets an implementation consume an owner. An
+  implementation that only reads it may borrow instead, by spelling that struct,
+  sum or array parameter `(ref T)`: with `(impl Len Bag (len [(b (ref Bag))] (-> i64)
+  …))`, `(len bag)` leaves `bag` alive, called directly or through a `Len` bound.
+- Formatting with `{}` or `{:?}`, and comparing with `!=`, lend their operands, so an
+  owner whose `Display`, `Debug` or `Eq` impl borrows is still alive afterwards. A
+  field, `(.name x)`, is lent where it prints too, even when `x` is a reference;
+  of what a call gives, `(.name (f))`, the call runs in its turn and the field is
+  then lent.
+  Derived `Eq`, `Hash` and `Debug` borrow.
+- Structs, sums and arrays that contain owners get generated drop code, run in
+  reverse field order. Drops run on every exit path: fall-through, `break`,
+  `return-from`, and reassignment.
+- A slice, an array or a list keeps its elements. `(get xs i)` and `(for x xs)`
+  copy one, as Zig's `items[i]` and `for (items) |x|` do, which an element that
+  owns something can't be: the checker refuses that read where it is written (in a
+  generic function, at the instance whose element type owns) and names the form
+  to use. `(at xs i)` and `(for (ref x) xs)` lend a `(ref T)` to the element where
+  it lies, like `&items[i]` and `|*x|`; `(move-out! xs i)` takes it, leaving its
+  slot for `init!`. Moving an owner out of a reference is refused, unless it is a
+  `(mut T)` parameter that gets the part back before the function returns (see
+  above): a shared reference, or one a call such as `at` returns, never gives
+  ownership.
+
+```coil
+(module example.lending)
+(defstruct File [(name (slice u8))])
+
+(impl Drop File
+  (drop [(self (mut File))] (-> void)
+    (println "closing {}" (.name self))))
+
+(defn main [] (-> i64)
+  (let [(mut files) [(File :name "a") (File :name "b")]]
+    (for (ref f) files (println "open {}" (.name f)))
+    (println "first {}" (.name (at files 0)))
+    (let [b (move-out! (mut files) 1)]
+      (println "took {}" (.name b))
+      (init! (mut files) 1 (File :name "c"))))
+  0)
+```
+
+```output
+open a
+open b
+first a
+took b
+closing b
+closing c
+closing a
+```
+
+- Coil drops a call result that nothing receives at the end of its statement.
+  The operands evaluated before one that leaves, such as the `(make)` in
+  `(f (make) (break 0))`, are dropped the same way: `f` never receives them.
+- A temporary lent to a call, or whose field is read, lives until the statement
+  it was made in ends, so what a call returns may borrow from it:
+  `(show (first-of (make-list)))` reads the list before it is dropped. A
+  statement is a form of a body other than the body's value, a `let`
+  initializer, or the value of a function's or a loop's body. A `let` bound to
+  a reference keeps the temporaries of its initializer until the `let` ends. A
+  temporary made in one branch is dropped only if that branch ran, and the
+  last one made is dropped first. A `match` on a temporary consumes it: each arm owns what it
+  binds, and a `_` arm owns the whole value.
+- Stores through a raw `(ptr T)` never drop the old value.
+- `(set! (mut xs) i v)` on an array or slice replaces element `i`: the old
+  element is dropped once `v` is in place. `(init! (mut xs) i v)` writes a slot
+  that holds no value yet (fresh storage, or one whose value has moved out) and
+  drops nothing.
+- Escape hatches: `(forget x)`, `(manually-drop x)`, `(take! (mut x))`.
+
+`coil.rc` (`Rc`, `WeakRc`) and `coil.arc` (atomic `Arc`, `Weak`) are reference-counted
+owners. `coil.pmap` and `coil.pvec` are persistent collections whose `clone` is O(1).
+Owners that outlive a lexical allocator take an `AllocatorLease` instead of a
+`(dyn Allocator)`, for example `(malloc-allocator-lease)`.
+
+### Globals
+
+```coil
+(module example.globals)
+(import "coil.var" :use [var-static])
+
+(const TABLE-SIZE 16)
+(def greeting "hello")
+(def counter (var-static i64 0))
+
+(defn bump! [] (-> i64)
+  (set counter (+ (get counter) 1))
+  (get counter))
+
+(defn main [] (-> i64)
+  (bump!)
+  (bump!)
+  (println "{} {} {}" greeting TABLE-SIZE (bump!))
+  0)
+```
+
+```output
+hello 16 3
+```
+
+`const` names an expression, which may not call a function; `(comptime …)` computes a
+value that takes one. `def` is a module-level binding with static storage; it can't be assigned. For a mutable
+global, `def` a `Var` made by `var-static`, then read it with `get` and write it
+with `set`.
+
+A table a `def` holds can be built with calls through `(comptime …)`, and a struct or
+array `def` is read in place: indexing it, reading a
+field or borrowing it as a slice addresses the static itself, never a copy.
+That static is read-only, so the optimizer folds loads from it (an MMIO
+descriptor's address becomes an immediate), and writing it through a slice or
+pointer is undefined behavior. Function pointers and C strings in a `def` are
+filled in by the linker, and the numbers beside them, `(sizeof T)` and arithmetic
+on it included, are folded for the target. A `def` can't read another `def`; make
+the value it needs a `const`.
+
+```coil
+(module example.tables)
+(defsum Op (Push [(n i64)]) (Pop))
+
+(defn twice [(x i64)] (-> i64) (* 2 x))
+
+(def PROGRAM [(Push :n 1) (Push :n 2) (Pop)])
+(def SQUARES (comptime [(twice 1) (twice 2) (twice 3)]))
+
+(defn program [] (-> (slice Op)) PROGRAM)
+
+(defn main [] (-> i64)
+  (for op (program)
+    (match op (Push [n] (println "push {}" n)) (Pop [] (println "pop"))))
+  (println "{}" (get SQUARES 2))
+  0)
+```
+
+```output
+push 1
+push 2
+pop
+6
+```
+
+## Collections and iteration
+
+| Namespace and type | Traits |
+|---|---|
+| `(slice T)`, `(array T N)` | `Len` `Get` `Set` `Iterable` |
+| `coil.arraylist`: `(ArrayList T)` | `Len` `Get` `Set` `Push` `Pop` `Iterable` |
+| `coil.hashmap`: `(HashMap K V)` | `Len` `Get` (returns `Option`) `Set` `Iterable` (keys) |
+| `coil.fixedlist`: `(FixedList T)`, `(InlineList T N)` | `Len` `Get` `Set` `Push` `Pop` `Iterable` |
+| `coil.pvec`: `(PVec T)` | persistent; `Len` `Get` (returns `Option`) `Set` `Push` `Pop` `Iterable` `Clone` `Drop` |
+| `coil.pmap`: `(PMap K V)` | persistent; `Len` `Get` (returns `Option`) `Set` `Iterable` (pairs) `Clone` `Drop` |
+
+```coil
+(module example.collections)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.collect" :use [collect])
+(import "coil.iter" :use [Indexed])
+
+(defn even? [(n i64)] (-> bool) (= (% n 2) 0))
+
+(defn main [] (-> i64)
+  (let [a (malloc-allocator)
+        (mut xs) (collect [(ArrayList i64)] a [5 2 8 1])
+        (mut ages) (HashMap::new-scalar [i64 i64] a)]
+    (set! (mut xs) 0 50)
+    (println "len={} first={} last={}" (len xs) (get xs 0) (get xs 3))
+
+    (let [evens (count (filter (fn [n] (even? n)) xs))
+          total (fold (fn [acc n] (+ acc n)) 0 (take 2 (skip 1 xs)))]
+      (println "evens={} total={}" evens total))
+
+    (for (Indexed :index i :value n) (enumerate [10 20])
+      (println "{}: {}" i n))
+
+    (set! (mut ages) 7 42)
+    (match (get ages 7)
+      (Some [age] (println "7 -> {}" age))
+      (None [] (println "missing")))
+
+    (free! (mut xs))
+    (free! (mut ages))
+    0))
+```
+
+```output
+len=4 first=50 last=1
+evens=3 total=10
+0: 10
+1: 20
+7 -> 42
+```
+
+- `(get xs i)` and `(for x xs)` copy an element; for one that owns something,
+  `(at xs i)` and `(for (ref x) xs)` lend it and `(move-out! xs i)` takes it (see
+  Ownership). A list has `at` too.
+- Iterator adapters are lazy and never allocate: `map`, `filter`, `take`, `skip`,
+  `enumerate` (yielding `.index`/`.value` pairs), `chain`, `zip`, `range`. The
+  consumers are `fold`, `count`, `find`, `any?` and `all?`. The function or count
+  comes first, as in Clojure.
+- `collect` builds an owned collection from an array or slice, with the allocator
+  explicit.
+- A fixed list never allocates or grows. `(FixedList::new storage)` uses a slice
+  you provide (from an arena, say); `(InlineList::new [T N])` holds `N` elements
+  itself, so it can be a struct field. `push!` onto a full one aborts in every
+  build, `(full? xs)` says whether it would, and `(used xs)` is the filled prefix.
+  An inline list owns its elements: it drops the ones it holds, and only those,
+  and its operations borrow it, so pass `(used xs)` where a function takes a
+  collection by value.
+- A map's `(get m k)` copies the value it finds, as a list's `get` does, so for a
+  value that owns something it is refused: `(get-ptr m k)` gives `(Some p)`, a
+  pointer to the value where it lies, valid until the map is next edited.
+  `(for-entries [k v (mut m)] …)` lends each key and value.
+- `HashMap` keys that are strings need key operations: coil.str's `(keyops)` copies
+  keys into the map, while `(keyops-borrowed)` borrows them. Key operations are
+  typed by their key, `(KeyOps K)`, so `(keyops)` is a `(KeyOps (slice u8))` and
+  giving it to a `HashMap[i64 V]` is a type error; integer keys take coil.hashmap's
+  `(i64-keyops)` or `(scalar-keyops [K])`.
+- A collection's own operations are methods. A list has `(cap xs)`,
+  `(elem xs i)` (a pointer to the live element), `(reserve! (mut xs) n)`,
+  `(extend! (mut xs) p n)`, `(slice xs)`, `(into-slice (mut xs))`, `(clear! (mut xs))`
+  and `(free! (mut xs))`, which releases one from a general-purpose allocator. A map
+  has `(contains? m k)`, `(remove! (mut m) k)`, `(clear! (mut m))` and `(free! (mut m))`.
+- A list or map owns the values it holds: replacing one with `set!` drops the old
+  value, `remove!` drops the key and value it takes out, and `clear!` and `free!`
+  drop everything left. A list or map is released by `free!`, not at the end of
+  its scope, so one never freed keeps its values too.
+- A persistent collection is edited two ways. `(assoc m k v)` and `(dissoc m k)`
+  return a new map that shares storage with `m`, which stays as it was, and
+  `(conj v x)`, `(assoc v i x)` and `(pop v)` do the same for a vector; the `!`
+  forms, `(set! (mut m) k v)`, `(dissoc! (mut m) k)`, `(push! (mut v) x)` and
+  `(pop! (mut v))`, edit the collection itself, in place where nothing else shares it.
+
+## Text and output
+
+```coil
+(module example.text)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [sv String])
+
+(defn main [] (-> i64)
+  (println "{} {:?} {:x} {}" 42 "quoted" 255 1.5)
+  (println "[{:>6}] [{:<6}] [{:06.2}]" "ab" "cd" 3.14159)
+  (let [(mut s) (String::from-view (malloc-allocator) (sv "hello"))]
+    (write-view! (mut s) (sv ", world"))
+    (println "{}" (bytes (as-string-view s)))
+    (free! (mut s)))
+  (println "{}" (= "abc" "abc"))
+  0)
+```
+
+```output
+42 "quoted" ff 1.5
+[    ab] [cd    ] [003.14]
+hello, world
+true
+```
+
+- `println`/`print` take a format string. `{}` uses `Display`, `{:?}` compact
+  `Debug`, `{:#?}` pretty `Debug`, and `{:x}` hex (any integer, at its own
+  width: `(: -1 i8)` is `ff`; `{:#x}` adds `0x`). A spec can add
+  `[[fill]align][+][0][width][.precision]`: `{:>8}`, `{:.2}`, `{:08.3}`,
+  `{:─^20}`. The fill is any one character; width counts characters.
+- A float's `{}` rounds to at most six decimals (`1.5e-7` prints `0.0`); its `{:?}` is
+  the shortest text that reads back as the same value (`0.1`, `1.5e-7`,
+  `0.30000000000000004`), unless the spec gives a precision.
+- `(fmt w "…" args…)` formats to any `(ptr Writer)`, such as `(stdout)`, `(stderr)`,
+  a buffer or a file (from `coil.io`).
+- Formatting evaluates each argument that is a form, in order, before anything is
+  written, so a call that prints doesn't land mid-line. A name is read where it
+  prints, and an owner is lent to its `Display` or `Debug` impl, not moved.
+- A string literal is `(slice u8)`, and byte strings compare with `=`.
+- `coil.str` adds validated UTF-8 types. `StringView` is a borrowed view (`(sv "…")`
+  for literals, `StringView::from-utf8` for untrusted bytes). `String` is an owned,
+  growable buffer. Iterating either yields `Rune`s; `coil.unicode.grapheme` gives
+  grapheme clusters.
+- `coil.unicode` classifies a `Rune` by the Unicode 17 tables: `general-category`,
+  `letter?`, `alphabetic?`, `numeric?`, `decimal-digit?`, `whitespace?`,
+  `uppercase?`, `lowercase?` and more. `to-lower`, `to-upper`, `to-title` and
+  `case-fold` apply a rune's simple (one-to-one) case mapping, and
+  `string-to-lower`, `string-to-upper` and `string-case-fold` map any text into a
+  new `String`. Compare case-folded text to ignore case.
+- `coil.temp` names temporary files: `(temp/path "name")` in a private per-process
+  directory, `(temp/sibling dest)` beside `dest` for writing and then renaming into
+  place. Both are removed when the process exits, and ones a killed process left are
+  removed by the next process that makes a temporary.
+
+`println` returns a `Result` carrying any I/O error. As a statement its value is
+discarded.
+
+```coil
+(module example.unicode)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :use [sv])
+(import "coil.unicode" :as u)
+
+(defn main [] (-> i64)
+  (let [text (sv "Ἀθῆναι, Москва & Zürich")
+        (mut letters) 0]
+    (for r text
+      (when (u/letter? r) (set! letters (+ letters 1))))
+    (let [(mut folded) (u/string-case-fold (malloc-allocator) text)]
+      (println "{} letters: {}" letters (bytes (as-string-view folded)))
+      (free! (mut folded)))
+    0))
+```
+
+```output
+18 letters: ἀθῆναι, москва & zürich
+```
+
+## Modules
+
+```
+; src/geometry/shapes.coil
+(module myapp.geometry.shapes)
+(export Circle area)                          ; optional: default exports everything
+
+(defstruct Circle [(radius f64)])
+(defn area [(c Circle)] (-> f64) (* 3.14159 (* (.radius c) (.radius c))))
+```
+
+```
+; src/main.coil
+(module myapp.main)
+(import "myapp.geometry.shapes" :as shapes)    ; qualified: shapes/area
+(import "coil.arraylist" :use [ArrayList])         ; selected names
+(import "coil.hashmap" :use *)                 ; everything
+(import "coil.io" :use * :exclude [print])     ; all but these
+(import "coil.fmt" :use * :rename [[fmt fmt-to]])
+(import "myapp.geometry.units" :use [Meters] :reexport) ; importers see Meters too
+```
+
+- An import names a **namespace**, never a file. Coil indexes every `.coil` file
+  under the project's source roots, its dependencies and the standard library.
+  The file that declares `(module myapp.geometry.shapes)` is that module wherever it
+  lives.
+- Prefix every module with your project's name. The standard library is `coil.*`.
+- A file that other modules import must start with `(module NAME)`. A single-file
+  program can omit it.
+- Every module implicitly imports `coil.core` (`Option`, the traits, `println`,
+  `when`, `for`…). An explicit `(import "coil.core" …)` replaces that implicit
+  import, so you can exclude or shadow core names.
+- `:reexport` passes an import on to the module's own importers, as if the module
+  defined those names. It passes on exactly what the import refers: the `:use`
+  list, less `:exclude`, under each `:rename`'s new name. A `:reexport` with no
+  `:use` passes on every name of its module, although it refers none of them in the
+  module itself. A module's `(export …)` list limits re-exported names too.
+- Every name an `(export …)` list gives must be one the module defines (a
+  definition its macros generate counts) or re-exports. A name it only imports
+  is an error there: an import passes a name on only with `:reexport`.
+- An unknown name that a module you could import defines and exports gets a
+  hint naming that module and the import to add, such as
+  `(import "coil.prop.stateful" :use [sm-new])`, or the alias to write it
+  through when the module is imported without `:use` naming it.
+
+Two modules may declare the same C `extern`. A C symbol is global to the linker,
+but a declaration belongs to the module that wrote it: each module's calls are
+built against its own prototype, so declarations may differ in integer width
+(`mode_t` as `u16` in one module and `i64` in another), as separate C files may. It
+is an error only when no single callee could satisfy both: a different register
+class (integer vs float vs struct vs pointer), arity, varargs, or calling
+convention. On wasm, where an import is typed per symbol, every declaration of a
+symbol must agree exactly.
+
+`coil namespaces` lists the standard library, and `coil namespace NAME` prints one
+namespace's definitions and docs.
+
+## Compile time
+
+A `const` names an expression: literals, other constants, operators, casts,
+constructors and questions about types such as `sizeof`. No code runs to make it, so
+it answers for the target.
+
+`(comptime E)` runs ordinary Coil while the program compiles, with the full language,
+including allocation, collections and FFI, and leaves the literal it comes to.
+
+```coil
+(module example.consteval)
+(defn fib [(n i64)] (-> i64) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+
+(const FIB-20 (comptime (fib 20)))
+(const WORD-BITS (* 8 (cast i64 (sizeof i64))))
+
+(defn main [] (-> i64)
+  (println "{} {} {}" FIB-20 WORD-BITS (comptime (* 6 7)))
+  0)
+```
+
+```output
+6765 64 42
+```
+
+The result must be a literal-shaped value: a scalar, string, array, struct or sum. It
+can't hold a pointer. `E` can use what has a value while the program compiles: top-level
+names, a `let` around it that a `const` could hold, and generic parameters, for which it
+runs once per instance. A parameter or a `(mut x)` has no value yet, and reading one is an
+error. `E` is compiled for the machine running the compiler: ask about the target with a
+`const`. [COMPTIME.md](COMPTIME.md) has the details.
+
+### Macros
+
+A macro is a function from `Code` to `Code`. Quasiquote builds code: `` `form ``
+quotes it, `~x` inserts a value, and `~@xs` splices a list.
+
+```coil
+(module example.macros)
+(defn swap! [(a Code) (b Code)] (-> Code)
+  `(let [tmp ~a]
+     (set! ~a ~b)
+     (set! ~b tmp)))
+
+(defn repeat [(n Code) & (body Code)] (-> Code)
+  `(for _ (range 0 ~n) ~@body))
+
+(defn main [] (-> i64)
+  (let [(mut tmp) 1 (mut other) 2]
+    (swap! tmp other)
+    (println "tmp={} other={}" tmp other)
+    (repeat 2 (println "again"))
+    0))
+```
+
+```output
+tmp=2 other=1
+again
+again
+```
+
+- Macros are hygienic. The template's `tmp` is not the caller's `tmp`: names
+  resolve where they were written.
+- `& (body Code)` collects the remaining arguments as one Code list.
+- `Code` is an immutable collection: `(len form)`, `(get form i)` and
+  `(for child form …)` walk it, and iterator consumers such as `any?` and `fold`
+  accept it. To build a list, push onto a `CodeBuilder` from
+  `primitive/code-list-new` and splice it with `~@`.
+- `coil dump-hygiene FILE` prints the expanded program with scope information, and
+  `--trace-macros` logs each expansion.
+- A macro called at top level returns top-level forms, a `(do …)` for several: it is
+  how a program generates definitions.
+
+### Reflection
+
+Inside a macro, `primitive/code-field-count`, `code-field-name`, `code-field-type`,
+`code-variant-count`, `code-variant-name` and `code-trait-method-*` describe a type
+named by a Code symbol. `derive` is built from them. The symbol names what it names
+where it was written: `p/Shape` through that module's import, a bare `Shape` its own
+type or one it imports with `:use`. A type of a module it does not import is not in
+scope, whatever it is called.
+
+### Custom derives
+
+```coil
+(module example.derive)
+(import "coil.primitive" :as primitive)
+
+(deftrait FieldNames [Self] (field-name [(x Self) (i i64)] (-> (slice u8))))
+
+(defderive FieldNames
+  (struct [T]
+    (let [(mut arms) (primitive/code-list-new)]
+      (for i (range 0 (primitive/code-field-count T))
+        (push! (mut arms) `~i)
+        (push! (mut arms) `~(primitive/code-str (primitive/code-field-name T i))))
+      `(impl FieldNames ~T
+         (field-name [(x ~T) (i i64)] (-> (slice u8))
+           (case i ~@arms "?"))))))
+
+(defstruct Point [(x i64) (y i64) (z i64)])
+(derive FieldNames Point)
+
+(defn main [] (-> i64)
+  (let [p (Point :x 1 :y 2 :z 3)]
+    (for i (range 0 3) (println "{}" (field-name p i))))
+  0)
+```
+
+```output
+x
+y
+z
+```
+
+Unquoting an ordinary value, as in `` `~i `` or a string, makes it a literal in the
+generated code. A `defderive` has a `struct` arm, a `sum` arm, or both, and
+deriving for a shape it lacks is an error at the `derive`. A `defderive` registers
+the trait its name means in its own module, and a `derive` asks for the trait its
+name means where the `derive` is written, so a module's own trait named `Eq` is its
+own and not core's.
+
+## Metaprograms: lints and transforms
+
+A **checker** is a function over the whole program that reports problems. A
+**transform** rewrites the whole program. Both are ordinary Coil functions of type
+`[(modules Code)] (-> Code)`, registered at top level. They run whenever a build
+loads their module: through an import, through `--use NAME` on the command line,
+or through `[metaprograms] use = [...]` in `Coil.toml`.
+
+The program arrives as a list of modules, `((module-name form…) …)`, and includes
+the standard library. `coil.meta/user-forms` returns just the forms the user
+wrote, and `user-module?` tells a transform which modules to leave alone.
+
+### A lint with an automatic fix
+
+This checker finds three or more nested `if`s and proposes an equivalent `cond`.
+`primitive/suggest` reports a warning together with a replacement built from the
+author's own nodes. Plain `coil lint` then prints the fix, and `coil lint --fix`
+applies it, keeping the original text and comments of every reused node.
+
+```
+(module myapp.lint.cond)
+(import "coil.primitive" :as primitive)
+(import "coil.meta" :use [user-forms])
+
+(defn hand-written-if? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (= (len f) 4)
+       (= (get f 0) `if)
+       (not (primitive/code-macro? f))))    ; not produced by when/cond/case
+
+(defn chain-length [(f Code)] (-> i64)
+  (if (hand-written-if? f) (+ 1 (chain-length (get f 3))) 0))
+
+(defn as-cond [(f Code)] (-> Code)
+  (let [(mut clauses) (primitive/code-list-new)
+        (mut at) f]
+    (while (hand-written-if? at)
+      (push! (mut clauses) (get at 1))
+      (push! (mut clauses) (get at 2))
+      (set! at (get at 3)))
+    (push! (mut clauses) `:else)
+    (push! (mut clauses) at)
+    `(cond ~@clauses)))
+
+(defn walk [(f Code)] (-> void)
+  (when (>= (chain-length f) 3)
+    (primitive/suggest f "three or more nested ifs read better as a cond" (as-cond f)))
+  (for child f (walk child)))
+
+(defn nested-ifs [(modules Code)] (-> Code)
+  (for form (user-forms modules) (walk form))
+  `0)
+
+(checker nested-ifs)
+```
+
+```
+$ coil lint src/main.coil --use myapp.lint.cond
+warning: three or more nested ifs read better as a cond
+  --> src/main.coil:3:3
+help: try: (cond (= n 1) "one"
+                 (= n 2) "two"
+                 :else "many")
+$ coil lint src/main.coil --use myapp.lint.cond --fix
+```
+
+`lint --fix` applies each checker run's suggestions as one transaction: all of
+them or none. That keeps coordinated edits together, such as a signature and the
+rewrites of its calls. When a checker's suggestions are independent of each other,
+call `(primitive/suggest-transaction)` before each one. Then a fix that does not
+compile is dropped alone and reported, and the rest still land.
+
+`--fix` repeats until nothing changes. Each round is one full analysis of the
+program, which costs about what `coil check` does, and a round whose fixes do not
+compile is split until the part that does is found, one analysis per try. A run
+spends at most 64 analyses, or N with `--max-analyses N`. When they run out it
+stops with an error, every file holds a state that compiled, and running `--fix`
+again continues from there. With `--verbose`, lint prints a line as each analysis
+finishes, with what it was for and how long it took.
+
+To report without a fix, use `(primitive/warn node msg)`, or
+`(primitive/report node msg)` for an error that fails the build. Coil collects
+diagnostics, so one run reports all of them.
+`(primitive/lint-param "myapp.lint.depth" "3")` reads a
+`--lint-param myapp.lint.depth=5` option.
+
+Checkers run after type checking, so they can ask what the compiler decided:
+
+- `(primitive/type-of node)` is the inferred type, a `primitive/TypeAnswer`:
+  `(TypeIs t)`, or `(TypeUnknown)` for a node the checker gave none.
+- `(primitive/code-decl call)` is exactly which definition or impl method a call
+  resolved to, even among same-named functions in several modules, a
+  `primitive/DeclAnswer`: `(Declared MODULE KIND NAME SIGNATURE)` with a
+  `primitive/DeclKind` such as `(FunctionDecl)` or `(MethodDecl)`, or
+  `(DeclUnresolved)` or `(DeclAmbiguous)`. Pass the whole call node, not its head
+  symbol.
+- `(primitive/binding-of ref)` identifies a local binding, which distinguishes
+  shadowed names.
+- `(primitive/resolve-at node name)` is what the symbol `name` would denote if it
+  were written as a call head at `node`, a `primitive/Resolution`:
+  `(ResolvesLocal)` under a local of that name, `(ResolvesTo q)` with the
+  qualified declaration a call there reaches (`coil.core.len` for the `Len`
+  method), `(ResolvesNothing)` when nothing has that name, or
+  `(ResolutionUnknown)` for a node the compiler did not resolve (a macro call; ask
+  at an argument instead). Ask it before a fix inserts a name: a local `len`, or a
+  module's own `len`, would otherwise capture the call.
+- `(primitive/code-alias-of ref)` is the `defalias` a reference went through, a
+  `primitive/AliasUse`: `(ThroughAlias q)` with the alias's qualified name, or
+  `(NoAlias)` when it names its declaration directly or a local (`code-decl` gives
+  the declaration the alias leads to). Pass a symbol or a whole call;
+  `(AliasUnknown)` means the compiler did not resolve that node.
+- `(primitive/code-macro-of node)` is where the node came from, a
+  `primitive/Provenance`: `(ExpandedBy q)` with the qualified name of the macro
+  whose expansion produced it, or `(Handwritten)` (`code-macro?` is false). A
+  macro's own quasiquoted template is hand-written; the forms its expansion
+  produces at a call site are not.
+
+These answers are sums declared in `coil.primitive`, so a checker matches on them:
+
+```
+(match (primitive/resolve-at call `len)
+  (primitive/ResolvesTo [q] (primitive/code-eq q `coil.core.len))
+  (_ false))
+```
+- `(primitive/code-doc node)` is a definition's `;;;` documentation.
+
+### A transform
+
+This transform defines a tiny dialect: `(inc e)` means `(+ e 1)`. It rebuilds only
+the nodes that contain an `inc`. `code-list-like` keeps each rebuilt node's shape,
+source location and hygiene. A transform returns the list of modules.
+
+```
+(module myapp.inc)
+(import "coil.primitive" :as primitive)
+
+(defn inc-call? [(f Code)] (-> bool)
+  (and (primitive/code-list? f) (= (len f) 2) (= (get f 0) `inc)))
+
+(defn mentions-inc? [(f Code)] (-> bool)
+  (or (inc-call? f) (any? (fn [child] (mentions-inc? child)) f)))
+
+(defn rewrite [(f Code)] (-> Code)
+  (cond (inc-call? f) `(+ ~(rewrite (get f 1)) 1)
+        (mentions-inc? f)
+          (let [(mut kids) (primitive/code-list-new)]
+            (for child f (push! (mut kids) (rewrite child)))
+            (primitive/code-list-like f `(~@kids)))
+        :else f))
+
+(defn desugar-inc [(modules Code)] (-> Code)
+  (let [(mut out) (primitive/code-list-new)]
+    (for m modules (push! (mut out) (rewrite m)))
+    `(~@out)))
+
+(transform desugar-inc)
+```
+
+A module that does `(import "myapp.inc")` can now write `(inc (inc 40))`.
+
+Transforms run until the program stops changing, and Coil type-checks the program
+again after each round. A transform may receive code that doesn't type-check yet;
+that is how `inc` becomes valid. Checkers run afterwards, once.
+`:phase (phase/BeforeExpand)`, a `coil.phase.Phase` value under `(import
+"coil.phase" :as phase)`, runs a checker or transform on the source before macro
+expansion; see [METAPROGRAMS.md](METAPROGRAMS.md) for phases, `transform-once`, and
+the full reflection API.
+
+A checker or transform is handed every module of the program, the standard
+library's among them. One that reads and changes only the program's own modules
+can say so with `:modules (phase/OwnModules)`, as `coil.test-runner` does; a
+compile then keeps building on the toolchain's prebuilt library instead of
+compiling the library from source again for it.
+
+The bundled lints are in `coil.lint.*`. Checkers are ordinary metaprograms and
+`coil check` runs them: `--use` adds one, `--all-files` covers every source of the
+project, `--diff` prints what they suggest as a patch and `--fix` applies it, keeping
+only what compiles. `coil lint` is `coil check --all-files --use coil.lint.default`. Add opt-in lints with `--use`, for example
+`coil.lint.no-star-imports` and `coil.lint.allocator`.
+
+## FFI
+
+```coil
+(module example.ffi)
+(import "coil.cc" :as cc)
+
+(extern strlen :cc (cc/C) [(ptr i8)] (-> u64))
+(extern qsort :cc (cc/C) [(ptr i8) u64 u64 (fnptr (cc/C) [(ptr i64) (ptr i64)] i32)] (-> void))
+
+(defn compare [(a (ptr i64)) (b (ptr i64))] (-> i32)
+  (cond (< (load a) (load b)) -1
+        (> (load a) (load b)) 1
+        :else 0))
+
+(defn main [] (-> i64)
+  (let [(mut xs) [5 3 9 1]]
+    (qsort (cast (ptr i8) (mut xs)) 4 8 (fnptr-of compare))
+    (println "{} {} {} {} / {}" (get xs 0) (get xs 1) (get xs 2) (get xs 3) (strlen c"four"))
+    0))
+```
+
+```output
+1 3 5 9 / 4
+```
+
+- `(extern name :cc (cc/C) [ArgTypes…] (-> R))` declares a C function; `...` marks
+  varargs. `:as "symbol"` binds a different linker name.
+- An extern of `setjmp`, `_setjmp`, `sigsetjmp`, `__sigsetjmp`, `savectx`,
+  `vfork` or `getcontext` (by linker name, the list C compilers know) can
+  return more than once, and the function that calls it is compiled for that: it
+  keeps its frame until it returns, so none of its calls is a tail call, and it
+  is not inlined. As in C, a local the function changes after the first return
+  has an unspecified value at the second; keep such state in memory, or write it
+  with `primitive/volatile-store!`. Calling one through a function pointer is not
+  covered. Wasm and `coil interp` refuse such a call. On Linux, `sigsetjmp` is
+  glibc's `__sigsetjmp`.
+- A calling convention is a value of `coil.cc.NativeCc`, `(cc/C)`, `(cc/Fast)`,
+  `(cc/Cold)`, `(cc/Tail)` or `(cc/SwiftTail)`, under `(import "coil.cc" :as cc)`,
+  or the name of a `defcc` that pins arguments to registers with `:lower (cc/Shim)`.
+  A function or extern that names none uses `(cc/C)`.
+- Structs and floats cross the C ABI by value in both directions.
+- `(cast (ptr T) (mut x))` gives C a raw pointer to a local.
+- A Coil function passed to C as a callback is `(fnptr-of f)`. If the callback takes
+  a struct by value, also list the function in `(export-c f)`.
+- `(export-c [f :as "name"])` makes a Coil function callable from C.
+  It defines that C symbol for the whole program, so every `extern` of the same
+  symbol, the standard library's included, binds to your function instead of
+  libc's, as when C objects are linked and one defines what another declares. The
+  function must be something those externs could have called: the same register
+  classes and arity (integer widths may differ), and no struct by value.
+- `(cimport "header.h" :use [names…])` generates declarations for the listed names
+  from a real header, and `coil cimport header.h` prints bindings for a whole
+  header.
+- `(declare f [(x T)] (-> R))` declares a Coil function compiled in another unit,
+  as prebuilt units use. `(declare g T)` declares a `def` of type `T` another unit
+  holds the storage of; reading `g` reads that unit's value.
+- Link libraries with `-lNAME`, or in `Coil.toml` ([PROJECTS.md](PROJECTS.md)).
+
+## Documentation comments
+
+```
+;;; Parse a decimal integer. Returns `(Err (Empty))` for an empty slice.
+(defn parse [(s (slice u8))] (-> (Result i64 ParseError)) …)
+
+;; An ordinary comment; not documentation.
+```
+
+A run of `;;;` lines directly above a definition is its documentation, and one
+directly above `(module …)` documents the module. `coil doc FILE` prints a
+module's documented API as Markdown, and checkers can read it with
+`primitive/code-doc`.
+
+## Tests
+
+```coil
+(module example.tests)
+(defn clamp [(x i64) (lo i64) (hi i64)] (-> i64)
+  (cond (< x lo) lo (> x hi) hi :else x))
+
+(deftest clamp-keeps-values-in-range
+  (assert-eq (clamp 5 0 10) 5)
+  (assert-eq (clamp -3 0 10) 0)
+  (assert (<= (clamp 99 0 10) 10)))
+```
+
+`coil test FILE` runs each `deftest` in its own process, so a crash in one test
+leaves the others running. In a project, `coil test` with no file finds the test
+files from `Coil.toml`.
+
+`defprop` states a property over generated inputs and shrinks any failure to a
+minimal counterexample:
+
+```
+(import "coil.prop" :use *)
+
+(defprop clamp-stays-in-range [(x i64) (lo i64) (hi i64)]
+  (assume (<= lo hi))
+  (let [y (clamp x lo hi)] (and (>= y lo) (<= y hi))))
+```
+
+[TESTING.md](TESTING.md) covers filters, suites, generators and `coil fuzz`.
+
+## The metal tier
+
+The rest of the language sits on primitive operations in `coil.primitive`. You
+rarely need them directly:
+
+```coil
+(module example.metal)
+(import "coil.primitive" :as primitive)
+
+(defn main [] (-> i64)
+  (let [x (: 0b1011_0000 u8)]
+    (println "{} {} {}" (primitive/popcount x) (primitive/ctz x) (primitive/udiv (: 200 u8) 3))
+    (println "{}" (primitive/imul-overflow? (: 9223372036854775807 i64) 2))
+    0))
+```
+
+```output
+3 4 66
+true
+```
+
+| Operation | Primitives |
+|---|---|
+| Integer arithmetic, any width | `iadd isub imul idiv irem`, unsigned `udiv urem`, `iand ior ixor ishl ishr` |
+| Comparison | `icmp-eq`… (integers only); `fcmp-eq`… for floats |
+| Bits | `clz ctz popcount bswap rotl rotr mulhi` |
+| Overflow | `iadd-overflow? isub-overflow? imul-overflow?`; `coil.integer` has `overflowing-add` and friends |
+| Places | `load`, `store!`, `field`, `index` (pointer arithmetic) |
+| Uninitialized storage | `alloc-stack` (frame lifetime), `alloc-stack-bytes`, `alloc-static` (a global cell, with an optional initializer, `:as "symbol"`, or sparse `:elements`) |
+| Aliasing | `alias-load`/`alias-store!` promise type-based non-aliasing (TBAA) |
+| Inline IR | `llvm-ir` |
+| Machine code | `machine-code`, a function's whole body (see below) |
+| SIMD | `(vec T N)`, `(mask N)`, and `coil.simd`; see [SIMD.md](SIMD.md) |
+
+`load`, `store!`, `field`, `index`, `cast`, `sizeof`, `alignof`, `offsetof`, `zeroed`,
+`fnptr-of` and `call-ptr` are also available without the prefix. `(index p k)` steps
+a pointer by `k` elements; on a `(mut p)` local or parameter holding a pointer it
+steps the pointer the cell holds. `coil lint --fix`
+rewrites a `primitive/…` call that has an everyday spelling, such as those names or
+an operator (`iadd` on an `i64` is `+`), and then deletes the import if nothing else
+needs it. Null is
+`(cast (ptr T) 0)`, and pointers compare by address with the ordinary operators.
+
+⚠ `alloc-stack` storage lasts until the *function* returns, so calling it in a loop
+grows the stack on every iteration. Prefer an initialized `(mut x)` local: a
+`(mut x)` is frame storage with an address, and `(mut x)` passed to a function taking
+`(ptr T)` is that address. `coil lint --fix` turns a stack cell into such a local when
+every use allows it and its type owns nothing (a cell never runs `Drop`).
+
+### Target-specific code
+
+`(target-arch)` is the architecture being compiled for, a `coil.core.Arch`:
+`X86_64`, `Aarch64`, `Riscv32`, `Wasm32` or `Wasm64`. It is a compile-time
+question, asked in a macro, and the macro chooses what to expand to with a
+`match`. A `match` that leaves an architecture out is an error, so every target
+is a choice someone made. `(target-os)` is the operating system, a
+`coil.core.Os`: `Linux`, `Darwin` (macOS, and iOS, tvOS, watchOS and visionOS,
+which share its userland), `Wasm` (a wasm module's host) or `BareMetal` (a
+`*-none` triple).
+
+```coil
+(module example.target)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+
+(defn pointer-bits [] (-> Code)
+  (match (target-arch)
+    (X86_64 [] `64)
+    (Aarch64 [] `64)
+    (Wasm64 [] `64)
+    (Riscv32 [] `32)
+    (Wasm32 [] `32)))
+
+(const POINTER-BITS (pointer-bits))
+
+; Darwin numbers O_CREAT 512; Linux, 64
+(defn o-creat [] (-> Code)
+  (match (target-os)
+    (Darwin [] `512)
+    (Linux [] `64)
+    (Wasm [] `512)
+    (BareMetal [] (primitive/error "bare metal has no files"))))
+
+(const O-CREAT (o-creat))
+
+; add x0, x0, x1 on AArch64; lea rax, [rdi+rsi] on x86-64
+(defn define-add [(name Code)] (-> Code)
+  (match (target-arch)
+    (Aarch64 []
+             `(defn ~name :cc (cc/C) [(a i64) (b i64)] (-> i64)
+                (primitive/machine-code (Aarch64) 0x00 0x00 0x01 0x8b)))
+    (X86_64 []
+            `(defn ~name :cc (cc/C) [(a i64) (b i64)] (-> i64)
+               (primitive/machine-code (X86_64) 0x48 0x8d 0x04 0x37)))
+    (_ (primitive/error "add has machine code for aarch64 and x86_64"))))
+
+(define-add add)
+
+(defn main [] (-> i64)
+  (println "{} {} {}" POINTER-BITS (add 40 2) (> O-CREAT 0))
+  0)
+```
+
+```output
+64 42 true
+```
+
+- `(primitive/machine-code ARCH BYTE…)` is the whole body of a `defn`: the
+  function is those bytes, then the target's return instruction unless it
+  returns `never`. Its `:cc` is the contract. Arguments arrive where the
+  convention puts them and the result leaves there; a `:lower (cc/Shim)`
+  convention (`coil.cc` imported `:as cc`) pins them to registers of your
+  choosing, and one with no `:ret` carries only functions that return `void` or
+  `never`. Machine code may change only the registers its convention's
+  `:clobber` names. An ordinary body under a `(cc/Shim)` convention is compiled
+  for C and reached through a trampoline, so that
+  convention's `:clobber` must name every register a C function may change; the
+  checker lists any it leaves out.
+- Under a `(cc/Shim)` convention, `:inline (Always)` or `:inline (Hint)` puts
+  the bytes in each caller instead of a call. The convention is still the
+  contract: the caller puts the arguments in `:params`, reads the result from
+  `:ret`, and expects every register in `:clobber`, and `:ret`, to have changed.
+  The bytes must not depend on being called: no return of their own, no use of
+  the return address, and the stack pointer left as they found it. Under any
+  other convention, `:inline` on machine code is an error, because nothing
+  says which registers the bytes touch.
+- ARCH is checked against the target, so bytes for another architecture are an
+  error where they are written. A module of one architecture's machine code, such
+  as `coil.arch.riscv` (control and status registers, read, written, and with
+  bits set or cleared in one instruction, a named mask of up to 5 bits as the
+  instruction's own operand; `wfi!`, `mret!`, `enter!`),
+  compiles only for that architecture: import it from code a `match` chose for it.
+- The bytes must be whole instructions (4 bytes each on AArch64, 2 or 4 on
+  RISC-V). A call is assumed to read and write any memory. WebAssembly and the
+  bytecode interpreter run no machine code.
+- `(arch-name arch)` spells an architecture as a target triple does, and
+  `(os-name os)` an operating system (`none` for bare metal). `coil.os`'s
+  `os-pick` takes a form each for Linux, Darwin and wasm, and refuses bare metal.
+
+## Gotchas
+
+- Float `=` is IEEE equality, so a NaN is not `=` to itself.
+- `if` needs both branches, of the same type, when its value is used.
+- `cast` between floats and integers converts the value, not the bits.
+- `primitive/…` names require `(import "coil.primitive" :as primitive)`.
+- `primitive/iadd`/`isub`/`imul` wrap and `primitive/cast` keeps the low bits; under
+  `coil.safety` (DEBUGGING.md) `+ - *` and `cast` are checked instead. Use the
+  primitive when wrapping or truncating is the point.
+- You can't implement a trait for `(mut T)`; implement it for `T`.
+- `(dyn Trait)` accepts a `(mut local)` or a `(ptr T)`, not an immutable borrow.
+- Don't call `alloc-stack` in a loop, and never return a pointer to a local.
+- `call` is a built-in form, so no function can be named `call` (except the
+  method of a `Callable` impl).
+- A built-in type's name (`i64`, `bool`, `void`, `never`, `Code`, …) can't name a
+  struct, sum or trait. `Option` and `Result` are ordinary definitions, and a
+  module's own definition of one shadows them there.

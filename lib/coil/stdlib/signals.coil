@@ -1,0 +1,209 @@
+(module coil.signals)
+(import "coil.primitive" :as primitive)
+(import "coil.fmt" :use [fmt Display display-fmt Formatter])
+(import "coil.alloc" :as alloc)
+(import "coil.atomic" :as atomic)
+(import "coil.os" :as os)
+(os/requires-os)  ; it calls the operating system
+(import "coil.io" :as io)
+(import "coil.selectors" :as selectors)
+(import "coil.cc" :as cc)
+
+(export SignalSubscription
+        SignalError
+        AlreadySubscribed
+        InvalidSignal
+        PipeFailed
+        InstallFailed
+        RestoreFailed
+        ReadFailed
+        nonblocking-flag)
+
+(defsum SignalError
+  (AlreadySubscribed)
+  (InvalidSignal [(signal i64)])
+  (PipeFailed [(code i64)])
+  (InstallFailed [(signal i64)])
+  (RestoreFailed [(signal i64)])
+  (ReadFailed [(code i64)]))
+
+(derive Eq SignalError)
+
+;;; `{}` is a message for a person; an errno reads as the operating system describes it.
+(impl Display SignalError
+  (display-fmt [(e SignalError) (f (ptr Formatter))] (-> i64)
+    (let [w (writer f)]
+      (match e
+        (AlreadySubscribed [] (io/print-str w "already subscribed to signals"))
+        (InvalidSignal [signal] (fmt w "invalid signal {}" signal))
+        (PipeFailed [code] (do (io/print-str w "creating the signal pipe failed: ") (io/write-os-error w code)))
+        (InstallFailed [signal] (fmt w "installing a handler for signal {} failed" signal))
+        (RestoreFailed [signal] (fmt w "restoring the handler for signal {} failed" signal))
+        (ReadFailed [code] (do (io/print-str w "reading the signal pipe failed: ") (io/write-os-error w code)))))
+    0))
+
+(defstruct SignalSubscription
+  [(read-fd i32)
+   (write-fd i32)
+   (count i64)
+   (signals (array i32 4))
+   (previous (array (fnptr (cc/C) [i32] i64) 4))
+   (closed bool)])
+
+(extern signal :cc (cc/C) [i32 (fnptr (cc/C) [i32] i64)] (-> (fnptr (cc/C) [i32] i64)))
+
+; One process-global handler owner is intentional: POSIX signal disposition is itself
+; process-global. The pointer is atomically published before handlers are installed.
+(defn active-subscription [] (-> (ptr (ptr SignalSubscription)))
+  (primitive/alloc-static (ptr SignalSubscription)))
+
+(defn handler [(number i32)] (-> i64)
+  (let [subscription
+          (atomic/read-ptr [SignalSubscription] (active-subscription))]
+    (if (= (primitive/cast i64 subscription) 0)
+        0
+        (let [slot (primitive/alloc-stack i32)]
+          (store! slot number)
+          ; write is async-signal-safe. The pipe is nonblocking, so a signal storm may
+          ; coalesce notifications rather than deadlock inside the handler.
+          (primitive/cast i64
+                          (io/write (load (field subscription write-fd))
+                                    (primitive/cast (ptr i8) slot)
+                                    4))))))
+
+(defn valid-number? [(number i32)] (-> bool)
+  (or (= number (: 1 i32))
+      (or (= number (: 2 i32))
+          (or (= number (: 15 i32))
+              (= number (: 10 i32))))))
+
+;;; hygiene: the selected platform helper intentionally enters this module namespace.
+(defn explicit-public-name [(name Code)] (-> Code)
+  (primitive/syntax->datum name))
+
+(defn gen-platform [] (-> Code)
+  (let [darwin-form `(defn ~(explicit-public-name `nonblocking-flag) [] (-> i32)
+         4)]
+    (os/os-pick `(defn ~(explicit-public-name `nonblocking-flag) [] (-> i32)
+         2048) darwin-form darwin-form)))
+
+(gen-platform)
+
+(defn close-pipe [(subscription (ptr SignalSubscription))] (-> i64)
+  (if (>= (load (field subscription read-fd)) 0)
+      (os/close (load (field subscription read-fd)))
+      0)
+  (if (>= (load (field subscription write-fd)) 0)
+      (os/close (load (field subscription write-fd)))
+      0)
+  (store! (field subscription read-fd) -1)
+  (store! (field subscription write-fd) -1)
+  0)
+
+(defn restore-installed [(subscription (ptr SignalSubscription)) (count i64)] (-> i64)
+  (let [(mut i) 0]
+    (loop (if (>= (load i) count)
+              (break)
+              (do
+                (signal (load (primitive/index (field subscription signals)
+                                               (load i)))
+                        (load (primitive/index (field subscription previous)
+                                               (load i))))
+                (store! i (+ (load i) 1)))))
+    0))
+
+(impl SignalSubscription
+  ;;; Subscribe to 1-4 numeric POSIX signals. Supported portable supervision signals are
+  ;;; SIGHUP(1), SIGINT(2), SIGUSR1(10), and SIGTERM(15). Only one live subscription may
+  ;;; own process dispositions at a time.
+  (subscribe [(subscription (ptr SignalSubscription))
+              (numbers (slice i32))] (-> (Result (ptr SignalSubscription) SignalError))
+    (let [count (len numbers)]
+      (if (or (= count 0) (> count 4))
+          (Err (InvalidSignal 0))
+          (if (!= (primitive/cast i64
+                                  (atomic/read-ptr [SignalSubscription]
+                                                   (active-subscription)))
+                  0)
+              (Err (AlreadySubscribed))
+              (let [fds (primitive/alloc-stack (array i32 2))
+                    error (os/pipe-cloexec (primitive/cast (ptr i32) fds))]
+                (if (!= error 0)
+                    (Err (PipeFailed error))
+                    (do
+                      (store! (field subscription read-fd)
+                              (load (primitive/index fds 0)))
+                      (store! (field subscription write-fd)
+                              (load (primitive/index fds 1)))
+                      (store! (field subscription count) count)
+                      (store! (field subscription closed) false)
+                      (os/fcntl (load (field subscription write-fd))
+                                4
+                                (nonblocking-flag))
+                      (atomic/store-ptr [SignalSubscription]
+                                        (active-subscription)
+                                        subscription)
+                      (block :done
+                               (let [(mut i) 0]
+                                 (loop (if (>= (load i) count)
+                                           (return-from :done (Ok subscription))
+                                           (let [number
+                                                   (get numbers (load i))]
+                                             (if (not (valid-number? number))
+                                                 (do
+                                                   (restore-installed subscription
+                                                                      (load i))
+                                                   (atomic/store-ptr [SignalSubscription]
+                                                                     (active-subscription)
+                                                                     (primitive/cast (ptr SignalSubscription)
+                                                                                     0))
+                                                   (close-pipe subscription)
+                                                   (return-from :done
+                                                                  (Err (InvalidSignal (primitive/cast i64
+                                                                                                      number)))))
+                                                 (let [previous
+                                                         (signal number
+                                                                 (primitive/fnptr-of handler))]
+                                                   (store! (primitive/index (field subscription
+                                                                                   signals)
+                                                                            (load i))
+                                                           number)
+                                                   (store! (primitive/index (field subscription
+                                                                                   previous)
+                                                                            (load i))
+                                                           previous)
+                                                   (store! i (+ (load i) 1))))))))))))))))
+
+  ;;; A selector watch, tagged `tag`, that is readable when a signal has arrived.
+  (watch [(subscription (ptr SignalSubscription)) (tag i64)] (-> selectors/Watch)
+    (selectors/watch (load (field subscription read-fd))
+                     (selectors/interest-readable)
+                     tag))
+
+  ;;; The next signal's number. It blocks until one arrives.
+  (read [(subscription (ptr SignalSubscription))] (-> (Result i64 SignalError))
+    (let [slot (primitive/alloc-stack i32)
+          n
+            (primitive/cast i64
+                            (io/read (load (field subscription read-fd))
+                                     (primitive/cast (ptr i8) slot)
+                                     4))]
+      (if (= n 4)
+          (Ok (primitive/cast i64 (load slot)))
+          (Err (ReadFailed (if (< n 0) (os/errno) 0))))))
+
+  ;;; Restore the signals' previous handlers and close the pipe. Closing twice does
+  ;;; nothing.
+  (close! [(subscription (ptr SignalSubscription))] (-> (Result i64 SignalError))
+    (if (load (field subscription closed))
+        (Ok 0)
+        (do
+          ; Stop publishing the destination before closing descriptors. Restore after the
+          ; unpublish so an in-flight signal cannot write through a closed/reused fd.
+          (atomic/store-ptr [SignalSubscription]
+                            (active-subscription)
+                            (primitive/cast (ptr SignalSubscription) 0))
+          (restore-installed subscription (load (field subscription count)))
+          (close-pipe subscription)
+          (store! (field subscription closed) true)
+          (Ok 0)))))

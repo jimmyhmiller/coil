@@ -1,0 +1,201 @@
+(module coil.panic)
+(import "coil.primitive" :as primitive)
+(import "coil.safety.checked")
+(import "coil.fmt" :use [fmt])
+(import "coil.io" :use [stderr])
+(import "coil.fail" :as fail)
+(import "coil.cc" :as cc)
+
+;;; Stopping a program that reached a state it cannot continue from.
+;;;
+;;;   (panic "bad {} in {}" value name)   ; formats like println, to stderr
+;;;   (unreachable)                       ; "entered unreachable code"
+;;;   (unreachable "state {}" s)          ; the same, with a message
+;;;
+;;; Both print where they were written and a stack trace, then abort:
+;;;
+;;;   panic: bad 4 in config
+;;;     at src/main.coil:12:9
+;;;   stack trace:
+;;;   …
+;;;
+;;; Neither returns, so their type is `never` and they stand in any position:
+;;; `(if ok v (panic "bad {}" x))` is an `i64` when `v` is. The arguments are
+;;; evaluated, in order, before anything is written.
+;;;
+;;; `coil.safety`'s failed checks report through the same functions, so a panic
+;;; and a failed check look alike, and a second failure while one is being
+;;; reported aborts at once instead of reporting again.
+;;;
+;;; On a target with no OS there is no stderr: a panic or failed check goes to the
+;;; handler `coil.fail` documents, with its message as written and its
+;;; `file:line:col`, and then traps.
+(export panic unreachable begin! finish! put! put-int! put-trace! site-cell)
+
+(provide-core [panic unreachable])
+
+; The report writes with write(2) and formats its own numbers: it runs while the
+; program is in a state it cannot continue from, and under coil.safety a report
+; that ran checked code could fail inside itself. Only the panic's own message
+; goes through coil.fmt, with the in-progress flag already set.
+
+(extern write :cc (cc/C) [i32 (ptr i8) isize] (-> isize))
+
+(extern abort :cc (cc/C) [] (-> never))
+
+(defn wasm-target? [] (-> bool)
+  (match (target-arch)
+    (Wasm32 [] true)
+    (Wasm64 [] true)
+    (X86_64 [] false)
+    (Aarch64 [] false)
+    (Riscv32 [] false)))
+
+;;; backtrace(3) walks frame records on Darwin and DWARF CFI on Linux; a wasm
+;;; module cannot walk its own stack at all. An extern nothing calls is no import,
+;;; so declaring these is free on wasm, where `on-native` leaves out their calls.
+(extern backtrace :cc (cc/C) [(ptr (ptr i8)) i32] (-> i32))
+
+(extern backtrace_symbols_fd :cc (cc/C) [(ptr (ptr i8)) i32 i32] (-> void))
+
+;;; `trace` on a target that has backtrace(3), `0` on one that does not.
+(defn on-native [(trace Code)] (-> Code)
+  (if (wasm-target?) `0 trace))
+
+;;; Write `s` to stderr. With no OS, keep the report's first piece instead: it
+;;; is the message `finish!` hands to the `coil.fail` handler.
+(defn put! :safety/checked false [(s (slice u8))] (-> i64)
+  (fail/freestanding-or
+    (do
+      (when (= (len (load (message-cell))) 0)
+        (store! (message-cell) s))
+      0)
+    (do (write 2 (cast (ptr i8) (data s)) (cast isize (len s))) 0)))
+
+;;; The first piece of the report in progress, on a target with no OS.
+(defn message-cell :safety/checked false [] (-> (ptr (slice u8)))
+  (primitive/alloc-static (slice u8)))
+
+;;; Write `v` to stderr in decimal. Digits come off the low end with `%`, whose
+;;; result has the sign of `v`, so each digit is made positive on its own rather
+;;; than negating `v`, which would overflow at the minimum i64.
+(defn put-int! :safety/checked false [(v i64)] (-> i64)
+  (fail/freestanding-or 0 (put-int-stderr! v)))
+
+(defn put-int-stderr! :safety/checked false [(v i64)] (-> i64)
+  (let [buf (primitive/alloc-stack (array u8 24))
+        digits (cast (ptr u8) buf)
+        (mut rest) v
+        (mut at) 24]
+    (loop
+      (let [r (primitive/irem rest 10)
+            d (if (< r 0) (primitive/isub 0 r) r)]
+        (set! at (primitive/isub at 1))
+        (store! (primitive/index digits at) (cast u8 (primitive/iadd d 48)))
+        (set! rest (primitive/idiv rest 10))
+        (when (= rest 0) (break))))
+    (when (< v 0)
+      (set! at (primitive/isub at 1))
+      (store! (primitive/index digits at) (: 45 u8)))
+    (write 2 (cast (ptr i8) (primitive/index digits at)) (cast isize (primitive/isub 24 at)))
+    0))
+
+;;; Whether a panic is already being reported.
+(defn panicking :safety/checked false [] (-> (ptr i64))
+  (primitive/alloc-static i64))
+
+;;; Start a panic report: write `panic: `. A panic that begins while another is
+;;; being reported -- in a Display impl formatting the message, or a failed
+;;; check inside the report -- aborts at once.
+(defn begin! :safety/checked false [] (-> i64)
+  (let [flag (panicking)]
+    (when (!= (load flag) 0)
+      (fail/freestanding-or
+        (fail/trap!)
+        (do (put! "\npanic: panicked while reporting a panic\n") (abort))))
+    (store! flag 1)
+    (fail/freestanding-or 0 (put! "panic: "))
+    0))
+
+;;; Write the stack trace, innermost first, starting with this report's own frames.
+(defn put-trace! :safety/checked false [] (-> i64)
+  (fail/freestanding-or 0 (put-trace-stderr!)))
+
+(defn put-trace-stderr! :safety/checked false [] (-> i64)
+  (on-native
+    (let [frames (primitive/alloc-stack (array (ptr i8) 64))
+          n (backtrace (cast (ptr (ptr i8)) frames) 64)]
+      (when (> n 0)
+        (put! "stack trace:\n")
+        (backtrace_symbols_fd (cast (ptr (ptr i8)) frames) n 2)
+        0)
+      0)))
+
+;;; The location of the generic arithmetic most recently reached, which
+;;; coil.safety.runtime's set-site! records. An operation on a type parameter is
+;;; checked inside coil.core's impl, which has no call site of its own, so the
+;;; generic site records itself here just before it dispatches. It is one cell, not
+;;; one per thread: with several threads in generic arithmetic at once the location
+;;; may be another thread's, and the stack trace is the authority.
+(defn site-cell :safety/checked false [] (-> (ptr (slice u8)))
+  (primitive/alloc-static (slice u8)))
+
+;;; Finish a panic report with where it was raised, `file:line:col`, and the
+;;; stack trace, and abort. An empty `at` is a site no source location is known
+;;; for: an operation on a type parameter that coil.safety checks inside
+;;; coil.core's impl, which reports the site `site-cell` recorded, if any.
+(defn finish! :safety/checked false [(at (slice u8))] (-> never)
+  (fail/freestanding-or (finish-freestanding! at) (finish-stderr! at)))
+
+;;; Hand the report to the `coil.fail` handler: its first piece, and the site.
+(defn finish-freestanding! :safety/checked false [(at (slice u8))] (-> never)
+  (let [message (load (message-cell))]
+    (fail/fail! (if (> (len message) 0) message "panic")
+                (if (> (len at) 0) at (load (site-cell))))))
+
+(defn finish-stderr! :safety/checked false [(at (slice u8))] (-> never)
+  (put! "\n")
+  (let [recorded (load (site-cell))]
+    (cond (> (len at) 0) (do (put! "  at ") (put! at) (put! "\n") 0)
+          (> (len recorded) 0)
+            (do (put! "  at ") (put! recorded) (put! " (in generic code)\n") 0)
+          :else (do (put! "  in generic code: the operation's source location is not known\n") 0)))
+  (put-trace!)
+  (abort))
+
+;;; `file:line:col` of `node`, as a string literal.
+(defn site [(node Code)] (-> Code)
+  (let [text (primitive/code-str (primitive/code-file node) ":" (primitive/code-line node)
+                                 ":" (primitive/code-col node))]
+    `~text))
+
+;;; The report of a panic raised at `at` whose message is the format string `f`
+;;; with `args`. The arguments are bound first, in order, so a panic while one is
+;;; computed is its own panic and not one "while reporting".
+(defn report [(at Code) (f Code) (args Code)] (-> Code)
+  (let [binds (primitive/code-list-new)
+        names (primitive/code-list-new)]
+    (for arg args
+      (let [name (primitive/fresh-identifier "panic-arg")]
+        (primitive/code-list-push! binds name)
+        (primitive/code-list-push! binds arg)
+        (primitive/code-list-push! names name)))
+    `(let [~@(primitive/code-list-done binds)]
+       (begin!)
+       ~(if (fail/freestanding?)
+            `(put! ~f)  ; no OS: the message as written goes to coil.fail's handler
+            `(fmt (stderr) ~f ~@(primitive/code-list-done names)))
+       (finish! ~(site at)))))
+
+;;; `(panic "fmt" args…)` -- report the formatted message, where the panic was
+;;; written and the stack trace to stderr, and abort. Its type is `never`.
+(defn panic [(f Code) & (args Code)] (-> Code)
+  (report (primitive/code-call-site) f args))
+
+;;; `(unreachable)` or `(unreachable "fmt" args…)` -- a panic that says control
+;;; reached code the program's logic rules out. Its type is `never`.
+(defn unreachable [& (args Code)] (-> Code)
+  (if (= (len args) 0)
+      (report (primitive/code-call-site) `"entered unreachable code" args)
+      (let [message (primitive/code-str "entered unreachable code: " (get args 0))]
+        (report (primitive/code-call-site) `~message (primitive/code-slice args 1 (len args))))))

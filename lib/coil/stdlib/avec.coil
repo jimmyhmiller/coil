@@ -1,0 +1,473 @@
+;;; A persistent vector whose nodes live in arenas: `AVec[T]`, a 32-way trie with
+;;; a separate tail, indexed by position, like `coil.pvec`, without reference
+;;; counts.
+;;;
+;;; EDITS. Every vector carries an edit tag, and every node the tag of the vector
+;;; that made it. An edit changes a node in place only when the node carries the
+;;; vector's own tag; any other node is copied, with the path above it, into the
+;;; vector's allocator. `avec-edit` gives a vector a fresh tag, so a
+;;; vector made from another by `avec-edit` can be edited freely and the other
+;;; never changes:
+;;;
+;;;   (let [(mut mine) (avec-edit shared a)]  ; shares every node with `shared`
+;;;     (push! (mut mine) 7))                 ; copies the tail into A; `shared` is as it was
+;;;
+;;; A vector is a header over its nodes, and a copy of the header is another
+;;; header with the same tag: editing both edits the nodes they share in place,
+;;; as two handles on one Clojure transient do. A copy that will be edited while
+;;; the original is read is made with `avec-edit`.
+;;;
+;;; Nothing is counted or freed: a node lives as long as the arena it was made
+;;; in. That is what makes a vector cheap to share between owners whose memory is
+;;; arenas: holding one writes nothing into the nodes, so memory another owner
+;;; sealed is never touched. `T` is copied by value; what it points to is shared.
+;;;
+;;; SURFACE. An `ArrayList`'s: `len`, `get` (a copy), `at` and `elem` (lent to
+;;; read), `set!`, `push!`, iteration. An element is written by `set!` or through
+;;; `elem-mut`, which first makes its node the vector's own: a write through what
+;;; `at` or `elem` lent is refused by the checker, as through any `(ref T)`.
+;;;
+;;; PERSIST. `persist-clone-sharing` copies only the nodes the target memory does
+;;; not hold, so copying an extended vector back into the arena of the one it was
+;;; extended from copies what the edits made and shares the rest. Written bytes
+;;; are the elements in order, independent of the trie's shape.
+(module coil.avec)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use *)
+(import "coil.atomic" :as atomic)
+(import "coil.panic" :use [panic])
+(import "coil.persist" :use *)
+(import "coil.arraylist" :use [ArrayList])
+
+(export AVec AVNode AVecIter avec-new avec-edit avec-retag avec-at avec-same? avec-shared-prefix avec-to-list edit-tag-new)
+
+;;; A trie node. A LEAF has `items` (room for `cap` elements, `count` of them
+;;; live) and no `children`; an INTERNAL node has 32 `children` slots, `count` of
+;;; them live. Only the tail is a leaf with `cap` below 32: a vector shorter than
+;;; a leaf has a tail just big enough, doubling from 4 as it grows. `tag` is the
+;;; edit tag of the vector that made it.
+(defstruct AVNode [T]
+  [(tag i64)
+   (count i64)
+   (cap i64)
+   (items (ptr T))
+   (children (ptr (ptr (AVNode T))))])
+
+;;; `shift` is the root's level: 5 when the root's children are leaves.
+(defstruct AVec [T]
+  [(root (ptr (AVNode T)))
+   (tail (ptr (AVNode T)))
+   (count i64)
+   (shift i64)
+   (tag i64)
+   ; where its edits allocate, as an `ArrayList`'s
+   (alc (dyn Allocator))])
+
+;;; A tag no edit session has had: the source of `avec-edit` and `amap-edit`.
+(defn edit-tag-new [] (-> i64)
+  (let [cell (primitive/alloc-static i64)]
+    (+ (atomic/add cell 1) 1)))
+
+(defn avec--none [T] [] (-> (ptr (AVNode T)))
+  (primitive/cast (ptr (AVNode T)) 0))
+
+(defn avec--leaf-new [T] [(a (dyn Allocator)) (tag i64) (cap i64)] (-> (ptr (AVNode T)))
+  (let [items (match (alloc [T] a cap) (Some [s] (data s)) (None [] (oom)))]
+    (match (create [(AVNode T)] a)
+      (Some [node] (do (store! node (AVNode :tag tag :count 0 :cap cap :items items
+                                            :children (primitive/cast (ptr (ptr (AVNode T))) 0)))
+                       node))
+      (None [] (oom)))))
+
+(defn avec--internal-new [T] [(a (dyn Allocator)) (tag i64)] (-> (ptr (AVNode T)))
+  (let [children (match (alloc [(ptr (AVNode T))] a 32) (Some [s] (data s)) (None [] (oom)))]
+    (match (create [(AVNode T)] a)
+      (Some [node] (do (store! node (AVNode :tag tag :count 0 :cap 32
+                                            :items (primitive/cast (ptr T) 0) :children children))
+                       node))
+      (None [] (oom)))))
+
+(defn avec--leaf? [T] [(node (ptr (AVNode T)))] (-> bool)
+  (!= (primitive/cast i64 (load (field node items))) 0))
+
+;;; NODE itself when TAG made it and a leaf has room for CAP, else a copy made
+;;; with TAG, in A, a leaf with room for CAP.
+(defn avec--editable [T] [(a (dyn Allocator)) (tag i64) (node (ptr (AVNode T))) (cap i64)] (-> (ptr (AVNode T)))
+  (if (and (= (.tag node) tag) (<= cap (.cap node)))
+      node
+      (if (avec--leaf? node)
+          (let [copy (avec--leaf-new [T] a tag cap)]
+            (for [i 0 (.count node)]
+              (store! (primitive/index (load (field copy items)) i)
+                      (load (primitive/index (load (field node items)) i))))
+            (set! (.count copy) (.count node))
+            copy)
+          (let [copy (avec--internal-new [T] a tag)]
+            (for [i 0 (.count node)]
+              (store! (primitive/index (load (field copy children)) i)
+                      (load (primitive/index (load (field node children)) i))))
+            (set! (.count copy) (.count node))
+            copy))))
+
+(defn avec--set-child! [T] [(node (ptr (AVNode T))) (at i64) (child (ptr (AVNode T)))] (-> i64)
+  (store! (primitive/index (load (field node children)) at) child)
+  (when (>= at (.count node)) (set! (.count node) (+ at 1)) 0)
+  0)
+
+;;; The room a tail holding HELD of a vector of COUNT elements needs for one more:
+;;; a full leaf once the vector has filled one, else the least of 4, 8, 16 and 32
+;;; that holds it.
+(defn avec--tail-room [(count i64) (held i64)] (-> i64)
+  (if (>= count 32)
+      32
+      (let [(mut room) 4]
+        (while (<= (load room) held) (set! room (* (load room) 2)))
+        (load room))))
+
+;;; A chain of single-child internal nodes from LEVEL down to LEAF.
+(defn avec--path [T] [(a (dyn Allocator)) (tag i64) (level i64) (leaf (ptr (AVNode T)))] (-> (ptr (AVNode T)))
+  (if (= level 0)
+      leaf
+      (let [node (avec--internal-new [T] a tag)]
+        (avec--set-child! node 0 (avec--path a tag (- level 5) leaf))
+        node)))
+
+;;; NODE (or its copy) with the full leaf TAIL hung as the rightmost leaf of a
+;;; vector of COUNT elements.
+(defn avec--push-tail [T] [(a (dyn Allocator)) (tag i64) (node (ptr (AVNode T))) (level i64)
+                           (count i64) (tail (ptr (AVNode T)))] (-> (ptr (AVNode T)))
+  (let [at (primitive/iand (primitive/ishr (- count 1) level) 31)
+        target (avec--editable a tag node 32)]
+    (avec--set-child! target at
+                      (cond (= level 5) tail
+                            (< at (.count node))
+                              (avec--push-tail a tag (load (primitive/index (load (field node children)) at))
+                                               (- level 5) count tail)
+                            :else (avec--path a tag (- level 5) tail)))
+    target))
+
+;;; NODE (or its copy) with element INDEX, under it at LEVEL, made VALUE.
+(defn avec--node-set [T] [(a (dyn Allocator)) (tag i64) (node (ptr (AVNode T))) (level i64)
+                          (index i64) (value T)] (-> (ptr (AVNode T)))
+  (let [target (avec--editable a tag node (.cap node))]
+    (if (= level 0)
+        (store! (primitive/index (load (field target items)) (primitive/iand index 31)) value)
+        (let [at (primitive/iand (primitive/ishr index level) 31)]
+          (avec--set-child! target at
+                            (avec--node-set a tag (load (primitive/index (load (field node children)) at))
+                                            (- level 5) index value))))
+    target))
+
+(defn avec--tail-offset [T] [(v (ref (AVec T)))] (-> i64)
+  (if (< (.count v) 32)
+      0
+      (primitive/ishl (primitive/ishr (- (.count v) 1) 5) 5)))
+
+(defn avec--leaf-for [T] [(v (ref (AVec T))) (index i64)] (-> (ptr (AVNode T)))
+  (if (>= index (avec--tail-offset v))
+      (load (field v tail))
+      (let [(mut node) (load (field v root))
+            (mut level) (.shift v)]
+        (while (> (load level) 0)
+          (set! node (load (primitive/index (load (field (load node) children))
+                                            (primitive/iand (primitive/ishr index (load level)) 31))))
+          (set! level (- (load level) 5)))
+        (load node))))
+
+;;; An empty vector allocating from A.
+(defn avec-new [T] [(a (dyn Allocator))] (-> (AVec T))
+  (AVec :root (avec--none [T]) :tail (avec--none [T]) :count 0 :shift 5 :tag (edit-tag-new) :alc a))
+
+;;; V, to edit without changing V: the same nodes under a fresh tag, its edits
+;;; allocating from A.
+(defn avec-edit [T] [(v (ref (AVec T))) (a (dyn Allocator))] (-> (AVec T))
+  (avec-retag v (edit-tag-new) a))
+
+;;; V's elements, in order, in a list allocated from A.
+(defn avec-to-list [T] [(v (ref (AVec T))) (a (dyn Allocator))] (-> (ArrayList T))
+  (let [(mut out) (ArrayList::new [T] a)]
+    (for [i 0 (.count v)] (push! (mut out) (load (avec-at v i))))
+    out))
+
+;;; Whether A and B are made of the same nodes, and so hold the same elements:
+;;; true of a vector and an edit of it until the edit changes something. False
+;;; says nothing; compare the elements to know.
+(defn avec-same? [T] [(a (ref (AVec T))) (b (ref (AVec T)))] (-> bool)
+  (and (= (.count a) (.count b))
+       (= (primitive/cast i64 (load (field a root))) (primitive/cast i64 (load (field b root))))
+       (= (primitive/cast i64 (load (field a tail))) (primitive/cast i64 (load (field b tail))))))
+
+;;; How many of A's and B's first elements lie in nodes both hold, and so are
+;;; the same: a vector and one made from it by edits share the leaves the edits
+;;; did not reach. The elements after it may be the same too; compare them to
+;;; know.
+(defn avec-shared-prefix [T] [(a (ref (AVec T))) (b (ref (AVec T)))] (-> i64)
+  (let [(mut shared) 0
+        n (if (< (.count a) (.count b)) (.count a) (.count b))]
+    (while (< (load shared) n)
+      (let [la (avec--leaf-for a (load shared))
+            lb (avec--leaf-for b (load shared))]
+        (if (= (primitive/cast i64 la) (primitive/cast i64 lb))
+            ; a leaf holds elements from a multiple of 32, as many as both see
+            (let [end (+ (load shared) 32)]
+              (set! shared (if (< end n) end n)))
+            (break))))
+    (load shared)))
+
+;;; V's nodes under TAG (from `edit-tag-new`), its edits allocating from A: one
+;;; edit session can give every table it edits its own tag, and tell a table it
+;;; made by that tag.
+(defn avec-retag [T] [(v (ref (AVec T))) (tag i64) (a (dyn Allocator))] (-> (AVec T))
+  (let [(mut out) (load v)]
+    (set! (.tag out) tag)
+    (set! (.alc out) a)
+    out))
+
+; Formatting this diagnostic is independent of T. Keep one implementation
+; instead of duplicating the panic machinery in every checked instantiation.
+(defn avec--bounds-error [(index i64) (count i64)] (-> never)
+  (panic "avec: index {} of a vector of {}" index count))
+
+(defn avec--check [T] [(v (ref (AVec T))) (index i64)] (-> i64)
+  (when (or (< index 0) (>= index (.count v)))
+    (avec--bounds-error index (.count v)))
+  0)
+
+;;; A pointer to element INDEX, which must be in range, where it lies: for
+;;; reading. A node V's tag did not make is shared, so a write goes through
+;;; `elem-mut` (or `set!`), never through this.
+(defn avec-at [T] [(v (ref (AVec T))) (index i64)] (-> (ptr T))
+  (avec--check v index)
+  (primitive/index (load (field (avec--leaf-for v index) items)) (primitive/iand index 31)))
+
+;;; The element SLOT points at, lent: a pointer passed for a reference parameter
+;;; is the reference to its pointee.
+(defn avec--lend [T] [(slot (ref T))] (-> (ref T))
+  slot)
+
+;;; Reading and writing an element as an `ArrayList`'s are read and written.
+(impl [T] (AVec T)
+  ;;; Element I, lent where it lies, to read.
+  (at [(v (ref (AVec T))) (i i64)] (-> (ref T))
+    (avec--lend (avec-at v i)))
+  ;;; Element I, lent where it lies, to read: unlike an `ArrayList`'s, it cannot
+  ;;; be written through (`elem-mut`).
+  (elem [(v (ref (AVec T))) (i i64)] (-> (ref T))
+    (avec--lend (avec-at v i)))
+  ;;; Element I, to write: its node is first made V's own (copied when V's tag
+  ;;; did not make it), so the write changes no vector V shares nodes with.
+  (elem-mut [(v (mut (AVec T))) (i i64)] (-> (ptr T))
+    (avec--check v i)
+    (set! (mut v) i (load (avec-at v i)))
+    (avec-at v i)))
+
+(impl [T] Len (AVec T)
+  (len [(v (ref (AVec T)))] (-> i64) (.count v)))
+
+(impl [T] Get (AVec T)
+  ;;; A copy of element i; one that owns something is refused where it is read,
+  ;;; and `(at xs i)` borrows it instead.
+  (get :collection/copies-element "(at xs i)" [(v (ref (AVec T))) (i i64)] (-> T)
+    (load (avec-at v i))))
+
+;;; Append VALUE, copying what V's tag did not make. Returns the length.
+(impl [T] Push (AVec T)
+  (push! [(v (mut (AVec T))) (value T)] (-> i64)
+    (let [a (.alc v)
+          count (.count v)
+          tag (.tag v)
+          tail (load (field v tail))]
+      (when (and (!= (primitive/cast i64 tail) 0) (= (.count tail) 32))
+        ; the full tail becomes the trie's rightmost leaf
+        (let [root (load (field v root))
+              shift (.shift v)]
+          (cond (= (primitive/cast i64 root) 0)
+                  (let [fresh (avec--internal-new [T] a tag)]
+                    (avec--set-child! fresh 0 tail)
+                    (set! (.root v) fresh)
+                    0)
+                ; the root is full at this height: grow a level
+                (> (primitive/ishr count 5) (primitive/ishl 1 shift))
+                  (let [fresh (avec--internal-new [T] a tag)]
+                    (avec--set-child! fresh 0 root)
+                    (avec--set-child! fresh 1 (avec--path a tag shift tail))
+                    (set! (.root v) fresh)
+                    (set! (.shift v) (+ shift 5))
+                    0)
+                :else (do (set! (.root v) (avec--push-tail a tag root shift count tail)) 0))
+          (set! (.tail v) (avec--none [T]))
+          0)
+        0)
+      ; a tail this vector makes has room to grow in place, as a transient's does
+      (let [tail (load (field v tail))
+            room (avec--tail-room count (if (= (primitive/cast i64 tail) 0) 0 (.count tail)))
+            target (if (= (primitive/cast i64 tail) 0)
+                       (avec--leaf-new [T] a tag room)
+                       (avec--editable a tag tail room))
+            at (.count target)]
+        (store! (primitive/index (load (field target items)) at) value)
+        (set! (.count target) (+ at 1))
+        (set! (.tail v) target)
+        (set! (.count v) (+ count 1))
+        (+ count 1)))))
+
+;;; Make element I, which must be in range, VALUE, copying what V's tag did not make.
+(impl [T] Set (AVec T)
+  (set! [(v (mut (AVec T))) (i i64) (value T)] (-> i64)
+    (avec--check v i)
+    (if (>= i (avec--tail-offset v))
+        (set! (.tail v) (avec--node-set (.alc v) (.tag v) (load (field v tail)) 0 i value))
+        (set! (.root v) (avec--node-set (.alc v) (.tag v) (load (field v root)) (.shift v) i value)))
+    0))
+
+;;; NODE (or its copy) without its rightmost leaf, which is under it at LEVEL in
+;;; a vector of COUNT elements; null when nothing is left under it.
+(defn avec--pop-tail [T] [(a (dyn Allocator)) (tag i64) (node (ptr (AVNode T))) (level i64) (count i64)]
+  (-> (ptr (AVNode T)))
+  (let [at (primitive/iand (primitive/ishr (- count 2) level) 31)]
+    (if (> level 5)
+        (let [child (avec--pop-tail a tag (load (primitive/index (load (field node children)) at)) (- level 5) count)]
+          (if (and (= (primitive/cast i64 child) 0) (= at 0))
+              (avec--none [T])
+              (let [target (avec--editable a tag node 32)]
+                (store! (primitive/index (load (field target children)) at) child)
+                (set! (.count target) (if (= (primitive/cast i64 child) 0) at (+ at 1)))
+                target)))
+        (if (= at 0)
+            (avec--none [T])
+            (let [target (avec--editable a tag node 32)]
+              (store! (primitive/index (load (field target children)) at) (avec--none [T]))
+              (set! (.count target) at)
+              target)))))
+
+;;; Take off the last element, copying what V's tag did not make: when the tail
+;;; empties, the trie's rightmost leaf becomes the tail.
+(impl [T] Pop (AVec T)
+  (pop! [(v (mut (AVec T)))] (-> (Option T))
+    (let [count (.count v)]
+      (if (= count 0)
+          (None [T])
+          (let [last (load (avec-at v (- count 1)))
+                a (.alc v)
+                tag (.tag v)]
+            (cond (= count 1)
+                    (do (set! (.root v) (avec--none [T]))
+                        (set! (.tail v) (avec--none [T]))
+                        (set! (.shift v) 5)
+                        0)
+                  (> (- count (avec--tail-offset v)) 1)
+                    (let [tail (load (field v tail))
+                          target (avec--editable a tag tail (.cap tail))]
+                      (set! (.count target) (- (.count target) 1))
+                      (set! (.tail v) target)
+                      0)
+                  :else
+                    (let [new-tail (avec--leaf-for v (- count 2))
+                          root (avec--pop-tail a tag (load (field v root)) (.shift v) count)]
+                      (set! (.tail v) new-tail)
+                      (cond (= (primitive/cast i64 root) 0)
+                              (do (set! (.root v) root) (set! (.shift v) 5) 0)
+                            ; a root left with one child: that child is the root
+                            (and (> (.shift v) 5) (= (.count root) 1))
+                              (do (set! (.root v) (load (primitive/index (load (field root children)) 0)))
+                                  (set! (.shift v) (- (.shift v) 5))
+                                  0)
+                            :else (do (set! (.root v) root) 0))))
+            (set! (.count v) (- count 1))
+            (Some last))))))
+
+;;; A cursor over a vector's elements in order, copying each out. It holds no
+;;; reference: the vector must outlive it and not change meanwhile. One trie walk
+;;; per 32 elements.
+(defstruct AVecIter [T]
+  [(v (ptr (AVec T)))
+   (leaf (ptr (AVNode T)))
+   (at i64)])
+
+(impl [T] Iterable (AVec T)
+  (iter [(v (ref (AVec T)))] (-> (AVecIter T))
+    (AVecIter :v (primitive/cast (ptr (AVec T)) v) :leaf (avec--none [T]) :at 0)))
+
+(impl [T] Iterator (AVecIter T)
+  ;;; A copy of each element, in order. An element that owns something is refused
+  ;;; where the loop is: `(for (ref x) v)` borrows each.
+  (next :collection/copies-element "(for (ref x) v)" [(it (mut (AVecIter T)))] (-> (Option T))
+    (let [at (.at it)
+          v (.v it)]
+      (if (>= at (.count v))
+          (None [T])
+          (do (when (= (primitive/iand at 31) 0)
+                (set! (.leaf it) (avec--leaf-for v at))
+                0)
+              (set! (.at it) (+ at 1))
+              (Some (load (primitive/index (load (field (load (field it leaf)) items)) (primitive/iand at 31)))))))))
+
+; ---- persist ---------------------------------------------------------------------
+
+;; Trait dispatch reads a `(ptr X)` argument as the `(ptr T)` impl's, so the
+;; element's own impl is reached through these, with T explicit.
+(defn avec--write-at [(T Persist)] [(x (ref T)) (w (ptr PersistWriter))] (-> i64) (persist-write x w))
+(defn avec--read-at [(T Persist)] [(x (ref T)) (r (ptr PersistReader))] (-> T) (persist-read x r))
+(defn avec--measure-at [(T Persist)] [(x (ref T)) (m (ptr PersistMeter))] (-> i64) (persist-measure x m))
+
+(defn avec--persist-node [(T Persist)] [(node (ptr (AVNode T))) (cx (ptr PersistCx))] (-> (ptr (AVNode T)))
+  (if (or (= (primitive/cast i64 node) 0)
+          (and (.sharing cx) (call-ptr (.shared? cx) (.shared-cx cx) (primitive/cast (ptr i8) node))))
+      node
+      (let [a (.alc cx)]
+        (if (avec--leaf? node)
+            ; no room to spare: an edit of the copy copies it again
+            (let [copy (avec--leaf-new [T] a (.tag node) (.count node))]
+              (for [i 0 (.count node)]
+                (store! (primitive/index (load (field copy items)) i)
+                        (persist-pointee [T] (primitive/index (load (field node items)) i) cx)))
+              (set! (.count copy) (.count node))
+              copy)
+            (let [copy (avec--internal-new [T] a (.tag node))]
+              (for [i 0 (.count node)]
+                (store! (primitive/index (load (field copy children)) i)
+                        (avec--persist-node (load (primitive/index (load (field node children)) i)) cx)))
+              (set! (.count copy) (.count node))
+              copy)))))
+
+(defn avec--measure-node [(T Persist)] [(node (ptr (AVNode T))) (m (ptr PersistMeter))] (-> i64)
+  (unless (= (primitive/cast i64 node) 0)
+    (set! (.bytes (.at m)) (+ (.bytes (.at m)) (primitive/sizeof (AVNode T))))
+    (if (avec--leaf? node)
+        (do (set! (.bytes (.at m)) (+ (.bytes (.at m)) (* (.cap node) (primitive/sizeof T))))
+            (for [i 0 (.count node)]
+              (avec--measure-at [T] (primitive/index (load (field node items)) i) m)))
+        (do (set! (.bytes (.at m)) (+ (.bytes (.at m)) (* 32 (primitive/sizeof (ptr (AVNode T))))))
+            (for [i 0 (.count node)]
+              (avec--measure-node (load (primitive/index (load (field node children)) i)) m))))
+    0)
+  0)
+
+;;; A vector owns its elements; nodes the target memory already holds are shared.
+(impl [(T Persist)] Persist (AVec T)
+  (persist-into [(self (ref (AVec T))) (cx (ptr PersistCx))] (-> (AVec T))
+    (AVec :root (avec--persist-node (load (field self root)) cx)
+          :tail (avec--persist-node (load (field self tail)) cx)
+          :count (.count self)
+          :shift (.shift self)
+          ; the copy's own nodes are sealed where they went: an edit of it copies
+          :tag (edit-tag-new)
+          :alc (.alc cx)))
+  (persist-write [(self (ref (AVec T))) (w (ptr PersistWriter))] (-> i64)
+    (avec--write-at [i64] (.count self) w)
+    (for [i 0 (.count self)]
+      (avec--write-at [T] (avec-at self i) w))
+    0)
+  (persist-read [(self (ref (AVec T))) (r (ptr PersistReader))] (-> (AVec T))
+    (let [slot (primitive/alloc-stack i64)
+          n (avec--read-at [i64] slot r)
+          (mut out) (avec-new [T] (.alc r))
+          item (primitive/alloc-stack T)]
+      (if (or (< n 0) (> n (- (len (.bytes r)) (.at r))))
+          (do (set! (.failed r) true) out)
+          (do (for [i 0 n]
+                (push! (mut out) (avec--read-at [T] item r)))
+              out))))
+  (persist-measure [(self (ref (AVec T))) (m (ptr PersistMeter))] (-> i64)
+    (avec--measure-node (load (field self root)) m)
+    (avec--measure-node (load (field self tail)) m)))

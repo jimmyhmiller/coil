@@ -1,0 +1,803 @@
+(module coil.alloc)
+(import "coil.primitive" :as primitive)
+(import "coil.var" :as var)
+(import "coil.fail" :as fail)
+
+; Allocators are ordinary trait objects. `(dyn Allocator)` is a borrowed, copyable
+; pair of pointers (implementation + compiler-generated vtable); it does not own or
+; extend the lifetime of the implementation. Allocation failure is always explicit.
+(import "coil.result" :use *)  ; Option/Result/Some/None/Ok/Err, brought in bare
+(import "coil.cc" :as cc)
+(import "coil.mem" :use [copy])
+(import "coil.atomic" :as atomic)
+
+(extern malloc :cc (cc/C) [isize] (-> (ptr i8)))  ; void* malloc(size_t)
+
+(extern realloc :cc (cc/C) [(ptr i8) isize] (-> (ptr i8)))  ; void* realloc(void*, size_t)
+
+(extern posix_memalign :cc (cc/C) [(ptr (ptr i8)) isize isize] (-> i32))
+
+(extern abort :cc (cc/C) [] (-> never))  ; void abort() — unrecoverable hard-fail
+
+; ---- reporting an unrecoverable allocation failure -------------------------
+;;; write(2), for the abort message below. io.coil and slice.coil already declare this
+;;; exact signature; an identical redeclaration names the same symbol rather than adding
+;;; a new one, and nothing here is referenced by a program that never allocates, so
+;;; --gc-sections still drops it and freestanding builds stay libc-free.
+(extern write :cc (cc/C) [i32 (ptr i8) isize] (-> isize))  ; ssize_t write(int, const void*, size_t)
+
+;;; Write a NUL-terminated literal to stderr. The length is measured by scanning so this
+;;; needs no `strlen` extern, and the write is unbuffered so nothing is lost to `abort`.
+(defn oom-puts [(s (ptr i8))] (-> i64)
+  (let [(mut n) 0]
+    (loop (if (= (primitive/cast i64 (load (primitive/index s (load n))))
+                 0)
+              (break)
+              (store! n (primitive/iadd (load n) 1))))
+    (write 2 s (primitive/cast isize (load n)))
+    0))
+
+;;; Decimal-print a non-negative i64 to stderr. Digits are built back-to-front in a
+;;; call-site-static scratch buffer — `alloc-static` gives one cell per call site, which
+;;; is exactly right here: this runs once, on the way to `abort`.
+(defn oom-putd [(v i64)] (-> i64)
+  (let [buf (primitive/alloc-static (array i8 24))
+        (mut i) 24
+        (mut x) v]
+    (loop (do
+            (store! i (primitive/isub (load i) 1))
+            (store! (primitive/index buf (load i))
+                    (primitive/cast i8
+                                    (primitive/iadd 48
+                                                    (primitive/irem (load x) 10))))
+            (store! x (primitive/idiv (load x) 10))
+            (if (= (load x) 0) (break) 0)))
+    (write 2
+           (primitive/cast (ptr i8) (primitive/index buf (load i)))
+           (primitive/cast isize (primitive/isub 24 (load i))))
+    0))
+
+;;; Report a failed allocation, then hard-abort the process. `site` names the caller and
+;;; `bytes` is the request that could not be satisfied (pass -1 when the size is not
+;;; known). This used to be a bare `abort()`: exit 134, empty stdout, empty stderr — so
+;;; every allocator-exhaustion bug cost an afternoon of bisecting builds to locate what
+;;; one line of output identifies. See docs/reference/ALLOCATION.md.
+(defn oom-at [(site (ptr i8)) (bytes i64)] (-> never)
+  (fail/freestanding-or
+    (fail/fail! "out of memory" (fail/cstr-slice site))
+    (do
+      (oom-puts c"out of memory: ")
+      (oom-puts site)
+      (oom-puts c" failed to allocate")
+      (if (>= bytes 0)
+          (do (oom-puts c" ") (oom-putd bytes) (oom-puts c" bytes"))
+          0)
+      (oom-puts c"; the allocator is exhausted\n")
+      (abort))))
+
+;;; Shared hard-fail for development checks in ordinary data structures. Keeping the
+;;; unbuffered reporter here avoids each collection redeclaring libc write/abort.
+(defn debug-fail-at [(site (ptr i8))] (-> never)
+  (fail/freestanding-or
+    (fail/fail! "debug check failed" (fail/cstr-slice site))
+    (do
+      (oom-puts c"coil: ")
+      (oom-puts site)
+      (oom-puts c" (--debug-checks)\n")
+      (abort))))
+
+;;; Shared hard-fail for a fixed-capacity container asked to hold one more element
+;;; than its capacity. Unlike `debug-fail-at` this is always on: the alternative is
+;;; writing past the container's storage.
+(defn capacity-exceeded-at [(site (ptr i8)) (capacity i64)] (-> never)
+  (fail/freestanding-or
+    (fail/fail! "capacity exceeded" (fail/cstr-slice site))
+    (do
+      (oom-puts c"coil: ")
+      (oom-puts site)
+      (oom-puts c": capacity ")
+      (oom-putd capacity)
+      (oom-puts c" exceeded\n")
+      (abort))))
+
+;;; Hard-abort on an unrecoverable allocation failure, without a known site or size.
+;;; Prefer `oom-at` — the site and the request size are what make the abort diagnosable.
+;;; Exposed as a defn (not the bare extern) so callers share ONE `abort` declaration:
+;;; Coil doesn't dedup identical externs across modules, and defns ARE shared via
+;;; `:use *` while extern decls are not — so collections route OOM through here instead
+;;; of each declaring their own `abort` (which would collide when two such libs are
+;;; imported together).
+(defn oom [] (-> never)
+  (oom-at c"an allocation" -1))
+
+(defstruct AllocRequest
+  [(type-id i64)  ; 0 is intentionally untyped bytes
+   (count i64)  ; logical element count
+   (bytes i64)  ; actual storage size
+   (align i64)])
+
+;;; The raw contract is deliberately object-safe: only the receiver mentions `Self`.
+;;; `resize` may change the size only when the address stays fixed; `remap` may move it.
+(deftrait Allocator [Self]
+  ; Aggregate arguments are references so the concrete impl function and erased
+  ; vtable function have the same ABI. Callers still pass AllocRequest values.
+  (allocate [(self (ptr Self)) (request (ref AllocRequest))]
+            (-> (Option (ptr i8))))
+  (resize [(self (ptr Self))
+           (memory (ptr i8))
+           (old (ref AllocRequest))
+           (new (ref AllocRequest))]
+          (-> bool))
+  (remap [(self (ptr Self))
+          (memory (ptr i8))
+          (old (ref AllocRequest))
+          (new (ref AllocRequest))]
+         (-> (Option (ptr i8))))
+  (deallocate [(self (ptr Self)) (memory (ptr i8)) (request (ref AllocRequest))]
+              (-> i64)))
+
+; An owning, type-erased capability for an allocator. Unlike `(dyn Allocator)`, a
+; lease may escape the scope that produced it: each clone retains `state`, and the
+; final drop releases it. The allocator object referenced by `allocator` must remain
+; valid until `release(state)` destroys the final lease. `retain` and `release` are
+; deliberately supplied by the allocator implementation, so this abstraction does
+; not select or depend on a global allocator.
+;
+; The concrete ABI is a borrowed allocator pair plus a state pointer and two C-ABI
+; callbacks. Keeping dispatch and lifetime erasure separate lets existing Allocator
+; implementations participate without changing the object-safe allocation trait.
+(defstruct AllocatorLease
+  [(allocator (dyn Allocator))
+   (state (ptr i8))
+   (retain (fnptr (cc/C) [(ptr i8)] i64))
+   (release (fnptr (cc/C) [(ptr i8)] i64))])
+
+; The callbacks are a lifetime-safety assertion: `allocator` may be used until
+; the final release completes. Only allocator implementations that can uphold
+; that contract may construct a lease. The unsafe name makes it impossible to
+; accidentally present a scratch/resettable borrowed allocator as an owned one.
+(defn unsafe-allocator-lease-new [(allocator (dyn Allocator))
+                                  (state (ptr i8))
+                                  (retain (fnptr (cc/C) [(ptr i8)] i64))
+                                  (release (fnptr (cc/C) [(ptr i8)] i64))] (-> AllocatorLease)
+  (AllocatorLease
+    :allocator allocator
+    :state state
+    :retain retain
+    :release release))
+
+(defn allocator-lease-borrow [(lease (ref AllocatorLease))] (-> (dyn Allocator))
+  (load (field lease allocator)))
+
+(impl Clone AllocatorLease
+  (clone [(self (ref AllocatorLease))]
+         (-> AllocatorLease)
+         (primitive/call-ptr (load (field self retain))
+                             (load (field self state)))
+         (AllocatorLease
+           :allocator (load (field self allocator))
+           :state (load (field self state))
+           :retain (load (field self retain))
+           :release (load (field self release)))))
+
+(impl Drop AllocatorLease
+  (drop [(self (mut AllocatorLease))]
+        (-> void)
+        (primitive/call-ptr (load (field self release))
+                            (load (field self state)))))
+
+(defn valid-request? [(r AllocRequest)] (-> bool)
+  ; Type IDs are process-local pointer tokens represented as i64, so the sign bit
+  ; is not a validity condition. Zero is valid and deliberately means raw bytes.
+  (and (> (load (field r count)) 0)
+       (and (> (load (field r bytes)) 0)
+            (and (> (load (field r align)) 0)
+                 (= (primitive/iand (load (field r align))
+                                    (primitive/isub (load (field r align)) 1))
+                    0)))))
+
+(defn raw-alloc [(a (dyn Allocator)) (request AllocRequest)] (-> (Option (ptr i8)))
+  (if (valid-request? request) (allocate a request) (None)))
+
+(defn raw-resize [(a (dyn Allocator))
+                  (memory (ptr i8))
+                  (old AllocRequest)
+                  (new AllocRequest)] (-> bool)
+  (if (and (valid-request? old) (valid-request? new))
+      (resize a memory old new)
+      false))
+
+(defn raw-remap [(a (dyn Allocator))
+                 (memory (ptr i8))
+                 (old AllocRequest)
+                 (new AllocRequest)] (-> (Option (ptr i8)))
+  (if (and (valid-request? old) (valid-request? new))
+      (remap a memory old new)
+      (None)))
+
+(defn raw-free [(a (dyn Allocator)) (memory (ptr i8)) (request AllocRequest)] (-> i64)
+  (if (valid-request? request) (deallocate a memory request) 0))
+
+; Lease-oriented raw operations keep provenance explicit at the call site. The
+; lease is borrowed for each operation; allocating never consumes the capability.
+(defn lease-raw-alloc [(lease (ref AllocatorLease)) (request AllocRequest)] (-> (Option (ptr i8)))
+  (raw-alloc (allocator-lease-borrow lease) request))
+
+(defn lease-raw-resize [(lease (ref AllocatorLease))
+                        (memory (ptr i8))
+                        (old AllocRequest)
+                        (new AllocRequest)] (-> bool)
+  (raw-resize (allocator-lease-borrow lease) memory old new))
+
+(defn lease-raw-remap [(lease (ref AllocatorLease))
+                       (memory (ptr i8))
+                       (old AllocRequest)
+                       (new AllocRequest)] (-> (Option (ptr i8)))
+  (raw-remap (allocator-lease-borrow lease) memory old new))
+
+(defn lease-raw-free [(lease (ref AllocatorLease))
+                      (memory (ptr i8))
+                      (request AllocRequest)] (-> i64)
+  (raw-free (allocator-lease-borrow lease) memory request))
+
+;;; Each `request` specialization owns one static byte. Its address is stable and
+;;; unique for the life of the process, making it a process-local identity for T.
+;;; IDs are for diagnostics and allocator policy only; they must never be serialized.
+;;; T's identity: the address of a static cell each instantiation has its own of.
+;;; Zero-sized types never produce an allocation request, but they still have a
+;;; useful nonzero identity for reflection and diagnostics.
+(defn type-id [T] [] (-> i64)
+  (primitive/cast i64 (primitive/alloc-static i8)))
+
+;;; The typed functions below are thin: each instantiation passes T's identity,
+;;; size and alignment to one of these, which never inline back into them. With the
+;;; whole body per instantiation, the allocator was a sixth of the compiler's own
+;;; LLVM module -- hundreds of copies differing only in two constants. Rust splits
+;;; RawVec's growth into a non-generic `finish_grow` for the same reason.
+(defn sized-request :inline (Never) [(type-id i64) (size i64) (align i64) (count i64)] (-> (Option AllocRequest))
+  (if (or (<= count 0)
+          (or (<= size 0) (> count (primitive/idiv 9223372036854775807 size))))
+      (None)
+      (Some (AllocRequest
+              :type-id type-id
+              :count count
+              :bytes (primitive/imul count size)
+              :align align))))
+
+(defn request [T] [(count i64)] (-> (Option AllocRequest))
+  (sized-request (type-id [T]) (primitive/sizeof T) (primitive/alignof T) count))
+
+(defn bytes-request [(count i64) (align i64)] (-> (Option AllocRequest))
+  (if (or (<= count 0)
+          (or (<= align 0)
+              (!= (primitive/iand align (primitive/isub align 1)) 0)))
+      (None)
+      (Some (AllocRequest
+              :type-id 0
+              :count count
+              :bytes count
+              :align align))))
+
+;;; Typed allocation is the default API. Even `[u8]` has a real type ID; only the
+;;; explicitly byte-oriented API below sends ID 0.
+(defn sized-alloc :inline (Never) [(a (dyn Allocator)) (type-id i64) (size i64) (align i64) (count i64)] (-> (Option (ptr i8)))
+  (if (= count 0)
+      (Some (primitive/cast (ptr i8) 0))
+      (match (sized-request type-id size align count)
+        (None [] (None))
+        (Some [r] (raw-alloc a r)))))
+
+(defn alloc [T] [(a (dyn Allocator)) (count i64)] (-> (Option (slice T)))
+  (match (sized-alloc a (type-id [T]) (primitive/sizeof T) (primitive/alignof T) count)
+    (None [] (None))
+    (Some [p] (Some (slice::new (primitive/cast (ptr T) p) count)))))
+
+(defn alloc-bytes [(a (dyn Allocator)) (count i64) (align i64)] (-> (Option (slice u8)))
+  (if (= count 0)
+      (Some (slice::new (primitive/cast (ptr u8) 0) 0))
+      (match (bytes-request count align)
+        (None [] (None))
+        (Some [r]
+              (match (raw-alloc a r)
+                (None [] (None))
+                (Some [p]
+                      (Some (slice::new (primitive/cast (ptr u8) p) count))))))))
+
+; Migration-only compatibility for the old create + unwrap-ptr spelling. Keeping
+; these two tiny adapters lets `coil lint --fix` type-check legacy source and replace
+; the full allocate/store sequence with `box!`; new code should use `alloc` or `box`.
+(defn create [T] [(a (dyn Allocator))] (-> (Option (ptr T)))
+  (match (alloc [T] a 1)
+    (None [] (None [(ptr T)]))
+    (Some [memory] (Some (data memory)))))
+
+(defn unwrap-ptr [T] [(value (Option (ptr T)))] (-> (ptr T))
+  (match value
+    (None [] (do (oom-at c"unwrap-ptr" (primitive/sizeof T))
+                 (primitive/cast (ptr T) 0)))
+    (Some [p] p)))
+
+(defn sized-free :inline (Never) [(a (dyn Allocator)) (memory (ptr i8)) (n i64) (type-id i64) (size i64) (align i64)] (-> i64)
+  (if (= n 0)
+      0
+      (match (sized-request type-id size align n)
+        (None [] 0)
+        (Some [r] (raw-free a memory r)))))
+
+(defn free [T] [(a (dyn Allocator)) (memory (slice T))] (-> i64)
+  (sized-free a
+              (primitive/cast (ptr i8) (data memory))
+              (len memory)
+              (type-id [T])
+              (primitive/sizeof T)
+              (primitive/alignof T)))
+
+(defn free-bytes [(a (dyn Allocator)) (memory (slice u8)) (align i64)] (-> i64)
+  (let [n (len memory)]
+    (if (= n 0)
+        0
+        (match (bytes-request n align)
+          (None [] 0)
+          (Some [r]
+                (raw-free a
+                          (primitive/cast (ptr i8) (data memory))
+                          r))))))
+
+;;; RESIZE-ONLY says whether this is `resize` (in place or not at all) or `remap`
+;;; (the allocator may move the block). Answers the block's new address.
+(defn sized-resize :inline (Never) [(a (dyn Allocator))
+                                    (memory (ptr i8))
+                                    (old-count i64)
+                                    (new-count i64)
+                                    (type-id i64)
+                                    (size i64)
+                                    (align i64)
+                                    (resize-only bool)] (-> (Option (ptr i8)))
+  (if (= new-count 0)
+      (do
+        (sized-free a memory old-count type-id size align)
+        (Some (primitive/cast (ptr i8) 0)))
+      (if (= old-count 0)
+          (sized-alloc a type-id size align new-count)
+          (match (sized-request type-id size align old-count)
+            (None [] (None))
+            (Some [old]
+                  (match (sized-request type-id size align new-count)
+                    (None [] (None))
+                    (Some [new]
+                          (if resize-only
+                              (if (raw-resize a memory old new) (Some memory) (None))
+                              (raw-remap a memory old new)))))))))
+
+(defn resize [T] [(a (dyn Allocator)) (memory (slice T)) (new-count i64)] (-> (Option (slice T)))
+  (match (sized-resize a
+                       (primitive/cast (ptr i8) (data memory))
+                       (len memory)
+                       new-count
+                       (type-id [T])
+                       (primitive/sizeof T)
+                       (primitive/alignof T)
+                       true)
+    (None [] (None))
+    (Some [p] (Some (slice::new (primitive/cast (ptr T) p) new-count)))))
+
+(defn remap [T] [(a (dyn Allocator)) (memory (slice T)) (new-count i64)] (-> (Option (slice T)))
+  (match (sized-resize a
+                       (primitive/cast (ptr i8) (data memory))
+                       (len memory)
+                       new-count
+                       (type-id [T])
+                       (primitive/sizeof T)
+                       (primitive/alignof T)
+                       false)
+    (None [] (None))
+    (Some [p] (Some (slice::new (primitive/cast (ptr T) p) new-count)))))
+
+(defn sized-reallocate :inline (Never) [(a (dyn Allocator))
+                                        (memory (ptr i8))
+                                        (old-count i64)
+                                        (new-count i64)
+                                        (type-id i64)
+                                        (size i64)
+                                        (align i64)] (-> (Option (ptr i8)))
+  (match (sized-resize a memory old-count new-count type-id size align false)
+    (Some [m] (Some m))
+    (None []
+          (match (sized-alloc a type-id size align new-count)
+            (None [] (None))
+            (Some [next]
+                  (do
+                    (copy [i8] next memory
+                          (primitive/imul (if (< old-count new-count) old-count new-count) size))
+                    (sized-free a memory old-count type-id size align)
+                    (Some next)))))))
+
+;;; Guaranteed-growth convenience: remap when possible, otherwise allocate, copy, free.
+(defn reallocate [T] [(a (dyn Allocator)) (memory (slice T)) (new-count i64)] (-> (Option (slice T)))
+  (match (sized-reallocate a
+                           (primitive/cast (ptr i8) (data memory))
+                           (len memory)
+                           new-count
+                           (type-id [T])
+                           (primitive/sizeof T)
+                           (primitive/alignof T))
+    (None [] (None))
+    (Some [p] (Some (slice::new (primitive/cast (ptr T) p) new-count)))))
+
+;;; Allocate and initialize one value. `box!` is the intentional hard-fail spelling
+;;; used by code paths that cannot recover from OOM.
+(defn box [(a Code) (ty Code) (value Code)] (-> Code)
+  (let [memory (primitive/fresh-identifier "memory")
+        pointer (primitive/fresh-identifier "pointer")]
+    `(match (alloc [~ty] ~a 1)
+       (None [] (None [(ptr ~ty)]))
+       (Some [~memory]
+             (let [~pointer (data ~memory)]
+               (store! ~pointer ~value)
+               (Some ~pointer))))))
+
+;;; A zero-sized type never produces an allocation request, so `alloc` refuses it
+;;; before any allocator is asked. Say that, rather than blaming the allocator.
+(defn box-oom [T] [] (-> (ptr T))
+  (if (= (primitive/sizeof T) 0)
+      (do (oom-puts c"coil: box! of a zero-sized type: it has no storage to allocate\n")
+          (abort)
+          0)
+      (oom-at c"box!" (primitive/sizeof T)))
+  (primitive/cast (ptr T) 0))
+
+(defn box! [(a Code) (ty Code) (value Code)] (-> Code)
+  (let [result (primitive/fresh-identifier "result")]
+    `(match (box ~a ~ty ~value)
+       (None [] (box-oom [~ty]))
+       (Some [~result] ~result))))
+
+(defn destroy [T] [(a (dyn Allocator)) (p (ptr T))] (-> i64)
+  (free [T] a (slice::new p 1)))
+
+; ---- malloc-backed general-purpose allocator ------------------------------
+(defstruct MallocAllocator [(marker i8)])
+
+;;; Under `--debug-checks` (so under `coil.safety`) fresh heap storage is filled with
+;;; 0xAA, the pattern Zig gives `undefined`, so a read of memory nothing wrote is
+;;; plainly wrong instead of whatever the last user left. Off, it is `0`.
+(defn dbg-fill-undefined [(p Code) (from Code) (to Code)] (-> Code)
+  (if (primitive/debug-checks?)
+      `(let [(mut i) ~from]
+         (loop (if (>= (load i) ~to)
+                   (break)
+                   (do (store! (primitive/index ~p (load i)) (primitive/cast i8 170))
+                       (store! i (primitive/iadd (load i) 1)))))
+         0)
+      `0))
+
+(defn malloc-allocate [(request AllocRequest)] (-> (Option (ptr i8)))
+  (let [align (load (field request align))
+        bytes (load (field request bytes))]
+    (if (<= align 16)
+        (let [p (malloc (primitive/cast isize bytes))]
+          (if (= (primitive/cast i64 p) 0)
+              (None)
+              (do (dbg-fill-undefined p 0 bytes) (Some p))))
+        (let [(mut p) (primitive/cast (ptr i8) 0)]
+          (if (= (posix_memalign (mut p)
+                                 (primitive/cast isize align)
+                                 (primitive/cast isize bytes))
+                 0)
+              (do (dbg-fill-undefined (load p) 0 bytes) (Some (load p)))
+              (None))))))
+
+(impl Allocator MallocAllocator
+  (allocate [(self (ptr MallocAllocator)) (request (ref AllocRequest))]
+            (-> (Option (ptr i8)))
+            (malloc-allocate request))
+  ; A shrink succeeds in place: the block stays valid and `free` does not take
+  ; its size, so a caller that frees it as the smaller size is correct. Growth
+  ; cannot be done in place portably.
+  (resize [(self (ptr MallocAllocator))
+           (memory (ptr i8))
+           (old (ref AllocRequest))
+           (new (ref AllocRequest))]
+          (-> bool)
+          (<= (load (field new bytes)) (load (field old bytes))))
+  (remap [(self (ptr MallocAllocator))
+          (memory (ptr i8))
+          (old (ref AllocRequest))
+          (new (ref AllocRequest))]
+         (-> (Option (ptr i8)))
+         (if (> (load (field new align)) 16)
+             (None)
+             (let [p
+                     (realloc memory
+                              (primitive/cast isize (load (field new bytes))))]
+               (if (= (primitive/cast i64 p) 0)
+                   (None)
+                   (do (dbg-fill-undefined p
+                                           (load (field old bytes))
+                                           (load (field new bytes)))
+                       (Some p))))))
+  (deallocate [(self (ptr MallocAllocator))
+               (memory (ptr i8))
+               (request (ref AllocRequest))]
+              (-> i64)
+              (primitive/free memory)))
+
+(defn malloc-allocator [] (-> (dyn Allocator))
+  (let [a (primitive/alloc-static MallocAllocator)]
+    (primitive/make-dyn Allocator a)))
+
+; Process-lifetime allocator state needs no dynamic retention, but it still uses the
+; same lease representation and API as stateful allocators.
+(defn malloc-lease-noop [(state (ptr i8))] (-> i64)
+  0)
+
+(defn malloc-allocator-lease [] (-> AllocatorLease)
+  (unsafe-allocator-lease-new (malloc-allocator)
+                              (primitive/cast (ptr i8) 0)
+                              (primitive/fnptr-of malloc-lease-noop)
+                              (primitive/fnptr-of malloc-lease-noop)))
+
+; ---- strict bump arena -----------------------------------------------------
+(defstruct Arena [(base (ptr i8)) (off i64) (cap i64)])
+
+;;; `x` rounded up to a multiple of `a`, a power of two (valid-request? holds every
+;;; request to that), so a mask does it without a division.
+(defn align-up [(x i64) (a i64)] (-> i64)
+  (primitive/iand (primitive/iadd x (primitive/isub a 1)) (primitive/isub 0 a)))
+
+(defn arena-allocate [(ar (ptr Arena)) (request AllocRequest)] (-> (Option (ptr i8)))
+  ; Align the ADDRESS, not the offset: an offset that is a multiple of 64 is a
+  ; 64-aligned address only when the buffer itself is, and a caller's buffer
+  ; (or one under AddressSanitizer's allocator) need not be.
+  (let [base (primitive/cast i64 (load (field ar base)))
+        o (primitive/isub (align-up (primitive/iadd base (load (field ar off)))
+                                    (load (field request align)))
+                          base)
+        n (load (field request bytes))]
+    (if (or (> o (load (field ar cap)))
+            (> n (primitive/isub (load (field ar cap)) o)))
+        (None)
+        (do
+          (store! (field ar off) (primitive/iadd o n))
+          (Some (primitive/index (load (field ar base)) o))))))
+
+(defn arena-resize [(ar (ptr Arena))
+                    (memory (ptr i8))
+                    (old AllocRequest)
+                    (new AllocRequest)] (-> bool)
+  (let [start
+          (primitive/isub (primitive/cast i64 memory)
+                          (primitive/cast i64 (load (field ar base))))
+        old-bytes (load (field old bytes))
+        new-bytes (load (field new bytes))]
+    (if (and (>= start 0)
+             (and (< start (load (field ar cap)))
+                  (= (primitive/iadd start old-bytes) (load (field ar off)))))
+        (if (> new-bytes (primitive/isub (load (field ar cap)) start))
+            false
+            (do (store! (field ar off) (primitive/iadd start new-bytes)) true))
+        ; Any other block can SHRINK in place: an arena frees nothing
+        ; individually, so the tail it gives up is simply not reused. Refusing
+        ; would send `into-slice` and friends to copy into a fresh block, which
+        ; in an arena is pure growth.
+        (<= new-bytes old-bytes))))
+
+(impl Allocator Arena
+  (allocate [(self (ptr Arena)) (request (ref AllocRequest))]
+            (-> (Option (ptr i8)))
+            (arena-allocate self request))
+  (resize [(self (ptr Arena))
+           (memory (ptr i8))
+           (old (ref AllocRequest))
+           (new (ref AllocRequest))]
+          (-> bool)
+          (arena-resize self memory old new))
+  (remap [(self (ptr Arena))
+          (memory (ptr i8))
+          (old (ref AllocRequest))
+          (new (ref AllocRequest))]
+         (-> (Option (ptr i8)))
+         (if (arena-resize self memory old new) (Some memory) (None)))
+  (deallocate [(self (ptr Arena))
+               (memory (ptr i8))
+               (request (ref AllocRequest))]
+              (-> i64)
+              0))
+
+(defn arena-over-buffer [(ar (ptr Arena)) (buf (ptr i8)) (cap i64)] (-> (dyn Allocator))
+  (store! (field ar base) buf)
+  (store! (field ar off) 0)
+  (store! (field ar cap) cap)
+  (primitive/make-dyn Allocator ar))
+
+;;; A `cap`-byte arena that lives as long as the process, like `malloc-allocator`:
+;;; nothing frees it. To give its memory back, make it with `arena-new` instead.
+(defn arena-allocator [(cap i64)] (-> (dyn Allocator))
+  (primitive/make-dyn Allocator (arena-new cap)))
+
+;;; A `cap`-byte arena from malloc that you release: pass `(arena-view ar)` wherever
+;;; a `(dyn Allocator)` is wanted, then `(arena-release! ar)` frees every block it
+;;; handed out, and the arena, at once. When malloc cannot supply `cap` bytes the
+;;; arena has no room, and every allocation from it fails.
+(defn arena-new [(cap i64)] (-> (ptr Arena))
+  (let [ar (primitive/cast (ptr Arena)
+                           (malloc (primitive/cast isize (primitive/sizeof Arena))))]
+    (when (= (primitive/cast i64 ar) 0)
+      (oom-at c"arena-new" (primitive/sizeof Arena)))
+    (let [buf (if (> cap 0) (malloc (primitive/cast isize cap)) (primitive/cast (ptr i8) 0))]
+      (arena-over-buffer ar buf (if (= (primitive/cast i64 buf) 0) 0 cap))
+      ar)))
+
+;;; The arena as an allocator.
+(defn arena-view [(ar (ptr Arena))] (-> (dyn Allocator))
+  (primitive/make-dyn Allocator ar))
+
+;;; Free an `arena-new` arena's memory and the arena itself. Nothing it allocated
+;;; may be used afterwards, and neither may the arena.
+(defn arena-release! [(ar (ptr Arena))] (-> i64)
+  (when (!= (primitive/cast i64 (load (field ar base))) 0)
+    (primitive/free (load (field ar base))))
+  (primitive/free (primitive/cast (ptr i8) ar))
+  0)
+
+; ---- bump arena with malloc overflow --------------------------------------
+;;; A distinct concrete type is required: a trait has exactly one implementation per
+;;; type, and keeping this separate also lets freestanding strict arenas dead-strip libc.
+(defstruct OverflowArena [(base (ptr i8)) (off i64) (cap i64)])
+
+(defn overflow-in-block? [(ar (ptr OverflowArena)) (memory (ptr i8))] (-> bool)
+  (let [d
+          (primitive/isub (primitive/cast i64 memory)
+                          (primitive/cast i64 (load (field ar base))))]
+    (and (>= d 0) (< d (load (field ar cap))))))
+
+(defn overflow-as-arena [(ar (ptr OverflowArena))] (-> (ptr Arena))
+  (primitive/cast (ptr Arena) ar))
+
+(impl Allocator OverflowArena
+  (allocate [(self (ptr OverflowArena)) (request (ref AllocRequest))]
+            (-> (Option (ptr i8)))
+            (match (arena-allocate (overflow-as-arena self) request)
+              (Some [p] (Some p))
+              (None [] (malloc-allocate request))))
+  (resize [(self (ptr OverflowArena))
+           (memory (ptr i8))
+           (old (ref AllocRequest))
+           (new (ref AllocRequest))]
+          (-> bool)
+          (if (overflow-in-block? self memory)
+              (arena-resize (overflow-as-arena self) memory old new)
+              ; an overflow block is malloc's: it shrinks in place as malloc's do
+              (<= (load (field new bytes)) (load (field old bytes)))))
+  (remap [(self (ptr OverflowArena))
+          (memory (ptr i8))
+          (old (ref AllocRequest))
+          (new (ref AllocRequest))]
+         (-> (Option (ptr i8)))
+         (if (overflow-in-block? self memory)
+             (if (arena-resize (overflow-as-arena self) memory old new)
+                 (Some memory)
+                 (None))
+             (if (> (load (field new align)) 16)
+                 (None)
+                 (let [p
+                         (realloc memory
+                                  (primitive/cast isize
+                                                  (load (field new bytes))))]
+                   (if (= (primitive/cast i64 p) 0) (None) (Some p))))))
+  (deallocate [(self (ptr OverflowArena))
+               (memory (ptr i8))
+               (request (ref AllocRequest))]
+              (-> i64)
+              (if (overflow-in-block? self memory) 0 (primitive/free memory))))
+
+(defn overflow-arena-allocator [(cap i64)] (-> (dyn Allocator))
+  (let [buf (malloc (primitive/cast isize cap))]
+    (if (= (primitive/cast i64 buf) 0)
+        (malloc-allocator)
+        (let [ar
+                (primitive/cast (ptr OverflowArena)
+                                (malloc (primitive/cast isize
+                                                        (primitive/sizeof OverflowArena))))]
+          (store! (field ar base) buf)
+          (store! (field ar off) 0)
+          (store! (field ar cap) cap)
+          (primitive/make-dyn Allocator ar)))))
+
+;;; Allocator-dependent operations for `coil.var/Var`. Keeping this inherent
+;;; extension here leaves the pointer cell usable in freestanding/hermetic
+;;; profiles while `Var::new` remains available wherever an allocator is used.
+(impl [T] (var/Var T) (new [(a (dyn Allocator)) (value T)]
+                           (-> (var/Var T))
+                           (match (alloc [T] a 1)
+                             (None []
+                                   (do
+                                     (oom-at c"Var::new" (primitive/sizeof T))
+                                     (var/Var :cell (primitive/cast (ptr T) 0))))
+                             (Some [memory]
+                                   (let [cell (data memory)]
+                                     (store! cell value)
+                                     (var/Var :cell cell)))))
+
+  ; The caller must prove no Var aliases remain and pass the allocator that
+  ; created the cell.
+  (destroy [(self (var/Var T)) (a (dyn Allocator))]
+           (-> i64)
+           (free [T] a (slice::new (load (field self cell)) 1))))
+
+;;; ---- AddressSanitizer, for allocators that manage memory of their own ----------
+;;;
+;;; ASan watches malloc and free. An arena that hands out pieces of a block it holds,
+;;; and takes them all back at once, is invisible to it: reading a piece after the
+;;; arena was reset reads memory ASan believes is in use. In a build instrumented with
+;;; `--sanitize=address` such an allocator says what it does: it `asan-poison!`s the
+;;; bytes no live allocation owns and `asan-unpoison!`s the bytes it hands out, so a
+;;; read of one it took back is reported the way ASan reports a use after free. In any
+;;; other build both are nothing at all, decided while the program expands.
+
+;;; Whether the program is being built with `--sanitize=address`: a question for a
+;;; macro, answered while the program expands.
+(defn address-sanitized? [] (-> bool)
+  (primitive/code-eq (primitive/sanitizer) `address))
+
+;;; The bytes an allocator leaves poisoned between two of its blocks under
+;;; AddressSanitizer, so a write past the end of one is reported instead of landing in
+;;; the next.
+(const ASAN-REDZONE 16)
+
+;;; `(asan-poison! P N)`: the N bytes at P belong to no live allocation.
+(defn asan-poison! [(p Code) (n Code)] (-> Code)
+  (if (address-sanitized?)
+      `(asan-region! true ~p ~n)
+      `(do ~p ~n 0)))
+
+;;; `(asan-unpoison! P N)`: the N bytes at P are handed out, or given back to the
+;;; allocator they came from, which may hand them out again.
+(defn asan-unpoison! [(p Code) (n Code)] (-> Code)
+  (if (address-sanitized?)
+      `(asan-region! false ~p ~n)
+      `(do ~p ~n 0)))
+
+;;; The handle that makes `dlsym` search every loaded image.
+(defn asan-rtld-default [] (-> Code)
+  (match (target-os)
+    (Linux [] `(primitive/cast (ptr i8) 0))
+    (Darwin [] `(primitive/cast (ptr i8) -2))
+    ; AddressSanitizer runs on Linux and macOS, so nothing asks this elsewhere.
+    (Wasm [] `(primitive/cast (ptr i8) 0))
+    (BareMetal [] `(primitive/cast (ptr i8) 0))))
+
+;;; `dlsym`, which finds the ASan runtime's functions where it is loaded.
+(extern asan-dlsym :as "dlsym" :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+;;; The ASan runtime function NAME, looked up on first use and kept in CELL: null
+;;; before then, and 1 once a lookup found nothing. Compile-time code of an
+;;; instrumented program runs inside the compiler, which need not be instrumented:
+;;; there the runtime is absent, and nothing is done. Threads racing to the first
+;;; lookup store the same answer.
+(defn asan-lookup [(cell (ptr (ptr i8))) (name (ptr i8))] (-> (ptr i8))
+  (let [(mut found) (atomic/read-ptr cell)]
+    (when (= (primitive/cast i64 (load found)) 0)
+      (let [symbol (asan-dlsym (asan-rtld-default) name)]
+        (set! found
+              (if (= (primitive/cast i64 symbol) 0)
+                  (primitive/cast (ptr i8) 1)
+                  symbol))
+        (atomic/store-ptr cell (load found)))
+      0)
+    (load found)))
+
+;;; Poison or unpoison the N bytes at P: what `asan-poison!` and `asan-unpoison!` come
+;;; to under AddressSanitizer. Nothing calls it in any other build.
+(defn asan-region! [(poison bool) (p (ptr i8)) (n i64)] (-> i64)
+  (when (> n 0)
+    (let [f (if poison
+                (asan-lookup (primitive/alloc-static (ptr i8))
+                             c"__asan_poison_memory_region")
+                (asan-lookup (primitive/alloc-static (ptr i8))
+                             c"__asan_unpoison_memory_region"))]
+      (unless (= (primitive/cast i64 f) 1)
+        (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr i8) i64] void) f) p n)
+        0))
+    0)
+  0)

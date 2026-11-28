@@ -1,0 +1,1004 @@
+; S-expression backend for coil.serde — the second text format, proving the
+; data model against a different surface syntax.
+;
+;   (import "coil.serde"      :use *)
+;   (import "coil.serde.sexp" :use *)
+;   (to-sexp x (stdout))    (to-sexp-str a x)    (from-sexp [T] a src)
+;
+; The format:
+;   null            nil
+;   bool            true / false
+;   number          42  -7  1.5  1e30        (int vs float decided by the TYPE)
+;   f64 specials    nan / inf / -inf         (unlike JSON, fully representable)
+;   string          "…"  escapes: \" \\ \n \t \r
+;   bytes           #"…" hex pairs, e.g. #"DEADBEEF"
+;   seq             (1 2 3)
+;   map             (map "k" 1 "j" 2)
+;   struct          (User name "ada" age 36)      ; head symbol, then name/value pairs
+;   variant         Point  /  (Circle r 1.5)      ; externally tagged, struct-shaped
+;   comment         ; through end of line          (read, never written)
+;
+; Decoded strings borrow the input when escape-free, else the decode allocator.
+;
+; NOT the Coil reader, and deliberately not built on it. The `sxp-*` tokenizer below
+; looks like duplication of coil.reader and is not: this is a WIRE FORMAT that merely
+; borrows s-expression surface syntax. It has its own smaller escape set (no \0, no
+; \xHH — changing that would change the format), `#"…"` hex-byte literals that are not
+; Coil syntax, `nan`/`inf`/`-inf` literals, and it emits a flat token TAPE whose kinds
+; are serde categories (nil/bool/number/string/list/symbol/bytes) rather than a tree —
+; which is what lets a decoded string borrow the input instead of being allocated.
+; Rebuilding it on coil.reader would pull format extensions into the language's reader
+; and lose the borrow. Leave it alone.
+(module coil.serde.sexp)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use *)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.arraylist" :use *)
+(import "coil.io" :use *)
+(import "coil.fmt" :use *)
+(import "coil.serde" :use *)
+(import "coil.control" :use *)
+(import "coil.result" :use *)
+(import "coil.try" :use *)
+
+; ============================ serializer ====================================
+;;; sep[d] = 1 -> the next item at depth d needs a ' ' first
+(defstruct SexpSer [(w (ptr Writer)) (depth i64) (sep (array u8 66))])
+
+(defn sx-io [(r (Result i64 IoError))] (-> (Result i64 SerError))
+  (match r
+    (Err [_] (Err (ser-err (WriteFailed))))
+    (Ok [n] (Ok n))))
+
+(defn sx-byte [(p (ptr SexpSer)) (b i64)] (-> (Result i64 SerError))
+  (sx-io (write-byte (load (field p w)) (primitive/cast u8 b))))
+
+(defn sx-put [(p (ptr SexpSer)) (s (slice u8))] (-> (Result i64 SerError))
+  (sx-io (print-str (load (field p w)) s)))
+
+;;; head? = the level starts non-empty (a head symbol was just written)
+(defn sx-open [(p (ptr SexpSer)) (head? bool)] (-> (Result i64 SerError))
+  (if (>= (load (field p depth)) 64)
+      (Err (ser-err (TooDeep)))
+      (try (do
+             (try! (sx-byte p #\())
+             (store! (field p depth) (+ (load (field p depth)) 1))
+             (store! (primitive/index (field p sep) (load (field p depth)))
+                     (primitive/cast u8 (if head? 1 0)))
+             (Ok 0)))))
+
+(defn sx-close [(p (ptr SexpSer))] (-> (Result i64 SerError))
+  (try (do
+         (try! (sx-byte p #\)))
+         (store! (field p depth) (- (load (field p depth)) 1))
+         (Ok 0))))
+
+(defn sx-sep [(p (ptr SexpSer))] (-> (Result i64 SerError))
+  (let [slot (primitive/index (field p sep) (load (field p depth)))]
+    (if (= (primitive/cast i64 (load slot)) 1)
+        (sx-byte p #\space)
+        (do (store! slot (: 1 u8)) (Ok 0)))))
+
+(defn sx-esc [(p (ptr SexpSer)) (s (slice u8))] (-> (Result i64 SerError))
+  (try (do
+         (try! (sx-byte p #\"))
+         (let [n (len s)]
+           (for [i 0 n]
+             (let [c (primitive/cast i64 (get s i))]
+               (cond (= c 34)
+                       (do (try! (sx-byte p #\\)) (try! (sx-byte p #\")) 0)
+                     (= c 92)
+                       (do (try! (sx-byte p #\\)) (try! (sx-byte p #\\)) 0)
+                     (= c 10)
+                       (do (try! (sx-byte p #\\)) (try! (sx-byte p #\n)) 0)
+                     (= c 9)
+                       (do (try! (sx-byte p #\\)) (try! (sx-byte p #\t)) 0)
+                     (= c 13)
+                       (do (try! (sx-byte p #\\)) (try! (sx-byte p #\r)) 0)
+                     :else (do (try! (sx-byte p c)) 0)))))
+         (sx-byte p #\"))))
+
+(defn sx-hexdig [(n i64)] (-> i64)
+  (if (< n 10) (+ n 48) (+ n 55)))  ; 0-9 A-F
+
+;;; does the %g text in buf[0..n) already read back as a float ('.', 'e')?
+(defn sx-float-text? [(buf (ptr (array i8 40))) (n i64)] (-> bool)
+  (let [(mut f) false]
+    (for [i 0 n]
+      (let [c (primitive/cast i64 (load (primitive/index (primitive/cast (ptr i8) buf) i)))]
+        (when (or (= c 46) (or (= c 101) (= c 69)))
+          (store! f true)
+          0)))
+    (load f)))
+
+;;; Can `name` be written bare and read back as a SYMBOL token? Field keys,
+;;; struct heads and variant tags are compared as symbols on decode, so a
+;;; renamed key such as "has space", "1st" or "true" must not be written raw.
+(defn sx-symbol-safe? [(name (slice u8))] (-> bool)
+  (let [n (len name)]
+    (if (= n 0)
+        false
+        (let [c0 (primitive/cast i64 (get name 0))
+              (mut ok)
+                (not (or (sxp-digit? c0)
+                         (or (= c0 45)
+                             (or (= c0 35) (= c0 34)))))]
+          (for [i 0 n]
+            (let [c (primitive/cast i64 (get name i))]
+              (when (or (sxp-delim? c) (or (= c 34) (= c 92)))
+                (store! ok false)
+                0)))
+          (and (load ok)
+               (not (or (= name "nil")
+                        (or (= name "true") (= name "false")))))))))
+
+(defn sx-put-symbol [(p (ptr SexpSer)) (name (slice u8))] (-> (Result i64 SerError))
+  (if (sx-symbol-safe? name) (sx-put p name) (Err (ser-err (Unrepresentable)))))
+
+(defn sx-finite? [(x f64)] (-> bool)
+  (if (primitive/fcmp-eq x 0.0)
+      true
+      (not (primitive/fcmp-eq (primitive/fdiv 1.0 x) 0.0))))
+
+(impl Serializer SexpSer
+  (ser-null [(s (ptr SexpSer))] (-> (Result i64 SerError)) (sx-put s "nil"))
+  (ser-bool [(s (ptr SexpSer)) (v bool)]
+            (-> (Result i64 SerError))
+            (sx-put s (if v "true" "false")))
+  (ser-i64 [(s (ptr SexpSer)) (v i64)]
+           (-> (Result i64 SerError))
+           (sx-io (print-i (load (field s w)) v)))
+  (ser-u64 [(s (ptr SexpSer)) (v i64)]
+           (-> (Result i64 SerError))
+           (sx-io (print-u (load (field s w)) v)))
+  (ser-f64 [(s (ptr SexpSer)) (v f64)]
+           (-> (Result i64 SerError))
+           (if (not (primitive/fcmp-eq v v))
+               (sx-put s "nan")
+               (if (not (sx-finite? v))
+                   (sx-put s (if (primitive/fcmp-gt v 0.0) "inf" "-inf"))
+                   (let [buf (primitive/alloc-stack (array i8 40))
+                         n
+                           (primitive/cast i64
+                                           (snprintf (primitive/cast (ptr i8)
+                                                                     buf)
+                                                     40
+                                                     c"%.17g"
+                                                     v))]
+                     (try (do
+                            (try! (sx-io (write-all (load (field s w))
+                                                    (primitive/cast (ptr i8) buf)
+                                                    n)))
+                            ; "%.17g" prints an integral value as "100"; the
+                            ; reader classifies that as an integer, so a float
+                            ; read back through a dynamic JVal would become JInt.
+                            (if (sx-float-text? buf n) (Ok 0) (sx-put s ".0"))))))))
+  (ser-str [(s (ptr SexpSer)) (v (slice u8))]
+           (-> (Result i64 SerError))
+           (sx-esc s v))
+  (ser-bytes [(s (ptr SexpSer)) (v (slice u8))]
+             (-> (Result i64 SerError))
+             (try (do
+                    (try! (sx-byte s #\#))
+                    (try! (sx-byte s #\"))
+                    (let [n (len v)]
+                      (for [i 0 n]
+                        (let [b (primitive/cast i64 (get v i))]
+                          (do
+                            (try! (sx-byte s (sx-hexdig (primitive/ishr b 4))))
+                            (try! (sx-byte s (sx-hexdig (primitive/iand b 15))))
+                            0))))
+                    (sx-byte s #\"))))
+  (seq-begin [(s (ptr SexpSer)) (len i64)]
+             (-> (Result i64 SerError))
+             (sx-open s false))
+  (seq-elem [(s (ptr SexpSer))] (-> (Result i64 SerError)) (sx-sep s))
+  (seq-end [(s (ptr SexpSer))] (-> (Result i64 SerError)) (sx-close s))
+  (map-begin [(s (ptr SexpSer)) (len i64)]
+             (-> (Result i64 SerError))
+             (try (do
+                    (try! (sx-open s false))
+                    (try! (sx-put s "map"))
+                    (store! (primitive/index (field s sep)
+                                             (load (field s depth)))
+                            (: 1 u8))
+                    (Ok 0))))
+  (map-key [(s (ptr SexpSer)) (k (slice u8))]
+           (-> (Result i64 SerError))
+           (try (do
+                  (try! (sx-sep s))
+                  (try! (sx-esc s k))
+                  (sx-byte s #\space))))
+  (map-end [(s (ptr SexpSer))] (-> (Result i64 SerError)) (sx-close s))
+  (struct-begin [(s (ptr SexpSer)) (name (slice u8)) (nfields i64)]
+                (-> (Result i64 SerError))
+                (try (do
+                       (try! (sx-open s false))
+                       (try! (sx-put-symbol s name))
+                       (store! (primitive/index (field s sep)
+                                                (load (field s depth)))
+                               (: 1 u8))
+                       (Ok 0))))
+  (field-key [(s (ptr SexpSer)) (name (slice u8))]
+             (-> (Result i64 SerError))
+             (try (do
+                    (try! (sx-sep s))
+                    (try! (sx-put-symbol s name))
+                    (sx-byte s #\space))))
+  (struct-end [(s (ptr SexpSer))] (-> (Result i64 SerError)) (sx-close s))
+  (variant-unit [(s (ptr SexpSer)) (sum (slice u8)) (tag (slice u8))]
+                (-> (Result i64 SerError))
+                (sx-put-symbol s tag))
+  (variant-begin [(s (ptr SexpSer))
+                  (sum (slice u8))
+                  (tag (slice u8))
+                  (nfields i64)]
+                 (-> (Result i64 SerError))
+                 (try (do
+                        (try! (sx-open s false))
+                        (try! (sx-put-symbol s tag))
+                        (store! (primitive/index (field s sep)
+                                                 (load (field s depth)))
+                                (: 1 u8))
+                        (Ok 0))))
+  (variant-end [(s (ptr SexpSer))] (-> (Result i64 SerError)) (sx-close s)))
+
+; ============================ reader: a preorder token tape =================
+; kinds: 0 nil, 1 bool (aux = value), 2 number (text span), 3 string (content
+; span; aux = 1 when it contains escapes), 4 list (aux = DIRECT child count,
+; head symbol included), 5 symbol (text span), 6 bytes (hex content span)
+(defstruct SxTok [(kind i64) (start i64) (end i64) (aux i64)])
+
+(defstruct SxDoc [(source (slice u8)) (toks (ArrayList SxTok))])
+
+(defstruct SxParser
+  [(src (slice u8)) (pos i64) (status i64) (toks (ArrayList SxTok)) (depth i64)])
+
+;;; List nesting the reader accepts — the serializer's own limit (sx-open), so
+;;; every accepted document can be written back, and recursion depth (here and
+;;; in sd-skip / the value decoders) is bounded instead of input-controlled.
+(const SXP-MAX-DEPTH 64)
+
+(defn sxp-end? [(p (ptr SxParser))] (-> bool)
+  (>= (load (field p pos)) (len (load (field p src)))))
+
+(defn sxp-peek [(p (ptr SxParser))] (-> i64)
+  (if (sxp-end? p)
+      -1
+      (primitive/cast i64 (get (load (field p src)) (load (field p pos))))))
+
+(defn sxp-adv [(p (ptr SxParser))] (-> i64)
+  (store! (field p pos) (+ (load (field p pos)) 1)))
+
+(defn sxp-fail [(p (ptr SxParser))] (-> i64)
+  (if (= (load (field p status)) 0) (store! (field p status) 1) 0))
+
+(defn sxp-ws? [(c i64)] (-> bool)
+  (or (= c 32)
+      (or (= c 10) (or (= c 9) (= c 13)))))
+
+;;; Skip whitespace and `;` line comments. A comment runs through the end of
+;;; the line; strings are scanned by sxp-string, so a `;` inside one is text.
+(defn sxp-skip-ws [(p (ptr SxParser))] (-> i64)
+  (loop (let [c (sxp-peek p)]
+          (cond (sxp-ws? c) (sxp-adv p)
+                (= c 59)
+                  (loop (let [d (sxp-peek p)]
+                          (if (or (= d -1) (= d 10)) (break) (sxp-adv p))))
+                :else (break))))
+  0)
+
+;;; `;` ends a bare token, as in Coil source: `tag;note` is the symbol `tag`.
+(defn sxp-delim? [(c i64)] (-> bool)
+  (or (= c -1)
+      (or (sxp-ws? c) (or (= c 40) (or (= c 41) (= c 59))))))
+
+(defn sxp-digit? [(c i64)] (-> bool)
+  (and (>= c 48) (<= c 57)))
+
+(defn sxp-add [(p (ptr SxParser)) (kind i64) (start i64) (end i64) (aux i64)] (-> i64)
+  (let [(mut t) (primitive/zeroed SxTok)
+        idx (len (load (field p toks)))]
+    (store! (field t kind) kind)
+    (store! (field t start) start)
+    (store! (field t end) end)
+    (store! (field t aux) aux)
+    (push! (mut (field p toks)) (load t))
+    idx))
+
+(defn sxp-string [(p (ptr SxParser)) (kind i64)] (-> i64)
+  (do
+    (sxp-adv p)  ; opening quote
+    (let [start (load (field p pos))
+          (mut esc) 0
+          (mut done) false]
+      (loop (let [c (sxp-peek p)]
+              (cond (= c -1) (do (sxp-fail p) (break))
+                    (= c 34) (do (store! done true) (break))
+                    (= c 92)
+                      (do
+                        (store! esc 1)
+                        (sxp-adv p)
+                        (if (= (sxp-peek p) -1)
+                            (do (sxp-fail p) (break))
+                            (sxp-adv p)))
+                    :else (sxp-adv p))))
+      (if (load done)
+          (let [end (load (field p pos))]
+            (sxp-adv p)
+            (sxp-add p kind start end (load esc)))
+          -1))))
+
+(defn sxp-value [(p (ptr SxParser))] (-> i64)
+  (sxp-skip-ws p)
+  (let [c (sxp-peek p)]
+    (cond (and (= c 40) (>= (load (field p depth)) SXP-MAX-DEPTH))
+            (do (sxp-fail p) -1)
+          (= c 40)  ; '(' list
+            (let [open (load (field p pos))
+                  idx (sxp-add p 4 open 0 0)
+                  (mut count) 0]
+              (store! (field p depth) (+ (load (field p depth)) 1))
+              (sxp-adv p)
+              (loop (sxp-skip-ws p)
+                (cond (!= (load (field p status)) 0) (break)
+                      (= (sxp-peek p) 41) (do (sxp-adv p) (break))
+                      (= (sxp-peek p) -1) (do (sxp-fail p) (break))
+                      :else
+                        (do (sxp-value p) (store! count (+ (load count) 1)) 0)))
+              (store! (field p depth) (- (load (field p depth)) 1))
+              (when (= (load (field p status)) 0)
+                (store! (field (primitive/index (load (field (field p toks)
+                                                             data))
+                                                idx)
+                               end)
+                        (load (field p pos)))
+                (store! (field (primitive/index (load (field (field p toks)
+                                                             data))
+                                                idx)
+                               aux)
+                        (load count))
+                0)
+              idx)
+          (= c 34) (sxp-string p 3)  ; string
+          (= c 35)  ; '#' -> #"hex"
+            (do
+              (sxp-adv p)
+              (if (= (sxp-peek p) 34)
+                  (sxp-string p 6)
+                  (do (sxp-fail p) -1)))
+          (or (= c 45) (sxp-digit? c))  ; number (or the symbol '-inf')
+            (let [start (load (field p pos))
+                  minus-inf
+                    (and (= c 45)
+                         (and (< (+ start 1) (len (load (field p src))))
+                              (= (primitive/cast i64
+                                                 (get (load (field p src))
+                                                      (+ start 1)))
+                                 105)))]
+              (loop (if (sxp-delim? (sxp-peek p)) (break) (sxp-adv p)))
+              (sxp-add p (if minus-inf 5 2) start (load (field p pos)) 0))
+          (= c -1) (do (sxp-fail p) -1)
+          (= c 41) (do (sxp-fail p) -1)
+          :else  ; symbol: nil / true / false / a tag / -inf / nan
+            (let [start (load (field p pos))]
+              (loop (if (sxp-delim? (sxp-peek p)) (break) (sxp-adv p)))
+              (let [text
+                      (subslice (load (field p src)) start (load (field p pos)))]
+                (cond (= text "nil") (sxp-add p 0 start (load (field p pos)) 0)
+                      (= text "true") (sxp-add p 1 start (load (field p pos)) 1)
+                      (= text "false")
+                        (sxp-add p 1 start (load (field p pos)) 0)
+                      :else (sxp-add p 5 start (load (field p pos)) 0)))))))
+
+;;; Parse ONE complete sexp document. Err payload = byte offset.
+(defn sx-parse [(a (dyn Allocator)) (src (slice u8))] (-> (Result SxDoc i64))
+  (let [p (primitive/alloc-stack SxParser)]
+    (store! (field p src) src)
+    (store! (field p pos) 0)
+    (store! (field p status) 0)
+    (store! (field p depth) 0)
+    (store! (field p toks) (ArrayList::new [SxTok] a))
+    (sxp-value p)
+    (sxp-skip-ws p)
+    (if (and (= (load (field p status)) 0) (sxp-end? p))
+        (let [(mut d) (primitive/zeroed SxDoc)]
+          (store! (field d source) src)
+          (store! (field d toks) (load (field p toks)))
+          (Ok (load d)))
+        (Err (load (field p pos))))))
+
+; ============================ deserializer ==================================
+;;; `stk`: one entry per open frame — a map/struct list's token index, or for a
+;;; variant the index of its `(Tag …)` list (-1: a bare unit tag, already
+;;; consumed; -2: a bare tag whose payload has not been read, which
+;;; de-struct-begin rejects). `ck`/`cidx` are each frame's child cursor (child
+;;; number, token index) so in-order key/value visits are linear.
+(defstruct SexpDe
+  [(doc SxDoc)
+   (at i64)
+   (alc (dyn Allocator))
+   (stk (array i64 SXP-MAX-DEPTH))
+   (ck (array i64 SXP-MAX-DEPTH))
+   (cidx (array i64 SXP-MAX-DEPTH))
+   (sp i64)])
+
+(defn sd-tok [(p (ptr SexpDe))] (-> SxTok)
+  (sd-tok-at p (load (field p at))))
+
+;;; Token i, or — past the end of the tape — an empty token of kind -1 that no
+;;; decoder accepts. A cursor can legitimately sit at the end (after the last
+;;; value), so every read must be bounds-checked, not just the obvious ones.
+(defn sd-tok-at [(p (ptr SexpDe)) (i i64)] (-> SxTok)
+  (let [toks (load (field (field p doc) toks))]
+    (if (and (>= i 0) (< i (len toks)))
+        (get toks i)
+        (let [(mut t) (primitive/zeroed SxTok)
+              end (len (load (field (field p doc) source)))]
+          (store! (field t kind) -1)
+          (store! (field t start) end)
+          (store! (field t end) end)
+          (load t)))))
+
+(defn sd-off [(p (ptr SexpDe))] (-> i64)
+  (let [t (sd-tok p)] (load (field t start))))
+
+(defn sd-text [(p (ptr SexpDe)) (t SxTok)] (-> (slice u8))
+  (subslice (load (field (field p doc) source))
+            (load (field t start))
+            (load (field t end))))
+
+(defn sd-skip [(p (ptr SexpDe)) (i i64)] (-> i64)
+  (let [t (sd-tok-at p i)]
+    (if (= (load (field t kind)) 4)
+        (let [(mut at) (+ i 1)
+              total (load (field t aux))]
+          (for [n 0 total]
+            (store! at (sd-skip p (load at))))
+          (load at))
+        (+ i 1))))
+
+(defn sd-adv! [(p (ptr SexpDe))] (-> i64)
+  (store! (field p at) (sd-skip p (load (field p at)))))
+
+;;; index of direct child n of the list at `li`
+(defn sd-child [(p (ptr SexpDe)) (li i64) (n i64)] (-> i64)
+  (let [(mut at) (+ li 1)]
+    (for [i 0 n]
+      (store! at (sd-skip p (load at))))
+    (load at)))
+
+;;; index of direct child n of the TOP frame's list, continuing from the frame's
+;;; cursor when n does not go backwards (in-order visits are then linear).
+(defn sd-frame-child [(p (ptr SexpDe)) (n i64)] (-> i64)
+  (let [f (- (load (field p sp)) 1)
+        ckp (primitive/index (field p ck) f)
+        cip (primitive/index (field p cidx) f)]
+    (when (< n (load ckp))
+      (store! ckp 0)
+      (store! cip (+ (load (primitive/index (field p stk) f)) 1))
+      0)
+    (let [(mut at) (load cip)]
+      (for [i 0 (- n (load ckp))]
+        (store! at (sd-skip p (load at))))
+      (store! ckp n)
+      (store! cip (load at))
+      (load at))))
+
+(defn sd-frame-open! [(p (ptr SexpDe)) (li i64)] (-> (Result i64 DeError))
+  (try (do
+         (try! (sd-push! p li))
+         (let [f (- (load (field p sp)) 1)]
+           (store! (primitive/index (field p ck) f) 0)
+           (store! (primitive/index (field p cidx) f) (+ li 1))
+           (Ok 0)))))
+
+(defn sd-push! [(p (ptr SexpDe)) (v i64)] (-> (Result i64 DeError))
+  (if (>= (load (field p sp)) SXP-MAX-DEPTH)
+      (Err (de-err (NestedTooDeep) (sd-off p) "nesting too deep"))
+      (do
+        (store! (primitive/index (field p stk) (load (field p sp))) v)
+        (store! (field p sp) (+ (load (field p sp)) 1))
+        (Ok 0))))
+
+(defn sd-pop! [(p (ptr SexpDe))] (-> i64)
+  (store! (field p sp) (- (load (field p sp)) 1))
+  (load (primitive/index (field p stk) (load (field p sp)))))
+
+(defn sd-top [(p (ptr SexpDe))] (-> i64)
+  (load (primitive/index (field p stk) (- (load (field p sp)) 1))))
+
+;;; unescape a string token's content (zero-copy when escape-free)
+(defn sd-unescape [(p (ptr SexpDe)) (t SxTok)] (-> (Result (slice u8) DeError))
+  (let [raw (sd-text p t)]
+    (if (= (load (field t aux)) 0)
+        (Ok raw)
+        (let [n (len raw)
+              (mut l) (ArrayList::new [u8] (load (field p alc)))
+              (mut i) 0]
+          (while (< (load i) n)
+            (let [c (primitive/cast i64 (get raw (load i)))]
+              (if (!= c 92)
+                  (do
+                    (push! (mut l) (get raw (load i)))
+                    (store! i (+ (load i) 1)))
+                  (let [e (primitive/cast i64 (get raw (+ (load i) 1)))]
+                    (cond (= e 110)
+                            (push! (mut l) (: 10 u8))
+                          (= e 116)
+                            (push! (mut l) (: 9 u8))
+                          (= e 114)
+                            (push! (mut l) (: 13 u8))
+                          :else (push! (mut l) (primitive/cast u8 e)))  ; \" \\ and any other byte
+                    (store! i (+ (load i) 2))))))
+          (Ok (slice::new [u8] (load (field l data)) (len (load l))))))))
+
+;;; strict i64 over a number token's text ('.'/'e' reject; overflow errors)
+(defn sd-int [(text (slice u8)) (off i64)] (-> (Result i64 DeError))
+  (try (let [n (len text)
+             neg (= (primitive/cast i64 (get text 0)) 45)
+             (mut acc) 0
+             (mut i)
+               (if (= (primitive/cast i64 (get text 0)) 45)
+                   1
+                   0)]
+         (when (>= (load i) n)  ; a lone '-'
+           (return-from :try
+                          (Err (de-err (ExpectedInt)
+                                       off
+                                       "number is not an integer"))))
+         (while (< (load i) n)
+           (let [c (primitive/cast i64 (get text (load i)))]
+             (if (and (>= c 48) (<= c 57))
+                 (let [d (- c 48)]
+                   (if (< (load acc)
+                          (primitive/idiv (+ -9223372036854775808 d) 10))
+                       (return-from :try
+                                      (Err (de-err (IntOutOfRange)
+                                                   off
+                                                   "integer overflows i64")))
+                       (do
+                         (store! acc (- (* (load acc) 10) d))
+                         (store! i (+ (load i) 1))
+                         0)))
+                 (return-from :try
+                                (Err (de-err (ExpectedInt)
+                                             off
+                                             "number is not an integer"))))))
+         (if neg
+             (Ok (load acc))
+             (if (= (load acc) -9223372036854775808)
+                 (Err (de-err (IntOutOfRange) off "integer overflows i64"))
+                 (Ok (- 0 (load acc))))))))
+
+(defn sd-uint [(text (slice u8)) (off i64)] (-> (Result i64 DeError))
+  (try (let [n (len text)
+             (mut acc) 0
+             (mut i) 0]
+         (when (= (primitive/cast i64 (get text 0)) 45)
+           (return-from :try
+                          (Err (de-err (IntOutOfRange)
+                                       off
+                                       "negative number for unsigned field"))))
+         (while (< (load i) n)
+           (let [c (primitive/cast i64 (get text (load i)))]
+             (if (and (>= c 48) (<= c 57))
+                 (let [d (- c 48)
+                       limit (primitive/udiv (primitive/isub -1 d) 10)]
+                   (if (> (primitive/cast u64 (load acc))
+                          (primitive/cast u64 limit))
+                       (return-from :try
+                                      (Err (de-err (IntOutOfRange)
+                                                   off
+                                                   "integer overflows u64")))
+                       (do
+                         (store! acc (+ (* (load acc) 10) d))
+                         (store! i (+ (load i) 1))
+                         0)))
+                 (return-from :try
+                                (Err (de-err (ExpectedInt)
+                                             off
+                                             "number is not an integer"))))))
+         (Ok (load acc)))))
+
+;;; [-]D+[.D+][(e|E)[+-]D+] — the only spellings the serializer emits. strtod
+;;; alone would also take "12abc" (it stops at the junk), "-", "0x1p3", "1e".
+(defn sd-digits [(text (slice u8)) (i i64)] (-> i64)
+  (let [(mut j) i]
+    (while (and (< (load j) (len text))
+                (sxp-digit? (primitive/cast i64 (get text (load j)))))
+      (store! j (+ (load j) 1)))
+    (load j)))
+
+(defn sd-float-text? [(text (slice u8))] (-> bool)
+  (let [n (len text)
+        i0 (if (and (> n 0)
+                    (= (primitive/cast i64 (get text 0)) 45))
+               1
+               0)
+        i1 (sd-digits text i0)]
+    (if (= i1 i0)
+        false
+        (let [i2
+                (if (and (< i1 n)
+                         (= (primitive/cast i64 (get text i1)) 46))
+                    (let [j (sd-digits text (+ i1 1))] (if (= j (+ i1 1)) -1 j))
+                    i1)]
+          (if (< i2 0)
+              false
+              (if (and (< i2 n)
+                       (or (= (primitive/cast i64 (get text i2)) 101)
+                           (= (primitive/cast i64 (get text i2)) 69)))
+                  (let [k (if (and (< (+ i2 1) n)
+                                   (or (= (primitive/cast i64 (get text (+ i2 1)))
+                                          43)
+                                       (= (primitive/cast i64 (get text (+ i2 1)))
+                                          45)))
+                              (+ i2 2)
+                              (+ i2 1))
+                        e (sd-digits text k)]
+                    (and (> e k) (= e n)))
+                  (= i2 n)))))))
+
+(defn sd-float [(p (ptr SexpDe)) (text (slice u8))] (-> f64)
+  (let [n (len text)
+        memory
+          (match (alloc [i8] (load (field p alc)) (+ n 1))
+            (Some [m] m)
+            (None []
+                  (do
+                    (oom-at c"S-expression float buffer" (+ n 1))
+                    (slice::new (primitive/cast (ptr i8) 0) 0))))
+        buf (data memory)]
+    (for [i 0 n]
+      (store! (primitive/index buf i) (primitive/cast i8 (get text i))))
+    (store! (primitive/index buf n) (: 0 i8))
+    (strtod buf (primitive/cast (ptr (ptr i8)) 0))))
+
+(defn sd-hexval [(c i64)] (-> i64)
+  (cond (and (>= c 48) (<= c 57)) (- c 48)
+        (and (>= c 97) (<= c 102)) (- c 87)
+        (and (>= c 65) (<= c 70)) (- c 55)
+        :else -1))
+
+;;; the list at the cursor must have a head symbol equal to `name`
+(defn sd-expect-headed [(d (ptr SexpDe)) (name (slice u8)) (kind DeErrorKind)] (-> (Result i64
+                                                                                   DeError))
+  (let [t (sd-tok d)]
+    (if (!= (load (field t kind)) 4)
+        (Err (de-err kind (sd-off d) name))
+        (if (< (load (field t aux)) 1)
+            (Err (de-err kind (sd-off d) name))
+            (let [h (sd-tok-at d (+ (load (field d at)) 1))]
+              (if (!= (load (field h kind)) 5)
+                  (Err (de-err kind (sd-off d) name))
+                  (if (= (sd-text d h) name)
+                      (Ok 0)
+                      (Err (de-err kind (sd-off d) name)))))))))
+
+(defn sd-int-text? [(s (slice u8))] (-> bool)
+  (let [n (len s)
+        (mut isint) true]
+    (for [i 0 n]
+      (let [c (primitive/cast i64 (get s i))]
+        (when (or (= c 46)
+                  (or (= c 101) (= c 69)))
+          (store! isint false)
+          0)))
+    (load isint)))
+
+;;; does this number token read as an i64? An integer outside i64 peeks as a
+;;; float (JVal keeps the nearest f64); a typed i64 field still reports it.
+(defn sd-i64-text? [(s (slice u8))] (-> bool)
+  (and (sd-int-text? s)
+       (match (sd-int s 0)
+         (Ok [_] true)
+         (Err [e] (match (.kind e) (IntOutOfRange [] false) (_ true))))))
+
+(impl Deserializer SexpDe
+  (de-kind [(d (ptr SexpDe))]
+           (-> i64)
+           (let [t (sd-tok d)
+                 k (load (field t kind))]
+             (cond (= k 0) SD-K-NULL
+                   (= k 1) SD-K-BOOL
+                   (= k 2)
+                     (if (sd-i64-text? (sd-text d t)) SD-K-INT SD-K-FLOAT)
+                   (= k 3) SD-K-STR
+                   (= k 6) SD-K-BYTES
+                   (= k 4)
+                   ; a (map …)-headed list is a map; any other list is a seq
+                   (if (>= (load (field t aux)) 1)
+                       (let [h (sd-tok-at d (+ (load (field d at)) 1))]
+                         (if (and (= (load (field h kind)) 5)
+                                  (= (sd-text d h) "map"))
+                             SD-K-MAP
+                             SD-K-SEQ))
+                       SD-K-SEQ)
+                     (= k 5)
+                   ; nan/inf/-inf are floats; any other bare symbol reads as a string
+                   (let [text (sd-text d t)]
+                     (if (or (= text "nan")
+                             (or (= text "inf") (= text "-inf")))
+                         SD-K-FLOAT
+                         SD-K-STR))
+                     :else
+                   SD-K-OTHER)))
+  (de-null? [(d (ptr SexpDe))]
+            (-> bool)
+            (let [t (sd-tok d)]
+              (if (= (load (field t kind)) 0)
+                  (do (sd-adv! d) true)
+                  false)))
+  (de-bool [(d (ptr SexpDe))]
+           (-> (Result bool DeError))
+           (let [t (sd-tok d)]
+             (if (= (load (field t kind)) 1)
+                 (do (sd-adv! d) (Ok (!= (load (field t aux)) 0)))
+                 (Err (de-err (ExpectedBool)
+                              (sd-off d)
+                              "expected true/false")))))
+  (de-i64 [(d (ptr SexpDe))]
+          (-> (Result i64 DeError))
+          (try (let [t (sd-tok d)]
+                 (if (!= (load (field t kind)) 2)
+                     (Err (de-err (ExpectedInt)
+                                  (sd-off d)
+                                  "expected a number"))
+                     (let [v
+                             (try! (sd-int (sd-text d t) (load (field t start))))]
+                       (sd-adv! d)
+                       (Ok v))))))
+  (de-u64 [(d (ptr SexpDe))]
+          (-> (Result i64 DeError))
+          (try (let [t (sd-tok d)]
+                 (if (!= (load (field t kind)) 2)
+                     (Err (de-err (ExpectedInt)
+                                  (sd-off d)
+                                  "expected a number"))
+                     (let [v
+                             (try! (sd-uint (sd-text d t)
+                                            (load (field t start))))]
+                       (sd-adv! d)
+                       (Ok v))))))
+  (de-f64 [(d (ptr SexpDe))]
+          (-> (Result f64 DeError))
+          (let [t (sd-tok d)]
+            (cond (and (= (load (field t kind)) 2)
+                       (not (sd-float-text? (sd-text d t))))
+                    (Err (de-err (BadNumber) (sd-off d) "malformed number"))
+                  (= (load (field t kind)) 2)
+                    (let [v (sd-float d (sd-text d t))]
+                      (sd-adv! d)
+                      (Ok v))
+                  (= (load (field t kind)) 5)  ; nan / inf / -inf
+                    (let [text (sd-text d t)]
+                      (cond (= text "nan")
+                              (do (sd-adv! d) (Ok (primitive/fdiv 0.0 0.0)))
+                            (= text "inf")
+                              (do (sd-adv! d) (Ok (primitive/fdiv 1.0 0.0)))
+                            (= text "-inf")
+                              (do (sd-adv! d) (Ok (primitive/fdiv -1.0 0.0)))
+                            :else
+                              (Err (de-err (ExpectedFloat)
+                                           (sd-off d)
+                                           "expected a number"))))
+                  :else
+                    (Err (de-err (ExpectedFloat)
+                                 (sd-off d)
+                                 "expected a number")))))
+  (de-str [(d (ptr SexpDe))]
+          (-> (Result (slice u8) DeError))
+          ; bare symbols also read as strings (struct keys and DOM decoding need it)
+          (try (let [t (sd-tok d)]
+                 (cond (= (load (field t kind)) 3)
+                         (let [s (try! (sd-unescape d t))]
+                           (sd-adv! d)
+                           (Ok s))
+                       (= (load (field t kind)) 5)
+                         (let [s (sd-text d t)]
+                           (sd-adv! d)
+                           (Ok s))
+                       :else
+                         (Err (de-err (ExpectedString)
+                                      (sd-off d)
+                                      "expected a string"))))))
+  (de-bytes [(d (ptr SexpDe))]
+            (-> (Result (slice u8) DeError))
+            (let [t (sd-tok d)]
+              (if (!= (load (field t kind)) 6)
+                  (Err (de-err (ExpectedString)
+                               (sd-off d)
+                               "expected #\"hex\" bytes"))
+                  (let [raw (sd-text d t)
+                        n (len raw)]
+                    (if (!= (primitive/irem n 2) 0)
+                        (Err (de-err (BadString)
+                                     (sd-off d)
+                                     "odd hex digit count"))
+                        (let [(mut l) (ArrayList::new [u8] (load (field d alc)))
+                              (mut bad) false]
+                          (for [i 0 (primitive/idiv n 2)]
+                            (let [hi
+                                    (sd-hexval (primitive/cast i64
+                                                               (get raw
+                                                                    (* i
+                                                                       2))))
+                                  lo
+                                    (sd-hexval (primitive/cast i64
+                                                               (get raw
+                                                                    (+ (* i
+                                                                          2)
+                                                                       1))))]
+                              (if (or (< hi 0) (< lo 0))
+                                  (store! bad true)
+                                  (do
+                                    (push! (mut l)
+                                           (primitive/cast u8
+                                                           (+ (* hi 16) lo)))
+                                    0))))
+                          (if (load bad)
+                              (Err (de-err (BadString)
+                                           (sd-off d)
+                                           "invalid hex digit"))
+                              (do
+                                (sd-adv! d)
+                                (Ok (slice::new [u8]
+                                                (load (field l data))
+                                                (len (load l))))))))))))
+  (de-seq-begin [(d (ptr SexpDe))]
+                (-> (Result i64 DeError))
+                (let [t (sd-tok d)]
+                  (if (!= (load (field t kind)) 4)
+                      (Err (de-err (ExpectedSeq)
+                                   (sd-off d)
+                                   "expected a list"))
+                      (do
+                        (store! (field d at) (+ (load (field d at)) 1))
+                        (Ok (load (field t aux)))))))
+  (de-seq-end [(d (ptr SexpDe))]
+              (-> (Result i64 DeError))
+              (Ok 0))
+  (de-map-begin [(d (ptr SexpDe))]
+                (-> (Result i64 DeError))
+                (try (do
+                       (try! (sd-expect-headed d "map" (ExpectedMap)))
+                       (let [t (sd-tok d)]
+                         (try! (sd-frame-open! d (load (field d at))))
+                         (Ok (primitive/idiv (- (load (field t aux)) 1) 2))))))
+  (de-map-key [(d (ptr SexpDe)) (n i64)]
+              (-> (Result (slice u8) DeError))
+              ; string keys (maps) and symbol keys (struct frames) both answer
+              (let [ki (sd-frame-child d (+ 1 (* n 2)))
+                    kt (sd-tok-at d ki)]
+                (cond (= (load (field kt kind)) 3) (sd-unescape d kt)
+                      (= (load (field kt kind)) 5)
+                        (Ok (sd-text d kt))
+                      :else
+                        (Err (de-err (ExpectedString)
+                                     (load (field kt start))
+                                     "expected a key")))))
+  (de-map-value [(d (ptr SexpDe)) (n i64)]
+                (-> (Result i64 DeError))
+                (do
+                  (store! (field d at) (sd-frame-child d (+ 2 (* n 2))))
+                  (Ok 0)))
+  (de-map-end [(d (ptr SexpDe))]
+              (-> (Result i64 DeError))
+              (do
+                (store! (field d at) (sd-skip d (sd-pop! d)))
+                (Ok 0)))
+  (de-struct-begin [(d (ptr SexpDe)) (name (slice u8))]
+                   (-> (Result i64 DeError))
+                   (try (do
+                          (when (and (> (load (field d sp)) 0)
+                                     (= (sd-top d) -2))
+                            (return-from :try
+                                           (Err (de-err (ExpectedVariant)
+                                                        (sd-off d)
+                                                        "variant tag without its (Tag field value …) payload"))))
+                          (try! (sd-expect-headed d name (ExpectedObject)))
+                          (let [t (sd-tok d)]
+                            (try! (sd-frame-open! d (load (field d at))))
+                            (Ok (primitive/idiv (- (load (field t aux)) 1) 2))))))
+  (de-field [(d (ptr SexpDe)) (name (slice u8))]
+            (-> (Result bool DeError))
+            ; one walk over the pairs (key i is child 2i+1): O(list), where
+            ; re-deriving each key from the list start was O(pairs²) per field
+            (let [li (sd-top d)
+                  t (sd-tok-at d li)
+                  pairs (primitive/idiv (- (load (field t aux)) 1) 2)
+                  (mut ki) (sd-skip d (+ li 1))
+                  (mut found) false]
+              (for [i 0 pairs]
+                (when (not (load found))
+                  (let [nt (sd-tok-at d (load ki))
+                        vi (sd-skip d (load ki))]
+                    (if (and (= (load (field nt kind)) 5)
+                             (= (sd-text d nt) name))
+                      (do (store! (field d at) vi) (store! found true) 0)
+                      (do (store! ki (sd-skip d vi)) 0)))
+                  0))
+              (Ok (load found))))
+  (de-struct-end [(d (ptr SexpDe))]
+                 (-> (Result i64 DeError))
+                 (do
+                   (store! (field d at) (sd-skip d (sd-pop! d)))
+                   (Ok 0)))
+  (de-variant [(d (ptr SexpDe))]
+              (-> (Result (slice u8) DeError))
+              (let [t (sd-tok d)]
+                (cond (= (load (field t kind)) 5)  ; bare tag = unit variant
+                        (try (do
+                               (try! (sd-push! d -2))
+                               (let [tag (sd-text d t)]
+                                 (sd-adv! d)
+                                 (Ok tag))))
+                      (= (load (field t kind)) 4)  ; (Tag …): leave cursor for de-struct-begin
+                        (if (< (load (field t aux)) 1)
+                            (Err (de-err (ExpectedVariant)
+                                         (sd-off d)
+                                         "expected a variant"))
+                            (let [h (sd-tok-at d (+ (load (field d at)) 1))]
+                              (if (!= (load (field h kind)) 5)
+                                  (Err (de-err (ExpectedVariant)
+                                               (sd-off d)
+                                               "expected a variant tag symbol"))
+                                  ; push the (Tag …) list itself: a UNIT arm never
+                                  ; reads it, so de-variant-end must step over it
+                                  (try (do
+                                         (try! (sd-push! d (load (field d at))))
+                                         (Ok (sd-text d h)))))))
+                      :else
+                        (Err (de-err (ExpectedVariant)
+                                     (sd-off d)
+                                     "expected a variant")))))
+  (de-variant-end [(d (ptr SexpDe))]
+                  (-> (Result i64 DeError))
+                  (let [v (sd-pop! d)]
+                    (when (>= v 0)
+                      (store! (field d at) (sd-skip d v))
+                      0)
+                    (Ok 0)))
+  (de-alloc [(d (ptr SexpDe))]
+            (-> (dyn Allocator))
+            (load (field d alc)))
+  (de-offset [(d (ptr SexpDe))]
+             (-> i64)
+             (if (>= (.at d) (len (load (field (field d doc) toks)))) -1 (sd-off d))))
+
+; ============================ conveniences ==================================
+;;; Serialize `x` as an s-expression to any Writer.
+(defn to-sexp [(T Serialize)] [(x T) (w (ptr Writer))] (-> (Result i64 SerError))
+  (let [ss (primitive/alloc-stack SexpSer)]
+    (store! ss (primitive/zeroed SexpSer))
+    (store! (field ss w) w)
+    (ser x (primitive/make-dyn Serializer ss))))
+
+;;; Serialize `x` to a string allocated from `a`.
+(defn to-sexp-str [(T Serialize)] [(a (dyn Allocator)) (x T)] (-> (Result (slice u8)
+                                                                          SerError))
+  (let [g (primitive/alloc-stack GrowBuf)
+        w (primitive/alloc-stack Writer)
+        ss (primitive/alloc-stack SexpSer)]
+    (grow-writer w g a)
+    (store! ss (primitive/zeroed SexpSer))
+    (store! (field ss w) w)
+    (grow-result g (ser x (primitive/make-dyn Serializer ss)))))
+
+;;; Parse + decode one complete sexp document into a T.
+(defn from-sexp [(T Deserialize)] [(a (dyn Allocator)) (src (slice u8))] (-> (Result T
+                                                                                     DeError))
+  (match (sx-parse a src)
+    (Err [off] (Err (de-err (Malformed) off "invalid s-expression")))
+    (Ok [doc]
+        (let [dd (primitive/alloc-stack SexpDe)
+              slot (primitive/alloc-stack T)]
+          (store! dd (primitive/zeroed SexpDe))
+          (store! (field dd doc) doc)
+          (store! (field dd at) 0)
+          (store! (field dd alc) a)
+          (match (de slot (primitive/make-dyn Deserializer dd))
+            (Err [e] (Err e))
+            (Ok [_] (Ok (load slot))))))))

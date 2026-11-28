@@ -1,0 +1,212 @@
+; Threads — a thin capability-as-value wrapper over the POSIX `pthread` externs (the
+; same C-interop callback pattern cinterop proved with qsort: a Coil function handed to
+; C as a function pointer). PURE LIBRARY, no core feature. Hosted (links libpthread/
+; libc) — concurrency is a hosted concern; bare-metal concurrency is a separate axis.
+(module coil.thread)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.os" :as os)
+(os/requires-os)  ; it calls the operating system
+(import "coil.checked-ffi"
+        :use
+        [checked-out-new checked-out-ptr checked-out-free!])
+(import "coil.cc" :as cc)
+
+; hygiene: platform-layout declarations intentionally use stable public names
+(defn public-name [(name Code)] (-> Code)
+  (primitive/syntax->datum name))
+
+
+(defn pthread-layout [] (-> Code)
+  `(do
+     ; pthread_attr_t is opaque and its ABI size differs by host libc: 56 bytes
+     ; on glibc x86-64/aarch64 and 64 bytes on Darwin. Keeping the target choice
+     ; at comptime also makes cross-target builds allocate the target layout.
+     (const ~(public-name `THREAD_ATTR_SIZE) ~(os/os-pick `56 `64 `64))
+     (const ~(public-name `THREAD_ATTR_ALIGN) 8)
+     (const ~(public-name `THREAD_STACK_MIN) 16384)))
+
+(pthread-layout)
+
+(export Thread
+        ThreadConfig
+        current-id
+        available-parallelism)
+
+;;; int pthread_create(pthread_t*, const pthread_attr_t*, void*(*)(void*), void*)
+(extern pthread_create
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (fnptr (cc/C) [(ptr i8)] (ptr i8)) (ptr i8)]
+        (-> i32))
+
+;;; int pthread_join(pthread_t, void**): the pthread_t argument is an integer
+;;; on glibc and a pointer on Darwin. The public Thread stores opaque bits.
+(defn pthread-join-abi [] (-> Code)
+  (let [darwin-form `(do
+         (extern ~(public-name `pthread_join_raw)
+           :as "pthread_join" :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+         (defn ~(public-name `pthread_join)
+           [(handle (ptr i8)) (result (ptr i8))] (-> i32)
+           (pthread_join_raw handle result)))]
+    (os/os-pick `(do
+         (extern ~(public-name `pthread_join_raw)
+           :as "pthread_join" :cc (cc/C) [u64 (ptr i8)] (-> i32))
+         (defn ~(public-name `pthread_join)
+           [(handle (ptr i8)) (result (ptr i8))] (-> i32)
+           (pthread_join_raw (primitive/cast u64 handle) result))) darwin-form darwin-form)))
+
+(pthread-join-abi)
+
+;;; pthread_t pthread_self(void): an integer on glibc and a pointer on Darwin.
+;;; `current-id` is its bits as an i64, stable for the thread's lifetime
+;;; and distinct between live threads: an identity to compare, not a number to
+;;; interpret.
+(defn pthread-self-abi [] (-> Code)
+  (let [darwin-form `(do
+         (extern ~(public-name `pthread_self_raw)
+           :as "pthread_self" :cc (cc/C) [] (-> (ptr i8)))
+         (defn ~(public-name `current-id) [] (-> i64)
+           (primitive/cast i64 (pthread_self_raw))))]
+    (os/os-pick `(do
+         (extern ~(public-name `pthread_self_raw)
+           :as "pthread_self" :cc (cc/C) [] (-> u64))
+         (defn ~(public-name `current-id) [] (-> i64)
+           (primitive/cast i64 (pthread_self_raw)))) darwin-form darwin-form)))
+
+(pthread-self-abi)
+
+(extern pthread_attr_init :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern pthread_attr_destroy :cc (cc/C) [(ptr i8)] (-> i32))
+
+(extern pthread_attr_setstacksize :cc (cc/C) [(ptr i8) i64] (-> i32))
+
+(extern pthread_attr_setguardsize :cc (cc/C) [(ptr i8) i64] (-> i32))
+
+;;; A handle to a spawned thread. `pthread_t` is an opaque pointer-sized value; we keep it
+;;; in a struct so a thread is an ordinary value you pass around.
+(defstruct Thread [(handle (ptr i8))])
+
+(defstruct ThreadConfig [(stack-size i64) (guard-size i64)])
+
+(defn stack-min [] (-> i64)
+  THREAD_STACK_MIN)
+
+(impl ThreadConfig
+  ;;; A thread-stack request. Zero selects the platform default; nonzero stack sizes
+  ;;; are clamped to PTHREAD_STACK_MIN by Thread::spawn-configured.
+  (new [(stack-size i64) (guard-size i64)] (-> ThreadConfig)
+    (let [config (primitive/alloc-stack ThreadConfig)]
+      (store! (field config stack-size) stack-size)
+      (store! (field config guard-size) guard-size)
+      (load config))))
+
+(impl Thread
+  ;;; Run `body(arg)` on a new thread, recording the handle into `th`. Returns the
+  ;;; pthread_create status (0 = ok).
+  (spawn [(th (ptr Thread))
+          (body (fnptr (cc/C) [(ptr i8)] (ptr i8)))
+          (arg (ptr i8))] (-> i32)
+    (pthread_create (primitive/cast (ptr i8) (field th handle))
+                    (primitive/cast (ptr i8) 0)
+                    body
+                    arg))
+
+  ;;; Spawn with explicit stack and guard sizes using a probed opaque pthread_attr_t.
+  ;;; Returns the first pthread status code and always destroys initialized attrs.
+  (spawn-configured [(th (ptr Thread))
+                     (body (fnptr (cc/C) [(ptr i8)] (ptr i8)))
+                     (arg (ptr i8))
+                     (config ThreadConfig)] (-> i32)
+    (let [(mut storage)
+            (checked-out-new (alloc/malloc-allocator)
+                             THREAD_ATTR_SIZE
+                             THREAD_ATTR_ALIGN)
+          attr (checked-out-ptr (mut storage))
+          init-status (pthread_attr_init attr)]
+      (if (!= init-status (: 0 i32))
+          (do
+            (checked-out-free! (mut storage))
+            init-status)
+          (let [requested-stack (load (field config stack-size))
+                stack-size
+                  (if (and (> requested-stack 0)
+                           (< requested-stack (stack-min)))
+                      (stack-min)
+                      requested-stack)
+                stack-status
+                  (if (> stack-size 0)
+                      (pthread_attr_setstacksize attr stack-size)
+                      0)
+                guard-status
+                  (if (and (= stack-status 0)
+                           (>= (load (field config guard-size)) 0))
+                      (pthread_attr_setguardsize attr
+                                                 (load (field config guard-size)))
+                      stack-status)
+                spawn-status
+                  (if (= guard-status 0)
+                      (pthread_create (primitive/cast (ptr i8) (field th handle))
+                                      attr
+                                      body
+                                      arg)
+                      guard-status)]
+            (pthread_attr_destroy attr)
+            (checked-out-free! (mut storage))
+            spawn-status))))
+
+  ;;; Block until the thread finishes (discarding its return value). Returns status.
+  (join [(th (ptr Thread))] (-> i32)
+    (pthread_join (load (field th handle)) (primitive/cast (ptr i8) 0))))
+
+;;; ---- how many threads can run at once -----------------------------------------
+(extern sysconf :cc (cc/C) [i32] (-> i64))
+
+;;; The number of logical CPUs this process may run on, at least 1; the usual size for
+;;; a pool of worker threads.
+;;;
+;;; What "may run on" means differs by system, and this does not paper over it:
+;;;   Linux   the CPUs in the scheduler affinity mask, so `taskset`, `numactl` and
+;;;           cpuset cgroups are honoured. A cgroup CPU QUOTA (a container limited to
+;;;           2 CPUs of time on a 64-CPU host) is NOT visible here; it limits time,
+;;;           not which CPUs. If the mask cannot be read, the online CPU count.
+;;;   macOS   the online logical CPUs. There is no per-process affinity to ask about.
+;;; `Err` carries the errno when the system will not say.
+(defn available-parallelism-body [] (-> Code)
+  (let [darwin-form `(defn ~(public-name `available-parallelism) [] (-> (Result i64 os/OsError))
+         (let [online (sysconf 58)]
+           (if (> online 0)
+               (Ok [i64 os/OsError] online)
+               (Err [i64 os/OsError] (os/Syscall (os/errno))))))]
+    (os/os-pick `(do
+         (extern ~(public-name `sched_getaffinity) :cc (cc/C) [i32 isize (ptr i8)] (-> i32))
+         (defn ~(public-name `available-parallelism) [] (-> (Result i64 os/OsError))
+           (let [mask (primitive/alloc-stack (array u8 128))
+                 bytes (primitive/cast (ptr u8) mask)
+                 (mut i) 0
+                 (mut count) 0]
+             (loop (if (>= (load i) 128)
+                       (break)
+                       (do (store! (primitive/index bytes (load i)) 0)
+                           (set! i (+ (load i) 1)))))
+             (if (= (~(public-name `sched_getaffinity) 0 128 (primitive/cast (ptr i8) mask)) 0)
+                 (do
+                   (set! i 0)
+                   (loop (if (>= (load i) 128)
+                             (break)
+                             (let [(mut b) (primitive/cast i64 (load (primitive/index bytes (load i))))]
+                               (loop (if (= (load b) 0)
+                                         (break)
+                                         (do (set! count (+ (load count) (% (load b) 2)))
+                                             (set! b (/ (load b) 2)))))
+                               (set! i (+ (load i) 1))))))
+                 (set! count 0))
+             (if (> (load count) 0)
+                 (Ok [i64 os/OsError] (load count))
+                 (let [online (sysconf 84)]
+                   (if (> online 0)
+                       (Ok [i64 os/OsError] online)
+                       (Err [i64 os/OsError] (os/Syscall (os/errno))))))))) darwin-form darwin-form)))
+
+(available-parallelism-body)
