@@ -2,7 +2,9 @@
 # Each directory under tests/units holds a module ua.coil, built as a unit
 # with build-unit, and a main.coil that links it with --unit: built so by
 # the reference and by the rewrite, the units' interfaces must be the same,
-# byte for byte, and the programs' exit status and output must agree.
+# byte for byte, and the programs' exit status and output must agree. A
+# directory with a file unit-beside is copied and its unit built inside the
+# copy, where the program's index finds the unit's interface beside ua.coil.
 here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
 case "$rewrite" in /*) ;; *) rewrite="$PWD/$rewrite" ;; esac
@@ -13,10 +15,14 @@ for dir in "$here"/tests/units/*/; do
   name=$(basename "$dir")
   for who in ref mine; do
     if [ $who = ref ]; then compiler=coil; else compiler="$cap $rewrite"; fi
-    rm -rf "$tmp/$who"; mkdir -p "$tmp/$who"
-    (cd "$dir" && $compiler build-unit ua.coil -o "$tmp/$who/unit" > "$tmp/$who.log" 2>&1 \
-      && $compiler build main.coil --unit "$tmp/$who/unit" -o "$tmp/$who/main" >> "$tmp/$who.log" 2>&1) \
+    rm -rf "$tmp/$who" "$tmp/src"; mkdir -p "$tmp/$who"
+    src="$dir"; unit="$tmp/$who/unit"
+    # The same path for both compilers, so what they say of it is alike.
+    if [ -f "$dir/unit-beside" ]; then cp -R "$dir" "$tmp/src"; src="$tmp/src"; unit="$tmp/src/unit"; fi
+    (cd "$src" && $compiler build-unit ua.coil -o "$unit" > "$tmp/$who.log" 2>&1 \
+      && $compiler build main.coil --unit "$unit" -o "$tmp/$who/main" >> "$tmp/$who.log" 2>&1) \
       || { echo "build failed" >> "$tmp/$who.log"; continue; }
+    if [ "$src" != "$dir" ]; then rm -rf "$tmp/$who/unit"; mv "$unit" "$tmp/$who/unit"; rm -rf "$tmp/src"; fi
     "$cap" "$tmp/$who/main" > "$tmp/$who.out" 2>&1; echo "exit $?" >> "$tmp/$who.out"
   done
   if [ ! -f "$tmp/ref/main" ]; then echo "FAIL $name: the reference did not build it"; tail -5 "$tmp/ref.log"; fail=$((fail + 1)); continue; fi
