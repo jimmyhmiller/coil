@@ -60,6 +60,7 @@ tests/corpus.sh [name]     # ../coil/tests/corpus: stdout and exit status vs the
 tests/examples.sh [name] [--backend llvm]   # ../coil/src/examples, built by both compilers and compared
 tests/projects.sh          # tests/projects/*: Coil.toml projects (readers, modules), both compilers
 tests/commands.sh [name]   # tests/commands/*/cmds: command lines over several files (namespaces, inputs, readers), both compilers
+tests/debuginfo.sh [F...]  # line programs at -O0 and -O2 -g, both compilers, per function
 tests/units.sh             # tests/units/*: a module built with build-unit, a program linking it with --unit, both compilers
 tests/selfhost.sh [--quick]   # the compiler builds itself twice; the objects must match
 tests/real-projects.sh [name]  # nine real projects next to this one, built by both compilers, outputs compared (about 4.5 min)
@@ -471,6 +472,31 @@ As the reference's metaprogram engine routes it (`../coil/src/compiler/meta/meta
 - **deftrait without [Self …].** Said with the set-up (`check.loom: setup_mistake`, `Compiler.unread_traits`) after impls of other modules' traits are held to them; with a transform or checker registered anywhere read so far (`transforms.logic: registers_metaprogram?`, `unread_trait_declared?`) it declares nothing, so `(impl Get P …)` is coil.core's Get, as the reference's workspace leaves an unreadable header out.
 - Not matched: `definitions-of-kind` lists every declaration of every module (the reference: the program's checked functions). (The model's mistakes, the `:use` mistake beside a set-up mistake, and `(defstruct Q x)` beside an impl mismatch: closed in "Leftovers O".)
 
+## Leftovers X (2026-11-27): impl targets as written, :lower staging, reading order, read contexts, -O2 debug information
+
+Leftovers W (cf21199) was on a worktree branch and is now on main with its handoff (above). Then:
+
+- **An impl's target is read as written** (`types.loom: resolve_nominal`, with `written_types`; `diagnostics.logic: written_type_mistake`; `dispatch.loom: target_mistake`; `declarations.logic: target_refused?`, `misapplied?`): a generic type given the wrong number of arguments stands as written until a method's signature is validated, so the reference's "function 'inherent$t.Box$f' param 'x': generic type 't.Box' expects 2 type arguments, got 1" is said at the impl, a derived method's at the derive. A trait impl's method compares its written signature first ("signature doesn't match the trait"). An impl no method signature names the target of is still refused of the target (the reference accepts it: coil-bugs czej2n75jdn, not copied).
+- **Self is no type in an impl's method signature** (`check.loom: signature_type`), as the reference's parser reads a method as any function: an inherent method's `(x Self)` is "unknown type 'Self'", a trait impl's makes it not match the trait. (A trait's default methods keep their Self.)
+- **A `:lower` whose head stages a macro** (`declarations.logic: lowering_head`, `lowering_staged`, `lowering_staging_failure`; `types.loom: lowering_staged_macro`, `written_call_macro`): when the value is no declaration literal and its head (the value, or a call's head) names a macro, or a function a `(defn …)` the program wrote declares, the reference stages that macro to read it, and as every staged closure keeps the conventions, says "macro 'coil.binding.defn' could not be compiled into the metaprogram engine: defcc 't.P': :lower takes …". A head deeper in the value, a defn* function, or one a macro made through a defn its own expansion wrote stages nothing.
+- **When a module's reading mistakes are said** (`load.loom: index_forms`, `said_reading`; `declarations.logic: reading_phase`; `Compiler.reading_failed`; `main.loom: compile`): a declaration that does not index no longer stops indexing. A cimport's form is the loader's, said first; a struct's or sum's header is read as forms expand, said before a later macro call's mistake; every other declaration (const, extern, def, defalias, defcc, deftrait, impl, defn*, a name declared twice) after all expand, so a top-level form no macro has is said first. Before any of these, the conventions of the modules read so far are set up (`check.loom: convention_mistake`), so a `:lower` mistake, an imported module's too, is said first; a defcc read wrong is no convention. `(export 1)` is "export: names must be symbols" and `(cimport)`/`(cimport 5)` the loader's messages, of the form.
+- **type-of a struct's construction is `(mut T)`** (`check.loom: checked_any`, `seen_type`), wherever it is; a variant is its sum.
+- **A reader's read-inputs are the command's** (`main.loom: execute`; pipeline.coil: read-context-code, build.coil: reader-invocation-set!): a build, run or check of a file, a project's too, tells every reader it runs (an import's as well as the entry's) the command's files as written (a project's entry as its root names it) and the arguments after `--`; `test` does not. Leftovers W had thought the import's a reference bug; it is the reference's design.
+- **A reader whose provider module does not load** (`load.loom: read_setup_failure`, `Compiler.reader_order`) is said as the reference says it: "reading 'PATH' with reader 'R': namespace … was not found …" framed at its import in `<read setup>`, the program the reference compiles its readers in (one import per provider module, in declaration order, each provider a Read transform).
+- **Debug information at -O2 and above** (`native.logic: debug_information?`; `native.loom: debug_image`, `compiled_debug`, `alloca_ordinals`; `native-x64.loom: x64_debug_image`): with -g, each function is compiled on its own at the level, inlining nothing (the adapter's `compile-to!` with no module, as its `compile-debug!` does), its rows, marks and frame objects from the backend's `Compiled`; without -g the module compiles the program whole, as before (codegen_native.coil: declarative-whole).
+- **The line program as the reference writes it** (`debuginfo.loom: line_program`, `DebugFunction.row_place`, `mark_value`/`mark_at`; `dsls/dwarf/rt.coil: prologue-row!`; `lower.loom: debug_place`, `defined_at`; `debuginfo.logic: place_moves`, `stored_at_let?`): a form's place is where its code comes from only when it is on another line or in another source (codegen_native.coil: dbg-at!), and it stays after the form; the row after a function's entry ends its prologue; a method's entry is its impl's; an inlined body keeps its call's place; a mutable binding is stored at its let.
+- **An executable the C driver links drops what nothing reaches** (`target.logic: driver_strip_flag`): `-Wl,-dead_strip` (`--gc-sections` on Linux), as the reference links every executable; a file compiled in a directory with native dependencies kept every unused function.
+- `(fnptr-of primitive/iadd)` names no function, said by its module's name; a reader input that cannot be read is an error, not empty text.
+- **Tests**: `tests/debuginfo.sh` (new: per function, the entry row, the row ending the prologue and the places, ignoring addresses, layout order and file numbers; both compilers read the installed reference's library), `tests/debuginfo/*.coil`; `tests/projects/readctx`, `tests/projects/readsetup`; 35 parity cases (`impl-*`, `defcc-lower-staged-*`, `defcc-lower-*-before-*`, `unknown-macro-*`, `struct-misread-*`, `sum-misread-*`, `export-names-must-be-symbols`, `cimport-*`, `type-of-construction-place`, with helper modules in `tests/parity/staging/`).
+- **Environment**: `../coil` is being changed by another session (its stdlib differs from the installed reference's bundled copy), so `program-definition-lists` and `transform-program-composition` differ unless this compiler reads the installed library (`COIL_STDLIB=~/.cargo/lib/coil/stdlib`); with it they pass. `code-drops-in` is in the reference compiler (f51e47fa) but no defprimitive reaches it yet.
+- **Reference bug report widened**: coil-bugs czitqkqnvfv (a bare `(F Callable)` bound crashes the checker even with nothing calling the function).
+- **Not matched**:
+  - An impl of a generic type applied to too few arguments that no method signature names: refused here, accepted by the reference (filed, czej2n75jdn).
+  - Spellings the reference makes from its own counters: a template's raw `$scope…@…` identifier, a suggestion between names of two expansions, binding-of's numbers.
+  - Code: an exhaustive match's last arm is tested here and the match ends in a trap; the reference falls into the last arm. The order functions are laid out in, and the line table's file numbers (the reference lists every loaded source).
+  - A bare `(F Callable)` bound: the reference crashes; here "body has type void", not a good message either.
+  - coil-factory: the reference no longer builds it (`json_schema.validate.check-schema-at expects 6 args, got 5`); its test suite agrees.
+
 ## Leftovers W (2026-11-27): Leftovers T's differences, the command line's files, conventions and pointer types as read
 
 The seven differences Leftovers T found and left. All seven now match the reference (the raw `$scope…` spelling stays unmatchable):
@@ -708,8 +734,7 @@ Done 2026-11-20 (afternoon):
   - The lint profile (`$COIL.lint-profile`, built by `build-lint-profile` in a child, checked by digest) gives each analysis's checkers compiled. `lint --verbose` says each analysis.
 - `--meta-opt` (2026-11-23, see "Compile-time code: memory and libraries").
 
-Left, by size:
-1. **Integers wider than 128 bits** (i256 literals, LLVM): CIR holds words and 128-bit values only.
-2. **The wasm backend**; debug info at -O2 (per-function `compile-debug!`).
-3. Not applicable: tests that count the reference's internal traces (`frontend.expand.round.resolve` tower generations, `reader.unit.released`/`kept`).
-4. Keep draining `check.loom` into rules; lowering as a language.
+Left (2026-11-27, after Leftovers X; the wasm backend, integers wider than 128 bits and -O2 debug information are done):
+1. Not applicable: tests that count the reference's internal traces (`frontend.expand.round.resolve` tower generations, `reader.unit.released`/`kept`).
+2. Keep draining `check.loom` into rules; lowering as a language.
+3. The parity differences still listed under "Leftovers X: not matched".

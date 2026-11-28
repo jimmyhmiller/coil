@@ -272,6 +272,8 @@ record Compiler {
 
   binder_seen: Map[i64, bool],
   reader_providers: Map[Text, ReaderReg],
+  // The modules that declare a reader-provider, in the order they did.
+  reader_order: List[Text],
   // The reader a --use module makes of the entry file, "" for none.
   entry_reader: Text,
   manifests: Map[Text, Text],
@@ -520,6 +522,10 @@ record Compiler {
   // is not yet a mistake (declare_name), the first such kept in TOLERATED.
   tolerant: bool,
   tolerated: Option[Diag],
+  // Whether loading failed reading a module's forms (load.loom:
+  // index_forms): a mistake the reference says after it has set up the
+  // conventions every module read so far declares, which are said first.
+  reading_failed: bool,
   // In a JIT session, the symbols of the code it has published: a function
   // defined now never takes one (session_symbol).
   published: Option[Map[Text, i64]],
@@ -656,6 +662,7 @@ fn new_compiler(stdlib: Text, prelude: bool) -> Compiler {
 
     binder_seen: Map[i64, bool](),
     reader_providers: Map[Text, ReaderReg](),
+    reader_order: List[Text](),
     entry_reader: "",
     manifests: Map[Text, Text](),
     package_name: "",
@@ -756,6 +763,7 @@ fn new_compiler(stdlib: Text, prelude: bool) -> Compiler {
     submission: None,
     tolerant: false,
     tolerated: None,
+    reading_failed: false,
     published: None,
     retired: Map[Text, bool](),
     rebound: Map[Text, bool](),
@@ -865,6 +873,7 @@ fn clone_compiler(c: Compiler) -> Compiler {
     binders: loom::copy_list_map(c.binders),
     binder_seen: loom::copy_map(c.binder_seen),
     reader_providers: loom::copy_map(c.reader_providers),
+    reader_order: loom::copy(c.reader_order),
     entry_reader: c.entry_reader,
     manifests: loom::copy_map(c.manifests),
     package_name: c.package_name,
@@ -965,6 +974,7 @@ fn clone_compiler(c: Compiler) -> Compiler {
     submission: None,
     tolerant: false,
     tolerated: None,
+    reading_failed: false,
     published: c.published,
     retired: loom::copy_map(c.retired),
     rebound: Map[Text, bool](),
@@ -2188,6 +2198,12 @@ fn constant_decl?(d: Decl) -> bool {
   match d { DConst(_, _) => true, DStatic(_, _) => true, DValueAlias(_, _, _) => true, _ => false }
 }
 
+// A name an (export …) FORM writes, N: a symbol, as the reference's loader
+// reads it (loader.coil: handle-export), else said of the form.
+fn export_name(form: Syntax, n: Syntax) -> Result[Text] {
+  if loom::syntax_symbol?(n) { Ok(loom::syntax_name(n)) } else { reject "export: names must be symbols" at form }
+}
+
 fn symbol_name(s: Syntax) -> Result[Text] {
   if loom::syntax_symbol?(s) { Ok(loom::syntax_name(s)) } else { reject "expected a name" at s }
 }
@@ -2213,7 +2229,7 @@ fn index_module(c: Compiler, m: Module) -> Result[bool] {
       #(export $names...) => {
         try authored_names(aliases, form);
         let out = match m.exports { Some(list) => list, None => List[Text]() };
-        for n in names { out.push(try symbol_name(n)); }
+        for n in names { out.push(try export_name(form, n)); }
         m.exports = Some(out);
       }
       _ => if not transform_rules::loader_syntax?(form) { try authored_names(aliases, form); },
@@ -2246,7 +2262,7 @@ fn extend_module(c: Compiler, m: Module, forms: List[Syntax]) -> Result[bool] {
       #(export $names...) => {
         try authored_names(aliases, form);
         let out = match m.exports { Some(list) => list, None => List[Text]() };
-        for n in names { out.push(try symbol_name(n)); }
+        for n in names { out.push(try export_name(form, n)); }
         m.exports = Some(out);
       }
       _ => if not transform_rules::loader_syntax?(form) { try authored_names(aliases, form); },
@@ -2295,10 +2311,29 @@ fn index_forms(c: Compiler, m: Module, forms: List[Syntax], imports: List[Import
   // Plain declarations are recorded first: they need nothing resolved, so a
   // module that imports this one while it waits for its own imports already
   // sees them. Macro calls are expanded, in order, once the imports are read.
+  // A declaration that does not index is kept, with where it is, and the
+  // rest are still indexed: what is said of the module is decided once its
+  // macro calls have expanded too (said_reading).
   let deferred = List[Syntax]();
+  let deferred_at = List[i64]();
+  var declared: Option[Diag] = None;
+  var declared_at = -1;
+  var declared_phase = "";
   for form in forms { if transform_rules::registers_metaprogram?(form) { c.metaprograms_registered = true; } }
-  for form in forms {
-    if declaration_form?(form) { try index_form(c, m, form); } else { deferred.push(form); }
+  for k in 0..len(forms) {
+    let form = forms[k];
+    if declaration_form?(form) {
+      match index_form(c, m, form) {
+        Ok(_) => {}
+        Err(d) => if not loom::some?(declared) {
+          declared = Some(d);
+          declared_at = k;
+          declared_phase = declarations::reading_phase(loom::syntax_name(loom::syntax_nth(form, 0)));
+          // Read as its module is loaded, it is said before anything else.
+          if declared_phase == "loaded" { return Err(d); }
+        },
+      }
+    } else { deferred.push(form); deferred_at.push(k); }
   }
   for imp in imports {
     // The hermetic profile's programs import only the library that needs no
@@ -2330,21 +2365,50 @@ fn index_forms(c: Compiler, m: Module, forms: List[Syntax], imports: List[Import
   // A macro call whose expansion needs what a later one declares is tried
   // again once the others have run, while any of them still makes progress.
   var pending = deferred;
+  var pending_at = deferred_at;
+  var expanded: Option[Diag] = None;
+  var expanded_at = -1;
   var going = len(pending) > 0;
   while going {
     let failed = List[Syntax]();
+    let failed_at = List[i64]();
     let errors = List[Diag]();
-    for form in pending {
-      match index_form(c, m, form) {
+    for i in 0..len(pending) {
+      match index_form(c, m, pending[i]) {
         Ok(_) => {}
-        Err(d) => { failed.push(form); errors.push(d); }
+        Err(d) => { failed.push(pending[i]); failed_at.push(pending_at[i]); errors.push(d); }
       }
     }
     if len(failed) == 0 { going = false; }
-    else if len(failed) == len(pending) { return Err(errors[0]); }
-    else { pending = failed; }
+    else if len(failed) == len(pending) {
+      expanded = Some(errors[0]);
+      expanded_at = failed_at[0];
+      going = false;
+    }
+    else { pending = failed; pending_at = failed_at; }
   }
-  Ok(true)
+  match said_reading(declared, declared_at, declared_phase, expanded, expanded_at) {
+    Some(d) => { c.reading_failed = true; Err(d) }
+    None => Ok(true),
+  }
+}
+
+// What is said of a module whose forms did not all index, as the reference
+// reads them: a struct's or sum's header read as the forms are expanded, in
+// the order they are written, with the first macro call that does not
+// expand; every other declaration read once all of them have
+// (declarations.logic: reading_phase). DECLARED is the first declaration
+// that did not index, at DECLARED_AT, read in PHASE, and EXPANDED the macro
+// call, at EXPANDED_AT.
+fn said_reading(declared: Option[Diag], declared_at: i64, phase: Text,
+                expanded: Option[Diag], expanded_at: i64) -> Option[Diag] {
+  match expanded {
+    Some(e) => match declared {
+      Some(d) => if phase == "expanded" and declared_at < expanded_at { Some(d) } else { Some(e) },
+      None => Some(e),
+    },
+    None => declared,
+  }
 }
 
 // Whether a top-level form is one of the compiler's own declarations.
@@ -2389,7 +2453,7 @@ fn index_form(c: Compiler, m: Module, form: Syntax) -> Result[bool] {
     // macro's top-level (do …) exports is read here, as it is spliced.
     #(export $names...) => {
       let out = match m.exports { Some(list) => list, None => List[Text]() };
-      for n in names { let name = try symbol_name(n); if not contains_text(out, name) { out.push(name); } }
+      for n in names { let name = try export_name(form, n); if not contains_text(out, name) { out.push(name); } }
       m.exports = Some(out);
       Ok(true)
     }
@@ -2472,10 +2536,12 @@ fn index_form(c: Compiler, m: Module, form: Syntax) -> Result[bool] {
     // (cimport "header.h" options...): the header's declarations, as
     // cimport.loom binds them.
     #(cimport $header $options...) => index_cimport(c, m, form, header, options),
+    #(cimport) => reject "cimport: expected (cimport \"header.h\")" at form,
     // (reader-provider "module" fn): this module is a reader, whose files
     // FN of MODULE reads; a manifest's [readers], or --use, names this module.
     #(reader-provider $name $provider) => {
       if not loom::syntax_string?(name) { reject "reader-provider names the reader as a string" at name; }
+      if not c.reader_providers.has?(m.name) { c.reader_order.push(m.name); }
       c.reader_providers.put(m.name, ReaderReg { module: loom::syntax_string(name), fn_name: provider });
       Ok(true)
     }
@@ -2507,7 +2573,7 @@ fn index_form(c: Compiler, m: Module, form: Syntax) -> Result[bool] {
       bump_generation(c);
       let read = try normalized_impl(c, m, form);
       c.impls.push(ImplDef { module: m.name, form: read, tparams: List[Text](), bounds: List[Syntax](),
-                             trait: None, target: TVoid, methods: List[Func](), state: 0 });
+                             trait: None, target: TVoid, written: loom::null_syntax(), methods: List[Func](), state: 0 });
       Ok(true)
     }
     #(const $name $rest...) => declare_name(c, m, try symbol_name(name), DConst(form, m.name), name),
@@ -3306,6 +3372,36 @@ fn extension_of(path: Text) -> Text {
 }
 
 // The forms the reader READER (the module that declares the provider) makes
+// The mistake D of importing MODULE, the provider module of READER, said as
+// the reference says it reading PATH: of its import in the program its
+// readers are compiled in, "<read setup>" (pipeline.coil:
+// shared-reader-setup-source, reader-setup-diag), which imports each
+// provider's module once, in the order they were declared, under an alias
+// of its own, and runs its provider as a Read transform.
+fn read_setup_failure(c: Compiler, path: Text, reader: Text, module: Text, d: Diag) -> Diag {
+  var text = "(module coil-read-setup)\n(import \"coil.phase\")\n";
+  let imported = List[Text]();
+  var lo = -1;
+  var hi = -1;
+  for declarer in c.reader_order {
+    let reg = match c.reader_providers.find(declarer) { Some(r) => r, None => fail "reader {declarer} is in reader_order but not registered" };
+    var alias = -1;
+    for k in 0..len(imported) { if imported[k] == reg.module { alias = k; } }
+    if alias < 0 {
+      alias = len(imported);
+      imported.push(reg.module);
+      let line = "(import \"{reg.module}\" :as coil-reader-{alias})";
+      if reg.module == module and lo < 0 { lo = len(text); hi = lo + len(line); }
+      text = "{text}{line}\n";
+    }
+    text = "{text}(transform coil-reader-{alias}/{loom::syntax_text(reg.fn_name)} :phase (coil.phase.Read))\n";
+  }
+  text = "{text}(defn main [] (-> i64) 0)\n";
+  if lo < 0 { fail "the provider module {module} of {reader} is imported by no reader setup"; }
+  let setup = add_source(c.sources, "<read setup>", text);
+  error_in(-1, -1, -1, "reading '{path}' with reader '{reader}': {d.msg}{frame(c.sources, setup, lo, hi, "-->")}")
+}
+
 // of the file at PATH, read as ROLE (the command's entry, or an import):
 // its provider, run as a macro is, given the read context (read_context)
 // and giving (do FORM ...).
@@ -3321,7 +3417,19 @@ fn read_with_reader(c: Compiler, reader: Text, path: Text, source: i64, at: Synt
     Some(r) => r,
     None => reject "the reader {reader} for {path} declares no (reader-provider \"module\" fn)" at at,
   };
-  let home = try require_module(c, reg.module, at);
+  // The provider's module is imported by the program the reference compiles
+  // its readers in (pipeline.coil: shared-reader-setup-source): what does
+  // not load there is that program's mistake, said in the reading's.
+  let home = match require_module(c, reg.module, at) {
+    Ok(h) => h,
+    // A module that does not load at all is the import's mistake; one that
+    // loads and is wrong is said where it is wrong.
+    Err(d) => return Err(if loom::null?(at) or (d.source == at.source and d.lo == at.lo) {
+      read_setup_failure(c, path, reader, reg.module, d)
+    } else {
+      error_in(d.source, d.lo, d.hi, "reading '{path}' with reader '{reader}': {d.msg}")
+    }),
+  };
   let f = match try lookup(c, home, try symbol_name(reg.fn_name), reg.fn_name) {
     Some(DFunc(f)) => f,
     _ => reject "reader-provider {reader}: {loom::syntax_text(reg.fn_name)} is not a function" at reg.fn_name,
