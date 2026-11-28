@@ -34,6 +34,22 @@ for dir in "$here"/tests/units/*/; do
   if ! cmp -s "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $name: the programs differ"; diff "$tmp/ref.out" "$tmp/mine.out" | head -5; fail=$((fail + 1)); continue; fi
   echo "ok   $name"; pass=$((pass + 1))
 done
+# Units given in any order: a unit's library is loaded once those it calls
+# are (load.loom: load_unit_libraries). tests/unit-order's ub calls ua and
+# main's macro calls ub while compiling; main names ub's unit first. The
+# reference loads them in the order given and refuses this (coil-bugs:
+# unit-load-order), so it is the rewrite's alone, its output the one the
+# reference gives with the order put right.
+order="$here/tests/unit-order"
+rm -rf "$tmp/order"; mkdir -p "$tmp/order"
+if (cd "$order" && "$cap" "$rewrite" build-unit ua.coil -o "$tmp/order/ua" \
+      && "$cap" "$rewrite" build-unit ub.coil --unit "$tmp/order/ua" -o "$tmp/order/ub" \
+      && "$cap" "$rewrite" build main.coil --unit "$tmp/order/ub" --unit "$tmp/order/ua" -o "$tmp/order/main") > "$tmp/order.log" 2>&1 \
+   && [ "$("$cap" "$tmp/order/main")" = "40 60" ]; then
+  echo "ok   unit-order"; pass=$((pass + 1))
+else
+  echo "FAIL unit-order"; tail -5 "$tmp/order.log"; fail=$((fail + 1))
+fi
 rm -rf "$tmp"
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]
