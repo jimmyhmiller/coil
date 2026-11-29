@@ -482,6 +482,27 @@ As the reference's metaprogram engine routes it (`../coil/src/compiler/meta/meta
 - **deftrait without [Self …].** Said with the set-up (`check.loom: setup_mistake`, `Compiler.unread_traits`) after impls of other modules' traits are held to them; with a transform or checker registered anywhere read so far (`transforms.logic: registers_metaprogram?`, `unread_trait_declared?`) it declares nothing, so `(impl Get P …)` is coil.core's Get, as the reference's workspace leaves an unreadable header out.
 - Not matched: `definitions-of-kind` lists every declaration of every module (the reference: the program's checked functions). (The model's mistakes, the `:use` mistake beside a set-up mistake, and `(defstruct Q x)` beside an impl mismatch: closed in "Leftovers O".)
 
+## Switch-over status (2026-11-29, late; main ef1b76d)
+
+Good enough to be the implementation: every suite below passes except what is listed under "Harness", and those are the reference's fmt change not yet matched and its internal-trace counts (not imitated).
+
+- **A JIT session's memory** (842601b; its commit message has the mechanism): about 75 KB a submission where it was 1 MB. The 400-round check (`:compile` of a redefinition, then an evaluation, each round): 140 MB and 2.6 s, the reference 314 MB and 17.6 s; 200 rounds 111 MB (412 MB before); 20 rounds 87 MB. Output identical. Measured with `leaks` and `vmmap` per round and `/usr/bin/time -l` (scratchpad `cu/measure.sh`, `delta.py`).
+  - **What still grows** (about 0.15 MB a round at 400): records a round's region copies out that a later state drops, and the syntax of retired definitions, which nothing gives back. Both need syntax and module records owned per state (given back when the last state holding them is), not a heap every state shares. Next work there.
+  - **The served-state invariant**: a state the session served is read, not written. A later copy may layer over any table of it that held something, or one read whole (`flatten!`), so `free_copy` of a served state (`Compiler.served`) frees only its empty layers (rt: free-layer, free-list-layer, empty-layer?), and a settled list layer stops copying on read (settle-list-map clears the copier). Break it and `jit: dependency_facts` loses every fact: the host's query between submissions copied the facts into the served layer, the next copy layered over that, and giving the old state back freed them.
+  - **Compaction** (compact.loom, jit.logic `compacts?`): once nothing handed out is held and the facts have grown by half, the node-fact tables keep only what the state's roots reach, in place in the bottom map every copy reads through (rt: keep-only!). Not in a copy: a copy is retired and freed, and its tables with it.
+- **Also merged**: LLVM `nonnull` (30880fe; "Not matched" below is out of date there: parameters, results, calls and loads now carry it, tests/llvm-ir.sh); a macro named where a value is wanted is unbound, as the reference says it (ef1b76d; the harness's hygiene check passes).
+- **Suites on main** (release compiler, COIL_STDLIB the installed library): JIT sessions 61/61 under MallocScribble and LOOM_REGION_DEBUG (in the full run meta_accepted_impl and meta_generator_later failed to build their hosts, with no error, three 4 GB host builds running at once; alone they pass), golden parity 722/722, run.sh 183, projects 13, corpus 27, examples 45 (2 skipped), debuginfo 12, units 12, commands 42, llvm-ir 1, test-command 6, stdlib-suites 8, self-host fixpoint (14242136 bytes; stage 2 run.sh 183, corpus 27); meta harness 30/30.
+- **Harness**: 556 ok, 9 failed before ef1b76d, 8 after:
+  - The reference's fmt change (31d26813: blank lines kept, `cond` laid out as Clojure's): cli:fmt's layout_input, vertical_spacing_input and the fixpoint, and projects' two `verify` checks (`not formatted: src/deep/nested/place/clamp.coil`). The first thing to match.
+  - Internal traces, not imitated: cli:check's tower generations; readers' "do not reflect release their compilation" and "a reflecting reader keeps its program".
+- **Reference commits after 3b224d30, to go through next**:
+  - 31d26813: fmt.
+  - 2cb22658: an argument narrower than a word is read back as its type; check the native backend.
+  - e6d0558f: a session keeps a lifted forwarder's by-value C entry.
+  - 32c95335: `--timings`.
+  - 5c6fe289, 565225d3: x64 host JIT checks and Linux seeds.
+  - 8956eef8 reformats files; the others are README changes.
+
 ## Keeping up with the reference (2026-11-29: a0b22467 to 3b224d30)
 
 Every reference commit after the vendored a0b22467, through 3b224d30, was gone through; what each asks of a compiler is matched or noted here. The library, prelude, backend and docs are the reference's at 9c66a19a (vendor/PROVENANCE.md; the five commits after it change none of them). Sections of their own: line directives (above), and the branches merged here (drops, nonnull, deps), whose commit messages hold the detail.
