@@ -110,6 +110,11 @@ expect_stdout "run: a definition's dependencies, and a type's and a field's depe
 expect "check: a struct a constant sizes depends on it after a transform" 0 \
   'dependents of N: ((mt_lengthdeps.Buf const declaration) (mt_lengthdeps.cap const body))' \
   env COIL_NAMESPACE_ROOTS="$PWD/$M" "$COIL" check $M/length_dependents.coil --use mt_lengthdeps_check
+# A definition that takes a function's address (fnptr-of) says so beside what
+# calls it: the pointer lives on in the program's data.
+expect "check: taking a function's address is told apart from calling it" 0 \
+  'dependents of cap: ((main function body) (mt_lengthdeps.keep function body address))' \
+  env COIL_NAMESPACE_ROOTS="$PWD/$M" "$COIL" check $M/length_dependents.coil --use mt_lengthdeps_check
 
 expect "run: a target that is neither a file nor a namespace" 1 'no such file' "$COIL" run hello
 
