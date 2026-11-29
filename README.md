@@ -4,7 +4,7 @@
 
 Coil is a "lisp" that is as low level as C. The lisp here is in scare quotes to ensure that none of the die-hard lisp fans give me to much trouble. Coil is a lisp in much the same way Clojure is. But Coil's approach is quite different from Clojure. Coil aims to be a incredibly flexible langauge that can be molded infinitely to its end users needs. Because of this, it is out of the box a low level memory-unsafe imperative language. But it doesn't need to stay that way. Coil has incredibly power metaprogramming abilities that let you turn it into a language fit for purpose.
 
-```coil
+```clojure
 (module example.shapes)
 (import "coil.alloc" :as alloc)
 
