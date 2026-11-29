@@ -1859,9 +1859,7 @@ applies it, keeping the original text and comments of every reused node.
 $ coil lint src/main.coil --use myapp.lint.cond
 warning: three or more nested ifs read better as a cond
   --> src/main.coil:3:3
-help: try: (cond (= n 1) "one"
-                 (= n 2) "two"
-                 :else "many")
+help: try: (cond (= n 1) "one" (= n 2) "two" (= n 3) "three" :else "many")
 $ coil lint src/main.coil --use myapp.lint.cond --fix
 ```
 

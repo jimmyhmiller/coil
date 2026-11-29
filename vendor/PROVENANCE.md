@@ -1,10 +1,10 @@
 # Vendored from the reference compiler's repository
 
 Each copy is the reference repository's (`../coil`, github.com/jimmyhmiller/coil)
-at commit 9c66a19aff0e931fb0d35ac4398161d74a0e0eba (2026-11-29, "A compaction
-also drops retired constants and name answers that name nothing"); the
-installed reference compiler this one is compared against was built from
-0b4fb686, whose library, backend and docs are the same. Nothing is changed. To take a newer one, replace the directory
+at commit c4a680e9a60b8af4b7f749f0e517eeb5d38d31d1 (2026-11-29, "A program
+linking a unit keeps its own by-value C entries"); the installed reference
+compiler this one is compared against was built from e6d0558f, whose library,
+backend and docs are the same. Nothing is changed. To take a newer one, replace the directory
 from `git archive COMMIT PATH` and record the commit here.
 
 | Here | There | What |
