@@ -23,7 +23,9 @@
 (import "coil.compiler.jit"
         :use
         [jit-exit-register-owned jit-run-owned-exit-handlers! jit-static-storage
-         JitNamespace])
+         JitNamespace JitStatics jit-statics-new jit-statics-free! jit-statics-find
+         jit-statics-claim! jit-statics-commit! jit-statics-rollback! JitStaticCopy
+         jit-static-copies! jit-static-cell-size])
 (import "coil.cc" :as cc)
 
 (defstruct LLVMJitSym [(name (slice u8)) (addr (ptr i8)) (owner (ptr i8))])
@@ -53,7 +55,18 @@
    (spare-dylibs (ArrayList (ptr i8)))
    (generations (ArrayList LLVMJitGeneration))
    (syms (ArrayList LLVMJitSym))
-   (code (ArrayList LLVMJitCode))])
+   (code (ArrayList LLVMJitCode))
+   ; the session's static cells: no generation holds one (`JitStatics`)
+   (statics (ptr JitStatics))])
+
+;;; A static cell a submission defines first: its storage is the session's, at
+;;; DST, and holds what the submission's own copy of it, renamed INIT, holds
+;;; once the submission is linked.
+(defstruct LLVMJitStaticInit [(init (slice u8)) (dst (ptr i8)) (size i64)])
+
+;;; What a submission's copy of a static cell it defines first is renamed: a
+;;; global of its own, read once as the submission is linked.
+(def STATIC-INIT-PREFIX "coil_jit_static_init.")
 
 (defstruct LLVMJitPublication [(name (slice u8)) (is-static bool)])
 
@@ -85,6 +98,7 @@
       (set! (.syms s) (ArrayList::new [LLVMJitSym] a))
       (set! (.code s) (ArrayList::new [LLVMJitCode] a))
       (set! (.spare-dylibs s) (ArrayList::new [(ptr i8)] a))
+      (set! (.statics s) (jit-statics-new))
       (set! slot (primitive/cast (ptr i8) s)))
     0)
   (primitive/cast (ptr LLVMJitState) (load slot)))
@@ -124,9 +138,32 @@
                        (len name))
     0))
 
+;;; GLOBAL, the first definition of a static cell in MODULE, is the session's
+;;; cell at DST: MODULE's uses of it address a declaration of its name, resolved
+;;; to DST (`llvm-jit-import!`), and GLOBAL, renamed, is only what DST holds once
+;;; the submission is linked (INITS).
+(defn llvm-jit-declare-session-static! [(a (dyn Allocator))
+                                        (module (ptr i8))
+                                        (global (ptr i8))
+                                        (dst (ptr i8))
+                                        (inits (mut (ArrayList LLVMJitStaticInit)))] (-> i64)
+  (let [name (llvm-jit-copy-name a (from-cstr (LLVMGetValueName global)))
+        init (sconcat a STATIC-INIT-PREFIX name)
+        declaration
+          (LLVMAddGlobal module (LLVMGlobalGetValueType global) c"")]
+    (LLVMSetAlignment declaration (LLVMGetAlignment global))
+    (LLVMReplaceAllUsesWith global declaration)
+    (LLVMSetValueName2 global (primitive/cast (ptr i8) (data init)) (len init))
+    (LLVMSetValueName2 declaration
+                       (primitive/cast (ptr i8) (data name))
+                       (len name))
+    (push! (mut inits) (LLVMJitStaticInit :init init :dst dst :size (jit-static-cell-size name)))
+    0))
+
 (defn llvm-jit-externalize-prior! [(a (dyn Allocator))
                                    (module (ptr i8))
-                                   (state (ptr LLVMJitState))] (-> i64)
+                                   (state (ptr LLVMJitState))
+                                   (inits (mut (ArrayList LLVMJitStaticInit)))] (-> i64)
   (let [(mut global) (LLVMGetFirstGlobal module)]
     (loop (if (= (primitive/cast i64 (load global)) 0)
               (break)
@@ -141,9 +178,14 @@
                   ; the object linker, even on their defining submission.
                   (LLVMSetLinkage g (: 0 i32))
                   ; A cell keeps its storage: here it is a declaration, of the
-                  ; cell an earlier submission defined or, for a session that
-                  ; continues a program, the cell the program has.
-                  (cond (!= (primitive/cast i64 (llvm-jit-sym-lookup state name)) 0)
+                  ; session's cell or, for a session that continues a program,
+                  ; the cell the program has. Only a cell whose name gives no
+                  ; size is an earlier submission's own.
+                  (cond (!= (primitive/cast i64 (jit-statics-find (.statics state) name)) 0)
+                          (if (= (LLVMIsDeclaration g) (: 0 i32))
+                              (llvm-jit-declare-program-static! a module g)
+                              0)
+                        (!= (primitive/cast i64 (llvm-jit-sym-lookup state name)) 0)
                           (do
                             (LLVMSetInitializer g (primitive/cast (ptr i8) 0))
                             0)
@@ -156,6 +198,11 @@
                                                                      weak))
                                  0))
                           (llvm-jit-declare-program-static! a module g)
+                        (= (LLVMIsDeclaration g) (: 0 i32))
+                          (let [dst (jit-statics-claim! (.statics state) name)]
+                            (if (= (primitive/cast i64 dst) 0)
+                                0
+                                (llvm-jit-declare-session-static! a module g dst (mut inits))))
                         :else 0)
                   0)
                 (set! global next))))
@@ -397,6 +444,7 @@
                 ; every generation's code went with it, above
                 (free! (mut (.code state)))
                 (free! (mut (.spare-dylibs state)))
+                (jit-statics-free! (.statics state))
                 (free [LLVMJitState] a (slice::new state 1)))
               (set! slot (primitive/cast (ptr i8) 0)))
             0)
@@ -508,8 +556,20 @@
                         (state (ptr LLVMJitState))
                         (name (slice u8))
                         (symbols (mut (ArrayList SymbolPair)))
-                        (dependencies (mut (ArrayList (ptr i8))))] (-> i64)
+                        (dependencies (mut (ArrayList (ptr i8))))
+                        (depend bool)] (-> i64)
   (block :found
+    ; a session's static cell: no generation defines it
+    (let [cell (jit-statics-find (.statics state) name)]
+      (unless (= (primitive/cast i64 cell) 0)
+        (push! (mut symbols)
+               (SymbolPair
+                 :name (LLVMOrcLLJITMangleAndIntern (.jit state) (to-cstr a name))
+                 :symbol
+                   (EvaluatedSymbol
+                     :address (primitive/cast i64 cell)
+                     :flags (SymbolFlags :generic (: 1 u8) :target (: 0 u8)))))
+        (return-from :found 0)))
     (let [(mut i) (len (.syms state))]
       (loop (if (= (load i) 0)
                 (break)
@@ -536,21 +596,44 @@
                                    (primitive/cast i64 (.owner symbol)))
                             (set! found true)
                             0))
-                        (unless (load found)
+                        (unless (or (load found) (not depend))
                           (push! (mut dependencies) (.owner symbol))
                           0))
                       (return-from :found 0))
                     0)))))
     0))
 
+;;; Whether every use of V is an instruction of the function ENTRY (null: none):
+;;; what only the transaction entry refers to, which runs once, as its submission
+;;; is published, and keeps no generation alive after (as the native loaders
+;;; leave such imports out, `jit-entry-only-names`).
+(defn llvm-jit-entry-only? [(v (ptr i8)) (entry (ptr i8))] (-> bool)
+  (if (= (primitive/cast i64 entry) 0)
+      false
+      (let [(mut use) (LLVMGetFirstUse v)
+            (mut only) true]
+        (while (and (load only) (!= (primitive/cast i64 (load use)) 0))
+          (let [user (LLVMGetUser (load use))]
+            (if (= (primitive/cast i64 (LLVMIsAInstruction user)) 0)
+                (set! only false)
+                (unless (= (primitive/cast i64
+                                           (LLVMGetBasicBlockParent (LLVMGetInstructionParent user)))
+                           (primitive/cast i64 entry))
+                  (set! only false)
+                  0))
+            (set! use (LLVMGetNextUse (load use)))))
+        (load only))))
+
 (defn llvm-jit-module-symbols! [(a (dyn Allocator))
                                 (module (ptr i8))
                                 (state (ptr LLVMJitState))
                                 (dylib (ptr i8))
                                 (publications (mut (ArrayList LLVMJitPublication)))
-                                (dependencies (mut (ArrayList (ptr i8))))]
+                                (dependencies (mut (ArrayList (ptr i8))))
+                                (entry-symbol (slice u8))]
   (-> bool)
   (let [(mut aliases) (ArrayList::new [SymbolPair] a)
+        entry (LLVMGetNamedFunction module (to-cstr a entry-symbol))
         (mut function) (LLVMGetFirstFunction module)]
     (loop (if (= (primitive/cast i64 (load function)) 0)
               (break)
@@ -570,7 +653,8 @@
                                           state
                                           name
                                           (mut aliases)
-                                          (mut dependencies))
+                                          (mut dependencies)
+                                          (not (llvm-jit-entry-only? f entry)))
                         0)))
                 (set! function (LLVMGetNextFunction (load function))))))
     (let [(mut global) (LLVMGetFirstGlobal module)]
@@ -584,8 +668,10 @@
                         ; function is: a runtime constant's storage (`coil_def.NAME`, a
                         ; Var's cell among them) as much as a static cell. A static cell
                         ; also pins its submission's code (`is-static`).
+                        ; a static cell's initial bytes are read once, below
                         (unless (or (= (LLVMGetLinkage g) (: 8 i32))
-                                    (= (LLVMGetLinkage g) (: 9 i32)))
+                                    (= (LLVMGetLinkage g) (: 9 i32))
+                                    (starts-with name STATIC-INIT-PREFIX))
                           (push! (mut publications)
                                  (LLVMJitPublication
                                    :name (llvm-jit-copy-name a name)
@@ -596,7 +682,8 @@
                                             state
                                             name
                                             (mut aliases)
-                                            (mut dependencies))
+                                            (mut dependencies)
+                                            (not (llvm-jit-entry-only? g entry)))
                           0)))
                   (set! global (LLVMGetNextGlobal (load global)))))))
     (if (= (len (load aliases)) 0)
@@ -813,10 +900,11 @@
         (mut dependencies) (ArrayList::new [(ptr i8)] scratch-a)
         (mut addresses) (ArrayList::new [i64] scratch-a)
         (mut object-code) (ArrayList::new [LLVMJitObjectCode] scratch-a)
+        (mut inits) (ArrayList::new [LLVMJitStaticInit] scratch-a)
         (mut pinned) false
         status
           (block :candidate
-            (llvm-jit-externalize-prior! scratch-a module state)
+            (llvm-jit-externalize-prior! scratch-a module state (mut inits))
             (unless (llvm-jit-own-exit-handlers! scratch-a module tracker)
               (codegen-dispose-module! module)
               (return-from :candidate 1))
@@ -828,7 +916,8 @@
                                               state
                                               jd
                                               (mut publications)
-                                              (mut dependencies))
+                                              (mut dependencies)
+                                              entry-symbol)
               (codegen-dispose-module! module)
               (return-from :candidate 1))
             (let [object (llvm-jit-emit-object module opt-level)]
@@ -849,6 +938,18 @@
                 (when (= address 0) (return-from :candidate 1))
                 (push! (mut addresses) address)
                 (when (.is-static publication) (set! pinned true) 0)))
+            ; the cells this submission defines first hold what it says, before
+            ; anything runs
+            (let [(mut copies) (ArrayList::new [JitStaticCopy] scratch-a)]
+              (for [i 0 (len (load inits))]
+                (let [init (get (load inits) i)
+                      src (llvm-jit-lookup scratch-a state jd (.init init))]
+                  (when (= src 0) (return-from :candidate 1))
+                  (push! (mut copies)
+                         (JitStaticCopy :src (primitive/cast (ptr u8) src)
+                                        :dst (primitive/cast (ptr u8) (.dst init))
+                                        :size (.size init)))))
+              (jit-static-copies! (mut copies)))
             (let [entry (llvm-jit-lookup scratch-a state jd entry-symbol)]
               (if (= entry 0)
                   1
@@ -859,6 +960,7 @@
                                                                         entry)))))))]
     (if (!= status 0)
         (do
+          (jit-statics-rollback! (.statics state))
           (jit-run-owned-exit-handlers! (primitive/cast i64 tracker))
           (llvm-jit-demand! (LLVMOrcResourceTrackerRemove tracker))
           (LLVMOrcReleaseResourceTracker tracker)
@@ -866,6 +968,7 @@
           (push! (mut (.spare-dylibs state)) jd)
           status)
         (do
+          (jit-statics-commit! (.statics state))
           (for [i 0 (len (.generations state))]
             (set! (.current (elem (field state generations) i)) false))
           (for [i 0 (len (load publications))]
