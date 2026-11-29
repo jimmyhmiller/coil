@@ -1227,6 +1227,33 @@ EOF
       bad "emit-obj ($backend) links into a C program" "emit-obj or cc failed"
     fi
   done
+  # A frame larger than a page is probed as it opens, by each backend: the
+  # stack pointer goes down a page at a time and each page is touched, so the
+  # guard page below a thread's stack is met rather than stepped over.
+  local probe dis
+  case "$(uname -m)" in
+    arm64|aarch64) probe='xzr, \[sp\]' ;;
+    x86_64|amd64)  probe='\$0x0,\(%rsp\)' ;;
+    *) probe='' ;;
+  esac
+  if [ -n "$probe" ]; then
+    for backend in llvm native; do
+      if "$COIL" emit-obj "$ROOT/tests/cli/stack_probes.coil" --backend "$backend" -O3 --no-debug \
+           -o "$T/probes-$backend.o" >/dev/null 2>&1; then
+        dis=$(objdump -d "$T/probes-$backend.o" 2>/dev/null)
+        case "$dis" in
+          *deep*) if grep -Eq "$probe" <<<"$dis"; then
+                    ok "a frame larger than a page is probed as it opens ($backend)"
+                  else
+                    bad "a frame larger than a page is probed as it opens ($backend)" "no probe in the code of deep"
+                  fi ;;
+          *) bad "a frame larger than a page is probed as it opens ($backend)" "no disassembly of deep: $(printf '%s' "$dis" | head -5)" ;;
+        esac
+      else
+        bad "a frame larger than a page is probed as it opens ($backend)" "emit-obj failed"
+      fi
+    done
+  fi
   # The native backend generates code for AArch64 macOS and x86-64 Linux.
   # Checks that read AArch64 instruction shapes or Mach-O load commands follow
   # in the Darwin block.
