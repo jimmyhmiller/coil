@@ -86,8 +86,8 @@ case "$rc|$out|$sem_err" in
   *) bad "run: a semantic checker fails the run, located in the loaded file" "exit $rc, stdout [$out], stderr: $sem_err" ;;
 esac
 
-expect_stdout "run: a method's declaration record names its type's module, generic or not; a binding list declares nothing; a field's, binder's or definition's own name is no reference to what another name of its spelling declares" \
-  '((level mt_runcmmethods.level) (level unresolved) (level unresolved) (level unresolved) (level unresolved) (level unresolved) (level mt_runcmmethods.level) (coil.arraylist coil.arraylist.new) (coil.alloc coil.alloc.malloc-allocator) (coil.arraylist coil.arraylist.push!) (mt_runcmmethods mt_runcmmethods.peek) (coil.arraylist coil.arraylist.free!) (mt_runcmmethods mt_runcmmethods.use-pipe) (mt_runcmmethods mt_runcmmethods.value))' \
+expect_stdout "run: a method's declaration record names its type's module, generic or not; a binding list declares nothing; a field's, binder's or definition's own name is no reference to what another name of its spelling declares; a call through a trait object is its trait's method" \
+  '((mt_runcmmethods mt_runcmmethods.steps) (level mt_runcmmethods.level) (level unresolved) (level unresolved) (level unresolved) (level unresolved) (level unresolved) (level mt_runcmmethods.level) (coil.arraylist coil.arraylist.new) (coil.alloc coil.alloc.malloc-allocator) (coil.arraylist coil.arraylist.push!) (mt_runcmmethods mt_runcmmethods.peek) (coil.arraylist coil.arraylist.free!) (mt_runcmmethods mt_runcmmethods.use-pipe) (mt_runcmmethods mt_runcmmethods.value))' \
   "$COIL" run $M/run_code_main_decls.coil $M/run_code_main_methods.coil
 
 # Source text spells an identifier as written: a macro's template made the
