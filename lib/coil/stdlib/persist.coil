@@ -22,6 +22,14 @@
 ;;;
 ;;;   (derive (Persist (field memo (skip))) Entry)
 ;;;
+;;; A field that holds the position of an entry in some table (a source id, an
+;;; expansion context) says so, naming the table:
+;;;
+;;;   (derive (Persist (field source (id sources))) Sexp)
+;;;
+;;; `persist-notes` then gives, for each table, the positions a value holds:
+;;; what its tables must keep, and what they may give up.
+;;;
 ;;; `persist-clone-sharing` copies what is not already where the copy is going:
 ;;; memory its `shared?` says is there is reused, not copied. A value that
 ;;; extends an earlier copy (a new state that keeps most of an old one) is then
@@ -57,7 +65,8 @@
 (import "coil.panic" :use [panic])
 (import "coil.control" :use *)
 
-(export Persist PersistCx PersistWriter PersistReader PersistMeter Footprint
+(export Persist PersistCx PersistWriter PersistReader PersistMeter PersistNotes Footprint
+        persist-notes persist-notes-new persist-noted? persist-note! persist-notes-of persist-notes-free!
         persist-into persist-write persist-read persist-measure
         persist-clone persist-clone-sharing persist-pointee persist-save persist-load
         persist-footprint footprint-total footprint-report
@@ -103,7 +112,46 @@
   [(alc (dyn Allocator))
    (at (ptr Footprint))
    (depth i64)
-   (limit i64)])
+   (limit i64)
+   ; where the positions `(id TABLE)` fields hold are noted, or null
+   (notes (ptr PersistNotes))])
+
+;;; The positions values hold in each table their `(id TABLE)` fields name: by
+;;; table, in the order first met, the set of positions.
+(defstruct PersistNotes
+  [(tables (ArrayList (slice u8)))
+   (ids (ArrayList (HashMap i64 bool)))])
+
+(defn persist-notes-new [(a (dyn Allocator))] (-> PersistNotes)
+  (PersistNotes :tables (ArrayList::new [(slice u8)] a)
+                :ids (ArrayList::new [(HashMap i64 bool)] a)))
+
+;;; The set of positions in TABLE noted so far, made empty when none is.
+(defn persist-notes-of [(notes (ptr PersistNotes)) (table (slice u8))]
+  (-> (ptr (HashMap i64 bool)))
+  (block :found
+    (for [i 0 (len (.tables notes))]
+      (when (= (get (.tables notes) i) table)
+        (break :found (elem (field notes ids) i))))
+    (push! (mut (.tables notes)) table)
+    (push! (mut (.ids notes)) (HashMap::new [i64 bool] (.alc (.ids notes)) (i64-keyops)))
+    (elem (field notes ids) (- (len (.ids notes)) 1))))
+
+;;; Note that a value holds position ID in TABLE.
+(defn persist-note! [(notes (ptr PersistNotes)) (table (slice u8)) (id i64)] (-> i64)
+  (let [ids (persist-notes-of notes table)]
+    (set! ids id true))
+  0)
+
+;;; Whether a value noted holds position ID in TABLE.
+(defn persist-noted? [(notes (ptr PersistNotes)) (table (slice u8)) (id i64)] (-> bool)
+  (contains? (persist-notes-of notes table) id))
+
+(defn persist-notes-free! [(notes (ptr PersistNotes))] (-> i64)
+  (for [i 0 (len (.ids notes))] (free! (elem (field notes ids) i)) 0)
+  (free! (mut (.ids notes)))
+  (free! (mut (.tables notes)))
+  0)
 
 ;;; A type whose values can be deep-copied into an allocator, written and read
 ;;; back as bytes, and measured. Derive it. `persist-read` returns the value R
@@ -157,10 +205,28 @@
 ;;; what X's own containers hold directly.
 (defn persist-footprint [(T Persist)] [(x (ref T)) (a (dyn Allocator)) (limit i64)] (-> (ptr Footprint))
   (let [root (match (create [Footprint] a) (Some [p] p) (None [] (oom)))
-        (mut m) (PersistMeter :alc a :at root :depth 0 :limit limit)]
+        (mut m) (PersistMeter :alc a :at root :depth 0 :limit limit
+                              :notes (primitive/cast (ptr PersistNotes) 0))]
     (store! root (primitive/zeroed Footprint))
     (persist-measure x (mut m))
     root))
+
+;;; Note in NOTES each position X holds in a table: every `(id TABLE)` field X
+;;; reaches, through everything it owns.
+(defn persist-notes [(T Persist)] [(x (ref T)) (notes (ptr PersistNotes))] (-> i64)
+  (let [root (primitive/alloc-stack Footprint)
+        _zero (store! root (primitive/zeroed Footprint))
+        (mut m) (PersistMeter :alc (malloc-allocator) :at root :depth 0 :limit 0
+                              :notes notes)]
+    (persist-measure x (mut m))
+    0))
+
+;;; Note in M's notes, if it keeps any, that a value holds position ID in TABLE.
+(defn persist--meter-note! [(m (ptr PersistMeter)) (table (slice u8)) (id i64)] (-> i64)
+  (unless (= (primitive/cast i64 (.notes m)) 0)
+    (persist-note! (.notes m) table id)
+    0)
+  0)
 
 ;;; The bytes under FP: its own and every longer path's.
 (defn footprint-total [(fp (ptr Footprint))] (-> i64)
@@ -624,7 +690,7 @@
               (primitive/code-eq head `fnptr) "a function pointer is process state, not data"
               (primitive/code-eq head `ref) "a borrow does not own what it points to"
               (primitive/code-eq head `mut) "a borrow does not own what it points to"
-              (and (primitive/code-eq head `ptr)
+              (and (or (primitive/code-eq head `ptr) (primitive/code-eq head `nonnull))
                    (= n 2)
                    (let [inner (primitive/code-nth ty 1)]
                      (or (primitive/code-eq inner `i8)
@@ -686,29 +752,51 @@
       `(load ~place)
       `(persist-into ~place ~cx)))
 
-;;; The fields OPTS skips, after checking each option names a field of TNAME.
-;;; An option is `(field NAME (skip))`.
-(defn persist--skips [(tname Code) (opts Code)] (-> Code)
-  (let [out (primitive/code-list-new)
-        n (primitive/code-field-count tname)]
+;;; Whether O is the option `(field NAME (WHAT …))`, its last part ARITY long.
+(defn persist--option? [(o Code) (what Code) (arity i64)] (-> bool)
+  (and (primitive/code-list? o)
+       (= (primitive/code-count o) 3)
+       (primitive/code-eq (primitive/code-nth o 0) `field)
+       (primitive/code-list? (primitive/code-nth o 2))
+       (= (primitive/code-count (primitive/code-nth o 2)) arity)
+       (primitive/code-eq (primitive/code-nth (primitive/code-nth o 2) 0) what)))
+
+;;; Check that each of OPTS is an option on a field of TNAME: `(field NAME
+;;; (skip))` or `(field NAME (id TABLE))`.
+(defn persist--check-options [(tname Code) (opts Code)] (-> i64)
+  (let [n (primitive/code-field-count tname)]
     (for [i 0 (primitive/code-count opts)]
       (let [o (primitive/code-nth opts i)]
-        (unless (and (primitive/code-list? o)
-                     (= (primitive/code-count o) 3)
-                     (primitive/code-eq (primitive/code-nth o 0) `field)
-                     (primitive/code-list? (primitive/code-nth o 2))
-                     (= (primitive/code-count (primitive/code-nth o 2)) 1)
-                     (primitive/code-eq (primitive/code-nth (primitive/code-nth o 2) 0) `skip))
-          (primitive/error "derive Persist: an option is (field NAME (skip))"))
+        (unless (or (persist--option? o `skip 1) (persist--option? o `id 2))
+          (primitive/error "derive Persist: an option is (field NAME (skip)) or (field NAME (id TABLE))"))
         (let [(mut found) false]
           (for [k 0 n]
             (when (primitive/code-eq (primitive/code-field-name tname k) (primitive/code-nth o 1))
               (store! found true)))
           (unless (load found)
             (primitive/error (primitive/code-str "derive Persist: " tname " has no field '"
-                                                 (primitive/code-nth o 1) "' to skip"))))
-        (primitive/code-list-push! out (primitive/code-nth o 1))))
+                                                 (primitive/code-nth o 1) "'"))))))
+    0))
+
+;;; The fields OPTS skips, after checking each option names a field of TNAME.
+(defn persist--skips [(tname Code) (opts Code)] (-> Code)
+  (persist--check-options tname opts)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count opts)]
+      (let [o (primitive/code-nth opts i)]
+        (when (persist--option? o `skip 1)
+          (primitive/code-list-push! out (primitive/code-nth o 1)))))
     (primitive/code-list-done out)))
+
+;;; The table OPTS says FNAME holds positions in, as a string, or "" for none.
+(defn persist--id-table [(opts Code) (fname Code)] (-> (slice u8))
+  (let [(mut table) ""]
+    (for [i 0 (primitive/code-count opts)]
+      (let [o (primitive/code-nth opts i)]
+        (when (and (persist--option? o `id 2)
+                   (primitive/code-eq (primitive/code-nth o 1) fname))
+          (set! table (primitive/code-source (primitive/code-nth (primitive/code-nth o 2) 1))))))
+    (load table)))
 
 (defn persist--skipped? [(skips Code) (fname Code)] (-> bool)
   (let [(mut found) false]
@@ -749,7 +837,17 @@
                 (primitive/code-list-push! reads (persist--read tname ty `(field ~self ~fname) r))
                 (unless (persist--plain? tname ty)
                   (primitive/code-list-push! measures (persist--measure-field fname `(field ~self ~fname) m))
-                  0)))))
+                  0)
+                (let [table (persist--id-table opts fname)]
+                  (when (and (> (len table) 0)
+                             (not (primitive/code-eq ty `i64)))
+                    (primitive/error (primitive/code-str "derive Persist: " tname "'s field '" fname
+                                                         "' is a position in " table
+                                                         ", so it is an i64, not " ty)))
+                  (when (> (len table) 0)
+                    (primitive/code-list-push! measures
+                                               `(persist--meter-note! ~m ~table (primitive/cast i64 (load (field ~self ~fname)))))
+                    0))))))
     (let [fields (primitive/code-list-done args)
           ctor (if (primitive/code-list? tname)
                    `(~(primitive/code-nth tname 0) [~@(persist--targs tname)] ~@fields)

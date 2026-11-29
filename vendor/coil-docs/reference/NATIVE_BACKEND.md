@@ -39,7 +39,9 @@ uses LLVM instead.
 - `src/compiler/backend/codegen_native.coil` — the lowering: the monomorphized
   `Program` to CIR, one function at a time, then the declarative backend. It
   mirrors the LLVM backend's lowering decisions (sum layout `{i32 tag, payload at
-  8}`, slices `{ptr, i64}`, divergence, the C convention at every call);
+  8}`, or the payload alone at 0 for a sum with a niche, as LayoutDb's
+  `sum-tag-form` says; slices `{ptr, i64}`, divergence, the C convention at every
+  call);
   `codegen.coil` stays the behavioral spec. For x86-64 it classifies by System V:
   an aggregate of up to 16 bytes travels per eightbyte (INTEGER dominating SSE
   within one), a larger one in memory, a result over 16 bytes through a hidden

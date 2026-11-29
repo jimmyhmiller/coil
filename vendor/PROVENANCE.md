@@ -1,10 +1,10 @@
 # Vendored from the reference compiler's repository
 
 Each copy is the reference repository's (`../coil`, github.com/jimmyhmiller/coil)
-at commit a0b224677b7fa798d85dd9e933ae8e689d9e2bc2 (2026-11-28, "A transform's
-report is printed once, and also when its program does not check"), the
-commit the installed reference compiler this one is compared against was
-built from. Nothing is changed. To take a newer one, replace the directory
+at commit 9c66a19aff0e931fb0d35ac4398161d74a0e0eba (2026-11-29, "A compaction
+also drops retired constants and name answers that name nothing"); the
+installed reference compiler this one is compared against was built from
+0b4fb686, whose library, backend and docs are the same. Nothing is changed. To take a newer one, replace the directory
 from `git archive COMMIT PATH` and record the commit here.
 
 | Here | There | What |

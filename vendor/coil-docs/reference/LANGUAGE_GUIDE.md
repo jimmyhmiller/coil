@@ -666,7 +666,8 @@ one:
   full pattern, such as `(Located [(Point :x x)] …)`.
 - Construct a variant positionally or by name: `(Num 2)`,
   `(Add :left a :right b)`.
-- A recursive sum holds its children behind `(ptr …)`.
+- A recursive sum holds its children behind `(ptr …)`, or `(nonnull …)`, which
+  also lets it drop its tag (see [Pointers that are never null](#pointers-that-are-never-null)).
 
 Use `defsum` for a closed set of shapes: states, messages, syntax trees, errors.
 When you add a variant, the compiler flags each `match` that misses it. Use a
@@ -1154,6 +1155,61 @@ returns an `Option`). The typed APIs are `alloc/alloc`, `alloc/free`,
 
 ⚠ `(ptr T)` is a raw pointer: nothing checks its lifetime. Don't return a pointer
 to a local.
+
+### Pointers that are never null
+
+`(nonnull T)` is a pointer to T that is never 0. It has the representation of a
+`(ptr T)` and goes wherever one is asked for: it is passed, compared and loaded
+through like one, and `field` and `index` on it give nonnull pointers. A
+`(ptr T)` does not go where a `(nonnull T)` is asked for, because it may be null.
+There are two ways to make one:
+
+- `(nonnull-of p)` from `coil.nonnull` tests P and gives an `(Option (nonnull T))`;
+- `(cast (nonnull T) p)` is the writer's promise. `coil.safety` checks it.
+
+A `(mut x)` place passed to a `(nonnull T)` parameter is its address, which is
+never null.
+
+A sum of exactly two variants, one with no fields and one holding a `(nonnull T)`
+(directly, or in a field of a struct it holds), needs no tag: 0 in that
+pointer's word is its empty variant. Such a sum is the size of its payload, so
+`(Option (nonnull T))` is one pointer and `List` below is 16 bytes, not 24.
+Every backend lays it out the same way. `match`, `(primitive/variant-index p)`
+(the index of the variant the sum P points at) and `coil.safety`'s tag check
+all read it as they read a tag.
+
+```coil
+(module example.nonnull)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.nonnull" :use [nonnull-of])
+
+(defsum List (Empty []) (Cons [(head i64) (tail (nonnull List))]))
+
+(defn total [(xs (ref List))] (-> i64)
+  (match xs
+    (Empty [] 0)
+    (Cons [head tail] (+ head (total (load tail))))))
+
+(defn main [] (-> i64)
+  (let [heap (malloc-allocator)
+        end (cast (nonnull List) (alloc/box! heap List (Empty)))
+        two (cast (nonnull List) (alloc/box! heap List (Cons 2 end)))
+        (mut one) (Cons 1 two)]
+    (println "{} bytes, total {}" (sizeof List) (total (mut one)))
+    (println "{}" (match (nonnull-of (cast (ptr i64) 0)) (Some [_] "some") (None [] "none")))
+    (alloc/destroy heap two)
+    (alloc/destroy heap end))
+  0)
+```
+
+```output
+16 bytes, total 3
+none
+```
+
+⚠ `(zeroed T)` of a type holding a `(nonnull U)` outside such a sum is an error:
+all-zero bytes are not a value of that type. A sum with a niche zeroes to its
+empty variant.
 
 ### Ownership: Drop and Clone
 
@@ -1994,6 +2050,30 @@ A run of `;;;` lines directly above a definition is its documentation, and one
 directly above `(module …)` documents the module. `coil doc FILE` prints a
 module's documented API as Markdown, and checkers can read it with
 `primitive/code-doc`.
+
+## Line directives
+
+Coil generated from another file can say where each part of it came from, as
+C's `#line` and Go's `//line` do:
+
+```
+;#line "grammar.rules" 40:7
+(defn rule [] (-> i64) …)
+;#line
+(defn helper [] (-> i64) …)
+```
+
+- A comment that starts a line with `;#line "FILE" LINE:COLUMN` (or `;#line
+  "FILE" LINE`, column 1) places the text from the next line on in FILE, from
+  that line and column. Diagnostics, panic locations and debug info report
+  there. The name is used as written; `\"` and `\\` escape in it.
+- It lasts until the next directive. A bare `;#line` ends it, and the text after
+  it is the file's own again.
+- A comment that starts as `;#line` but does not follow this form is an error.
+  Anywhere else in a line, `;#line` is an ordinary comment.
+- A reader can put directives in the text it hands `primitive/code-read`, so
+  what it generates is located in the guest file, whether it is read in the
+  compiler or written out as a `.coil` file and compiled later.
 
 ## Tests
 
