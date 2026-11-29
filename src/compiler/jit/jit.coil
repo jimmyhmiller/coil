@@ -59,7 +59,7 @@
 (import "coil.os" :as os)
 (import "coil.fs" :as fs)
 (import "coil.io" :as io)
-(import "coil.text" :use [i64->str])
+(import "coil.text" :use [i64->str sconcat])
 (import "coil.atomic" :use [cas store])
 (import "coil.cc" :as cc)
 (import "coil.memory" :as memory)
@@ -322,13 +322,204 @@
   [(by-name (HashMap (slice u8) (ptr i8)))
    ; symbol address -> the base mapping that owns it (0 for a process symbol)
    (by-address (HashMap i64 i64))
-   (symbols i64)])
+   (symbols i64)
+   ; the static cells of the session the images are loaded into, or null: an
+   ; image loaded with them keeps none of its own (`JitStatics`)
+   (statics (ptr JitStatics))
+   ; the transaction entry of the image being loaded, "" for none: it runs once,
+   ; as the image is published, so what only it imports keeps no image alive
+   ; once it has (`jit-entry-only-names`)
+   (entry (slice u8))])
 
 (defn jit-namespace-new [(a (dyn Allocator))] (-> JitNamespace)
   (JitNamespace
     :by-name (HashMap::new [(slice u8) (ptr i8)] a (keyops-borrowed))
     :by-address (HashMap::new [i64 i64] a (i64-keyops))
-    :symbols 0))
+    :symbols 0
+    :statics (primitive/cast (ptr JitStatics) 0)
+    :entry ""))
+
+;; ---- what only a transaction entry imports ---------------------------------------
+;; An image is kept while an image kept requires it, by importing a symbol it
+;; defines. A transaction entry runs once, when its image is published, and never
+;; again; what only its code imports would keep the image that defines it, and so
+;; the one that image's entry imported, as long as the session lives. So an import
+;; that only the entry's own bytes refer to is left out of the image's symbols:
+;; the entry is linked by then, and nothing else of the image needs it.
+
+;;; Bytes [LO, HI) of section SECT (1-based), or SECT 0 for none.
+(defstruct JitRange [(sect i64) (lo i64) (hi i64)])
+
+;;; Whether NAME is the symbol ENTRY, with or without Mach-O's leading `_`.
+(defn jit-entry-name? [(name (slice u8)) (entry (slice u8))] (-> bool)
+  (and (> (len entry) 0)
+       (or (= name entry)
+           (and (= (len name) (+ (len entry) 1))
+                (= (primitive/cast i64 (get name 0)) 95)
+                (= (subslice name 1 (len name)) entry)))))
+
+;;; The bytes of the function named ENTRY among SYMS (name, section, offset and,
+;;; when known, size), running to the next symbol of its section or SIZES's end.
+(defn jit-entry-range [(names (ptr (ArrayList (slice u8))))
+                       (sects (ptr (ArrayList i64)))
+                       (offs (ptr (ArrayList i64)))
+                       (sizes (ptr (ArrayList i64)))
+                       (sect-sizes (ptr (ArrayList i64)))
+                       (entry (slice u8))] (-> JitRange)
+  (let [(mut found) (JitRange :sect 0 :lo 0 :hi 0)]
+    (for [k 0 (len (load names))]
+      (when (and (= (.sect found) 0)
+                 (> (get (load sects) k) 0)
+                 (jit-entry-name? (get (load names) k) entry))
+        (let [sect (get (load sects) k)
+              lo (get (load offs) k)
+              (mut hi)
+                (if (> (get (load sizes) k) 0)
+                    (+ lo (get (load sizes) k))
+                    (get (load sect-sizes) (- sect 1)))]
+          (when (= (get (load sizes) k) 0)
+            (for [j 0 (len (load names))]
+              (when (and (= (get (load sects) j) sect)
+                         (> (get (load offs) j) lo)
+                         (< (get (load offs) j) hi))
+                (set! hi (get (load offs) j)))))
+          (set! found (JitRange :sect sect :lo lo :hi (load hi))))))
+    (load found)))
+
+;;; The names of the undefined symbols (of SECTS 0) that only bytes in RANGE refer
+;;; to, by the relocations at (RSECTS, ROFFS) naming symbol RSYMS each.
+(defn jit-entry-only-names [(a (dyn Allocator))
+                            (names (ptr (ArrayList (slice u8))))
+                            (sects (ptr (ArrayList i64)))
+                            (rsects (ptr (ArrayList i64)))
+                            (roffs (ptr (ArrayList i64)))
+                            (rsyms (ptr (ArrayList i64)))
+                            (range JitRange)] (-> (HashMap (slice u8) bool))
+  (let [n (len (load names))
+        (mut outside) (HashMap::new [i64 bool] a (i64-keyops))
+        (mut inside) (HashMap::new [i64 bool] a (i64-keyops))
+        (mut out) (HashMap::new [(slice u8) bool] a (keyops-borrowed))]
+    (unless (= (.sect range) 0)
+      (for [i 0 (len (load rsyms))]
+        (let [k (get (load rsyms) i)]
+          (when (and (>= k 0) (< k n))
+            (if (and (= (get (load rsects) i) (.sect range))
+                     (>= (get (load roffs) i) (.lo range))
+                     (< (get (load roffs) i) (.hi range)))
+                (set! (mut inside) k true)
+                (set! (mut outside) k true))
+            0)))
+      (for k (iter (load inside))
+        (when (and (not (contains? outside k)) (= (get (load sects) k) 0))
+          (set! (mut out) (get (load names) k) true)
+          0)))
+    (load out)))
+
+;;; SYMS without the imports ONLY names: what this image's entry alone imported.
+(defn jit-syms-without [(a (dyn Allocator))
+                        (syms (ptr (ArrayList JitSym)))
+                        (only (ptr (HashMap (slice u8) bool)))
+                        (base (ptr i8))] (-> (ArrayList JitSym))
+  (let [(mut out) (ArrayList::new [JitSym] a)]
+    (for [i 0 (len (load syms))]
+      (let [js (get (load syms) i)]
+        (unless (and (!= (primitive/cast i64 (.owner js)) (primitive/cast i64 base))
+                     (contains? (load only) (.name js)))
+          (push! (mut out) js)
+          0)))
+    out))
+
+;; ---- a session's static cells --------------------------------------------------
+;; A static cell (`repl_static.OWNER.N.SIZE`, an `alloc-static`'s storage) keeps
+;; its storage when what defines it is defined again: a later image's definition
+;; takes the earlier one's address. Were the storage the image's that first
+;; defined it, that image could never be freed while the cell lives, and with it
+;; all its code. So a session's images keep none: the first definition of a cell
+;; gets storage of the session's own, holding what the image's bytes for it hold
+;; once the image is linked, and every later definition the same storage. Images
+;; are then freed for what they are, code no one reaches, and a cell lives as
+;; long as the session.
+
+(defstruct JitStaticCell [(addr (ptr i8)) (size i64)])
+
+(defstruct JitStatics
+  [(cells (HashMap (slice u8) JitStaticCell))
+   ; every block handed out, freed with the session
+   (blocks (ArrayList (ptr u8)))])
+
+(defn jit-statics-new [] (-> (ptr JitStatics))
+  (let [a (malloc-allocator)]
+    (box! a
+          JitStatics
+          (JitStatics
+            :cells (HashMap::new [(slice u8) JitStaticCell] a (keyops))
+            :blocks (ArrayList::new [(ptr u8)] a)))))
+
+(defn jit-statics-free! [(st (ptr JitStatics))] (-> i64)
+  (unless (= (primitive/cast i64 st) 0)
+    (for [i 0 (len (.blocks st))]
+      (alloc/free (malloc-allocator) (slice::new (get (.blocks st) i) 1))
+      0)
+    (free! (mut (.blocks st)))
+    (free! (mut (.cells st)))
+    (alloc/free (malloc-allocator) (slice::new st 1))
+    0)
+  0)
+
+;;; The size a static cell's name gives it, its last part (`….N.SIZE`; Mach-O's
+;;; symbols carry no size), or -1 when the name gives none.
+(defn jit-static-cell-size [(name (slice u8))] (-> i64)
+  (let [n (len name)
+        (mut i) n]
+    (while (and (> i 0)
+                (>= (primitive/cast i64 (get name (- i 1))) 48)
+                (<= (primitive/cast i64 (get name (- i 1))) 57))
+      (set! i (- i 1)))
+    (if (or (= i n) (= i 0) (!= (primitive/cast i64 (get name (- i 1))) 46))
+        -1
+        (let [(mut v) 0]
+          (for [k i n] (set! v (+ (* v 10) (- (primitive/cast i64 (get name k)) 48))))
+          (load v)))))
+
+;;; The storage ST already gives the cell NAME, or null.
+(defn jit-statics-find [(st (ptr JitStatics)) (name (slice u8))] (-> (ptr i8))
+  (if (= (primitive/cast i64 st) 0)
+      (primitive/cast (ptr i8) 0)
+      (match (get (.cells st) name)
+        (Some [c] (.addr c))
+        (None [] (primitive/cast (ptr i8) 0)))))
+
+;;; New storage in ST for the cell NAME, zeroed, or null when its name says no
+;;; size (it then stays in the image that defines it).
+(defn jit-statics-claim! [(st (ptr JitStatics)) (name (slice u8))] (-> (ptr i8))
+  (let [size (jit-static-cell-size name)]
+    (if (or (= (primitive/cast i64 st) 0) (< size 0))
+        (primitive/cast (ptr i8) 0)
+        ; aligned for any type a cell holds: the block is a cell's alone
+        (let [want (+ (if (= size 0) 1 size) 64)
+              block (match (alloc [u8] (malloc-allocator) want)
+                      (Some [b] (data b))
+                      (None [] (do (oom-at c"compiler jit statics" want)
+                                   (primitive/cast (ptr u8) 0))))
+              at (jit-align-up (primitive/cast i64 block) 64)
+              addr (primitive/cast (ptr i8) at)]
+          (for [k 0 want] (store! (primitive/index block k) (: 0 u8)))
+          (push! (mut (.blocks st)) block)
+          (set! (mut (.cells st))
+                (sconcat (malloc-allocator) name "")
+                (JitStaticCell :addr addr :size size))
+          addr))))
+
+;;; What a loader owes a cell it claimed: the bytes its image has at SRC for it,
+;;; copied to the cell's storage at DST once the image is linked.
+(defstruct JitStaticCopy [(src (ptr u8)) (dst (ptr u8)) (size i64)])
+
+(defn jit-static-copies! [(copies (ptr (ArrayList JitStaticCopy)))] (-> i64)
+  (for [i 0 (len (load copies))]
+    (let [c (get (load copies) i)]
+      (for [k 0 (.size c)]
+        (store! (primitive/index (.dst c) k) (load (primitive/index (.src c) k))))))
+  0)
 
 (defn jit-namespace-free! [(ns (ptr JitNamespace))] (-> i64)
   (free! (mut (.by-name ns)))
@@ -406,10 +597,14 @@
                           (name (slice u8))
                           (c-name (ptr i8))
                           (weak bool)] (-> (ptr i8))
-  (let [kept
+  (let [own
           (if (= (primitive/cast i64 prior) 0)
               (primitive/cast (ptr i8) 0)
-              (jit-namespace-lookup prior name))]
+              (jit-statics-find (.statics prior) name))
+        kept
+          (cond (!= (primitive/cast i64 own) 0) own
+                (= (primitive/cast i64 prior) 0) (primitive/cast (ptr i8) 0)
+                :else (jit-namespace-lookup prior name))]
     (if (and (= (primitive/cast i64 kept) 0)
              (or weak (load (jit-program-statics-cell))))
         (dlsym (jit-process-handle) c-name)
@@ -752,7 +947,8 @@
   (-> (Result JitImage JitErr))
   (block
     :jit
-      (let [nsect (len (load (field o sects)))
+      (let [(mut copies) (ArrayList::new [JitStaticCopy] a)
+            nsect (len (load (field o sects)))
             nsym (len (load (field o syms)))
             nrel (len (load (field o relocs)))
             offs
@@ -1130,15 +1326,30 @@
                                                                             (load (field sy
                                                                                          name)))
                                                                    "' lives in a section that was not loaded")))))
-                                      (let [ad
-                                              (if (!= (primitive/cast i64
-                                                                      old)
-                                                      0)
-                                                  old
-                                                  (primitive/index base
-                                                                   (primitive/iadd off
-                                                                                   (load (field sy
-                                                                                                off)))))]
+                                      (let [here
+                                              (primitive/index base
+                                                               (primitive/iadd off
+                                                                               (load (field sy
+                                                                                            off))))
+                                            ; a session's cell defined here first: storage of its own
+                                            claimed
+                                              (if (and (= (primitive/cast i64 old) 0)
+                                                       (!= (primitive/cast i64 prior) 0)
+                                                       (jit-reload-static? (load (field sy name))))
+                                                  (jit-statics-claim! (.statics prior)
+                                                                      (load (field sy name)))
+                                                  (primitive/cast (ptr i8) 0))
+                                            ad
+                                              (cond (!= (primitive/cast i64 old) 0) old
+                                                    (!= (primitive/cast i64 claimed) 0) claimed
+                                                    :else here)]
+                                        (unless (= (primitive/cast i64 claimed) 0)
+                                          (push! (mut copies)
+                                                 (JitStaticCopy
+                                                   :src (primitive/cast (ptr u8) here)
+                                                   :dst (primitive/cast (ptr u8) claimed)
+                                                   :size (jit-static-cell-size (load (field sy name)))))
+                                          0)
                                         (store! (primitive/index addrs
                                                                  (load i))
                                                 ad)
@@ -1147,12 +1358,12 @@
                                                   (load (field sy name)))
                                           (store! (field js addr) ad)
                                           (store! (field js owner)
-                                                  (if (!= (primitive/cast i64
-                                                                          old)
-                                                          0)
-                                                      (jit-static-owner prior
-                                                                        old)
-                                                      base))
+                                                  (cond (!= (primitive/cast i64 old) 0)
+                                                          (jit-static-owner prior old)
+                                                        ; the session's: no image's
+                                                        (!= (primitive/cast i64 claimed) 0)
+                                                          (primitive/cast (ptr i8) 0)
+                                                        :else base))
                                           (push! [JitSym]
                                                  (mut syms)
                                                  (load js)))))))
@@ -1272,6 +1483,8 @@
                                           (Ok [_] 0)))))))
                               (store! i (primitive/iadd (load i) 1)))))
 
+                  ; a claimed cell holds what its image's bytes hold, linked
+                  (jit-static-copies! (mut copies))
                   ; text becomes read-execute; data stays writable
                   (when (> textsz 0)
                     (when (!= (primitive/cast i64
@@ -1288,11 +1501,46 @@
                     (jit-icache-invalidate base textsz))
                   (jit-perf-map-note! base textsz (mut syms))
 
-                  (let [img (primitive/alloc-stack JitImage)]
+                  (let [img (primitive/alloc-stack JitImage)
+                        entry (if (= (primitive/cast i64 prior) 0) "" (.entry prior))]
                     (store! (field img base) base)
                     (store! (field img size) total)
-                    (store! (field img syms) (load syms))
+                    (store! (field img syms)
+                            (if (= (len entry) 0)
+                                (load syms)
+                                (jit-macho-syms-past-entry a (mut o) (mut syms) entry base)))
                     (Ok [JitImage JitErr] (load img)))))))))))
+
+;;; SYMS of the image loaded from O, without what only its entry ENTRY imported.
+(defn jit-macho-syms-past-entry [(a (dyn Allocator))
+                                 (o (mut MObj))
+                                 (syms (ptr (ArrayList JitSym)))
+                                 (entry (slice u8))
+                                 (base (ptr i8))] (-> (ArrayList JitSym))
+  (let [(mut names) (ArrayList::new [(slice u8)] a)
+        (mut sects) (ArrayList::new [i64] a)
+        (mut offs) (ArrayList::new [i64] a)
+        (mut sizes) (ArrayList::new [i64] a)
+        (mut sect-sizes) (ArrayList::new [i64] a)
+        (mut rsects) (ArrayList::new [i64] a)
+        (mut roffs) (ArrayList::new [i64] a)
+        (mut rsyms) (ArrayList::new [i64] a)]
+    (for [k 0 (len (load (field o syms)))]
+      (let [sy (al-at [MSym] (field o syms) k)]
+        (push! (mut names) (load (field sy name)))
+        (push! (mut sects) (load (field sy sect)))
+        (push! (mut offs) (load (field sy off)))
+        (push! (mut sizes) 0)))
+    (for [k 0 (len (load (field o sects)))]
+      (push! (mut sect-sizes) (len (load (field (al-at [MSect] (field o sects) k) buf)))))
+    (for [k 0 (len (load (field o relocs)))]
+      (let [r (al-at [MReloc] (field o relocs) k)]
+        (push! (mut rsects) (load (field r sect)))
+        (push! (mut roffs) (load (field r off)))
+        (push! (mut rsyms) (load (field r sym)))))
+    (let [range (jit-entry-range (mut names) (mut sects) (mut offs) (mut sizes) (mut sect-sizes) entry)
+          (mut only) (jit-entry-only-names a (mut names) (mut sects) (mut rsects) (mut roffs) (mut rsyms) range)]
+      (jit-syms-without a syms (mut only) base))))
 
 ;;; With COIL_PERF_MAP set, each loaded image appends one `START SIZE NAME` line
 ;;; per function it defines to /tmp/perf-<pid>.map, the symbol-map convention
