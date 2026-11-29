@@ -31,6 +31,12 @@ for dir in "$here"/tests/units/*/; do
     echo "FAIL $name: the interfaces differ"; diff "$tmp/ref/unit/interface.coil" "$tmp/mine/unit/interface.coil" | head -10
     fail=$((fail + 1)); continue
   fi
+  # What the compiles' metaprograms said (a unit's checker and transform run
+  # in its consumer's compile), in order.
+  if ! cmp -s <(grep '^warning:' "$tmp/ref.log") <(grep '^warning:' "$tmp/mine.log"); then
+    echo "FAIL $name: the compiles' warnings differ"; diff <(grep '^warning:' "$tmp/ref.log") <(grep '^warning:' "$tmp/mine.log") | head -10
+    fail=$((fail + 1)); continue
+  fi
   if ! cmp -s "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $name: the programs differ"; diff "$tmp/ref.out" "$tmp/mine.out" | head -5; fail=$((fail + 1)); continue; fi
   echo "ok   $name"; pass=$((pass + 1))
 done
