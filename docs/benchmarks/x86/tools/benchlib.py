@@ -19,7 +19,7 @@ from pathlib import Path
 
 GNU_TIME = '/usr/bin/time'
 PERF_EVENTS = ['cycles', 'instructions', 'cycles:u', 'instructions:u']
-SPAN_LINE = re.compile(r'^\s*(\d+)\s+\d+%\s+(\d+)\s+(\S+)\s*$')
+SPAN_LINE = re.compile(r'^\s*(\d+(?:\.\d+)?)\s+\d+%\s+(\d+)\s+(\S+)\s*$')
 
 
 def clean_env(**settings):
@@ -50,7 +50,7 @@ def spans(text):
     for line in text.splitlines():
         m = SPAN_LINE.match(line)
         if m:
-            found[m.group(3)] = found.get(m.group(3), 0) + int(m.group(1))
+            found[m.group(3)] = found.get(m.group(3), 0) + float(m.group(1))
     if not found:
         raise RuntimeError('no --timings table in the output')
     return found
