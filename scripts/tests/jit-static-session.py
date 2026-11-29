@@ -225,7 +225,11 @@ def main() -> None:
         given = os.environ.get("COIL_TEST_JIT_UNIT") if JIT == "llvm" else None
         unit = Path(given) if given else work / "sdk"
         if not given:
-            run(COMPILER, "build-unit", ROOT / "src/compiler/jit_api.coil", "-o", unit,
+            # from the compiler's own library: an installed toolchain ships the
+            # SDK's sources beside it, and a checkout's compiler has the checkout
+            shipped = COMPILER.parent.parent / "lib/coil/compiler/jit_api.coil"
+            sdk = shipped if shipped.exists() else ROOT / "src/compiler/jit_api.coil"
+            run(COMPILER, "build-unit", sdk, "-o", unit,
                 "--backend", "llvm", f"--jit={JIT}", "-O3", "--quiet", timeout=1200)
         # The unit depends on the compiler and library files it read, each recorded
         # by its library-relative name so a copied or moved toolchain keeps the unit.
