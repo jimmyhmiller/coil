@@ -478,7 +478,7 @@
     (store! (primitive/cast (ptr i64) (- p 24)) 0)
     (store! (primitive/cast (ptr i64) (- p 16)) id)
     (store! (primitive/cast (ptr i64) (- p 8)) (region/map-evacuator))
-    (store! body (region/MapBody :keys keys :values (list-body values) :text-keys text-keys :parent 0))
+    (store! body (region/MapBody :keys keys :values (list-body values) :text-keys text-keys :parent 0 :copier 0))
     (Map :table body)))
 
 (impl [K V] Kept (Map K V) (evacuator [(x (Map K V))] (-> i64) (region/pointer-evacuator)))
@@ -502,10 +502,42 @@
 (defn new-int-map [(V Kept)] [] (-> (Map i64 V))
   (new-map-of [i64 V] (HashMap::new-scalar [i64 i64] (value-heap)) false))
 
+;;; K's value in M, read through the layers M is over, copying nothing.
+(defn lookup [K V] [(m (Map K V)) (k K)] (-> (Option V))
+  (match (get (load (own-keys m)) k)
+    (Some [i] (if (< i 0) (None [V]) (Some (get (own-values m) i))))
+    (None [] (if (= (map-parent m) 0) (None [V]) (lookup (parent-map m) k)))))
+
+;;; K's value in M. A layer of lists reads its parent's list as a copy of
+;;; its own, kept, so a change to it is the layer's (overlay-list-map).
 (defn find [K V] [(m (Map K V)) (k K)] (-> (Option V))
   (match (get (load (own-keys m)) k)
     (Some [i] (if (< i 0) (None [V]) (Some (get (own-values m) i))))
-    (None [] (if (= (map-parent m) 0) (None [V]) (find (parent-map m) k)))))
+    (None []
+          (if (= (map-parent m) 0)
+              (None [V])
+              (match (lookup (parent-map m) k)
+                (Some [v] (if (= (.copier (load (.table m))) 0)
+                              (Some v)
+                              (let [w (through-copier m v)]
+                                (put m k w)
+                                (Some w))))
+                (None [] (None [V])))))))
+
+;;; V, a value M's parent holds, as M keeps it: copied by M's copier.
+(defn through-copier [K V] [(m (Map K V)) (v V)] (-> V)
+  (let [c (.copier (load (.table m)))]
+    (if (= c 0)
+        v
+        (let [(mut cell) v
+              w (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64] i64) (primitive/cast (ptr i8) c))
+                                    (load (primitive/cast (ptr i64) (mut cell))))]
+          (store! (primitive/cast (ptr i64) (mut cell)) w)
+          cell))))
+
+;;; The list whose elements are at ITEMS copied, as the word a list is.
+(defn copied-list-word [(T Kept)] [(items i64)] (-> i64)
+  (primitive/cast i64 (.items (copy [T] (List :items (primitive/cast (ptr (ArrayList T)) items))))))
 
 (defn has? [K V] [(m (Map K V)) (k K)] (-> bool)
   (match (get (load (own-keys m)) k)
@@ -550,36 +582,225 @@
     (store! (field (.table out) parent) base)
     out))
 
+;;; A layer over M whose values are lists: each list M holds is copied when
+;;; first read through it, as copy-list-map copies them all.
+(defn overlay-list-map [K (T Kept)] [(m (Map K (List T)))] (-> (Map K (List T)))
+  (let [out (overlay-map m)]
+    (store! (field (.table out) copier) (primitive/cast i64 (primitive/cast (ptr i8) (primitive/fnptr-of copied-list-word [T]))))
+    out))
+
 ;;; What layer M was given put in the map it is over, at the cost of what it
 ;;; was given, not of everything below it; M holds nothing of its own after,
-;;; and reads as it did. A map that is no layer is as it is.
+;;; its storage given back, and reads as it did. A map that is no layer is as
+;;; it is.
 (defn settle-map [K (V Kept)] [(m (Map K V))] (-> void)
   (when (!= (map-parent m) 0)
     (let [under (parent-map m)
           values (own-values m)]
-      (let [(mut given) (ArrayList::new [K] (malloc-allocator))]
-        (for-entries [k v (own-keys m)]
-          (push! (mut given) (load k))
-          (if (< (load v) 0) (remove under (load k)) (put under (load k) (get values (load v)))))
-        (for k (slice given) (remove! (own-keys m) k))
-        (free! (mut given)))
+      (for-entries [k v (own-keys m)]
+        (if (< (load v) 0) (remove under (load k)) (put under (load k) (get values (load v)))))
+      ;; What it held is the map's below now: its table and its values' storage
+      ;; are given back, and it is an empty layer.
+      (free! (own-keys m))
+      (free! (.items values))
       0))
   (do))
 
-;;; Layer M made a map of its own, its entries the same: what the maps it is
-;;; over hold and it does not put in it, what it removed taken out.
+;;; settle-map for a map of lists (overlay-list-map): what the map below held
+;;; at a key the layer gives a list of its own, it held alone, and is given
+;;; back.
+(defn settle-list-map [K (T Kept)] [(m (Map K (List T)))] (-> void)
+  (when (!= (map-parent m) 0)
+    (let [under (parent-map m)
+          below (own-values under)
+          values (own-values m)]
+      (for-entries [k v (own-keys m)]
+        (match (get (load (own-keys under)) (load k))
+          (Some [i] (when (and (>= i 0)
+                               (or (< (load v) 0)
+                                   (!= (primitive/cast i64 (.items (get below i)))
+                                       (primitive/cast i64 (.items (get values (load v)))))))
+                      (free-list (get below i))
+                      0))
+          (None [] 0)))
+      0))
+  (settle-map m)
+  ;; Settled, it is a state's to read: reading it copies nothing into it.
+  (store! (field (.table m) copier) 0)
+  (do))
+
+;;; release-layer for a map of lists: the lists the layer holds, its own,
+;;; given back with it.
+(defn release-list-layer [K (T Kept)] [(m (Map K (List T)))] (-> void)
+  (when (!= (map-parent m) 0)
+    (let [values (own-values m)]
+      (for-entries [k v (own-keys m)]
+        (when (>= (load v) 0) (free-list (get values (load v))) 0)))
+    0)
+  (release-layer m))
+
+;;; A copy's layer M given back whole (free-map). Of a state later copies
+;;; were made of (SERVED), only a layer holding nothing: a copy made of it
+;;; while it held something is a layer over it (overlay-map), and one read
+;;; whole (flatten!) holds every entry itself, so it stays.
+(defn free-layer [K V] [(m (Map K V)) (served bool)] (-> void)
+  (when (or (not served) (empty-layer? m)) (free-map m) 0)
+  (do))
+
+;;; free-layer for a layer of lists (free-list-map).
+(defn free-list-layer [K (T Kept)] [(m (Map K (List T))) (served bool)] (-> void)
+  (when (or (not served) (empty-layer? m)) (free-list-map m) 0)
+  (do))
+
+(defn empty-layer? [K V] [(m (Map K V))] (-> bool)
+  (and (!= (map-parent m) 0) (= (len (load (own-keys m))) 0)))
+
+;;; Map M given back whole with the lists it holds of its own (of a layer,
+;;; those it was given or copied; the map below keeps its own).
+(defn free-list-map [K (T Kept)] [(m (Map K (List T)))] (-> void)
+  (let [values (own-values m)]
+    (for-entries [k v (own-keys m)]
+      (when (>= (load v) 0) (free-list (get values (load v))) 0)))
+  (free-map m))
+
+;;; Layer M given up, read no more: what it was given let go, its storage
+;;; given back. A map that is no layer is as it is.
+(defn release-layer [K V] [(m (Map K V))] (-> void)
+  (when (!= (map-parent m) 0)
+    (free! (own-keys m))
+    (free! (.items (own-values m)))
+    0)
+  (do))
+
+;;; The storage of M's own table and values given back through what made it
+;;; (a region's or an arena's is theirs to give back): M is an empty map
+;;; after, for a copy no one reads again (meta: a JIT session's copy of its
+;;; state).
+(defn free-map-storage [K V] [(m (Map K V))] (-> void)
+  (free! (own-keys m))
+  (free! (.items (own-values m)))
+  (do))
+
+;;; The cell at CELL (a record's, a list's or map's body) given back, when it
+;;; is the process's: malloc made it, at its header (loom.region: allocate,
+;;; allocate-at). A region's is the region's to give back, and an arena's
+;;; (the thread has one while it prints LLVM) the arena's.
+(defn free-cell [(cell i64)] (-> void)
+  (when (and (!= cell 0) (= (region/depth-of cell) 0) (not (heap-arena?)))
+    (loom.rt.c-free (primitive/cast (ptr i8) (- cell (region/header-bytes))))
+    0)
+  (do))
+
+;;; List XS given back whole, its elements' storage and its body: for a list
+;;; no one holds any more (meta: a JIT session's copy of its state).
+(defn free-list [T] [(xs (List T))] (-> void)
+  (free! (.items xs))
+  (free-cell (primitive/cast i64 (.items xs)))
+  (do))
+
+;;; Map M given back whole, as free-list: its table, its values and its body.
+(defn free-map [K V] [(m (Map K V))] (-> void)
+  (free-map-storage m)
+  (free-cell (primitive/cast i64 (.values (load (.table m)))))
+  (free-cell (primitive/cast i64 (.table m)))
+  (do))
+
+;;; How many entries M holds through its layers, a key two layers hold
+;;; counted twice (what a compaction is measured by).
+(defn entry-count [K V] [(m (Map K V))] (-> i64)
+  (+ (len (load (own-keys m))) (if (= (map-parent m) 0) 0 (entry-count (parent-map m)))))
+
+;;; M, and the maps it is a layer over, holding only the entries M reads
+;;; whose keys KEEP has: what a compaction keeps of a table (compact.loom).
+;;; They go in the map at the bottom, in storage of its own, since every
+;;; layer over it reads through its body; each layer down to it is left
+;;; empty, its storage given back, and M reads as it did of what is kept.
+;;; Only M's layers may be over the maps below it.
+(defn keep-only! [K (V Kept)] [(m (Map K V)) (keep (Map K bool))] (-> void)
+  (let [bottom (bottom-map m)
+        src (own-keys bottom)
+        out (new-map-of [K V] (HashMap::new [K i64] (value-heap) (load (field src ops))) (.text-keys (load (.table bottom))))
+        (mut seen) (HashMap::new [K i64] (malloc-allocator) (load (field src ops)))]
+    (map-kept-into! m keep out (mut seen))
+    (free! (mut seen))
+    (empty-through! m)
+    ;; The bottom's body holds OUT's table and values; OUT's cells go back.
+    (let [out-values (list-body (own-values out))]
+      (store! (own-keys bottom) (load (own-keys out)))
+      (store! (field (list-body (own-values bottom)) items) (load (field out-values items)))
+      (free-cell (primitive/cast i64 out-values))
+      (free-cell (primitive/cast i64 (.table out)))
+      0))
+  (do))
+
+(defn bottom-map [K V] [(m (Map K V))] (-> (Map K V))
+  (if (= (map-parent m) 0) m (bottom-map (parent-map m))))
+
+;;; M and each map it is over holding nothing, their storage given back.
+(defn empty-through! [K V] [(m (Map K V))] (-> void)
+  (free-map-storage m)
+  (when (!= (map-parent m) 0) (empty-through! (parent-map m)) 0)
+  (do))
+
+(defn map-kept-into! [K (V Kept)] [(m (Map K V)) (keep (Map K bool)) (out (Map K V)) (seen (mut (HashMap K i64)))] (-> void)
+  (let [values (own-values m)]
+    (for-entries [k v (own-keys m)]
+      (when (not (contains? (load (mut seen)) (load k)))
+        (set! (mut seen) (load k) 1)
+        (when (and (>= (load v) 0) (has? keep (load k)))
+          (put out (load k) (get values (load v)))))))
+  (when (!= (map-parent m) 0) (map-kept-into! (parent-map m) keep out (mut seen)))
+  (do))
+
+;;; The values M reads, through its layers, without making it a map of its
+;;; own (as map-values would): for going through what a table holds.
+(defn values-through [K (V Kept)] [(m (Map K V))] (-> (List V))
+  (let [out (new-list [V])
+        (mut seen) (HashMap::new [K i64] (malloc-allocator) (load (field (own-keys m) ops)))]
+    (values-through-into! m out (mut seen))
+    (free! (mut seen))
+    out))
+
+(defn values-through-into! [K (V Kept)] [(m (Map K V)) (out (List V)) (seen (mut (HashMap K i64)))] (-> void)
+  (let [values (own-values m)]
+    (for-entries [k v (own-keys m)]
+      (when (not (contains? (load (mut seen)) (load k)))
+        (set! (mut seen) (load k) 1)
+        (when (>= (load v) 0) (push out (get values (load v)))))))
+  (when (!= (map-parent m) 0) (values-through-into! (parent-map m) out (mut seen)))
+  (do))
+
+;;; Layer M made a map of its own, its entries the same, in the order a copy
+;;; of the maps it is over would hold them with what M was given put in it:
+;;; the parent's keys in the parent's order, M's values where M has one,
+;;; then the keys only M has. A list the parent holds is copied as M's.
 (defn flatten! [K V] [(m (Map K V))] (-> void)
   (when (!= (map-parent m) 0)
     (let [under (parent-map m)
-          own (own-keys m)]
+          own (own-keys m)
+          values (own-values m)]
       (flatten! under)
-      (let [values (own-values under)]
-        (for-entries [k v (own-keys under)]
-          (when (not (contains? (load own) (load k))) (put m (load k) (get values (load v))))))
-      (let [(mut gone) (ArrayList::new [K] (malloc-allocator))]
-        (for-entries [k v own] (when (< (load v) 0) (push! (mut gone) (load k))))
-        (for k (slice gone) (remove! own k))
-        (free! (mut gone)))
+      ;; M's own keys, apart, each to its value's index (-1: removed).
+      (let [(mut mine) (HashMap::new [K i64] (malloc-allocator) (load (field own ops)))
+            (mut order) (ArrayList::new [K] (malloc-allocator))]
+        (for-entries [k v own]
+          (set! (mut mine) (load k) (load v))
+          (push! (mut order) (load k)))
+        (for k (slice order) (remove! own k))
+        (when (> (cap (load (own-keys under))) (cap (load own)))
+          (grow! own (cap (load (own-keys under)))))
+        (let [below (own-values under)]
+          (for-entries [k v (own-keys under)]
+            (match (get mine (load k))
+              (Some [i] (when (>= i 0) (put m (load k) (get values i))))
+              (None [] (put m (load k) (through-copier m (get below (load v))))))))
+        (for k (slice order)
+          (when (not (contains? (load (own-keys under)) k))
+            (match (get mine k)
+              (Some [i] (when (>= i 0) (put m k (get values i))))
+              (None [] 0))))
+        (free! (mut mine))
+        (free! (mut order)))
       (store! (field (.table m) parent) 0)
       0))
   (do))
@@ -913,13 +1134,18 @@
         (set! found true)))
     found))
 
+;;; Where syntax promoted out of a scratch goes: the heap, or while a transform
+;;; pass keeps what its metaprograms return in a scratch of its own (process-
+;;; wide word 5 is set; meta.loom: scratch_end), that scratch.
+(defn promotion-heap [] (-> (dyn Allocator)) (if (> (word 5) 0) (syntax-heap) (heap)))
+
 ;;; T, in the heap when it is scratch's or a region's (text the compiler
 ;;; handed the metaprogram): syntax outlives both.
 (defn promote-text [(t (slice u8)) (ranges (ptr i64)) (n i64)] (-> (slice u8))
   (if (and (> (len t) 0)
            (or (in-scratch? (primitive/cast i64 (data t)) ranges n)
                (> (region/depth-of (primitive/cast i64 (data t))) 0)))
-      (heap-text t)
+      (copy-text-into (promotion-heap) t)
       t))
 
 ;;; T's bytes copied into the heap (heap).
@@ -938,10 +1164,10 @@
 (defn promote-items [(xs (ptr (ArrayList Sexp))) (ranges (ptr i64)) (n i64)] (-> (ptr (ArrayList Sexp)))
   (if (or (in-scratch? (primitive/cast i64 xs) ranges n)
           (in-scratch? (primitive/cast i64 (.data xs)) ranges n))
-      (let [(mut out) (ArrayList::new [Sexp] (heap))]
+      (let [(mut out) (ArrayList::new [Sexp] (promotion-heap))]
         (reserve! (mut out) (len (load xs)))
         (for i (range 0 (len (load xs))) (push! (mut out) (get (load xs) i)))
-        (let [boxed (alloc/box! (heap) (ArrayList Sexp) (load out))]
+        (let [boxed (alloc/box! (promotion-heap) (ArrayList Sexp) (load out))]
           (for i (range 0 (len (load boxed))) (promote-node! (elem boxed i) ranges n))
           boxed))
       (do (for i (range 0 (len (load xs))) (promote-node! (elem xs i) ranges n))
@@ -949,11 +1175,11 @@
 
 ;;; A view or a joined list, laid out as a plain list in the heap.
 (defn flatten-items [(node (ptr Sexp)) (ranges (ptr i64)) (n i64)] (-> (ptr (ArrayList Sexp)))
-  (let [(mut out) (ArrayList::new [Sexp] (heap))
+  (let [(mut out) (ArrayList::new [Sexp] (promotion-heap))
         count (rd/sexp-count node)]
     (reserve! (mut out) count)
     (for i (range 0 count) (push! (mut out) (load (rd/sexp-nth node i))))
-    (let [boxed (alloc/box! (heap) (ArrayList Sexp) (load out))]
+    (let [boxed (alloc/box! (promotion-heap) (ArrayList Sexp) (load out))]
       (for i (range 0 (len (load boxed))) (promote-node! (elem boxed i) ranges n))
       boxed)))
 
@@ -975,7 +1201,7 @@
 (defn promote-syntax [(s (ptr Sexp)) (ranges (ptr i64)) (n i64)] (-> (ptr Sexp))
   (if (null? s)
       s
-      (let [out (if (in-scratch? (primitive/cast i64 s) ranges n) (alloc/box! (heap) Sexp (load s)) s)]
+      (let [out (if (in-scratch? (primitive/cast i64 s) ranges n) (alloc/box! (promotion-heap) Sexp (load s)) s)]
         (promote-node! out ranges n)
         out)))
 

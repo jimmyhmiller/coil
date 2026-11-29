@@ -26,6 +26,7 @@ use rewrite.dispatch (ensure_impls);
 use rewrite.dispatch as dispatch;
 use rewrite.meta as meta;
 use rewrite.facts as facts;
+use rewrite.compact as compact;
 use rewrite.types as types;
 use rewrite.target as targets;
 use rewrite.jit-rules as rules;
@@ -80,6 +81,9 @@ record Session {
   // it has handed out (jit-env-check and the rest), not yet released.
   history: List[Submitted],
   env_holds: i64,
+  // The states it served before the one it serves now, whose storage is
+  // given back once no state it handed out is held (retire).
+  retired: List[Compiler],
   // What saved states say made them: this toolchain (env_save).
   toolchain_id: Text,
   // The Coil.toml of the project its compiles are in (jit-session-load-project!),
@@ -140,6 +144,9 @@ record Candidate {
   // entry's), and the entry.
   roots: List[Func],
   entry: Func,
+  // The entry the session made for it (jit.logic: entry_name), which is the
+  // entry unless a provider names its own.
+  made_entry: Func,
   // Its export-c's, each the function it names and the C name.
   exported: List[ExportedFunc],
 }
@@ -151,7 +158,7 @@ fn repl_session_new(toolchain: Text, backend: Text, level: i64, checked_only: bo
             generations: List[Generation](), owners: Map[Text, i64](), next_token: 0, current: 0, leases: 0,
             tokens: List[i64](), reserved: 0, finalizing: false,
             code: CodeSession { accepted: None, staged: None, rejected: None, submission: 0, condition: 0, monomorphs: None }, published_count: 0, ids: LocalIds { next: 0 },
-            history: List[Submitted](), env_holds: 0, toolchain_id: "", project: "", provider: None, origins: List[Origin](), diagnostics: List[SessionDiagnostic](), repairs: List[Repair](), epoch: 0, status: 0, pending: "", diagnostic: "", quiet: false, source_name: "", terminal_name: "", terminal_text: "",
+            history: List[Submitted](), env_holds: 0, retired: List[Compiler](), toolchain_id: "", project: "", provider: None, origins: List[Origin](), diagnostics: List[SessionDiagnostic](), repairs: List[Repair](), epoch: 0, status: 0, pending: "", diagnostic: "", quiet: false, source_name: "", terminal_name: "", terminal_text: "",
             program: None, roots: None, held: List[Kept](), adopted: false }
 }
 
@@ -223,7 +230,10 @@ fn prepare(s: Session, source: Text, entry: Text) -> i64 {
   let w = Work { session: s, base: accepted_base(s), source: source, entry: entry, retained: true, status: 0, result: None, compiler: None, unresolved: List[ImplDef](), id: -1 };
   on_compiler_stack(w);
   match w.result { Some(candidate) => { s.prepared = Some(candidate); }, None => {} }
-  w.status
+  // The work is done: its record goes, what it made the candidate's.
+  let status = w.status;
+  loom::free_cell(w as i64);
+  status
 }
 
 // What the session serves, as a base to check against.
@@ -237,11 +247,12 @@ fn on_compiler_stack(w: Work) {
   let s = w.session;
   match escaping(`fnptr-of`(check_on_thread), (w as i64) as Ptr[i8]) {
     Some(e) => {
-      match w.compiler { Some(c) => discard(w.base, c, w.unresolved), None => {} }
+      match w.compiler { Some(c) => { discard(w.base, c, w.unresolved); retire(s, c); }, None => {} }
       w.compiler = None;
       w.result = None;
       if w.retained { s.code.rejected = s.code.staged; }
       w.status = rejected(s, w.source, escaped_said(e, w.id));
+      give_back_retired(s);
     }
     None => {}
   }
@@ -279,7 +290,10 @@ fn on_stack(work: fn(Ptr[i8]) -> Ptr[i8], arg: Ptr[i8]) {
 
 fn publish_on_thread(arg: Ptr[i8]) -> Ptr[i8] {
   let p = (arg as i64) as Publishing;
-  p.made = Some(publish(p.candidate.compiler, p.candidate, p.loaded, p.backend, p.level, p.work));
+  // A region of its own: the unit, its lowered code and what reaching it
+  // takes are given back once the code is published, what it published and
+  // what the state keeps copied out.
+  p.made = Some(region { publish(p.candidate.compiler, p.candidate, p.loaded, p.backend, p.level, p.work) });
   0 as Ptr[i8]
 }
 
@@ -311,29 +325,18 @@ fn check_on_thread(arg: Ptr[i8]) -> Ptr[i8] {
   var rounds = 0;
   var going = true;
   while going {
-    let unresolved = match w.base.compiler { Some(a) => unresolved_impls(a), None => List[ImplDef]() };
-    let c = candidate_compiler(s, w.base.compiler);
-    w.compiler = Some(c);
-    w.unresolved = unresolved;
-    c.code_session = if w.retained { Some(s.code) } else { None };
-    // The submission's texts, as sources of this copy: each is given the
-    // number it had in the copy before, as the copies start alike.
-    let id = add_source(c.sources, name, w.source);
-    w.id = id;
-    match source_of(c.sources, id) { Some(src) => { src.origins = loom::copy(s.origins); }, None => {} }
-    let entry_id = add_source(c.sources, "<jit entry>", rules::entry_source(rules::entry_name(id), w.entry));
-    let forms = match given {
-      Some(back) => Ok(back.modules),
-      None => match submission_forms(c, s, w.base, id, entry_id) {
-        Ok(read) => { module = read.module; Ok(read.modules) }
-        Err(d) => Err(d),
-      },
-    };
-    let attempt = match forms {
-      Ok(fs) => check_submission(s, w.base, c, unresolved, w.source, w.entry, module, id, rules::entry_name(id), fs, match given { Some(back) => back.replaced, None => List[SubmittedModule]() }, once_done, rounds == 0),
-      Err(d) => Err(d),
-    };
-    note_generations(c);
+    // A round on a copy of an accepted state is a region's: an Again
+    // round's copy, and all its work made, is let go with it, what it gives
+    // back kept; a ready one's copy is copied out of it, as what is kept.
+    // The session's first state is made in none: it is what every later
+    // copy's tables read through.
+    let r = if loom::some?(w.base.compiler) { region { round(s, w, name, given, module, once_done, rounds) } }
+      else { round(s, w, name, given, module, once_done, rounds) };
+    module = r.module;
+    let attempt = r.attempt;
+    let unresolved = r.unresolved;
+    let round_compiler = r.compiler;
+    loom::free_cell(r as i64);
     match attempt {
       Ok(Ready(candidate)) => {
         w.result = Some(candidate);
@@ -343,7 +346,9 @@ fn check_on_thread(arg: Ptr[i8]) -> Ptr[i8] {
         going = false;
       }
       Ok(Again(back)) => {
-        discard(w.base, c, unresolved);
+        // Read no more: the next round checks a copy of its own (a round on
+        // a copy let its copy go, round).
+        match round_compiler { Some(c) => { discard(w.base, c, unresolved); free_copy(c); }, None => {} }
         rounds += 1;
         if rounds >= 32 {
           w.status = failed(s, w.source, "error: the submission's transforms do not settle: it still changes after 32 rounds\n");
@@ -353,15 +358,70 @@ fn check_on_thread(arg: Ptr[i8]) -> Ptr[i8] {
         w.compiler = None;
       }
       Err(d) => {
+        let c = match round_compiler { Some(c) => c, None => fail "coil.jit: a rejected round kept no copy of the state" };
         discard(w.base, c, unresolved);
         if w.retained { s.code.rejected = s.code.staged; }
-        w.status = rejected(s, w.source, said(c, d, s.repairs, id));
+        w.status = rejected(s, w.source, said(c, d, s.repairs, w.id));
+        // What it said is said: its storage goes once no state is held.
+        retire(s, c);
+        give_back_retired(s);
         going = false;
         w.compiler = None;
       }
     }
   }
   0 as Ptr[i8]
+}
+
+// What a round of checking a submission came to: its attempt, the module its
+// entry is in, the copy of the state it checked in (none once let go), and
+// the impls there were before it.
+record Round { attempt: Result[Attempt], module: Text, compiler: Option[Compiler], unresolved: List[ImplDef] }
+
+// A round of W's submission (NAME) checked in a copy of its base: GIVEN,
+// what the round before gave back; ROUNDS, those before it. An Again round
+// on a copy of an accepted state gives its copy up here: nothing outside the
+// round names it once the session's engine is the base's again.
+fn round(s: Session, w: Work, name: Text, given: Option[GivenBack], module_in: Text, once_done: List[Text], rounds: i64) -> Round {
+  var module = module_in;
+  let unresolved = match w.base.compiler { Some(a) => unresolved_impls(a), None => List[ImplDef]() };
+  let c = candidate_compiler(s, w.base.compiler);
+  w.compiler = Some(c);
+  w.unresolved = unresolved;
+  c.code_session = if w.retained { Some(s.code) } else { None };
+  // The submission's texts, as sources of this copy: each is given the
+  // number it had in the copy before, as the copies start alike.
+  let id = add_source(c.sources, name, w.source);
+  w.id = id;
+  match source_of(c.sources, id) { Some(src) => { src.origins = loom::copy(s.origins); }, None => {} }
+  let entry_id = add_source(c.sources, "<jit entry>", rules::entry_source(rules::entry_name(id), w.entry));
+  let forms = match given {
+    Some(back) => Ok(back.modules),
+    None => match submission_forms(c, s, w.base, id, entry_id) {
+      Ok(read) => { module = read.module; Ok(read.modules) }
+      Err(d) => Err(d),
+    },
+  };
+  let attempt = match forms {
+    // A region of its own: what checking it makes and the copy keeps is
+    // copied out of it as it ends, the rest given back.
+    Ok(fs) => region { check_submission(s, w.base, c, unresolved, w.source, w.entry, module, id, rules::entry_name(id), fs, match given { Some(back) => back.replaced, None => List[SubmittedModule]() }, once_done, rounds == 0) },
+    Err(d) => Err(d),
+  };
+  note_generations(c);
+  match attempt {
+    Ok(Again(_)) => match w.base.compiler {
+      Some(base) => {
+        discard(w.base, c, unresolved);
+        w.compiler = None;
+        engage(s, base);
+        return Round { attempt: attempt, module: module, compiler: None, unresolved: unresolved };
+      }
+      None => {}
+    },
+    _ => {}
+  }
+  Round { attempt: attempt, module: module, compiler: Some(c), unresolved: unresolved }
 }
 
 // A submission as read: the module its entry is in (the first it declares,
@@ -775,7 +835,7 @@ fn check_submission(s: Session, base: Base, c: Compiler, unresolved: List[ImplDe
   c.submission = None;
   let history = loom::copy(base.history);
   history.push(Submitted { name: rules::source_name(s.source_name), source: source, entry: entry_text });
-  Ok(Ready(Candidate { compiler: c, base: base, history: history, unresolved: unresolved, source: source, module: module, roots: roots, entry: entry_func, exported: exported }))
+  Ok(Ready(Candidate { compiler: c, base: base, history: history, unresolved: unresolved, source: source, module: module, roots: roots, entry: entry_func, made_entry: own_entry, exported: exported }))
 }
 
 fn transform_key(reg: TransformReg) -> Text { "{reg.module}|{loom::syntax_text(reg.name)}" }
@@ -907,7 +967,9 @@ fn publish_prepared(s: Session) -> i64 {
   let c = candidate.compiler;
   engage(s, c);
   c.process_bound = s.adopted;
-  let loaded = loom::copy_map(s.loaded);
+  // What it loads is a layer over what is loaded (rt: overlay-map): settled
+  // into it when the candidate is accepted, given back when it is not.
+  let loaded = loom::overlay_map(s.loaded);
   s.published_count += 1;
   let work = join_path(match env("TMPDIR") { Some(d) => d, None => "/tmp" }, "coil-jit-{process_id()}-{loom::handle(s)}-{s.published_count}");
   let job = Publishing { candidate: candidate, loaded: loaded, backend: s.backend, level: s.level, work: work, made: None };
@@ -916,27 +978,41 @@ fn publish_prepared(s: Session) -> i64 {
       discard(candidate.base, c, candidate.unresolved);
       s.code.rejected = s.code.staged;
       s.code.staged = None;
-      return rejected(s, candidate.source, escaped_said(e, -1));
+      let status = rejected(s, candidate.source, escaped_said(e, -1));
+      loom::release_layer(loaded);
+      loom::free_map(loaded);
+      retire(s, c);
+      give_back_retired(s);
+      return status;
     }
     None => match job.made { Some(r) => r, None => fail "coil.jit: the compiler's thread made nothing" },
   };
+  loom::free_cell(job as i64);
   let published = match made {
     Ok(p) => p,
     Err(d) => {
       discard(candidate.base, c, candidate.unresolved);
-      return rejected(s, candidate.source, said(c, d, List[Repair](), -1));
+      let status = rejected(s, candidate.source, said(c, d, List[Repair](), -1));
+      loom::release_layer(loaded);
+      loom::free_map(loaded);
+      retire(s, c);
+      give_back_retired(s);
+      return status;
     }
   };
   let address = match loaded.find(candidate.entry.symbol) {
     Some(a) => a,
     None => {
       release_code(published);
+      loom::release_layer(loaded);
+      loom::free_map(loaded);
       return failed(s, candidate.source, "error: compiler session candidate failed during native publication\n");
     }
   };
   let registers = List[i64]();
   while len(registers) < 8 { registers.push(0); }
   let status = invoke(address, registers);
+  loom::free_list(registers);
   if status != 0 {
     // A rejected entry's code is no one's: nothing published points into it.
     release_code(published);
@@ -944,9 +1020,14 @@ fn publish_prepared(s: Session) -> i64 {
     s.code.rejected = s.code.staged;
     s.code.staged = None;
     failed(s, candidate.source, "error: the transaction entry rejected the candidate (it returned {status}); accepted state is unchanged\n");
+    loom::release_layer(loaded);
+    loom::free_map(loaded);
+    retire(s, c);
+    give_back_retired(s);
     return status;
   }
-  s.loaded = loaded;
+  loom::settle_map(loaded);
+  loom::free_map(loaded);
   add_generation(s, published, candidate.entry.symbol);
   s.finalizing = true;
   accept(s, candidate)
@@ -1005,7 +1086,9 @@ fn accept(s: Session, candidate: Candidate) -> i64 {
   match s.code.staged {
     Some(state) => {
       s.code.accepted = Some(state);
-      s.code.monomorphs = Some(monomorph_report(candidate.compiler));
+      // Going through the program's bodies makes what only the report
+      // reads: a region's, the report kept.
+      s.code.monomorphs = Some(region { monomorph_report(candidate.compiler) });
     }
     None => {}
   }
@@ -1014,14 +1097,32 @@ fn accept(s: Session, candidate: Candidate) -> i64 {
   // What each module declares now, a later submission declares again only
   // as the session allows (load.loom: declare_name).
   let c = candidate.compiler;
+  // Nothing can name the submission's entry: it is not of the state later
+  // submissions build on (before the copy's layers settle, so what is taken
+  // away is taken from the tables below).
+  hide_entry(c, candidate.made_entry);
+  if not loom::same?(candidate.entry, candidate.made_entry) { hide_entry(c, candidate.entry); }
   seal(c);
   settle_layers(c);
+  c.served = true;
+  match s.accepted { Some(old) => retire(s, old), None => {} }
   s.accepted = Some(c);
+  give_back_retired(s);
+  // Once nothing it handed out is held, what nothing it holds reaches is let
+  // go when its facts have grown by half since it was last (compact.loom).
+  if s.env_holds == 0 and len(s.retired) == 0 and rules::compacts?(loom::entry_count(c.node_types), c.facts_compacted) { compact::compact_state(c); }
   s.history = candidate.history;
   s.module = candidate.module;
   s.pending = "";
   s.status = 0;
   s.epoch += 1;
+  // The candidate is done with: its state is the session's, its history the
+  // session's, and the rest of it no one's.
+  loom::free_list(candidate.roots);
+  loom::free_list(candidate.exported);
+  loom::free_list(candidate.unresolved);
+  loom::free_cell(candidate.base as i64);
+  loom::free_cell(candidate as i64);
   0
 }
 
@@ -1036,13 +1137,49 @@ fn abort_prepared(s: Session) -> i64 {
   match s.prepared {
     Some(p) => {
       discard(p.base, p.compiler, p.unresolved);
-      // What it staged goes with it.
+      // What it staged goes with it, and its storage once no state is held.
       s.code.staged = None;
+      retire(s, p.compiler);
+      give_back_retired(s);
     }
     None => {}
   }
   s.prepared = None;
   0
+}
+
+// Entry F of an accepted submission hidden from its state C, as the
+// reference hides a revision's entry (session.coil:
+// compiler-revision-hide-entries!): its declaration and its form in its
+// module, what checking recorded of what it depends on, and its place among
+// the functions published. Its code stays where it was loaded.
+fn hide_entry(c: Compiler, f: Func) {
+  match c.modules.find(f.module) {
+    Some(m) => {
+      loom::remove(m.decls, f.name);
+      let order = List[Text]();
+      for k in m.order { if k != f.name { order.push(k); } }
+      loom::free_list(m.order);
+      m.order = order;
+      let forms = List[Syntax]();
+      for x in m.forms { if not loom::same?(x, f.form) { forms.push(x); } }
+      loom::free_list(m.forms);
+      m.forms = forms;
+    }
+    None => {}
+  }
+  let owner = program_owner(c, f);
+  if c.dependencies.has?(owner) {
+    loom::remove(c.dependencies, owner);
+    let owners = List[Text]();
+    for o in c.dependency_owners { if o != owner { owners.push(o); } }
+    loom::free_list(c.dependency_owners);
+    c.dependency_owners = owners;
+  }
+  let published = List[Func]();
+  for g in c.instances { if not loom::same?(g, f) { published.push(g); } }
+  loom::free_list(c.instances);
+  c.instances = published;
 }
 
 // C, a copy of BASE's state, is given up (load.loom: discard_copy).
@@ -1063,7 +1200,9 @@ fn reset(s: Session) -> i64 {
   s.prepared = None;
   s.finalizing = false;
   s.code = CodeSession { accepted: None, staged: None, rejected: None, submission: s.code.submission, condition: 0, monomorphs: None };
+  match s.accepted { Some(old) => retire(s, old), None => {} }
   s.accepted = None;
+  give_back_retired(s);
   s.history = List[Submitted]();
   s.module = rules::session_module();
   s.loaded = Map[Text, i64]();
@@ -1318,7 +1457,22 @@ fn env_release(s: Session, e: Env) -> i64 {
   if e.holds <= 0 { return -1; }
   e.holds -= 1;
   s.env_holds -= 1;
+  give_back_retired(s);
   0
+}
+
+// State C, which the session served, is served no more: a copy of the state
+// before it (clone_compiler) is given back once nothing it handed out is
+// held (give_back_retired); the state a session began with is what every
+// copy's layers read through, and stays.
+fn retire(s: Session, c: Compiler) {
+  if len(c.module_copies) > 0 { s.retired.push(c); }
+}
+
+fn give_back_retired(s: Session) {
+  if s.env_holds > 0 or len(s.retired) == 0 { return; }
+  for c in s.retired { free_copy(c); }
+  s.retired = List[Compiler]();
 }
 
 // The declaration NAME (MODULE.name) in E, a function or anything else.
