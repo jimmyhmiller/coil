@@ -43,9 +43,7 @@ While being as low level as c in terms of control of memory, Coil borrows many f
 ## Benchmarks
 Benchmarks are all awful. There is no fair way to benchmark across languages. Do not take any of these results as indicative of general performance but only giving you an idea of what Coil is capable of. All graphs below are normalized with C (using clang) being 1. Lower than 1 means faster.
 
-<!-- parameters {"version":1,"coil.microbench.series":{"type":"choice","default":"All","options":["All","Coil unsafe","Zig ReleaseFast","Rust (safe)","C (clang)"]}} -->
-
-**Microbenchmarks.** Show [All](param:coil.microbench.series). Runtimes are relative to C (clang). The dashed line marks 1×. Lower is faster.
+**Microbenchmarks.** Runtimes are relative to C (clang). The dashed line marks 1×. Lower is faster.
 
 ![Microbenchmarks PNG](docs/images/microbenchmarks.png)
 
