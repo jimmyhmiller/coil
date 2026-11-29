@@ -768,6 +768,21 @@ EOF
     expect_rc_out 1 "field 'f' of Held has type .*: ${persist_field#*|}" \
       "derive Persist refuses a field of type ${persist_field%%|*}" "$COIL" check "$T/refuse.coil"
   done
+  # A line directive places the text after it in the file it names, from the
+  # line and column it gives, until a bare `;#line`: a diagnostic and a panic
+  # report there, and the text after the bare directive is its own again.
+  printf '%s\n' '(module located)' '(import "coil.panic" :use *)' \
+    ';#line "grammar.rules" 40:7' '(defn rule [(n i64)] (-> i64)' '  (+ n "x"))' ';#line' \
+    '(defn main [] (-> i64) (+ 1 "y"))' > "$T/located.coil"
+  expect_rc_out 1 'grammar.rules:41:8' "check: a diagnostic after a line directive is in the file it names" \
+    "$COIL" check "$T/located.coil"
+  expect_rc_out 1 'located.coil:7:' "check: after a bare line directive the text is its own" \
+    "$COIL" check "$T/located.coil"
+  printf '%s\n' '(module locpanic)' '(import "coil.panic" :use *)' \
+    ';#line "grammar.rules" 40:7' '(defn rule [] (-> i64)' '  (panic "rule failed"))' ';#line' \
+    '(defn main [] (-> i64) (rule))' > "$T/locpanic.coil"
+  expect_crash 'at grammar.rules:41:3' "run: a panic after a line directive is in the file it names" \
+    "$COIL" run "$T/locpanic.coil"
 }
 
 # ---------------------------------------------------------------------------
@@ -1993,6 +2008,20 @@ section_debuginfo() {
   [ -d "$T/dbgl.dSYM" ] && ok "build -g gathers a .dSYM" || bad "build -g gathers a .dSYM" "no $T/dbgl.dSYM"
   [ ! -e "$T/dbgl.o" ] && ok "build -g leaves no object beside the executable" \
                         || bad "build -g leaves no object beside the executable" "$T/dbgl.o exists"
+  # A line directive's file and lines are the debug info's, on every backend.
+  printf '%s\n' '(module dbgo)' ';#line "grammar.rules" 40:7' '(defn rule [(x i64)] (-> i64)' \
+    '  (let [y (+ x 1)]' '    (* y 2)))' ';#line' '(defn main [] (-> i64) (rule 3))' > "$T/dbgo.coil"
+  local obackend olook
+  for obackend in native llvm; do
+    rm -rf "$T/dbgo" "$T/dbgo.dSYM"
+    "$COIL" build "$T/dbgo.coil" -g --backend "$obackend" -o "$T/dbgo" >/dev/null 2>&1
+    olook=$(dwarfdump --lookup="0x$(nm "$T/dbgo" | awk '/ _dbgo\.rule$/ {print $1}')" "$T/dbgo.dSYM" 2>&1)
+    case "$olook" in
+      *"DW_AT_decl_file"*"grammar.rules"*"DW_AT_decl_line"*"(40)"*"Line info: file 'grammar.rules', line 40"*)
+        ok "debug info ($obackend): a function after a line directive is in the file it names" ;;
+      *) bad "debug info ($obackend): a function after a line directive is in the file it names" "$olook" ;;
+    esac
+  done
   if [ -z "$lldb" ]; then bad "lldb is available" "no lldb on PATH"; return; fi
   # The object is gone, so lldb must read the .dSYM.
   local bp after

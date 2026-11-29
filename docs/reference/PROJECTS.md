@@ -427,6 +427,10 @@ imported like any module.
   provider precompiled with `coil build-provider` may not reflect.
 - A provider can hand text to the built-in configurable s-expression reader:
   ``(primitive/code-read source `(reader-config :unquote #\, :splice #\@))``.
+  Forms read from the file's own text are located in the file. Forms read from
+  text the provider made are located in that text, or, after a line directive
+  (`;#line "FILE" LINE:COLUMN`, see the language guide), where it says, so a
+  reader that renders a guest language can report the guest file's lines.
 - `--use NAME` on the command line can install a reader for the entry file
   itself.
 - Repeating a suffix, mapping one file to two names, or naming a module with no

@@ -9,6 +9,7 @@
 #   * an error raised inside a provider names the file and the reader, and a
 #     provider that does not compile is located in the provider;
 #   * a cross build compiles its readers for the host;
+#   * text a reader generates is located where its line directives say;
 #   * readers that do not reflect on their program release its compilation, one
 #     that does keeps it, and a precompiled provider may not reflect;
 #   * a precompiled provider artifact is reused, invalidated and checked
@@ -143,6 +144,27 @@ case "$rc|$out" in
   "1|"*"data.bad' with reader 'rdc.reader'"*"has type (slice u8) but expected i64"*"src/reader.coil:$line:"*)
     ok "a provider that does not compile is located in the provider" ;;
   *) bad "a provider that does not compile is located in the provider" "exit $rc: $out" ;;
+esac
+
+# ---- what a reader generates is located where it came from -----------------------
+# rd.rules generates Coil in front of the guest file's text and a line directive
+# placing that text back at the file's line 1, so a panic and a diagnostic in it
+# name the guest file's own line and column.
+lfile=$R/located_project/src/grammar.rules
+lline=$(grep -n 'panic "rule failed"' "$lfile" | cut -d: -f1)
+lcol=$(awk -v L="$lline" 'NR==L {print index($0, "(panic") }' "$lfile")
+out=$(cd $R/located_project && "$COIL" run 2>&1); rc=$?
+case "$rc|$out" in
+  "134|"*"panic: rule failed"*"src/grammar.rules:$lline:$lcol"*) ok "located: a panic in generated text is at the guest file's line" ;;
+  *) bad "located: a panic in generated text is at the guest file's line" "exit $rc, want 134 at $lline:$lcol: $out" ;;
+esac
+cp -R $R/located_project "$WORK/located"
+sed -i.bak 's/(panic "rule failed")/(+ n "x")/' "$WORK/located/src/grammar.rules"
+lcol=$(awk -v L="$lline" 'NR==L {print index($0, "\"x\"") }' "$WORK/located/src/grammar.rules")
+out=$(cd "$WORK/located" && "$COIL" check 2>&1); rc=$?
+case "$rc|$out" in
+  "1|"*"has type (slice u8) but expected i64"*"src/grammar.rules:$lline:$lcol"*) ok "located: a diagnostic in generated text is at the guest file's line" ;;
+  *) bad "located: a diagnostic in generated text is at the guest file's line" "exit $rc, want 1 at $lline:$lcol: $out" ;;
 esac
 
 # ---- a precompiled provider -------------------------------------------------------

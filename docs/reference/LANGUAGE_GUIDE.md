@@ -1995,6 +1995,30 @@ directly above `(module …)` documents the module. `coil doc FILE` prints a
 module's documented API as Markdown, and checkers can read it with
 `primitive/code-doc`.
 
+## Line directives
+
+Coil generated from another file can say where each part of it came from, as
+C's `#line` and Go's `//line` do:
+
+```
+;#line "grammar.rules" 40:7
+(defn rule [] (-> i64) …)
+;#line
+(defn helper [] (-> i64) …)
+```
+
+- A comment that starts a line with `;#line "FILE" LINE:COLUMN` (or `;#line
+  "FILE" LINE`, column 1) places the text from the next line on in FILE, from
+  that line and column. Diagnostics, panic locations and debug info report
+  there. The name is used as written; `\"` and `\\` escape in it.
+- It lasts until the next directive. A bare `;#line` ends it, and the text after
+  it is the file's own again.
+- A comment that starts as `;#line` but does not follow this form is an error.
+  Anywhere else in a line, `;#line` is an ordinary comment.
+- A reader can put directives in the text it hands `primitive/code-read`, so
+  what it generates is located in the guest file, whether it is read in the
+  compiler or written out as a `.coil` file and compiled later.
+
 ## Tests
 
 ```coil
