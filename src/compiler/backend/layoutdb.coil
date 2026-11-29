@@ -15,6 +15,7 @@
 (import "coil.reader" :use [Diag])
 (import "coil.text" :use [sconcat])
 (import "coil.compiler.ast" :use *)
+(import "coil.compiler.niche" :use [TypeDefs NicheStep NicheField NicheElement SumNiche sum-niche])
 
 ; The consumers used to have four copies of these records and of every algorithm
 ; below. Backend state now owns one LayoutDb; ABI classification remains backend-
@@ -27,10 +28,23 @@
    (align i64)
    (offsets (ArrayList i64))])
 
+;;; How a sum's value says which variant it is: an i32 tag at offset 0 holding
+;;; the variant's index, with the payload a word after it; or, for a sum with a
+;;; niche, nothing but the payload, whose word at OFFSET is 0 for variant EMPTY
+;;; and anything else for variant DATAFUL.
+(defsum SumTagForm
+  (TagWord [])
+  (TagNiche [(offset i64) (dataful i64) (empty i64)]))
+
 (defstruct LayoutSum
   [(name (slice u8))
    (variants (ptr (ArrayList Variant)))
-   (words i64)])
+   (words i64)
+   ; A sum with a niche (`coil.compiler.niche`) has no tag: its payload is at
+   ; offset 0, and NICHE_OFFSET is where the word that is 0 exactly for variant
+   ; NICHE_EMPTY lies; every other value of it is variant NICHE_DATAFUL.
+   (niche (Option SumNiche))
+   (niche_offset i64)])
 
 ;;; A direct-mapped memo in front of a name-keyed map, indexed by the address
 ;;; of the name's bytes: the same type name is looked up from the same AST
@@ -142,6 +156,26 @@
 (defn layout-at [T] [(xs (ptr (ArrayList T))) (i i64)] (-> (ptr T))
   (primitive/index (load (field xs data)) i))
 
+;;; The definitions the niche rule reads, from the entries LayoutDb keeps.
+(impl TypeDefs LayoutDb
+  (struct-fields-of [(d (ptr LayoutDb)) (name (slice u8))] (-> (ptr (ArrayList Field)))
+    (let [si (struct-index d name)]
+      (if (< si 0)
+          (primitive/cast (ptr (ArrayList Field)) 0)
+          (load (field (struct-at d si) fields)))))
+  (struct-natural? [(d (ptr LayoutDb)) (name (slice u8))] (-> bool)
+    (let [si (struct-index d name)]
+      (and (>= si 0)
+           (match (.layout (struct-at d si))
+             (LC [] true)
+             (LAligned [_] true)
+             (_ false)))))
+  (sum-variants-of [(d (ptr LayoutDb)) (name (slice u8))] (-> (ptr (ArrayList Variant)))
+    (let [su (sum-index d name)]
+      (if (< su 0)
+          (primitive/cast (ptr (ArrayList Variant)) 0)
+          (load (field (sum-at d su) variants))))))
+
 (impl LayoutDb
   ; Build all nominal entries first, then sum payload sizes, then struct layouts
   ; in dependency order. No receiver means construction is explicitly qualified.
@@ -194,11 +228,18 @@
                       (set! (.name e) (.name sd))
                       (set! (.variants e) (load (field sd variants)))
                       (set! (.words e) 0)
+                      (set! (.niche e) (None [SumNiche]))
+                      (set! (.niche_offset e) -1)
                       (set! (mut (.sum_idx db))
                             (.name e)
                             (load i))
                       (push! (mut (.sums db)) (load e)))
                     (set! i (primitive/iadd (load i) 1))))))
+      ; Which sums have a niche is a question of structure, so it is decided
+      ; before any size: a sum's size depends on it, and struct layouts on that.
+      (for [i 0 (len (.sums db))]
+        (let [e (layout-at [LayoutSum] (field db sums) i)]
+          (set! (.niche e) (sum-niche a db (load (field e variants))))))
       (let [n (len (.sums db))
             (mut i) 0]
         (loop (if (>= (load i) n)
@@ -209,6 +250,12 @@
                             (sum-words db (load (field e variants)))))
                     (set! i (primitive/iadd (load i) 1))))))
       (compute-struct-layouts! db)
+      ; and where each niche lies, once the structs it is reached through are laid out
+      (for [i 0 (len (.sums db))]
+        (let [e (layout-at [LayoutSum] (field db sums) i)]
+          (match (.niche e)
+            (Some [n] (set! (.niche_offset e) (niche-offset db (load (field e variants)) n)))
+            (None [] 0))))
       (load db)))
 
   (struct-index [(db (ptr LayoutDb)) (name (slice u8))]
@@ -237,6 +284,51 @@
     (-> (ptr LayoutSum))
     (layout-at [LayoutSum] (field db sums) i))
 
+  ;;; The bytes sum SU's tag takes before its payload: a word, or none for a sum
+  ;;; with a niche. It is also where the payload starts.
+  (sum-tag-bytes [(db (ptr LayoutDb)) (su i64)]
+    (-> i64)
+    (match (.niche (sum-at db su))
+      (Some [_] 0)
+      (None [] (.sum_word_bytes db))))
+
+  ;;; How a value of sum SU says which variant it is.
+  (sum-tag-form [(db (ptr LayoutDb)) (su i64)]
+    (-> SumTagForm)
+    (let [e (sum-at db su)]
+      (match (.niche e)
+        (Some [n] (TagNiche :offset (.niche_offset e) :dataful (.dataful n) :empty (.empty n)))
+        (None [] (TagWord)))))
+
+  ;;; The byte offset, from the start of a value of a sum with fields VARIANTS and
+  ;;; niche N, of the word that is 0 for its empty variant.
+  (niche-offset [(db (ptr LayoutDb)) (variants (ptr (ArrayList Variant))) (n SumNiche)]
+    (-> i64)
+    (let [fields (load (field (layout-at [Variant] variants (.dataful n)) fields))]
+      (+ (natural-offset db fields (.field n))
+         (niche-steps-offset db
+                             (field (layout-at [Field] fields (.field n)) ty)
+                             (.steps n)
+                             0))))
+
+  ;;; The offset, within a value of type T, of what STEPS from K on lead to.
+  (niche-steps-offset [(db (ptr LayoutDb)) (t (ptr Type)) (steps (ArrayList NicheStep)) (k i64)]
+    (-> i64)
+    (if (>= k (len steps))
+        0
+        (match (get steps k)
+          (NicheField [fi]
+                      (match (load t)
+                        (TStruct [name]
+                                 (let [si (struct-index db name)
+                                       next (field (layout-at [Field] (load (field (struct-at db si) fields)) fi) ty)]
+                                   (+ (field-offset db si fi) (niche-steps-offset db next steps (+ k 1)))))
+                        (_ (layout-fail db "niche: a field step of a non-struct"))))
+          (NicheElement []
+                        (match (load t)
+                          (TArray [elem _] (niche-steps-offset db elem steps (+ k 1)))
+                          (_ (layout-fail db "niche: an element step of a non-array")))))))
+
   (size [(db (ptr LayoutDb)) (t (ptr Type))]
     (-> i64)
     (match (load t)
@@ -256,7 +348,7 @@
       (TConst [_]
               (layout-fail db
                            "generic constant argument reached runtime layout"))
-      (TPtr [_] (.word_bytes db))
+      (TPtr [_ _] (.word_bytes db))
       (TRef [_ _] (.word_bytes db))
       (TFn [_ _ _] (.word_bytes db))
       (TNever [] (.word_bytes db))
@@ -275,10 +367,9 @@
                      (.size (struct-at db si))
                      (let [su (sum-index db name)]
                        (if (>= su 0)
-                           (primitive/imul (.sum_word_bytes db)
-                                           (primitive/iadd 1
-                                                           (.words (sum-at db
-                                                                           su))))
+                           (primitive/iadd (sum-tag-bytes db su)
+                                           (primitive/imul (.sum_word_bytes db)
+                                                           (.words (sum-at db su))))
                            (layout-fail2 db "unknown nominal type: " name))))))
       (TApp [_ _]
             (layout-fail db
@@ -306,7 +397,7 @@
       (TConst [_]
               (layout-fail db
                            "generic constant argument reached runtime layout"))
-      (TPtr [_] (.word_bytes db))
+      (TPtr [_ _] (.word_bytes db))
       (TRef [_ _] (.word_bytes db))
       (TFn [_ _ _] (.word_bytes db))
       (TNever [] (.word_bytes db))
@@ -413,7 +504,7 @@
       (TConst [_]
               (layout-fail db
                            "generic constant argument reached runtime layout"))
-      (TPtr [_] (.word_bytes db))
+      (TPtr [_ _] (.word_bytes db))
       (TRef [_ _] (.word_bytes db))
       (TFn [_ _ _] (.word_bytes db))
       (TNever [] (.word_bytes db))
@@ -462,8 +553,8 @@
                          (_ base)))
                      (let [su (sum-index db name)]
                        (if (>= su 0)
-                           (primitive/imul (.sum_word_bytes db)
-                                           (primitive/iadd 1
+                           (primitive/iadd (sum-tag-bytes db su)
+                                           (primitive/imul (.sum_word_bytes db)
                                                            (sum-words db
                                                                       (load (field (sum-at db
                                                                                            su)

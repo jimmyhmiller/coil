@@ -2258,7 +2258,7 @@ section_safety_traps() {
   out=$("$T/safety" 2>&1)
   local want
   for want in "in range: 42 255 3" "wrapping: -9223372036854775808 44" "unchecked: -9223372036854775808" \
-              "pointers: 14" "undefined: -6148914691236517206"; do
+              "pointers: 14" "undefined: -6148914691236517206" "niche: 6"; do
     case "$out" in *"$want"*) ok "safety: no trap — $want" ;; *) bad "safety: no trap — $want" "$out" ;; esac
   done
   # Each case names the source text that traps; @ stands for the line holding it, so
@@ -2305,6 +2305,7 @@ align|misaligned pointer: address [0-9]+ is not a multiple of 8.*safety_checks.c
 null-load|null pointer dereference.*safety_checks.coil:@:|(load (cast (ptr i64) (- n 1)))
 null-field|null pointer dereference.*safety_checks.coil:@:|(.a (cast (ptr Pair) (- n 1)))
 memcpy|memcpy source and destination overlap.*safety_checks.coil:@:|(memcpy p (primitive/index p (+ n 3)) 8)
+nonnull-cast|a null pointer cast to \(nonnull T\).*safety_checks.coil:@:|(load (cast (nonnull i64) (- n 1)))
 CASES
   out=$("$T/safety" index 2>&1)
   case "$out" in *"stack trace:"*) ok "safety: a trap prints a stack trace" ;; *) bad "safety: a trap prints a stack trace" "$out" ;; esac

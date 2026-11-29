@@ -152,7 +152,8 @@ opcodes know int-vs-float, width, and signedness.
 Aggregates (struct/sum/slice/array/vec) are carried **by address**: a cell holds
 the address of the bytes. `LOADAGG`/`STOREAGG` copy; `FIELDPTR`/`INDEX` are
 pointer arithmetic; `EConstruct`/`EMatch` build and destructure the sum's
-`{i32 tag, payload}` at the same offsets the backends use. A function's aggregate
+`{i32 tag, payload}` (or, for a sum with a niche, the payload alone, its niche
+word 0 for the empty variant) at the same offsets the backends use. A function's aggregate
 return is copied into a caller-provided `retbuf` before its frame is freed.
 With native calls (below), an interpreted function's pointer is the address of
 its native **thunk**, so C code can call it; `CALLPTR` maps a thunk back to its
