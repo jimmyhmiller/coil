@@ -214,6 +214,26 @@ EOF
     bad "the REPL prints a value whose type has no Debug from its structure" "exit $rc: $out"
   fi
 
+  # A session's state lets go of what no accepted definition holds when its pool
+  # is compacted (sources, expansion records, facts of dead nodes), and keeps what
+  # one does: after enough submissions to compact it several times, an error in
+  # what a macro of the first submission expands to is still shown in that macro.
+  {
+    printf '%s\n' ':compile (defn bad-mac [(c Code)] (-> Code) `(+ ~c "x"))'
+    for k in $(seq 0 79); do
+      if [ "$k" = 0 ]; then printf '%s\n' ":compile (defn grow [(x i64)] (-> i64) (+ x $k))"
+      else printf '%s\n' ":compile (retire-defn grow) (defn grow [(x i64)] (-> i64) (+ x $k))"; fi
+      printf '%s\n' '(grow 1)'
+    done
+    printf '%s\n' '(bad-mac 1)' '(grow 1)'
+  } > "$T/compacted.in"
+  out=$("$COIL" repl < "$T/compacted.in" 2>&1); rc=$?
+  case "$out" in
+    *"has type (slice u8) but expected i64"*'(defn bad-mac [(c Code)] (-> Code) `(+ ~c "x"))'*"coil> 80"*)
+      ok "repl: after the state is compacted, an error is still shown where an early submission wrote it" ;;
+    *) bad "repl: after the state is compacted, an error is still shown where an early submission wrote it" "exit $rc: $(tail -12 <<<"$out")" ;;
+  esac
+
   # A Code-signed main is a metaprogram run whatever annotations it carries. The
   # source it prints keeps two fresh identifiers apart, and stdin it reads is a
   # registered source whether it is named `-` or implied.
