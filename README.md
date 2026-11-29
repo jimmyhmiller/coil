@@ -80,3 +80,19 @@ tests/selfhost.sh        # the compiler building itself twice
 Run them with `COIL_STDLIB=~/.cargo/lib/coil/stdlib` when the reference
 installed there was built from another commit than `lib/coil`'s. Every run of
 this compiler in a suite is under a memory and time cap (`tests/capped.sh`).
+
+## Memory
+
+Loom values live in regions ([dsls/loom/region.coil](dsls/loom/region.coil)).
+A `region { … }` expression gives its work a region of its own. When the
+region ends, what the work stored where it outlives the region is copied out,
+and the rest is given back. The compiler places regions around checking a
+function, lowering a function and running a metaprogram. A module's loading
+suspends them, so what lasts as long as the compiler is made in the process.
+The Loom compiler writes each record and data type's evacuator, and every
+store into an older value is remembered (`loom/write!`, list and map stores).
+
+`LOOM_REGION_DEBUG=1` leaves a region's memory unreadable once it is given
+back, so a value it left behind faults where it is read. Run the suites with
+it after a change to the regions or to where they are placed.
+`LOOM_REGION_STATS=1` says what regions copied, every 200 outermost ends.

@@ -1,0 +1,723 @@
+;;; Regions: where Loom values are allocated, and what outlives one.
+;;;
+;;; A region is a bump arena that a piece of work allocates its values in and
+;;; gives back whole when the work is done. What the work keeps is copied out
+;;; first: the value it ends with, and each value it stored into something
+;;; older than the region (a field, a list's element, a map's value), each
+;;; copied into the region of what holds it. A store of a value into
+;;; something older is remembered: the slot, and the concrete function that
+;;; copies a value of its type (evacuator). The copying follows the values'
+;;; types: a record's header names its own evacuator, a list's its
+;;; elements', and a slot's static type chooses the rest (Kept). A value
+;;; copied once is forwarded: what reached it through two slots reaches one
+;;; copy.
+;;;
+;;; Outside any region (depth 0), values are malloc's, kept for the life of
+;;; the process.
+(module loom.region)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+(import "coil.alloc" :as alloc :use [Allocator AllocRequest malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap for-entries])
+(import "coil.reader" :use [Diag])
+(import "coil.atomic" :as atomic)
+
+(extern loom.region.mmap :as "mmap" :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
+(extern loom.region.madvise :as "madvise" :cc (cc/C) [(ptr u8) i64 i32] (-> i32))
+(extern loom.region.mprotect :as "mprotect" :cc (cc/C) [(ptr u8) i64 i32] (-> i32))
+(extern loom.region.memcpy :as "memcpy" :cc (cc/C) [(ptr u8) (ptr u8) i64] (-> (ptr u8)))
+(extern loom.region.getenv :as "getenv" :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+(extern loom.region.key-create :as "pthread_key_create" :cc (cc/C) [(mut i64) (ptr i8)] (-> i32))
+(extern loom.region.key-delete :as "pthread_key_delete" :cc (cc/C) [i64] (-> i32))
+(extern loom.region.getspecific :as "pthread_getspecific" :cc (cc/C) [i64] (-> i64))
+(extern loom.region.setspecific :as "pthread_setspecific" :cc (cc/C) [i64 i64] (-> i32))
+(extern loom.region.sched-yield :as "sched_yield" :cc (cc/C) [] (-> i32))
+
+(defn ld [(a i64)] (-> i64) (load (primitive/cast (ptr i64) a)))
+(defn st! [(a i64) (v i64)] (-> void) (store! (primitive/cast (ptr i64) a) v))
+
+;;; ---- locks ------------------------------------------------------------------------
+;;; A region is its thread's, but another thread may make a value in it (a
+;;; worker growing a list the region's thread made): its allocation, and the
+;;; range's chunks, are taken under a lock.
+(defn lock! [(cell (ptr i64))] (-> void)
+  (let [(mut spins) 0]
+    (while (!= (atomic/cas cell 0 1) 0)
+      (set! spins (+ spins 1))
+      (when (> spins 64) (loom.region.sched-yield) (set! spins 0)))
+    (do)))
+(defn unlock! [(cell (ptr i64))] (-> void) (atomic/store cell 0) (do))
+
+;;; ---- the reserved range ---------------------------------------------------------
+;;; Regions take chunks of 1 MB from one reserved range of 64 GB, so the
+;;; region an address is in is a table's entry: the region owning its chunk.
+(defn chunk-shift [] (-> i64) 20)
+(defn chunk-bytes [] (-> i64) 1048576)
+(defn chunk-count [] (-> i64) 65536)
+
+(defstruct Region
+  [(lock i64)
+   (depth i64)
+   ;; while above 0, values are made in the process, as outside any region
+   ;; (suspend!): work whose values outlive every region, a module's loading
+   (suspended i64)
+   (parent (ptr Region))
+   (chunks (ArrayList i64))
+   (next i64)
+   (end i64)
+   (entries (ArrayList Entry))])
+
+;;; A store into something older: the slot (a field's address, or a list's
+;;; element by its cell and index), and what copies the slot's value.
+(defstruct Entry [(slot i64) (cell i64) (index i64) (evacuate i64) (depth i64)])
+
+(defstruct Space
+  [(lock i64)
+   (base i64)
+   (table i64)
+   (top i64)
+   (free (ArrayList i64))
+   (debug bool)
+   ;; debug: the chunks given back, unreadable, until 20000 more are
+   (held (ArrayList i64))
+   ;; LOOM_REGION_STATS: what regions did, said every 200 outermost ends
+   (stats bool)
+   (regions i64)
+   (entries i64)
+   (cells i64)
+   (copied i64)
+   (chunks i64)])
+
+(defn space [] (-> (ptr Space)) (primitive/alloc-static Space))
+
+(defn space-ready [] (-> (ptr Space))
+  (let [s (space)]
+    (when (= (.base (load s)) 0)
+      (let [base (primitive/cast i64 (loom.region.mmap (primitive/cast (ptr u8) 0) (* (chunk-count) (chunk-bytes)) 3 (os/os-pick 0x22 0x1002 0) -1 0))
+            table (primitive/cast i64 (loom.region.mmap (primitive/cast (ptr u8) 0) (* (chunk-count) 8) 3 (os/os-pick 0x22 0x1002 0) -1 0))]
+        (when (or (= base -1) (= table -1)) (panic "regions: the system refused the reserved range"))
+        (store! (field s base) base)
+        (store! (field s table) table)
+        (store! (field s free) (ArrayList::new [i64] (malloc-allocator)))
+        (store! (field s held) (ArrayList::new [i64] (malloc-allocator)))
+        (let [d (primitive/cast i64 (loom.region.getenv c"LOOM_REGION_DEBUG"))]
+          (store! (field s debug) (!= d 0)))
+        (store! (field s stats) (!= (primitive/cast i64 (loom.region.getenv c"LOOM_REGION_STATS")) 0))))
+    s))
+
+;;; The region holding ADDRESS, or null: an address no region holds is the
+;;; process's (malloc, a static, a stack).
+(defn region-of [(address i64)] (-> (ptr Region))
+  (let [s (space)
+        base (.base (load s))]
+    (if (or (= base 0) (or (< address base) (>= address (+ base (* (chunk-count) (chunk-bytes))))))
+        (primitive/cast (ptr Region) 0)
+        (primitive/cast (ptr Region) (ld (+ (.table (load s)) (* (>> (- address base) (chunk-shift)) 8)))))))
+
+(defn depth-of [(address i64)] (-> i64)
+  (let [r (region-of address)]
+    (if (= (primitive/cast i64 r) 0) 0 (.depth (load r)))))
+
+;;; N contiguous chunks for R.
+(defn take-chunks! [(r (ptr Region)) (n i64)] (-> i64)
+  (lock! (field (space-ready) lock))
+  (let [out (take-chunks-locked! r n)]
+    (unlock! (field (space) lock))
+    out))
+
+(defn take-chunks-locked! [(r (ptr Region)) (n i64)] (-> i64)
+  (let [s (space-ready)
+        free (field s free)
+        first (if (and (= n 1) (> (len (load free)) 0))
+                  (match (pop! free) (Some [c] c) (None [] -1))
+                  (let [t (.top (load s))]
+                    (when (> (+ t n) (chunk-count)) (panic "regions: the reserved range is full"))
+                    (store! (field s top) (+ t n))
+                    t))
+        base (.base (load s))]
+    (store! (field s chunks) (+ (.chunks (load s)) n))
+    (for i (range 0 n)
+      (st! (+ (.table (load s)) (* (+ first i) 8)) (primitive/cast i64 r))
+      (push! (field r chunks) (+ first i)))
+    (+ base (* first (chunk-bytes)))))
+
+;;; ---- the thread's regions ---------------------------------------------------------
+;;; Each thread's innermost region is the value of a pthread key (its key
+;;; plus one, 0 until the first is begun), null outside any.
+(defn key-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+
+(defn region-key [] (-> i64)
+  (let [cell (key-cell)
+        k (atomic/read cell)]
+    (if (!= k 0)
+        (- k 1)
+        (let [(mut made) 0]
+          (when (!= (loom.region.key-create (mut made) (primitive/cast (ptr i8) 0)) (: 0 i32))
+            (panic "regions: cannot make the key of threads' regions"))
+          (let [seen (atomic/cas cell 0 (+ made 1))]
+            (if (= seen 0)
+                made
+                (do (loom.region.key-delete made) (- seen 1))))))))
+
+(defn current [] (-> (ptr Region))
+  (let [k (atomic/read (key-cell))]
+    (primitive/cast (ptr Region) (if (= k 0) 0 (loom.region.getspecific (- k 1))))))
+
+;;; Whether values are made in this thread's innermost region now: there is
+;;; one, and it is not suspended.
+(defn making? [] (-> bool)
+  (let [r (current)]
+    (and (!= (primitive/cast i64 r) 0) (= (.suspended (load r)) 0))))
+
+;;; Whether this thread's regions are suspended: values made in the process
+;;; while regions are open, each one's fields remembered as stores (box).
+(defn suspended? [] (-> bool)
+  (let [r (current)]
+    (and (!= (primitive/cast i64 r) 0) (> (.suspended (load r)) 0))))
+
+;;; Values made in the process from now until resume!, whatever regions are
+;;; open: for work whose values outlive them all, made where they are kept
+;;; rather than copied out. The innermost region's address, or 0 outside any.
+(defn suspend! [] (-> i64)
+  (let [r (current)]
+    (when (!= (primitive/cast i64 r) 0)
+      (store! (field r suspended) (+ (.suspended (load r)) 1)))
+    (primitive/cast i64 r)))
+
+;;; The suspension TOKEN (suspend!) began, over.
+(defn resume! [(token i64)] (-> void)
+  (when (!= token 0)
+    (let [r (primitive/cast (ptr Region) token)]
+      (when (!= (primitive/cast i64 (current)) token)
+        (panic "regions: resumed in another region than was suspended"))
+      (store! (field r suspended) (- (.suspended (load r)) 1))))
+  (do))
+
+;;; The depth of this thread's innermost region, 0 outside any.
+(defn current-depth [] (-> i64)
+  (let [r (current)] (if (= (primitive/cast i64 r) 0) 0 (.depth (load r)))))
+
+(defn set-current! [(r (ptr Region))] (-> void)
+  (loom.region.setspecific (region-key) (primitive/cast i64 r))
+  (do))
+
+;;; BYTES aligned to ALIGN where values are made now: the current region,
+;;; else malloc.
+(defn allocate [(bytes i64) (align i64)] (-> i64)
+  (let [r (current)]
+    (if (not (making?))
+        (primitive/cast i64 (alloc/malloc bytes))
+        (allocate-in r bytes align))))
+
+(defn allocate-in [(r (ptr Region)) (bytes i64) (align i64)] (-> i64)
+  (lock! (field r lock))
+  (let [out (allocate-in-locked r bytes align)]
+    (unlock! (field r lock))
+    out))
+
+(defn allocate-in-locked [(r (ptr Region)) (bytes i64) (align i64)] (-> i64)
+  (let [al (if (< align 8) 8 align)
+        at (& (+ (.next (load r)) (- al 1)) (- 0 al))]
+    (if (<= (+ at bytes) (.end (load r)))
+        (do (store! (field r next) (+ at bytes)) at)
+        (let [n (/ (+ bytes (- (chunk-bytes) 1)) (chunk-bytes))
+              start (take-chunks! r n)]
+          (store! (field r next) (+ start bytes))
+          (store! (field r end) (+ start (* n (chunk-bytes))))
+          start))))
+
+;;; A region is an allocator: what is made in it goes with it.
+(impl alloc/Allocator Region
+  (allocate [(self (ptr Region)) (request (ref AllocRequest))] (-> (Option (ptr i8)))
+    (Some (primitive/cast (ptr i8) (allocate-in self (load (field request bytes)) (load (field request align))))))
+  (resize [(self (ptr Region)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> bool)
+    false)
+  (remap [(self (ptr Region)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))]
+         (-> (Option (ptr i8)))
+    (let [n (load (field new bytes))
+          o (load (field old bytes))
+          q (allocate-in self n (load (field new align)))]
+      (loom.region.memcpy (primitive/cast (ptr u8) q) (primitive/cast (ptr u8) memory) (if (< o n) o n))
+      (Some (primitive/cast (ptr i8) q))))
+  (deallocate [(self (ptr Region)) (memory (ptr i8)) (request (ref AllocRequest))] (-> i64)
+    0))
+
+;;; What allocates in R (the process's malloc for none).
+(defn allocator-of [(r (ptr Region))] (-> (dyn Allocator))
+  (if (= (primitive/cast i64 r) 0) (malloc-allocator) (primitive/make-dyn alloc/Allocator r)))
+
+;;; The region at DEPTH among the thread's, or null for the process.
+(defn region-at-depth [(depth i64)] (-> (ptr Region))
+  (let [(mut r) (current)]
+    (while (and (!= (primitive/cast i64 r) 0) (> (.depth (load r)) depth))
+      (set! r (.parent (load r))))
+    r))
+
+(defn allocator-at [(depth i64)] (-> (dyn Allocator)) (allocator-of (region-at-depth depth)))
+
+;;; Allocation in a region at DEPTH or the process: where a copy goes.
+(defn allocate-at [(depth i64) (bytes i64) (align i64)] (-> i64)
+  (let [(mut r) (current)]
+    (while (and (!= (primitive/cast i64 r) 0) (> (.depth (load r)) depth))
+      (set! r (.parent (load r))))
+    (if (= (primitive/cast i64 r) 0)
+        (primitive/cast i64 (alloc/malloc bytes))
+        (allocate-in r bytes align))))
+
+(defn begin! [] (-> i64)
+  (space-ready)
+  (let [parent (current)
+        depth (if (= (primitive/cast i64 parent) 0) 1 (+ (.depth (load parent)) 1))
+        r (alloc/box! (malloc-allocator) Region
+                      (Region :lock 0 :depth depth :suspended 0 :parent parent
+                              :chunks (ArrayList::new [i64] (malloc-allocator))
+                              :next 0 :end 0
+                              :entries (ArrayList::new [Entry] (malloc-allocator))))]
+    (set-current! r)
+    depth))
+
+;;; ---- headers ---------------------------------------------------------------------
+;;; A record's or data value's cell: where it was copied to (0 until it is),
+;;; its identity, and the function that copies it; the value after them.
+(defn header-bytes [] (-> i64) 24)
+(defn forward-of [(p i64)] (-> i64) (ld (- p 24)))
+(defn identity-of [(p i64)] (-> i64) (ld (- p 16)))
+(defn evacuator-of [(p i64)] (-> i64) (ld (- p 8)))
+
+(defn identities [] (-> (ptr i64)) (primitive/alloc-static i64))
+;;; A fresh identity, whatever thread asks.
+(defn next-identity [] (-> i64) (+ (atomic/add (identities) 1) 1))
+
+;;; A cell for a value of BYTES, its header filled.
+(defn new-cell [(bytes i64) (evacuate i64)] (-> i64)
+  (let [p (+ (allocate (+ bytes (header-bytes)) 8) (header-bytes))
+        id (next-identity)]
+    (st! (- p 24) 0)
+    (st! (- p 16) id)
+    (st! (- p 8) evacuate)
+    p))
+
+;;; A copy of the cell P (a value of BYTES) at DEPTH, the identity kept;
+;;; the old cell forwarded to it.
+(defn copy-cell [(p i64) (bytes i64) (depth i64)] (-> i64)
+  (let [s (space)]
+    (store! (field s cells) (+ (.cells (load s)) 1))
+    (store! (field s copied) (+ (.copied (load s)) bytes)))
+  (let [q (+ (allocate-at depth (+ bytes (header-bytes)) 8) (header-bytes))]
+    (loom.region.memcpy (primitive/cast (ptr u8) (- q 24)) (primitive/cast (ptr u8) (- p 24)) (+ bytes (header-bytes)))
+    (st! (- q 24) 0)
+    (st! (- p 24) q)
+    q))
+
+;;; ---- evacuating ------------------------------------------------------------------
+;;; An evacuator: (fn [slot target] i64). With TARGET a depth, the value at
+;;; SLOT copied, as far as it lies in the region ending (the current one),
+;;; into the region at TARGET (or the process), the slot rewritten to the
+;;; copy; what lies in a region between them, still going, is left where it
+;;; is, and the answer is that region's depth (0 when none is): whoever
+;;; holds the slot remembers it there (evacuate-slot), as a store into it
+;;; would have been, and that region's end copies it once, for every holder.
+;;; Copied now, it would be two values, the region going on with the one
+;;; left. With TARGET -1, the depth of the deepest region the value at SLOT
+;;; reaches directly (0 when none).
+(defn evacuator-type [] (-> Code) `(fnptr (cc/C) [i64 i64] i64))
+
+;;; A pointer to a record's cell.
+(defn evacuate-pointer [(slot i64) (target i64)] (-> i64)
+  (let [p (ld slot)]
+    (if (= p 0)
+        0
+        (let [d (depth-of p)]
+          (cond (< target 0) d
+                (<= d target) 0
+                (< d (current-depth)) d
+                :else
+                  (let [f (forward-of p)]
+                    (if (!= f 0)
+                        (do (st! slot f) 0)
+                        (let [ev (primitive/cast (fnptr (cc/C) [i64 i64] i64) (primitive/cast (ptr i8) (evacuator-of p)))
+                              q (primitive/call-ptr ev p target)]
+                          (st! slot q)
+                          0))))))))
+
+;;; Text: its bytes, copied (texts have no identity to keep).
+(defn evacuate-text [(slot i64) (target i64)] (-> i64)
+  (let [p (ld slot)
+        n (ld (+ slot 8))
+        d (depth-of p)]
+    (cond (< target 0) d
+          (<= d target) 0
+          :else
+            (let [q (allocate-at target (if (= n 0) 1 n) 1)]
+              (loom.region.memcpy (primitive/cast (ptr u8) q) (primitive/cast (ptr u8) p) n)
+              (st! slot q)
+              0))))
+
+;;; An optional pointer (a record's, a list's, a map's: one word each).
+;;; Its payload follows its tag word (types.loom: payload_offsets).
+;;; A diagnostic: its message.
+(defn evacuate-diag [(slot i64) (target i64)] (-> i64)
+  (evacuate-text (primitive/cast i64 (field (primitive/cast (ptr Diag) slot) msg)) target))
+
+;;; A pointer or slice that is to no region's memory: none is, which a value
+;;; kept past its region would break.
+(defn check-unheld [(slot i64) (target i64)] (-> i64)
+  (let [d (depth-of (ld slot))]
+    (cond (< target 0) d
+          (> d target) (panic "regions: a pointer into a region (not a record's, a list's, a map's or text) is kept past it")
+          :else 0)))
+
+;;; A result: its tag tells which payload, after it, it holds.
+;;; ---- optional and fallible values ------------------------------------------
+;;; An optional or fallible value's evacuator is a descriptor's address, plus
+;;; one (code is never at an odd one): which it is, its payloads' evacuators
+;;; and where each lies after the tag, interned so the same type's is the
+;;; same word. Its tag is read through a view whose payloads are bytes: a
+;;; sum's tag is laid out alike whatever its payloads.
+(defstruct Composite [(kind i64) (a i64) (b i64) (oa i64) (ob i64)])
+(defn composite-option [] (-> i64) 1)
+(defn composite-result [] (-> i64) 2)
+
+(defn composites [] (-> (ptr (ArrayList i64))) (primitive/alloc-static (ArrayList i64)))
+(defn composites-lock [] (-> (ptr i64)) (primitive/alloc-static i64))
+
+(defn composite [(kind i64) (a i64) (b i64) (oa i64) (ob i64)] (-> i64)
+  (lock! (composites-lock))
+  (let [xs (composites)
+        (mut found) 0]
+    (when (= (.cap (load xs)) 0) (store! xs (ArrayList::new [i64] (malloc-allocator))))
+    (for i (range 0 (len (load xs)))
+      (let [d (primitive/cast (ptr Composite) (get (load xs) i))]
+        (when (and (= found 0) (= (.kind (load d)) kind) (= (.a (load d)) a) (= (.b (load d)) b)
+                   (= (.oa (load d)) oa) (= (.ob (load d)) ob))
+          (set! found (primitive/cast i64 d)))))
+    (when (= found 0)
+      (let [d (primitive/cast (ptr Composite) (alloc/malloc (primitive/sizeof Composite)))]
+        (store! d (Composite :kind kind :a a :b b :oa oa :ob ob))
+        (push! xs (primitive/cast i64 d))
+        (set! found (primitive/cast i64 d))))
+    (unlock! (composites-lock))
+    (+ found 1)))
+
+;;; The descriptor's evacuator kept in CELL (one per type), made once.
+(defn cached-composite [(cell (ptr i64)) (kind i64) (a i64) (b i64) (oa i64) (ob i64)] (-> i64)
+  (let [seen (atomic/read cell)]
+    (if (!= seen 0)
+        seen
+        (let [made (composite kind a b oa ob)]
+          (atomic/store cell made)
+          made))))
+
+(defn some? [(slot i64)] (-> bool)
+  (match (load (primitive/cast (ptr (Option u8)) slot)) (Some [_] true) (None [] false)))
+(defn ok? [(slot i64)] (-> bool)
+  (match (load (primitive/cast (ptr (Result u8 u8)) slot)) (Ok [_] true) (Err [_] false)))
+
+(defn evacuate-composite [(d (ptr Composite)) (slot i64) (target i64)] (-> i64)
+  (let [x (load d)]
+    (if (= (.kind x) (composite-option))
+        (if (some? slot) (call-evacuator (.a x) (+ slot (.oa x)) target) 0)
+        (if (ok? slot) (call-evacuator (.a x) (+ slot (.oa x)) target) (call-evacuator (.b x) (+ slot (.ob x)) target)))))
+
+
+(defn element-ref [T] [(slot (ref T))] (-> (ref T)) slot)
+
+;;; Which evacuator a slot of a type takes, by the type (0 for a value no
+;;; region holds part of). Every type a Loom value can have says: a type
+;;; without an impl is refused where a value of it is stored, rather than
+;;; kept past its region unseen.
+(deftrait Kept [Self] (evacuator [(x Self)] (-> i64)))
+(defn address-of-fn [(f (fnptr (cc/C) [i64 i64] i64))] (-> i64) (primitive/cast i64 (primitive/cast (ptr i8) f)))
+(defn pointer-evacuator [] (-> i64) (address-of-fn (primitive/fnptr-of evacuate-pointer)))
+
+(impl Kept i8 (evacuator [(x i8)] (-> i64) 0))
+(impl Kept i16 (evacuator [(x i16)] (-> i64) 0))
+(impl Kept i32 (evacuator [(x i32)] (-> i64) 0))
+(impl Kept i64 (evacuator [(x i64)] (-> i64) 0))
+(impl Kept u8 (evacuator [(x u8)] (-> i64) 0))
+(impl Kept u16 (evacuator [(x u16)] (-> i64) 0))
+(impl Kept u32 (evacuator [(x u32)] (-> i64) 0))
+(impl Kept u64 (evacuator [(x u64)] (-> i64) 0))
+(impl Kept f32 (evacuator [(x f32)] (-> i64) 0))
+(impl Kept f64 (evacuator [(x f64)] (-> i64) 0))
+(impl Kept bool (evacuator [(x bool)] (-> i64) 0))
+(impl Kept (slice u8) (evacuator [(x (slice u8))] (-> i64) (address-of-fn (primitive/fnptr-of evacuate-text))))
+;;; A pointer that is no record's (a library value's, a cell of the
+;;; process's): nothing a region holds, which is checked.
+(impl [T] Kept (ptr T) (evacuator [(x (ptr T))] (-> i64) (address-of-fn (primitive/fnptr-of check-unheld))))
+;;; A slice of anything but text: never into a region, which is checked.
+(impl [T] Kept (slice T) (evacuator [(x (slice T))] (-> i64) (address-of-fn (primitive/fnptr-of check-unheld))))
+;;; An optional or fallible value: its payloads, after its tag, by their
+;;; types' evacuators (a descriptor's, made once for the type).
+(impl [(T Kept)] Kept (Option T)
+  (evacuator [(x (Option T))] (-> i64)
+    (let [ev (evacuator-for [T])]
+      (if (= ev 0)
+          0
+          (cached-composite (primitive/alloc-static i64) (composite-option) ev 0 (field-start [T] 8) 0)))))
+(impl [(T Kept) (E Kept)] Kept (Result T E)
+  (evacuator [(x (Result T E))] (-> i64)
+    (let [ok (evacuator-for [T])
+          err (evacuator-for [E])]
+      (if (and (= ok 0) (= err 0))
+          0
+          (cached-composite (primitive/alloc-static i64) (composite-result) ok err (field-start [T] 8) (field-start [E] 8))))))
+(impl Kept Diag (evacuator [(x Diag)] (-> i64) (address-of-fn (primitive/fnptr-of evacuate-diag))))
+;;; A Coil list a Loom value holds by value: its elements never a region's.
+(impl [T] Kept (ArrayList T) (evacuator [(x (ArrayList T))] (-> i64) (address-of-fn (primitive/fnptr-of check-unheld))))
+;;; A function pointer: code, no region's.
+(impl [R] Kept (fnptr (cc/C) [] R) (evacuator [(x (fnptr (cc/C) [] R))] (-> i64) 0))
+(impl [A R] Kept (fnptr (cc/C) [A] R) (evacuator [(x (fnptr (cc/C) [A] R))] (-> i64) 0))
+(impl [A B R] Kept (fnptr (cc/C) [A B] R) (evacuator [(x (fnptr (cc/C) [A B] R))] (-> i64) 0))
+(impl [A B C R] Kept (fnptr (cc/C) [A B C] R) (evacuator [(x (fnptr (cc/C) [A B C] R))] (-> i64) 0))
+(impl [A B C D R] Kept (fnptr (cc/C) [A B C D] R) (evacuator [(x (fnptr (cc/C) [A B C D] R))] (-> i64) 0))
+(impl [A B C D E R] Kept (fnptr (cc/C) [A B C D E] R) (evacuator [(x (fnptr (cc/C) [A B C D E] R))] (-> i64) 0))
+(impl [A B C D E F R] Kept (fnptr (cc/C) [A B C D E F] R) (evacuator [(x (fnptr (cc/C) [A B C D E F] R))] (-> i64) 0))
+(impl [A B C D E F G R] Kept (fnptr (cc/C) [A B C D E F G] R) (evacuator [(x (fnptr (cc/C) [A B C D E F G] R))] (-> i64) 0))
+(impl [A B C D E F G H R] Kept (fnptr (cc/C) [A B C D E F G H] R) (evacuator [(x (fnptr (cc/C) [A B C D E F G H] R))] (-> i64) 0))
+
+;;; A record or data type's: its cell's function (Headed). The Loom compiler
+;;; writes, for each, Headed, and Kept for a pointer to it, an option of one
+;;; and the value itself.
+(deftrait Headed [Self]
+  (cell-evacuator [(x Self)] (-> i64))
+  (fields-evacuator [(x Self)] (-> i64)))
+
+(defn evacuator-for [(T Kept)] [] (-> i64) (evacuator (primitive/zeroed T)))
+
+(defn call-evacuator [(ev i64) (slot i64) (target i64)] (-> i64)
+  (cond (= ev 0) 0
+        (= (& ev 1) 1) (evacuate-composite (primitive/cast (ptr Composite) (- ev 1)) slot target)
+        :else (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64 i64] i64) (primitive/cast (ptr i8) ev)) slot target)))
+
+;;; A slot of type T: copied out as far as it lies deeper than TARGET.
+(defn evacuate-slot [(T Kept)] [(slot (ptr T)) (target i64)] (-> i64)
+  (slot-step (evacuator-for [T]) (primitive/cast i64 slot) target))
+
+;;; The slot SLOT, of evacuator EV, as TARGET asks: at a depth, copied out
+;;; (0); at -1, the deepest region it reaches; at -2 (a cell made while
+;;; regions are suspended, made!), remembered where it reaches deeper than
+;;; its cell (0).
+(defn slot-step [(ev i64) (slot i64) (target i64)] (-> i64)
+  (cond (>= target 0) (do (left! (call-evacuator ev slot target) slot 0 0 ev target) 0)
+        (= target -1) (call-evacuator ev slot -1)
+        :else (let [d (call-evacuator ev slot -1)
+                    holder (depth-of slot)]
+                (when (> d holder) (remember! (region-at d) slot 0 0 ev holder))
+                0)))
+
+;;; The deeper of two depths.
+(defn deeper [(a i64) (b i64)] (-> i64) (if (> a b) a b))
+
+;;; A slot evacuated into TARGET still reaching the region at LEFT, going on
+;;; (an evacuator's answer): remembered there, held at TARGET. The slot is a
+;;; field's (SLOT), or element INDEX of the list body CELL.
+(defn left! [(left i64) (slot i64) (cell i64) (index i64) (ev i64) (target i64)] (-> void)
+  (when (and (> left 0) (>= target 0))
+    (remember! (region-at left) slot cell index ev target))
+  (do))
+
+;;; A record allocated where values are made now.
+(defn box [(T Headed)] [(v T)] (-> (ptr T))
+  (let [p (primitive/cast (ptr T) (new-cell (primitive/sizeof T) (cell-evacuator (primitive/zeroed T))))]
+    (store! p v)
+    (made! (fields-evacuator (primitive/zeroed T)) (primitive/cast i64 p))
+    p))
+
+;;; A cell just made at P, whose fields' evacuator is EV: made while regions
+;;; are suspended, it is in the process, and what its fields reach in a
+;;; region is remembered, as a store of each would have been.
+(defn made! [(ev i64) (p i64)] (-> void)
+  (when (suspended?) (call-evacuator ev p -2))
+  (do))
+
+;;; ---- stores --------------------------------------------------------------------
+;;; V stored at SLOT; remembered when V reaches a region deeper than SLOT's.
+(defn write! [(T Kept)] [(slot (ptr T)) (v T)] (-> void)
+  (store! slot v)
+  (let [ev (evacuator-for [T])]
+    (when (!= ev 0)
+      (let [r (current)]
+        (when (!= (primitive/cast i64 r) 0)
+          (let [d (call-evacuator ev (primitive/cast i64 slot) -1)
+                holder (depth-of (primitive/cast i64 slot))]
+            (when (> d holder)
+              (remember! (region-at d) (primitive/cast i64 slot) 0 0 ev holder)))))))
+  (do))
+
+(defn region-at [(depth i64)] (-> (ptr Region))
+  (let [(mut r) (current)]
+    (while (> (.depth (load r)) depth) (set! r (.parent (load r))))
+    r))
+
+(defn remember! [(r (ptr Region)) (slot i64) (cell i64) (index i64) (ev i64) (depth i64)] (-> void)
+  (store! (field (space) entries) (+ (.entries (load (space))) 1))
+  (push! (field r entries) (Entry :slot slot :cell cell :index index :evacuate ev :depth depth))
+  (do))
+
+;;; ---- ending ----------------------------------------------------------------------
+;;; The current region ended: what its stores keep copied out, oldest
+;;; holder first, then V, the region's value, into its parent; its chunks
+;;; given back.
+(defn end! [(T Kept)] [(v T)] (-> T)
+  (let [r (current)
+        parent-depth (- (.depth (load r)) 1)
+        entries (field r entries)
+        n (len (load entries))
+        (mut out) v]
+    ;; Oldest holder first: a value two holders reach goes to the older.
+    (let [(mut d) 0]
+      (while (<= d parent-depth)
+        (for i (range 0 n)
+          (let [e (get (load entries) i)]
+            (when (= (.depth e) d)
+              (left! (call-evacuator (.evacuate e) (entry-slot e) d) (.slot e) (.cell e) (.index e) (.evacuate e) d))))
+        (set! d (+ d 1))))
+    ;; Into the depth the code it returns to makes values at: the
+    ;; process's, when the parent is suspended.
+    (evacuate-slot [T] (mut out) (if (and (!= (primitive/cast i64 (.parent (load r))) 0)
+                                          (> (.suspended (load (.parent (load r)))) 0))
+                                     0
+                                     parent-depth))
+    (set-current! (.parent (load r)))
+    (let [s (space)]
+      (store! (field s regions) (+ (.regions (load s)) 1))
+      (when (and (.stats (load s)) (= parent-depth 0) (= (% (.regions (load s)) 200) 0))
+        (eprintln "regions {}: {} entries, {} cells copied, {} MB copied, {} chunks taken"
+                  (.regions (load s)) (.entries (load s)) (.cells (load s)) (/ (.copied (load s)) 1048576) (.chunks (load s)))))
+    (release! r)
+    out))
+
+;;; Every region this thread has begun ended, innermost first, as the work
+;;; in them ends with no value (a compile ending on a thread of its own):
+;;; what it stored where it outlives them copied out, the rest given back.
+(defn unwind! [] (-> void)
+  (while (!= (primitive/cast i64 (current)) 0) (end! [i64] 0))
+  (do))
+
+;;; Where an entry's value is now: its field, or its list's element.
+(defn entry-slot [(e Entry)] (-> i64)
+  (if (= (.cell e) 0)
+      (.slot e)
+      (let [b (primitive/cast (ptr (ListBody u8)) (.cell e))]
+        (+ (primitive/cast i64 (.data (.items (load b)))) (* (.index e) (.size (load b)))))))
+
+;;; Element INDEX of the list body CELL (a list's, or a map's values) set:
+;;; remembered when what it holds reaches a region deeper than the list's.
+(defn element-written! [(cell i64) (index i64)] (-> void)
+  (let [b (primitive/cast (ptr (ListBody u8)) cell)
+        ev (.element (load b))]
+    (when (and (!= ev 0) (!= (primitive/cast i64 (current)) 0))
+      (let [slot (+ (primitive/cast i64 (.data (.items (load b)))) (* index (.size (load b))))
+            d (call-evacuator ev slot -1)
+            holder (depth-of cell)]
+        (when (> d holder)
+          (remember! (region-at d) 0 cell index ev holder)))))
+  (do))
+
+(defn remove-first! [(xs (ptr (ArrayList i64)))] (-> void)
+  (let [n (len (load xs))]
+    (for i (range 1 n) (set! xs (- i 1) (get (load xs) i)))
+    (store! (field xs len) (- n 1)))
+  (do))
+
+(defn release! [(r (ptr Region))] (-> void)
+  (lock! (field (space) lock))
+  (release-locked! r)
+  (unlock! (field (space) lock))
+  (do))
+
+(defn release-locked! [(r (ptr Region))] (-> void)
+  (let [s (space)
+        base (.base (load s))]
+    (for c (load (field r chunks))
+      (st! (+ (.table (load s)) (* c 8)) 0)
+      (let [at (primitive/cast (ptr u8) (+ base (* c (chunk-bytes))))]
+        (if (.debug (load s))
+            ;; Unreadable while 20000 more chunks are given back: a value a
+            ;; region's end left behind faults where it is read.
+            (do (loom.region.mprotect at (chunk-bytes) 0)
+                (push! (field s held) c)
+                (when (> (len (load (field s held))) 20000)
+                  (let [oldest (get (load (field s held)) 0)
+                        oat (primitive/cast (ptr u8) (+ base (* oldest (chunk-bytes))))]
+                    (loom.region.mprotect oat (chunk-bytes) 3)
+                    (loom.region.madvise oat (chunk-bytes) (os/os-pick 4 7 0))
+                    (remove-first! (field s held))
+                    (push! (field s free) oldest))))
+            (do (loom.region.madvise at (chunk-bytes) (os/os-pick 4 7 0))
+                (push! (field s free) c))))))
+  (ArrayList::free! (field r chunks))
+  (ArrayList::free! (field r entries))
+  (alloc/destroy [Region] (malloc-allocator) r)
+  (do))
+
+;;; ---- lists and maps -----------------------------------------------------------
+;;; A list's body is a cell: its elements, the evacuator of one and its size.
+;;; A map's: its keys, each to the index of its value, and its values, kept
+;;; as a list's elements are, so a value's slot is its index, whatever the
+;;; keys' table does.
+(defstruct ListBody [T] [(items (ArrayList T)) (element i64) (size i64)])
+(defstruct MapBody [K V] [(keys (HashMap K i64)) (values (ptr (ListBody V))) (text-keys bool)])
+
+(defn list-body-bytes [] (-> i64) (primitive/sizeof (ListBody u8)))
+(defn map-body-bytes [] (-> i64) (primitive/sizeof (MapBody i64 u8)))
+(defn list-evacuator [] (-> i64) (address-of-fn (primitive/fnptr-of evacuate-list-body)))
+(defn map-evacuator [] (-> i64) (address-of-fn (primitive/fnptr-of evacuate-map-body)))
+
+;;; The elements of A (a list's or map's) copied to a buffer at TARGET, each
+;;; then copied out by EV.
+(defn move-elements! [(cell i64) (a (ptr (ArrayList u8))) (size i64) (ev i64) (target i64)] (-> void)
+  (let [n (.len (load a))
+        bytes (* n size)
+        old (primitive/cast i64 (.data (load a)))
+        buf (if (= n 0) 0 (allocate-at target bytes 8))]
+    (when (> n 0) (loom.region.memcpy (primitive/cast (ptr u8) buf) (primitive/cast (ptr u8) old) bytes))
+    (store! (field a data) (primitive/cast (ptr u8) buf))
+    (store! (field a cap) n)
+    (store! (field a alc) (allocator-at target))
+    (when (!= ev 0)
+      (for i (range 0 n) (left! (call-evacuator ev (+ buf (* i size)) target) 0 cell i ev target)))
+    (do)))
+
+(defn evacuate-list-body [(p i64) (target i64)] (-> i64)
+  (let [q (copy-cell p (list-body-bytes) target)
+        b (primitive/cast (ptr (ListBody u8)) q)]
+    (move-elements! q (field b items) (.size (load b)) (.element (load b)) target)
+    q))
+
+(defn evacuate-map-body [(p i64) (target i64)] (-> i64)
+  (let [q (copy-cell p (map-body-bytes) target)]
+    (if (.text-keys (load (primitive/cast (ptr (MapBody (slice u8) u8)) q)))
+        (let [b (primitive/cast (ptr (MapBody (slice u8) u8)) q)]
+          (store! (field b keys) (rebuilt-keys [(slice u8)] (field b keys) target)))
+        (let [b (primitive/cast (ptr (MapBody i64 u8)) q)]
+          (store! (field b keys) (rebuilt-keys [i64] (field b keys) target))))
+    ;; Its values are a list's body, the word after its keys either way.
+    (let [slot (primitive/cast i64 (field (primitive/cast (ptr (MapBody i64 u8)) q) values))]
+      (left! (evacuate-pointer slot target) slot 0 0 (pointer-evacuator) target))
+    q))
+
+;;; A table of keys made again at TARGET, the same keys in the same slots:
+;;; as large as the old one before any goes in, so they are in the order the
+;;; old one held them.
+(defn rebuilt-keys [K] [(old (ptr (HashMap K i64))) (target i64)] (-> (HashMap K i64))
+  (let [(mut out) (HashMap::new [K i64] (allocator-at target) (load (field old ops)))]
+    (when (> (cap (load old)) 0) (grow! (mut out) (cap (load old))))
+    (for-entries [k v old] (set! (mut out) (load k) (load v)))
+    out))
+
+;;; ---- what the Loom compiler writes for each record and data type uses ---------
+(defn fn-address [(f (fnptr (cc/C) [i64 i64] i64))] (-> i64) (address-of-fn f))
+(defn record-at [T] [(p i64)] (-> (ptr T)) (primitive/cast (ptr T) p))
+(defn copy-record [T] [(p i64) (target i64)] (-> i64) (copy-cell p (primitive/sizeof T) target))
+;;; Where a variant's field of type T starts, the one before it ending at
+;;; AT: aligned past a word, as a payload lays it out.
+(defn field-start [T] [(at i64)] (-> i64)
+  (let [a (primitive/alignof T)]
+    (if (> a 8) (& (+ at (- a 1)) (- 0 a)) at)))
+;;; The room a payload's field of type T takes: its size, rounded to a word.
+(defn field-bytes [T] [] (-> i64) (& (+ (primitive/sizeof T) 7) -8))
+(defn slot-at [T] [(p i64) (offset i64)] (-> (ptr T)) (primitive/cast (ptr T) (+ p offset)))
