@@ -99,9 +99,10 @@ expect_stdout "run: code-source spells a template's identifier as written; code-
 
 # What a definition depends on is what the checker looked up while checking it:
 # the functions and methods it calls (a method under its function's name), the
-# types it names and where, the fields it reads; and the other way round.
+# types it names and where, the fields it reads; and the other way round. A
+# struct whose array length names a constant depends on the constant.
 expect_stdout "run: a definition's dependencies, and a type's and a field's dependents" \
-  '((main ((trait coil.alloc.Allocator body) (struct coil.alloc.Allocator-dyn body) (function coil.alloc.malloc-allocator body) (struct coil.arraylist.ArrayList body) (trait coil.core.Push body) (function coil.core.Push$coil.arraylist.ArrayList$push! body) (function inherent$coil.arraylist.ArrayList$free! body) (function inherent$coil.arraylist.ArrayList$new body) (function inherent$mt_runcmmethods.Cell$peek body) (function inherent$mt_runcmmethods.Plain$value body) (struct mt_runcmmethods.Cell body) (struct mt_runcmmethods.Fd body) (struct mt_runcmmethods.Plain body) (function mt_runcmmethods.use-pipe body))) (Fd ((mt_runcmmethods.main struct body) (mt_runcmmethods.use-pipe struct declaration body))) (Fd.open ((mt_runcmmethods.use-pipe field body))) (Cell ((inherent$mt_runcmmethods.Cell$peek struct declaration body) (mt_runcmmethods.main struct body))))' \
+  '((main ((trait coil.alloc.Allocator body) (struct coil.alloc.Allocator-dyn body) (function coil.alloc.malloc-allocator body) (struct coil.arraylist.ArrayList body) (trait coil.core.Push body) (function coil.core.Push$coil.arraylist.ArrayList$push! body) (function inherent$coil.arraylist.ArrayList$free! body) (function inherent$coil.arraylist.ArrayList$new body) (function inherent$mt_runcmmethods.Cell$peek body) (function inherent$mt_runcmmethods.Plain$value body) (struct mt_runcmmethods.Cell body) (struct mt_runcmmethods.Fd body) (struct mt_runcmmethods.Plain body) (function mt_runcmmethods.use-pipe body))) (Fd ((mt_runcmmethods.main struct body) (mt_runcmmethods.use-pipe struct declaration body))) (Fd.open ((mt_runcmmethods.use-pipe field body))) (Cell ((inherent$mt_runcmmethods.Cell$peek struct declaration body) (mt_runcmmethods.main struct body))) (WIDTH ((mt_runcmmethods.Row const declaration))))' \
   "$COIL" run $M/run_code_main_deps.coil $M/run_code_main_methods.coil
 
 expect "run: a target that is neither a file nor a namespace" 1 'no such file' "$COIL" run hello
