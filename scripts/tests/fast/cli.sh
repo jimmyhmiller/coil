@@ -778,6 +778,10 @@ EOF
     "$COIL" check "$T/located.coil"
   expect_rc_out 1 'located.coil:7:' "check: after a bare line directive the text is its own" \
     "$COIL" check "$T/located.coil"
+  # The entry is read the same way when the compile does not start from the
+  # library state (a stale state, --debug-checks, a core provider of its own).
+  expect_rc_out 1 'grammar.rules:41:8' "check: a line directive places text without the library state" \
+    env COIL_LIBRARY_STATE=0 "$COIL" check "$T/located.coil"
   printf '%s\n' '(module locpanic)' '(import "coil.panic" :use *)' \
     ';#line "grammar.rules" 40:7' '(defn rule [] (-> i64)' '  (panic "rule failed"))' ';#line' \
     '(defn main [] (-> i64) (rule))' > "$T/locpanic.coil"
