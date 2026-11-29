@@ -11,8 +11,9 @@
 #               a library member, a directory the members glob skips, a
 #               dependency of the workspace's (with C source) and one of a member's.
 #   hermetic/   the hermetic standard-library profile with a core provider.
-#   units/      modules built ahead of time with build-unit (one re-exports the
-#               other's names), and their consumers.
+#   units/      modules built ahead of time with build-unit (one registers a
+#               checker, a transform and a reader provider; one re-exports
+#               another's names), and their consumers.
 #
 # The fixture is copied to a scratch directory first; the tree is never written.
 # The compiler is $COIL (default: `coil` on PATH). Exit status 0 only if every
@@ -335,6 +336,20 @@ case "$RC:$OUT" in
   *) bad "a re-exporting unit passes on nothing its re-export excludes or renames away" "exit $RC: $OUT" ;;
 esac
 
+# A module that registers a checker, a transform and a reader provider builds as a
+# unit; the consumer's compile runs the checker and the transform from the
+# interface, as it would from the module's source.
+run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build-unit dialect.coil -o "$W/dialect-unit"
+expect 0 "unit.o" "build-unit builds a module that registers metaprograms and a reader provider"
+run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build dialect_consumer.coil --unit "$W/dialect-unit" -o "$W/dialect-consumer"
+case "$RC:$OUT" in
+  0:*"the dialect's transform ran"*"the dialect's checker ran"*|0:*"the dialect's checker ran"*"the dialect's transform ran"*)
+    ok "a unit's checker and transform run in its consumer's compile" ;;
+  *) bad "a unit's checker and transform run in its consumer's compile" "exit $RC: $OUT" ;;
+esac
+run "$W" ./dialect-consumer
+expect 0 "" "the consumer of a unit that registers metaprograms links it"
+
 echo "== a flat package"
 # No src/ or tests/: the package directory is the source root, so project-wide
 # commands reach a module beside the entry, not only the entry itself.
@@ -406,6 +421,20 @@ cp "$W/Coil.workspace.toml" "$WS/Coil.toml"
 echo "== hermetic"
 run "$W" "$COIL" run hermetic
 expect 42 "" "run DIR runs a hermetic package whose ambient name comes from a core provider"
+# The core provider prebuilt: its unit's interface carries the `provide-core`.
+cp -R "$W/hermetic" "$W/hermetic-unit"
+cp -R "$W/deps/platform" "$W/deps/platform-unit"
+printf '[package]\nname = "platform"\nentry = "src/core.coil"\n' > "$W/deps/platform-unit/Coil.toml"
+replace "$W/hermetic-unit/Coil.toml" 'platform = { path = "../deps/platform" }' 'platform = { path = "../deps/platform-unit", prebuilt = true }'
+run "$W/hermetic-unit" "$COIL" run
+case "$RC:$OUT" in
+  *"could not be prebuilt"*) bad "a prebuilt core provider supplies its ambient name" "exit $RC: $OUT" ;;
+  42:*) ok "a prebuilt core provider supplies its ambient name" ;;
+  *) bad "a prebuilt core provider supplies its ambient name" "exit $RC: $OUT" ;;
+esac
+[ -f "$W/hermetic-unit/.coil/units/$UNIT_BACKEND/platform/interface.coil" ] \
+  && ok "the core provider was linked as a unit" \
+  || bad "the core provider was linked as a unit" "$(ls -R "$W/hermetic-unit/.coil" 2>&1 | head -20)"
 cp "$W/hermetic/src/main.coil" "$W/hermetic-main.coil"
 printf '(module pfhermetic.main)\n\n(import "coil.io" :as io)\n\n(defn main [] (-> i64)\n  0)\n' > "$W/hermetic/src/main.coil"
 run "$W/hermetic" "$COIL" check

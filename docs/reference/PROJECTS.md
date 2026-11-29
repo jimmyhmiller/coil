@@ -158,10 +158,16 @@ it passes on from source; the re-exported module is compiled by the consumer
 has no process entry: the module's `main` is an ordinary function, public as
 `engine/main` exactly as when the module is imported from source, and the
 consumer's own `main` stays its entry.
+A module's checkers, transforms and `provide-core` act on whoever imports it,
+so the interface carries them as written, with the functions they name (which
+take Code, so they are macros, copied as source). The consumer's compile runs
+them as it would from source; in that program the unit's own module is its
+interface, since its code is already compiled. A `reader-provider` form acts on
+no importer and needs nothing: a reader is compiled from its module's source.
 `build-unit` refuses a module whose metaprograms generate a public generic
-function, macro, computed constant or generic impl, one with a `def` that
-carries annotations (`:params`), and one that registers a checker or transform,
-rather than ship an interface that silently lacks them.
+function, macro, computed constant or generic impl, and one with a `def` that
+carries annotations (`:params`), rather than ship an interface that silently
+lacks them.
 
 To build and use a unit by hand:
 
