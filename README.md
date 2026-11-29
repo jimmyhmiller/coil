@@ -47,13 +47,13 @@ Benchmarks are all awful. There is no fair way to benchmark across languages. Do
 
 **Microbenchmarks.** Show [All](param:coil.microbench.series). Runtimes are relative to C (clang). The dashed line marks 1×. Lower is faster.
 
-![Microbenchmarks PNG](/Users/jimmyhmiller/.ai-markdown/coil-benchmarks/microbenchmarks.png)
+![Microbenchmarks PNG](docs/images/microbenchmarks.png)
 
 
 These kinds of microbench marks are nice in some ways because they can be very similar in terms of implemenation details. But to get at a larger program, I chose implementations of lox.
 
 
-![Lox benchmarks PNG](/Users/jimmyhmiller/.ai-markdown/coil-benchmarks/lox-benchmarks.png)
+![Lox benchmarks PNG](docs/images/lox-benchmarks.png)
 
 
 ## Metaprograms
@@ -67,9 +67,9 @@ I am pro-ai. Coil has been written by me using AI. I've used various models, ite
 ## Backends
 Coil compiles using llvm, but we do have our own backends as well for x86 and arm64. Right now the debug backend is the default. We are actually pretty darn close to parity with o3 for many things, but not enough yet to fully go all in on our optimizing backend yet. But, we are way faster compile time wise. For debug, we do default to our backend because it is both faster compile and runtime.
 
-![Median CPU runtime in milliseconds for LLVM O0 and O3 and coil-backend debug and release](/Users/jimmyhmiller/.ai-markdown/coil-benchmarks/coil-backend-runtime-ms.png)
+![Median CPU runtime in milliseconds for LLVM O0 and O3 and coil-backend debug and release](docs/images/coil-backend-runtime-ms.png)
 
-![Median code generation time in milliseconds for LLVM O0 and O3 and coil-backend debug and release](/Users/jimmyhmiller/.ai-markdown/coil-benchmarks/coil-backend-codegen-ms.png)
+![Median code generation time in milliseconds for LLVM O0 and O3 and coil-backend debug and release](docs/images/coil-backend-codegen-ms.png)
 
 ## Documentation
 Documentation is still a major work in progress. There are llm written and meant to be llm consumed guides in the coil cli. But no hosted api docs and no tutorial yet. Those will come.
