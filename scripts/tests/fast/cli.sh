@@ -510,6 +510,19 @@ section_check() {
   printf '(module const-move)\n(defstruct Owner [(value i64)])\n(impl Drop Owner (drop [(self (mut Owner))] (-> void) 0))\n(defn consume [(o Owner)] (-> i64) (.value o))\n(const TWICE (comptime (let [o (Owner :value 1)] (consume o) (consume o))))\n(defn main [] (-> i64) TWICE)\n' > "$T/const-move.coil"
   expect_rc_out 1 "use of moved value 'o'" \
     "check: a constant's initializer moves an owner once" "$COIL" check "$T/const-move.coil"
+  # Code run at compile time that panics or fails a check fails the compile with an
+  # error at the form, instead of aborting the compiler, on every metaprogram engine:
+  # in memory, a linked dylib (--meta-opt) and the interpreter.
+  printf '(module ct-panic)\n(defn boom [] (-> i64) (panic "no"))\n(const T (comptime (boom)))\n(defn main [] (-> i64) T)\n' > "$T/ct-panic.coil"
+  expect_rc_out 1 "code run at compile time aborted" "check: a panic at compile time is a compile error" \
+    "$COIL" check "$T/ct-panic.coil"
+  expect_rc_out 1 "code run at compile time aborted" "check --meta-opt=1: a panic at compile time is a compile error" \
+    "$COIL" check --meta-opt=1 "$T/ct-panic.coil"
+  expect_rc_out 1 "code run at compile time aborted" "check: an interpreted metaprogram's panic is a compile error" \
+    env COIL_META_INTERP=1 "$COIL" check "$T/ct-panic.coil"
+  printf '(module ct-oob)\n(defn pick [(i i64)] (-> i64) (let [xs [1 2 3]] (get xs i)))\n(const T (comptime (pick 9)))\n(defn main [] (-> i64) T)\n' > "$T/ct-oob.coil"
+  expect_rc_out 1 "code run at compile time aborted" "check --debug-checks: a failed check at compile time is a compile error" \
+    "$COIL" check --debug-checks "$T/ct-oob.coil"
   # A generic body that copies an element out of a slice is refused at the
   # instance whose element type owns something, at the read.
   printf '(module element-copy)\n(defstruct Owner [(value i64)])\n(impl Drop Owner (drop [(self (mut Owner))] (-> void) 0))\n(defn count-all [T] [(xs (slice T))] (-> i64) (let [(mut n) 0] (for x xs (set! n (+ n 1))) n))\n(defn main [] (-> i64) (let [os [(Owner :value 1)]] (count-all os)))\n' > "$T/element-copy.coil"
