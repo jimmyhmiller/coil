@@ -2,13 +2,13 @@
 # What the LLVM IR this compiler writes for tests/ir/*.coil holds: each
 # `;; ir: TEXT` line of a program is in its `emit-llvm` output (`%{p}` stands
 # for any value name), and the program runs alike through LLVM and natively.
-here=$(cd "$(dirname "$0")/../../.." && pwd)
+here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/src/compiler/build/debug/rewrite}"
-cap="$here/src/compiler/tests/capped.sh"
+cap="$here/compiler-tests/capped.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
-for t in "$here"/src/compiler/tests/ir/*.coil; do
+for t in "$here"/compiler-tests/ir/*.coil; do
   name=$(basename "$t" .coil)
   if ! "$cap" "$rewrite" emit-llvm "$t" -o "$tmp/$name.ll" > "$tmp/$name.log" 2>&1; then
     echo "FAIL $name: emit-llvm: $(head -1 "$tmp/$name.log")"; fail=$((fail + 1)); continue

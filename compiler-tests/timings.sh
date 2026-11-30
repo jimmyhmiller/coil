@@ -5,10 +5,10 @@
 # and an indented span name, the phases in order. A compile that fails still
 # prints it; without the flag nothing is printed; a check of several files
 # with --all-files prints each child's table, not its own as well.
-# Usage: src/compiler/tests/timings.sh
-here=$(cd "$(dirname "$0")/../../.." && pwd)
+# Usage: compiler-tests/timings.sh
+here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/src/compiler/build/debug/rewrite}"
-cap="$here/src/compiler/tests/capped.sh"
+cap="$here/compiler-tests/capped.sh"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pass=0; fail=0

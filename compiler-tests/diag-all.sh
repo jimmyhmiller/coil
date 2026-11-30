@@ -4,11 +4,11 @@
 # function it names, `in 'module.f'`, and checks again, until the reference
 # accepts what is left, or names no function, or the two name different
 # ones. Prints each message the two disagree on.
-# Usage: src/compiler/tests/diag-all.sh [-q] [FILE-SUBSTRING]
-here=$(cd "$(dirname "$0")/../../.." && pwd)
+# Usage: compiler-tests/diag-all.sh [-q] [FILE-SUBSTRING]
+here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/src/compiler/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
-cap="$here/src/compiler/tests/capped.sh"
+cap="$here/compiler-tests/capped.sh"
 quiet=
 if [ "${1:-}" = -q ]; then quiet=1; shift; fi
 filter=${1:-}
@@ -32,7 +32,7 @@ for f in compile/*.coil; do
     [ -z "$fn" ] && break
     # The function's own name: what follows the module's last dot.
     name=${fn##*.}
-    python3 -I "$here/src/compiler/tests/remove-defn.py" "$work" "$name" || break
+    python3 -I "$here/compiler-tests/remove-defn.py" "$work" "$name" || break
   done
   rm -f "$work"
 done

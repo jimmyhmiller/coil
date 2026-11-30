@@ -4,10 +4,10 @@
 # spaced brackets (one deleted) and lines (a stray closer put at their
 # start), each answered as the reference answers it: the same output, the
 # same messages, the same status, in plain and --strict modes.
-# Usage: src/compiler/tests/balance.sh [DIR...]
-here=$(cd "$(dirname "$0")/../../.." && pwd)
+# Usage: compiler-tests/balance.sh [DIR...]
+here=$(cd "$(dirname "$0")/.." && pwd)
 bal="${COIL_BALANCE:-$here/src/compiler/build/debug/coil-balance}"
-cap="$here/src/compiler/tests/capped.sh"
+cap="$here/compiler-tests/capped.sh"
 ref="$here"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

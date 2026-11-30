@@ -15,18 +15,18 @@
 # `expect`, the LLVM backend,
 # both as one module and optimized in partitions (src/partitions.logic), each
 # program split however few functions it has.
-# Usage: src/compiler/tests/run.sh [-q] [NAME-SUBSTRING]
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+# Usage: compiler-tests/run.sh [-q] [NAME-SUBSTRING]
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 rewrite="${REWRITE:-$root/src/compiler/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
-cap="$root/src/compiler/tests/capped.sh"
+cap="$root/compiler-tests/capped.sh"
 quiet=0
 if [ "${1:-}" = "-q" ]; then quiet=1; shift; fi
 filter=${1:-}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0; failed=""
-for t in "$root"/src/compiler/tests/programs/*.coil; do
+for t in "$root"/compiler-tests/programs/*.coil; do
   name=$(basename "$t" .coil)
   case "$name" in *"$filter"*) ;; *) continue ;; esac
   expect=$(sed -n 's/^;; expect: //p' "$t" | head -1)

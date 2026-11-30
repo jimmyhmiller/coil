@@ -22,7 +22,8 @@ The compiler is written in languages of its own (the rewrite, merged into this
 repository; [docs/rewrite/README.md](docs/rewrite/README.md) says how to build,
 install and test it, [docs/rewrite/DESIGN.md](docs/rewrite/DESIGN.md) why it
 is shaped as it is, [docs/rewrite/handoff.md](docs/rewrite/handoff.md) what
-has been measured). It is the workspace's member package, `src/compiler`:
+has been measured). It is the package `src/compiler`, a package of its own
+beside the workspace (whose member modules would be named `coil.<member>.*`):
 its `Coil.toml`, its sources in `src/compiler/src/` (`.loom`, `.logic`,
 `.judge`, `.prims`, `.syntax`, `.pretty`, `.object`, `.dwarf`, ...) and the
 languages' compilers in `src/compiler/dsls/`, beside the prelude
@@ -43,7 +44,7 @@ languages' compilers in `src/compiler/dsls/`, beside the prelude
   checkout, no Python in the build.
 - Check a change through the built compiler on real Coil input, accepted and
   refused, against the reference (the compiler before the merge, installed),
-  with source locations: `src/compiler/tests/*.sh` are the suites that compare.
+  with source locations: `compiler-tests/*.sh` are the suites that compare.
 
 ## Live code: the JIT produces code, nothing else
 

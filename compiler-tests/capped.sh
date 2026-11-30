@@ -6,7 +6,7 @@
 # reason on stderr.
 # CAP_ARGV0, when set, is the name the command is run under (its argv[0]),
 # for a wrapper that stands in for the command.
-# Usage: src/compiler/tests/capped.sh COMMAND ARGS...
+# Usage: compiler-tests/capped.sh COMMAND ARGS...
 cap_mb=${CAP_MB:-4096}
 cap_seconds=${CAP_SECONDS:-300}
 # A background job's stdin is /dev/null unless given: the command reads ours.

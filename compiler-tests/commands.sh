@@ -5,15 +5,15 @@
 # output and exit status must be the same, byte for byte. Each command runs
 # on a fresh copy at the same path, so what it writes is gone after and the
 # paths it says are the same.
-# Usage: src/compiler/tests/commands.sh [NAME-SUBSTRING]
-here=$(cd "$(dirname "$0")/../../.." && pwd)
+# Usage: compiler-tests/commands.sh [NAME-SUBSTRING]
+here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/src/compiler/build/debug/rewrite}"
-cap="$here/src/compiler/tests/capped.sh"
+cap="$here/compiler-tests/capped.sh"
 filter=${1:-}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
-for dir in "$here"/src/compiler/tests/commands/*/; do
+for dir in "$here"/compiler-tests/commands/*/; do
   name=$(basename "$dir")
   case "$name" in *"$filter"*) ;; *) continue ;; esac
   work="$tmp/$name"

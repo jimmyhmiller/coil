@@ -3,12 +3,12 @@
 # rewrite, natively and through LLVM (as one module, and optimized in
 # partitions, src/partitions.logic), comparing stdout and exit status with
 # the reference outputs recorded there.
-# Usage: src/compiler/tests/corpus.sh [NAME-SUBSTRING]
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+# Usage: compiler-tests/corpus.sh [NAME-SUBSTRING]
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 corpus="$root/tests/corpus"
 rewrite="${REWRITE:-$root/src/compiler/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
-cap="$root/src/compiler/tests/capped.sh"
+cap="$root/compiler-tests/capped.sh"
 filter=${1:-}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

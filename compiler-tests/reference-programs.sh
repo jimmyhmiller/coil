@@ -3,11 +3,11 @@
 # is built by both compilers and run, and must exit and print the same, or
 # both must reject it with the same first error; each test file runs under
 # `coil test` and `rewrite test`, whose summaries must be the same.
-# Usage: src/compiler/tests/reference-programs.sh [-q] [PATH-SUBSTRING]
-here=$(cd "$(dirname "$0")/../../.." && pwd)
+# Usage: compiler-tests/reference-programs.sh [-q] [PATH-SUBSTRING]
+here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/src/compiler/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
-cap="$here/src/compiler/tests/capped.sh"
+cap="$here/compiler-tests/capped.sh"
 quiet=
 if [ "${1:-}" = -q ]; then quiet=1; shift; fi
 filter=${1:-}

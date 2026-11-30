@@ -4,17 +4,17 @@
 # entry row, the row that ends its prologue, and the places (file, line,
 # column) its rows say its code comes from. Addresses, the order functions
 # are laid out in and the files' numbers are each compiler's own.
-# Usage: src/compiler/tests/debuginfo.sh [PROGRAM.coil...]   (default: tests/debuginfo/*.coil)
-here=$(cd "$(dirname "$0")/../../.." && pwd)
+# Usage: compiler-tests/debuginfo.sh [PROGRAM.coil...]   (default: tests/debuginfo/*.coil)
+here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/src/compiler/build/debug/rewrite}"
-cap="$here/src/compiler/tests/capped.sh"
+cap="$here/compiler-tests/capped.sh"
 # The library the installed reference was built with, for both: the checkout
 # beside this one may have changed since, and its line numbers with it.
 installed_stdlib="$(cd "$(dirname "$(command -v coil)")/../lib/coil/stdlib" 2>/dev/null && pwd)"
 [ -n "$installed_stdlib" ] && export COIL_STDLIB="$installed_stdlib"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-programs=${*:-$here/src/compiler/tests/debuginfo/*.coil}
+programs=${*:-$here/compiler-tests/debuginfo/*.coil}
 pass=0; fail=0
 # Each function's rows as text: "FUNCTION entry FILE LINE COL", "FUNCTION
 # prologue FILE LINE COL", then "FUNCTION place FILE LINE COL" for each

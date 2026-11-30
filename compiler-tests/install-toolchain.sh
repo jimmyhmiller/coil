@@ -4,13 +4,13 @@
 # PREFIX/lib/coil with the standard library it is built against, the prelude,
 # and the compiler SDK a program that imports coil.jit links (this package,
 # with the declarative backend it depends on, at the path its Coil.toml names).
-# Usage: src/compiler/tests/install-toolchain.sh PREFIX [BUILD]
+# Usage: compiler-tests/install-toolchain.sh PREFIX [BUILD]
 # BUILD holds the compiler to install: build/release (coil build --release,
 # the optimized compiler, as the reference installs its own) by default, else
 # build/debug. Its tools are the package's artifacts, in build/debug.
 set -euo pipefail
-here=$(cd "$(dirname "$0")/../../.." && pwd)
-prefix=${1:?usage: src/compiler/tests/install-toolchain.sh PREFIX [BUILD]}
+here=$(cd "$(dirname "$0")/.." && pwd)
+prefix=${1:?usage: compiler-tests/install-toolchain.sh PREFIX [BUILD]}
 if [ -n "${2:-}" ]; then build=$2
 elif [ -f "$here/src/compiler/build/release/rewrite" ]; then build=$here/src/compiler/build/release
 else build=$here/src/compiler/build/debug; fi

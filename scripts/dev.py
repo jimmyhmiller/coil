@@ -29,7 +29,7 @@ def execute(*command: str, env: dict[str, str] | None = None, cwd: Path = ROOT) 
     subprocess.run(command, cwd=cwd, env=env, check=True)
 
 
-# The compiler's package (the workspace's member): its Coil.toml, its sources
+# The compiler's package (a package of its own beside the workspace): its Coil.toml, its sources
 # in src/ and the languages' compilers in dsls/, beside the prelude.
 PACKAGE = ROOT / "src" / "compiler"
 

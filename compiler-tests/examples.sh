@@ -3,11 +3,11 @@
 # by the reference and by the rewrite, run with no input: exit status and
 # output must agree. Each binary has the same name in its own directory, so
 # a program that prints its argv[0] prints the same thing.
-#   src/compiler/tests/examples.sh [name-substring] [--backend native|llvm]
-here=$(cd "$(dirname "$0")/../../.." && pwd)
+#   compiler-tests/examples.sh [name-substring] [--backend native|llvm]
+here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/src/compiler/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
-cap="$here/src/compiler/tests/capped.sh"
+cap="$here/compiler-tests/capped.sh"
 examples="$here/src/examples"
 filter=""
 backend=native

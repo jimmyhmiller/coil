@@ -3,11 +3,11 @@
 # file is a program the reference rejects, checked by both compilers. The
 # reference reports every mistake and this compiler the first, so the first
 # error each gives is compared. A program this compiler accepts is listed.
-# Usage: src/compiler/tests/diag.sh [-q]
-here=$(cd "$(dirname "$0")/../../.." && pwd)
+# Usage: compiler-tests/diag.sh [-q]
+here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/src/compiler/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
-cap="$here/src/compiler/tests/capped.sh"
+cap="$here/compiler-tests/capped.sh"
 quiet=${1:-}
 cd "$here/tests/diag" || exit 1
 same=0; differ=0; accepted=0

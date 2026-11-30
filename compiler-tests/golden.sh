@@ -4,14 +4,14 @@
 # this repository's own diagnostic cases (tests/parity/*.coil), each checked
 # by the reference (`coil`) and by this compiler, whose output and exit
 # status must be the same, byte for byte.
-# Usage: src/compiler/tests/golden.sh [compile|link|no-hang|parity|all] [STEM...]
-here=$(cd "$(dirname "$0")/../../.." && pwd)
+# Usage: compiler-tests/golden.sh [compile|link|no-hang|parity|all] [STEM...]
+here=$(cd "$(dirname "$0")/.." && pwd)
 set_name=${1:-all}; shift
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cat > "$work/coil" <<WRAP
 #!/bin/bash
-CAP_ARGV0="\$0" exec "$here/src/compiler/tests/capped.sh" "${REWRITE:-$here/src/compiler/build/debug/rewrite}" "\$@"
+CAP_ARGV0="\$0" exec "$here/compiler-tests/capped.sh" "${REWRITE:-$here/src/compiler/build/debug/rewrite}" "\$@"
 WRAP
 chmod +x "$work/coil"
 status=0
@@ -22,7 +22,7 @@ if [ "$set_name" != parity ]; then
 fi
 if [ "$set_name" = parity ] || [ "$set_name" = all ]; then
   # Each case is checked from its directory, so both name it alike.
-  cd "$here/src/compiler/tests/parity" || exit 1
+  cd "$here/compiler-tests/parity" || exit 1
   passed=0; failed=0
   for f in *.coil; do
     stem=${f%.coil}
