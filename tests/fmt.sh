@@ -1,8 +1,8 @@
 #!/bin/bash
 # coil-fmt against the reference's formatter: the reference's expected
 # layouts, then every .coil file under DIRS (default: the reference's
-# library), whose formatted text (or refusal) must be the reference's byte
-# for byte.
+# library; a checkout's .worktrees left out), whose formatted text (or
+# refusal) must be the reference's byte for byte.
 # Usage: tests/fmt.sh [DIR...]
 here=$(cd "$(dirname "$0")/.." && pwd)
 fmt="${COIL_FMT:-$here/build/debug/coil-fmt}"
@@ -21,5 +21,5 @@ while read -r f; do
   r=$(CAP_SECONDS=30 coil fmt "$f" 2>&1; echo "status $?")
   o=$(CAP_SECONDS=30 "$cap" "$fmt" "$f" 2>&1; echo "status $?")
   if [ "$r" = "$o" ]; then same=$((same+1)); else differ=$((differ+1)); echo "DIFF $f"; fi
-done < <(find $dirs -name '*.coil' | sort)
+done < <(find $dirs -name .worktrees -prune -o -name '*.coil' -print | sort)
 echo "$same same, $differ differ"
