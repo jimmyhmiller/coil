@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The identity of the library sources a compiler was built from.
+"""The identity of the sources a compiler was built from.
 
 A compiler and its library are one toolchain: the binary reads <prefix>/lib/coil
 at run time, and a library newer or older than the binary it sits beside fails in
@@ -21,17 +21,25 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-TREES = ("src/stdlib", "src/compiler", "src/declarative")
+# The library, the prelude and the backend, and the compiler: its package's
+# manifest, the languages' compilers and the files directly in src/.
+TREES = ("src/stdlib", "src/compiler", "src/declarative", "dsls")
+
+
+def sources(root: Path) -> list[Path]:
+    paths = [root / "Coil.toml"]
+    paths += [p for p in (root / "src").iterdir() if p.is_file()]
+    for tree in TREES:
+        paths += [p for p in (root / tree).rglob("*") if p.is_file()]
+    return sorted(paths)
 
 
 def digest(root: Path = ROOT) -> str:
     h = hashlib.sha256()
-    for tree in TREES:
-        base = root / tree
-        for path in sorted(p for p in base.rglob("*") if p.is_file()):
-            rel = path.relative_to(root).as_posix()
-            h.update(rel.encode() + b"\0")
-            h.update(hashlib.sha256(path.read_bytes()).digest())
+    for path in sources(root):
+        rel = path.relative_to(root).as_posix()
+        h.update(rel.encode() + b"\0")
+        h.update(hashlib.sha256(path.read_bytes()).digest())
     return h.hexdigest()
 
 
@@ -51,13 +59,13 @@ def stamp_text(root: Path = ROOT) -> str:
         date = _git(root, "show", "-s", "--format=%cI", "HEAD")
         if date:
             lines.append(f"date {date}")
-        if _git(root, "status", "--porcelain", "--", *TREES):
+        if _git(root, "status", "--porcelain", "--", "Coil.toml", ":(glob)src/*", *TREES):
             lines.append("dirty")
     return "\n".join(lines) + "\n"
 
 
 def stamp_digest(text: str) -> str:
-    """The library digest a stamp records: its first line."""
+    """The sources' digest a stamp records: its first line."""
     return text.splitlines()[0].strip() if text.strip() else ""
 
 

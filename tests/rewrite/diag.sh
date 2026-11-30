@@ -9,7 +9,7 @@ rewrite="${REWRITE:-$here/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
 cap="$here/tests/rewrite/capped.sh"
 quiet=${1:-}
-cd "$here/tests/rewrite/diag" || exit 1
+cd "$here/tests/diag" || exit 1
 same=0; differ=0; accepted=0
 for f in compile/*.coil; do
   r=$(timeout 120 coil check "$f" 2>&1 | grep -m1 "^error" | sed 's/^error: //')

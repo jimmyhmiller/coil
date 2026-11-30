@@ -13,7 +13,7 @@ filter=${1:-}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
-for dir in "$here"/tests/commands/*/; do
+for dir in "$here"/tests/rewrite/commands/*/; do
   name=$(basename "$dir")
   case "$name" in *"$filter"*) ;; *) continue ;; esac
   work="$tmp/$name"

@@ -9,7 +9,7 @@ cap="$here/tests/rewrite/capped.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
-for t in "$here"/tests/testfiles/*.coil; do
+for t in "$here"/tests/rewrite/testfiles/*.coil; do
   name=$(basename "$t" .coil)
   (cd "$(dirname "$t")" && timeout 300 coil test "$(basename "$t")" > "$tmp/ref.out" 2>&1); r=$?
   (cd "$(dirname "$t")" && CAP_SECONDS=300 "$cap" "$rewrite" test "$(basename "$t")" > "$tmp/ours.out" 2>&1); o=$?

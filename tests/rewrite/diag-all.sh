@@ -14,7 +14,7 @@ if [ "${1:-}" = -q ]; then quiet=1; shift; fi
 filter=${1:-}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cd "$here/tests/rewrite/diag" || exit 1
+cd "$here/tests/diag" || exit 1
 same=0; differ=0; missed=0
 for f in compile/*.coil; do
   case "$f" in *"$filter"*) ;; *) continue ;; esac

@@ -29,6 +29,8 @@ def execute(*command: str, env: dict[str, str] | None = None, cwd: Path = ROOT) 
     subprocess.run(command, cwd=cwd, env=env, check=True)
 
 
+# The tools `coil NAME` runs, each an artifact of the compiler's package
+# (Coil.toml's [artifacts.coil-NAME]), built from its entry in dsls/.
 TOOLS = ("fmt", "balance")
 
 
@@ -36,17 +38,45 @@ def build_tools(compiler: Path) -> None:
     """Build the coil-NAME tools beside COMPILER, with it.
 
     `coil NAME` runs the binary beside the running compiler, so a toolchain's tools
-    are always that toolchain's. They import only the standard library, and take
-    well under a second each.
+    are always that toolchain's. Each is an entry of the compiler's package, built
+    in it (its readers read the languages the tool is written in).
     """
     compiler = compiler.resolve()
+    env = {k: v for k, v in os.environ.items() if k not in PROJECT_VARIABLES}
     for tool in TOOLS:
         output = compiler.parent / f"coil-{tool}"
-        result = toolchain_build(compiler, "build", str(ROOT / "src" / "tools" / f"{tool}.coil"),
-                                 "--release", "-o", str(output))
+        result = subprocess.run([str(compiler), "build", f"dsls/{tool}-entry.coil", "--release",
+                                 "-o", str(output), "--quiet"],
+                                cwd=ROOT, env=env, capture_output=True, text=True)
         if result.returncode != 0:
             raise SystemExit(f"building coil-{tool} failed:\n{result.stdout}{result.stderr}")
         print(f"built {output}")
+
+
+def build_compiler(compiler: str, output: Path) -> None:
+    """COMPILER builds the compiler's package (Coil.toml, src/, dsls/) optimized,
+    and the result goes to OUTPUT with the tools beside it.
+
+    The package's release build is build/release/rewrite; the same build makes
+    the tool artifacts, at the paths Coil.toml gives them (build/debug/coil-NAME).
+    """
+    env = {k: v for k, v in os.environ.items() if k not in PROJECT_VARIABLES}
+    execute(compiler, "build", "--release", "--quiet", env=env)
+    built = ROOT / "build" / "release" / "rewrite"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if built.resolve() != output.resolve():
+        # Copied beside its place and renamed over it: a running compiler keeps
+        # its file (see install).
+        staged = output.with_name(f".{output.name}.building-{os.getpid()}")
+        shutil.copy2(built, staged)
+        os.replace(staged, output)
+    for tool in TOOLS:
+        tool_built = ROOT / "build" / "debug" / f"coil-{tool}"
+        if not tool_built.is_file():
+            raise SystemExit(f"the build made no {tool_built}")
+        staged = output.parent / f".coil-{tool}.building-{os.getpid()}"
+        shutil.copy2(tool_built, staged)
+        os.replace(staged, output.parent / f"coil-{tool}")
 
 
 def build(args: argparse.Namespace) -> None:
@@ -60,51 +90,31 @@ def build(args: argparse.Namespace) -> None:
         if Path(compiler).resolve() == output.resolve():
             raise SystemExit("candidate output must not overwrite the stage0 compiler")
         stamp = toolchain_stamp.stamp_text()
-        # The compiler links the hosted HTTP client, whose bundled curl archives
-        # are found beside the compiling binary in build/bin/native. A fresh
-        # checkout or worktree has none; the bootstraps provide them through
-        # stage-lib.sh, and a candidate build needs them just the same.
+        # The bundled curl archives the hosted HTTP client links, found beside a
+        # compiler in the checkout in build/bin/native. A fresh checkout or
+        # worktree has none.
         execute(str(ROOT / "scripts/native/build-curl.sh"))
-        execute(sys.executable, str(ROOT / "scripts/compiler/stage0.py"), compiler,
-                "build", str(ROOT / "src/compiler/main.coil"), "--release", "-o", str(output),
-                *llvm_flags("dynamic"))
+        build_compiler(compiler, output)
         toolchain_stamp.stamp_path(output).write_text(stamp)
         print(f"built compiler candidate -> {output}")
-        build_library_state(output)
-        build_tools(output)
         return
 
     host = (sys.platform, platform.machine().lower())
     variant = args.variant
-    if variant == "full":
-        if host == ("linux", "x86_64"):
-            variant = "linux"
-        elif host != ("darwin", "arm64"):
-            raise SystemExit(f"full bootstrap is unsupported on {host[0]}/{host[1]}")
-    elif variant == "nollvm":
-        if host == ("linux", "x86_64"):
-            variant = "nollvm-linux"
-        elif host != ("darwin", "arm64"):
-            raise SystemExit(f"LLVM-free bootstrap is unsupported on {host[0]}/{host[1]}")
-    scripts = {
-        "full": "scripts/compiler/rebootstrap.sh",
-        "nollvm": "scripts/compiler/rebootstrap-nollvm.sh",
-        "linux": "scripts/compiler/rebootstrap-linux.sh",
-        "nollvm-linux": "scripts/compiler/rebootstrap-nollvm-linux.sh",
-        "x64": "scripts/compiler/bootstrap-x64.sh",
-    }
-    command = [scripts[variant]]
+    # The compiler links libLLVM for its LLVM backend (Coil.toml's
+    # [native-dependencies]): it has no build without LLVM, and its fixpoint is
+    # its native-backend object, on either host the native backend writes for.
+    if host not in (("darwin", "arm64"), ("linux", "x86_64")):
+        raise SystemExit(f"full bootstrap is unsupported on {host[0]}/{host[1]}")
+    command = ["scripts/compiler/rebootstrap.sh"]
     if args.output:
         command.append(args.output)
     env = None
     if args.no_install:
-        if variant not in ("full", "linux"):
-            raise SystemExit("--no-install is supported only by the full and linux bootstraps")
         env = os.environ.copy()
         env["COIL_SKIP_INSTALL"] = "1"
     execute(*command, env=env)
-    if variant in ("full", "linux"):
-        build_tools(Path(args.output) if args.output else ROOT / "build" / "bin" / "coil")
+    build_tools(Path(args.output) if args.output else ROOT / "build" / "bin" / "coil")
 
 
 def verify_toolchain_pair(binary: Path) -> str:
@@ -188,20 +198,30 @@ def install_library(prefix: Path) -> Path:
         shutil.rmtree(libdir / leftover, ignore_errors=True)
     # `coil.jit` is an optional source-linked compiler SDK. Keep its implementation
     # out of stdlib/ so ordinary programs never discover or link compiler modules.
-    # The SDK is the compiler's sources and, beside them, the native backend's
-    # (src/declarative: CIR, the assembler and the backend, in the languages its
-    # lang/ reads), without the backend's own tests.
-    for name, ignore in (("compiler", None), ("declarative", shutil.ignore_patterns("tests"))):
-        sdk_staged = libdir / f"{name}.incoming"
-        shutil.rmtree(sdk_staged, ignore_errors=True)
-        shutil.copytree(ROOT / "src" / name, sdk_staged, ignore=ignore)
-        sdk_live = libdir / name
-        sdk_previous = libdir / f"{name}.previous"
-        shutil.rmtree(sdk_previous, ignore_errors=True)
-        if sdk_live.exists():
-            sdk_live.rename(sdk_previous)
-        sdk_staged.rename(sdk_live)
-        shutil.rmtree(sdk_previous, ignore_errors=True)
+    # The SDK is the compiler's package: its Coil.toml, the languages' compilers
+    # (dsls/), the files directly in src/ and, at the path the manifest names,
+    # the native backend (src/declarative: CIR, the assembler and the backend,
+    # in the languages its lang/ reads), without the backend's own tests. Not
+    # the library, the examples or the tools src/ holds beside them.
+    sdk_staged = libdir / "compiler.incoming"
+    shutil.rmtree(sdk_staged, ignore_errors=True)
+    (sdk_staged / "src").mkdir(parents=True)
+    shutil.copy2(ROOT / "Coil.toml", sdk_staged / "Coil.toml")
+    shutil.copytree(ROOT / "dsls", sdk_staged / "dsls")
+    for source in sorted((ROOT / "src").iterdir()):
+        if source.is_file():
+            shutil.copy2(source, sdk_staged / "src" / source.name)
+    shutil.copytree(ROOT / "src" / "declarative", sdk_staged / "src" / "declarative",
+                    ignore=shutil.ignore_patterns("tests"))
+    sdk_live = libdir / "compiler"
+    sdk_previous = libdir / "compiler.previous"
+    shutil.rmtree(sdk_previous, ignore_errors=True)
+    if sdk_live.exists():
+        sdk_live.rename(sdk_previous)
+    sdk_staged.rename(sdk_live)
+    shutil.rmtree(sdk_previous, ignore_errors=True)
+    # The old compiler's SDK kept the backend beside it; this one's is inside.
+    shutil.rmtree(libdir / "declarative", ignore_errors=True)
     return libdir
 
 
@@ -279,7 +299,7 @@ def install(args: argparse.Namespace) -> None:
         # The stamp beside it was verified above: the library just installed is
         # the one this binary was built from.
         print(f"already installed: {destination}")
-        build_tools(destination)
+        install_tools(source, destination)
         report_installed(destination)
         return
 
@@ -305,8 +325,7 @@ def install(args: argparse.Namespace) -> None:
         staged.unlink(missing_ok=True)
     toolchain_stamp.stamp_path(destination).write_text(stamp)
     print(f"installed {source} -> {destination}")
-    build_library_state(destination)
-    build_tools(destination)
+    install_tools(source, destination)
     if not args.no_warm_unit:
         warm_jit_unit(destination, libdir)
         warm_lint_profile(destination, libdir)
@@ -323,16 +342,20 @@ def toolchain_build(compiler: Path, *args: str) -> subprocess.CompletedProcess:
                               capture_output=True, text=True)
 
 
-def build_library_state(compiler: Path) -> None:
-    """Build COMPILER's library state: the compiler state of a program that
-    loads only the standard library, which every compile it runs then builds
-    on (`library-state-path` in driver.coil names where it goes: under
-    `<lib>/coil/library-state` for an installed compiler, beside any other).
-    A compile without one, or with one that is not current, starts from
-    nothing, so a state is never built on demand: this builds it."""
-    result = toolchain_build(compiler, "build-library-state")
-    print(result.stdout + result.stderr, end="")
-    result.check_returncode()
+def install_tools(source: Path, destination: Path) -> None:
+    """The coil-NAME tools beside DESTINATION: those beside SOURCE, which the
+    build that made it put there, else built by the installed compiler."""
+    present = [source.parent / f"coil-{tool}" for tool in TOOLS]
+    if all(p.is_file() for p in present):
+        if source.parent.resolve() == destination.parent.resolve():
+            return
+        for tool, built in zip(TOOLS, present):
+            staged = destination.parent / f".coil-{tool}.installing-{os.getpid()}"
+            shutil.copy2(built, staged)
+            os.replace(staged, destination.parent / f"coil-{tool}")
+            print(f"installed {built} -> {destination.parent / f'coil-{tool}'}")
+        return
+    build_tools(destination)
 
 
 def warm_jit_unit(compiler: Path, libdir: Path) -> None:
@@ -355,7 +378,8 @@ def warm_jit_unit(compiler: Path, libdir: Path) -> None:
     implementation. Always -O3: every consumer optimization level shares the one
     unit. Best-effort: without one the compiler builds it on demand.
     """
-    entry = libdir / "compiler" / "jit_api.coil"
+    sdk = libdir / "compiler"
+    entry = sdk / "src" / "jit-api.loom"
     if not entry.is_file():
         return
     units = libdir / "units"
@@ -371,8 +395,11 @@ def warm_jit_unit(compiler: Path, libdir: Path) -> None:
     for backend in backends:
         out = units / backend / "jit-llvm" / "coil.compiler.jit_api"
         out.parent.mkdir(parents=True, exist_ok=True)
-        result = toolchain_build(compiler, "build-unit", str(entry), "-o", str(out),
-                                 "--backend", backend, "--jit=llvm", "-O3", "--quiet")
+        # In the SDK's package, whose readers read the compiler's languages.
+        env = {k: v for k, v in os.environ.items() if k not in PROJECT_VARIABLES}
+        result = subprocess.run([str(compiler), "build-unit", "src/jit-api.loom", "-o", str(out),
+                                 "--backend", backend, "--jit=llvm", "-O3", "--quiet"],
+                                cwd=sdk, env=env, capture_output=True, text=True)
         if result.returncode == 0:
             print(f"warmed coil.jit unit -> {out}")
         else:
@@ -503,23 +530,8 @@ def bootstrap_c(args: argparse.Namespace) -> None:
 
 
 def bootstrap_wasm32(args: argparse.Namespace) -> None:
-    source = ROOT / "src/bootstrap"
-    output = ROOT / "build/bootstrap/wasm32"
-    output.mkdir(parents=True, exist_ok=True)
-    cc = os.environ.get("CC", "cc")
-    opt = shlex.split(os.environ.get("OPT", "-O1"))
-    compiler = Path(os.environ.get("COIL", "build/bin/coil"))
-    provided = os.environ.get("COIL_SEED32")
-    seed = Path(provided) if provided and os.access(provided, os.X_OK) else output / "coil-seed32"
-    if seed == output / "coil-seed32":
-        execute(str(compiler), "build", "src/compiler/main.coil", "--release", "-o", str(seed), *llvm_flags("dynamic"))
-    execute(str(seed), "build", "src/compiler/main_wasm.coil", "--release", "--target", "wasm32-unknown-unknown",
-            "--wasm-stack-size=64", "-o", str(output / "coilc32.wasm"))
-    execute(cc, "-O2", "-o", str(output / "wasm2c"), str(source / "wasm2c.c"))
-    execute(str(output / "wasm2c"), str(output / "coilc32.wasm"), str(output / "coilc32.c"), "little")
-    execute(cc, *opt, "-w", "-o", str(output / "coil-bootstrap32"),
-            str(output / "coilc32.c"), str(source / "runtime32.c"), "-lm")
-    print(f"built {output / 'coil-bootstrap32'}")
+    raise SystemExit("bootstrap wasm32: the compiler does not build itself for wasm32 yet; "
+                     "the committed WASM seed (bootstrap c) is the compiler from before the rewrite")
 
 
 def bootstrap(args: argparse.Namespace) -> None:
@@ -631,7 +643,7 @@ def parser() -> argparse.ArgumentParser:
     commands = result.add_subparsers(dest="command", required=True)
 
     command = commands.add_parser("build", help="build a compiler candidate or rebuild and verify the compiler")
-    command.add_argument("variant", choices=("candidate", "full", "nollvm", "linux", "nollvm-linux", "x64"), nargs="?", default="full")
+    command.add_argument("variant", choices=("candidate", "full"), nargs="?", default="full")
     command.add_argument("--output")
     command.add_argument(
         "--no-install",
@@ -647,7 +659,7 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--source", default="build/bin/coil", help="compiler artifact to install")
     command.add_argument("--dest", help="exact destination path; defaults to the active user-level coil")
     command.add_argument("--build", action="store_true", help="run the full bootstrap before installing")
-    command.add_argument("--variant", choices=("full", "nollvm", "linux", "nollvm-linux", "x64"),
+    command.add_argument("--variant", choices=("full",),
                          default="full", help="bootstrap variant used with --build")
     command.add_argument("--no-warm-unit", action="store_true",
                          help="skip prebuilding the coil.jit unit and the lint profile (the first coil.jit build or lint then builds it)")

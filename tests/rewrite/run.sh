@@ -26,7 +26,7 @@ filter=${1:-}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0; failed=""
-for t in "$root"/tests/programs/*.coil; do
+for t in "$root"/tests/rewrite/programs/*.coil; do
   name=$(basename "$t" .coil)
   case "$name" in *"$filter"*) ;; *) continue ;; esac
   expect=$(sed -n 's/^;; expect: //p' "$t" | head -1)

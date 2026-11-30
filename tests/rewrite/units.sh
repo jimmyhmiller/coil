@@ -11,7 +11,7 @@ case "$rewrite" in /*) ;; *) rewrite="$PWD/$rewrite" ;; esac
 cap="$here/tests/rewrite/capped.sh"
 tmp=$(mktemp -d)
 pass=0; fail=0
-for dir in "$here"/tests/units/*/; do
+for dir in "$here"/tests/rewrite/units/*/; do
   name=$(basename "$dir")
   for who in ref mine; do
     if [ $who = ref ]; then compiler=coil; else compiler="$cap $rewrite"; fi

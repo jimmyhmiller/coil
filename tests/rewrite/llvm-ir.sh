@@ -8,7 +8,7 @@ cap="$here/tests/rewrite/capped.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0
-for t in "$here"/tests/ir/*.coil; do
+for t in "$here"/tests/rewrite/ir/*.coil; do
   name=$(basename "$t" .coil)
   if ! "$cap" "$rewrite" emit-llvm "$t" -o "$tmp/$name.ll" > "$tmp/$name.log" 2>&1; then
     echo "FAIL $name: emit-llvm: $(head -1 "$tmp/$name.log")"; fail=$((fail + 1)); continue

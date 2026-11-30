@@ -5,7 +5,7 @@
 # the reference outputs recorded there.
 # Usage: tests/rewrite/corpus.sh [NAME-SUBSTRING]
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-corpus="$root/tests/rewrite/corpus"
+corpus="$root/tests/corpus"
 rewrite="${REWRITE:-$root/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
 cap="$root/tests/rewrite/capped.sh"

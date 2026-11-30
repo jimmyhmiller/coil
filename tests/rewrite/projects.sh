@@ -11,7 +11,7 @@ rewrite="${REWRITE:-$here/build/debug/rewrite}"
 cap="$here/tests/rewrite/capped.sh"
 tmp=$(mktemp -d)
 pass=0; fail=0
-for dir in "$here"/tests/projects/*/; do
+for dir in "$here"/tests/rewrite/projects/*/; do
   name=$(basename "$dir")
   (cd "$dir" && coil run > "$tmp/ref.out" 2>&1); r=$?
   (cd "$dir" && "$cap" "$rewrite" run . > "$tmp/mine.out" 2>&1); m=$?
