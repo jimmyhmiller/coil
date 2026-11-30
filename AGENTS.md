@@ -22,19 +22,20 @@ The compiler is written in languages of its own (the rewrite, merged into this
 repository; [docs/rewrite/README.md](docs/rewrite/README.md) says how to build,
 install and test it, [docs/rewrite/DESIGN.md](docs/rewrite/DESIGN.md) why it
 is shaped as it is, [docs/rewrite/handoff.md](docs/rewrite/handoff.md) what
-has been measured). Its files are those directly in `src/` (`.loom`,
-`.logic`, `.judge`, `.prims`, `.syntax`, `.pretty`, `.object`, `.dwarf`, ...)
-and the languages' compilers in `dsls/`; `src/stdlib`, `src/declarative`,
-`src/compiler/prelude.coil` and the rest of `src/`'s directories are the
-library, the backend, the prelude, examples and tools, as before.
+has been measured). It is the workspace's member package, `src/compiler`:
+its `Coil.toml`, its sources in `src/compiler/src/` (`.loom`, `.logic`,
+`.judge`, `.prims`, `.syntax`, `.pretty`, `.object`, `.dwarf`, ...) and the
+languages' compilers in `src/compiler/dsls/`, beside the prelude
+(`src/compiler/prelude.coil`). `src/stdlib`, `src/declarative` and the rest of
+`src/` are the library, the backend, examples and tools, as before.
 
-- Put every decision about the behavior of Coil in `src/`, expressed in one of
+- Put every decision about the behavior of Coil in `src/compiler/src/`, expressed in one of
   those languages: the entry point, command behavior, package loading, reader
   dispatch, scope, macro expansion, type checking, specialization,
   diagnostics, lowering, backend selection and phase order. A contributor
-  reading `src/` should be able to explain why the compiler accepts, rejects
+  reading `src/compiler/src/` should be able to explain why the compiler accepts, rejects
   or emits something. A rule a language cannot express is a reason to extend
-  the language (in `dsls/`), not to hardcode it in Loom or in a reader.
+  the language (in `src/compiler/dsls/`), not to hardcode it in Loom or in a reader.
 - `.loom` is the glue between rules; a judgment, a relation or a rewrite goes
   in the language for it.
 - `coil build` builds the compiler through Coil's readers and metaprograms
@@ -42,7 +43,7 @@ library, the backend, the prelude, examples and tools, as before.
   checkout, no Python in the build.
 - Check a change through the built compiler on real Coil input, accepted and
   refused, against the reference (the compiler before the merge, installed),
-  with source locations: `tests/rewrite/*.sh` are the suites that compare.
+  with source locations: `src/compiler/tests/*.sh` are the suites that compare.
 
 ## Live code: the JIT produces code, nothing else
 

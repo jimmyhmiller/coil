@@ -9,7 +9,8 @@ Read [AGENTS.md](../../AGENTS.md) for where a change belongs,
 [DESIGN.md](DESIGN.md) for the design, and [handoff.md](handoff.md) for the
 state of the work, what has been measured and what is left. The handoff was
 written before the merge, from a repository of the rewrite's own: its
-`tests/X.sh` are `tests/rewrite/X.sh` here, its `lib/coil/stdlib` and
+`tests/X.sh` are `src/compiler/tests/X.sh` here, its root (Coil.toml, `src/`,
+`dsls/`, `build/`) is `src/compiler`, its `lib/coil/stdlib` and
 `lib/coil/prelude.coil` are `src/stdlib` and `src/compiler/prelude.coil`, its
 `vendor/declarative` is `src/declarative`, its `vendor/coil-docs/reference` is
 `docs/reference`, and its `../coil` is this repository before the merge.
@@ -18,21 +19,22 @@ written before the merge, from a repository of the rewrite's own: its
 
 | Directory | What |
 | --- | --- |
-| [src/](../../src/) | The compiler: rules in `.logic` (relations), `.judge` (typing rules), `.prims` (the primitive table), `.lanes` (vector operations), `.dataflow`, `.syntax`, `.object` and `.dwarf` (the object file and debug information layouts), with `.loom` for what connects them |
-| [dsls/](../../dsls/) | Each of those languages: its grammar and its reader, a Coil metaprogram; `dsls/langkit` is the vendored lang-kit |
+| [src/compiler/](../../src/compiler/) | The compiler's package: [Coil.toml](../../src/compiler/Coil.toml), the prelude, and in `src/compiler/src/` the compiler: rules in `.logic` (relations), `.judge` (typing rules), `.prims` (the primitive table), `.lanes` (vector operations), `.dataflow`, `.syntax`, `.object` and `.dwarf` (the object file and debug information layouts), with `.loom` for what connects them |
+| [src/compiler/dsls/](../../src/compiler/dsls/) | Each of those languages: its grammar and its reader, a Coil metaprogram; `dsls/langkit` is the vendored lang-kit |
 | [src/declarative/](../../src/declarative/) | The declarative (Stogir) backend |
 | [src/stdlib/](../../src/stdlib/), [src/compiler/prelude.coil](../../src/compiler/prelude.coil) | The standard library and the prelude (`coil.core`) every Coil program reads |
 | [docs/reference/](../reference/) | The guides `coil guide` and `coil doc` print, embedded in the compiler |
 | [scripts/native/](../../scripts/native/) | The pinned libcurl build `coil.http.client` links |
-| [tests/rewrite/](../../tests/rewrite/) | The compiler's suites, each comparing it with the reference |
+| [src/compiler/tests/](../../src/compiler/tests/) | The compiler's suites, each comparing it with the reference |
 
-`src/` holds the library, the backend, the examples and the tools beside the
-compiler's own files; the compiler is `src/*.loom`, `src/*.logic` and the
-other languages' files directly in `src/`, and `dsls/`.
+The repository's Coil.toml is the workspace, as before; the compiler is its
+member, and files outside the members (`tests/`, `src/examples`, ...) are
+compiled as files of their own.
 
 ## Building
 
-Any Coil compiler builds this package, including a build of this one:
+Any Coil compiler builds the package, including a build of this one. In
+`src/compiler`:
 
 ```sh
 coil build                         # build/debug/rewrite, about 1 min
@@ -40,17 +42,22 @@ coil build --release               # build/release/rewrite, optimized (LLVM), ab
 build/release/rewrite build        # this compiler building itself
 ```
 
+`python3 scripts/dev.py build candidate` does the release build with the
+`coil` on PATH and puts it at `build/bin/coil-candidate` with its tools;
+`python3 scripts/dev.py build full` (scripts/compiler/rebootstrap.sh) builds
+it from a stage zero twice, checks the fixpoint and installs it.
+
 The first build on a machine needs some `coil`: an installed one, a
-`build/release/rewrite` from before, or the seed in `bootstrap/seeds/native`
-(the reference compiler, which builds this package). After that it builds
-itself (`tests/rewrite/selfhost.sh` checks that the result is a fixpoint). It needs LLVM
+`build/release/rewrite` from before, or the seed in `bootstrap/seeds/native`.
+After that it builds itself (`src/compiler/tests/selfhost.sh` checks that the
+result is a fixpoint). It needs LLVM
 (`llvm-config` on PATH, for the LLVM backend it links), a C toolchain and, for
 `coil.http.client`, the archives `scripts/native/build-curl.sh` builds.
 
 ## Installing it as `coil`
 
 ```sh
-tests/rewrite/install-toolchain.sh PREFIX  # PREFIX/bin/coil and PREFIX/lib/coil
+src/compiler/tests/install-toolchain.sh PREFIX  # PREFIX/bin/coil and PREFIX/lib/coil
 ```
 
 lays it out as the reference installs itself: the compiler as `bin/coil` with
@@ -74,24 +81,24 @@ most read the inputs coil's tests have always had (`tests/corpus`,
 `tests/diag`, `tests/jit`, `scripts/tests`, ...). The common ones:
 
 ```sh
-tests/rewrite/run.sh -q          # differential programs, native and LLVM
-tests/rewrite/golden.sh all      # diagnostics, byte for byte
-tests/rewrite/corpus.sh          # tests/corpus
-tests/rewrite/projects.sh        # Coil.toml projects, readers and reader artifacts
-tests/rewrite/commands.sh        # command lines over several files
-tests/rewrite/jit-sessions.sh    # coil.jit sessions
-tests/rewrite/reference-harness.sh   # scripts/tests/fast's suites
-tests/rewrite/real-projects.sh   # real projects next to this one
-tests/rewrite/selfhost.sh        # the compiler building itself twice
+src/compiler/tests/run.sh -q          # differential programs, native and LLVM
+src/compiler/tests/golden.sh all      # diagnostics, byte for byte
+src/compiler/tests/corpus.sh          # tests/corpus
+src/compiler/tests/projects.sh        # Coil.toml projects, readers and reader artifacts
+src/compiler/tests/commands.sh        # command lines over several files
+src/compiler/tests/jit-sessions.sh    # coil.jit sessions
+src/compiler/tests/reference-harness.sh   # scripts/tests/fast's suites
+src/compiler/tests/real-projects.sh   # real projects next to this one
+src/compiler/tests/selfhost.sh        # the compiler building itself twice
 ```
 
 Run them with `COIL_STDLIB=~/.cargo/lib/coil/stdlib` when the reference
 installed there was built from another commit than `src/stdlib`'s. Every run of
-this compiler in a suite is under a memory and time cap (`tests/rewrite/capped.sh`).
+this compiler in a suite is under a memory and time cap (`src/compiler/tests/capped.sh`).
 
 ## Memory
 
-Loom values live in regions ([dsls/loom/region.coil](../../dsls/loom/region.coil)).
+Loom values live in regions ([src/compiler/dsls/loom/region.coil](../../src/compiler/dsls/loom/region.coil)).
 A `region { … }` expression gives its work a region of its own. When the
 region ends, what the work stored where it outlives the region is copied out,
 and the rest is given back. The compiler places regions around checking a

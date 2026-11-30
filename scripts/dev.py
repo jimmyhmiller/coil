@@ -29,6 +29,10 @@ def execute(*command: str, env: dict[str, str] | None = None, cwd: Path = ROOT) 
     subprocess.run(command, cwd=cwd, env=env, check=True)
 
 
+# The compiler's package (the workspace's member): its Coil.toml, its sources
+# in src/ and the languages' compilers in dsls/, beside the prelude.
+PACKAGE = ROOT / "src" / "compiler"
+
 # The tools `coil NAME` runs, each an artifact of the compiler's package
 # (Coil.toml's [artifacts.coil-NAME]), built from its entry in dsls/.
 TOOLS = ("fmt", "balance")
@@ -47,22 +51,23 @@ def build_tools(compiler: Path) -> None:
         output = compiler.parent / f"coil-{tool}"
         result = subprocess.run([str(compiler), "build", f"dsls/{tool}-entry.coil", "--release",
                                  "-o", str(output), "--quiet"],
-                                cwd=ROOT, env=env, capture_output=True, text=True)
+                                cwd=PACKAGE, env=env, capture_output=True, text=True)
         if result.returncode != 0:
             raise SystemExit(f"building coil-{tool} failed:\n{result.stdout}{result.stderr}")
         print(f"built {output}")
 
 
 def build_compiler(compiler: str, output: Path) -> None:
-    """COMPILER builds the compiler's package (Coil.toml, src/, dsls/) optimized,
-    and the result goes to OUTPUT with the tools beside it.
+    """COMPILER builds the compiler's package (src/compiler) optimized, and the
+    result goes to OUTPUT with the tools beside it.
 
-    The package's release build is build/release/rewrite; the same build makes
-    the tool artifacts, at the paths Coil.toml gives them (build/debug/coil-NAME).
+    The package's release build is src/compiler/build/release/rewrite; the same
+    build makes the tool artifacts, at the paths its Coil.toml gives them
+    (build/debug/coil-NAME, in the package).
     """
     env = {k: v for k, v in os.environ.items() if k not in PROJECT_VARIABLES}
-    execute(compiler, "build", "--release", "--quiet", env=env)
-    built = ROOT / "build" / "release" / "rewrite"
+    execute(compiler, "build", "--release", "--quiet", env=env, cwd=PACKAGE)
+    built = PACKAGE / "build" / "release" / "rewrite"
     output.parent.mkdir(parents=True, exist_ok=True)
     if built.resolve() != output.resolve():
         # Copied beside its place and renamed over it: a running compiler keeps
@@ -71,7 +76,7 @@ def build_compiler(compiler: str, output: Path) -> None:
         shutil.copy2(built, staged)
         os.replace(staged, output)
     for tool in TOOLS:
-        tool_built = ROOT / "build" / "debug" / f"coil-{tool}"
+        tool_built = PACKAGE / "build" / "debug" / f"coil-{tool}"
         if not tool_built.is_file():
             raise SystemExit(f"the build made no {tool_built}")
         staged = output.parent / f".coil-{tool}.building-{os.getpid()}"
@@ -198,30 +203,23 @@ def install_library(prefix: Path) -> Path:
         shutil.rmtree(libdir / leftover, ignore_errors=True)
     # `coil.jit` is an optional source-linked compiler SDK. Keep its implementation
     # out of stdlib/ so ordinary programs never discover or link compiler modules.
-    # The SDK is the compiler's package: its Coil.toml, the languages' compilers
-    # (dsls/), the files directly in src/ and, at the path the manifest names,
-    # the native backend (src/declarative: CIR, the assembler and the backend,
-    # in the languages its lang/ reads), without the backend's own tests. Not
-    # the library, the examples or the tools src/ holds beside them.
-    sdk_staged = libdir / "compiler.incoming"
-    shutil.rmtree(sdk_staged, ignore_errors=True)
-    (sdk_staged / "src").mkdir(parents=True)
-    shutil.copy2(ROOT / "Coil.toml", sdk_staged / "Coil.toml")
-    shutil.copytree(ROOT / "dsls", sdk_staged / "dsls")
-    for source in sorted((ROOT / "src").iterdir()):
-        if source.is_file():
-            shutil.copy2(source, sdk_staged / "src" / source.name)
-    shutil.copytree(ROOT / "src" / "declarative", sdk_staged / "src" / "declarative",
-                    ignore=shutil.ignore_patterns("tests"))
-    sdk_live = libdir / "compiler"
-    sdk_previous = libdir / "compiler.previous"
-    shutil.rmtree(sdk_previous, ignore_errors=True)
-    if sdk_live.exists():
-        sdk_live.rename(sdk_previous)
-    sdk_staged.rename(sdk_live)
-    shutil.rmtree(sdk_previous, ignore_errors=True)
-    # The old compiler's SDK kept the backend beside it; this one's is inside.
-    shutil.rmtree(libdir / "declarative", ignore_errors=True)
+    # The SDK is the compiler's package (src/compiler: its Coil.toml, src/ and
+    # dsls/, not what a build of it left there) and, beside it where its
+    # manifest names it (../declarative), the native backend (src/declarative:
+    # CIR, the assembler and the backend, in the languages its lang/ reads),
+    # without the backend's own tests.
+    for name, ignore in (("compiler", shutil.ignore_patterns("build")),
+                         ("declarative", shutil.ignore_patterns("tests"))):
+        sdk_staged = libdir / f"{name}.incoming"
+        shutil.rmtree(sdk_staged, ignore_errors=True)
+        shutil.copytree(ROOT / "src" / name, sdk_staged, ignore=ignore)
+        sdk_live = libdir / name
+        sdk_previous = libdir / f"{name}.previous"
+        shutil.rmtree(sdk_previous, ignore_errors=True)
+        if sdk_live.exists():
+            sdk_live.rename(sdk_previous)
+        sdk_staged.rename(sdk_live)
+        shutil.rmtree(sdk_previous, ignore_errors=True)
     return libdir
 
 

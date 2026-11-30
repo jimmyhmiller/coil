@@ -21,16 +21,18 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-# The library, the prelude and the backend, and the compiler: its package's
-# manifest, the languages' compilers and the files directly in src/.
-TREES = ("src/stdlib", "src/compiler", "src/declarative", "dsls")
+# The library, the compiler's package (with the prelude) and the backend.
+TREES = ("src/stdlib", "src/compiler", "src/declarative")
 
 
 def sources(root: Path) -> list[Path]:
-    paths = [root / "Coil.toml"]
-    paths += [p for p in (root / "src").iterdir() if p.is_file()]
+    """The files of TREES, not what a build of the compiler's package left in
+    it (src/compiler/build)."""
+    paths = []
     for tree in TREES:
-        paths += [p for p in (root / tree).rglob("*") if p.is_file()]
+        base = root / tree
+        paths += [p for p in base.rglob("*")
+                  if p.is_file() and "build" not in p.relative_to(base).parts[:1]]
     return sorted(paths)
 
 
@@ -59,7 +61,7 @@ def stamp_text(root: Path = ROOT) -> str:
         date = _git(root, "show", "-s", "--format=%cI", "HEAD")
         if date:
             lines.append(f"date {date}")
-        if _git(root, "status", "--porcelain", "--", "Coil.toml", ":(glob)src/*", *TREES):
+        if _git(root, "status", "--porcelain", "--", *TREES):
             lines.append("dirty")
     return "\n".join(lines) + "\n"
 

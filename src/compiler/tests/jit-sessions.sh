@@ -1,0 +1,236 @@
+#!/bin/bash
+# The reference's coil.jit fixtures (tests/jit), each built by this
+# compiler into a host program of its own and run, as the reference's
+# scripts/tests/jit-static-session.py runs them: the groups' working
+# directories, namespace roots and arguments are that script's; then this
+# repository's own (tests/jit: held_files, safety_prelude, checker_reports,
+# refutable_default). A host's
+# `coil` on PATH is this compiler, so a session reads the library beside it.
+# A host compiles this whole compiler into itself, which takes over 4 GB
+# (host_environment, which embeds its environment, about 4.4): hosts are
+# built under a 6 GB ceiling.
+# JIT_BUILD_FLAGS: flags each host and saved-state build adds, so the
+# hosts may be optimized builds through LLVM (with
+# COIL_PARALLEL_CODEGEN_MIN_FUNCTIONS=1, split into partitions).
+# Usage: src/compiler/tests/jit-sessions.sh [-j N] [FIXTURE...]
+here=$(cd "$(dirname "$0")/../../.." && pwd)
+coil_root=$here
+fixtures="$coil_root/tests/jit"
+rewrite="${REWRITE:-$here/src/compiler/build/debug/rewrite}"
+cap="$here/src/compiler/tests/capped.sh"
+jobs=3
+if [ "$1" = "-j" ]; then jobs=$2; shift 2; fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/bin" "$work/results"
+ln -s "$rewrite" "$work/bin/coil"
+export PATH="$work/bin:$PATH"
+unset COIL_NAMESPACE_ROOTS
+
+# The project the "project" group runs in, with a dependency by path.
+project="$work/project"
+mkdir -p "$project/src" "$project/dependency/src"
+printf '[package]\nname = "project-host"\nsource-roots = ["src"]\n[dependencies]\nproject-dependency = { path = "dependency" }\n' > "$project/Coil.toml"
+printf '[package]\nname = "project-dependency"\nsource-roots = ["src"]\n' > "$project/dependency/Coil.toml"
+printf '(module project-dependency.values)\n(defn answer [] (-> i64) 42)\n' > "$project/dependency/src/values.coil"
+printf '(module project-dependency.live-color)\n(import "coil.repl")\n(export value)\n(defn value [] (-> i64) 41)\n(defn __repl_vars [] (-> Code) (coil.repl/var-module))\n' > "$project/dependency/src/live_color.coil"
+printf '(module project-dependency.shapes)\n(defstruct P-v1 [(x i64)])\n(defalias P P-v1)\n(defn get-v1 [(p P)] (-> i64) (.x p))\n(defalias get get-v1)\n' > "$project/dependency/src/shapes.coil"
+printf '(module project-host.user)\n(import "project-dependency.shapes" :as shapes)\n(import "project-dependency.shapes" :use [P])\n(defn old [] (-> i64) (shapes/get (P :x 41)))\n' > "$project/src/user.coil"
+# One whose Coil.toml is not a manifest.
+broken="$work/broken-project"
+mkdir -p "$broken"
+printf '[package]\nname = "broken"\nentrypoint = "main.coil"\n' > "$broken/Coil.toml"
+# The "providers" group's namespace root: a module, and source providers.
+providers="$work/providers"
+mkdir -p "$providers"
+printf '(module retained.dependency)\n(defstruct Point [(x i64)])\n(defn point [] (-> Point) (Point :x 42))\n' > "$providers/dependency.coil"
+printf '(module retained.provider)\n(import "coil.primitive" :as p)\n(defn read-source [(context Code)] (-> Code)\n  (p/code-read (p/code-str (p/code-nth context 2)) context))\n' > "$providers/provider.coil"
+cat > "$providers/entry_provider2.coil" <<'EOF'
+(module entry.provider2)
+(import "coil.primitive" :as p)
+(import "coil.slice" :use [subslice])
+
+;; Each submission is one `(defn NAME …)`. It gets a fresh identity that is not
+;; retained after publication, NAME is bound to it, and the submission supplies
+;; its own entry.
+(defn read-source [(context Code)] (-> Code)
+  (let [path (p/code-str (p/code-nth context 1))
+        digits (subslice path 5 (- (len path) 1))
+        entry (p/syntax->datum (p/code-symbol `__coil_session_entry_s digits))
+        read (p/code-read (p/code-str (p/code-nth context 2)) context)
+        f (if (and (p/code-list? read) (= (get read 0) `do)) (get read 1) read)
+        name (get f 1)
+        version (p/syntax->datum (p/code-symbol name (p/code-str (p/code-symbol `_v digits))))
+        (mut rest) (p/code-list-new)]
+    (for i (range 2 (len f)) (push! (mut rest) (get f i)))
+    `(do (defn ~version ~@(p/code-list-done (load rest)))
+         (defalias ~name ~version)
+         (defn ~entry [] (-> i64) 0))))
+EOF
+
+# Where each fixture runs, as the reference's groups do.
+group() {
+  case "$1" in
+    repl_import_var|project_context|project_free|defalias_imports) echo project ;;
+    project_manifest_error) echo broken-project ;;
+    static_no_replay|static_reader|designated_entry_revisions) echo providers ;;
+    meta_main) echo meta-main ;;
+    static_session|static_policy|static_dynamic|static_isolation|single_form_proof|retained_declarations|deferred_publication|repair_diagnostics|redefined_signature|qualified_names|session_imports|session_import_meta|import_tolerant_helper) echo sessions ;;
+    *) echo other ;;
+  esac
+}
+
+run_one() {
+  local name=$1 g mod host out=$work/results/$1
+  g=$(group "$name")
+  mod=$(sed -n 's/^(module \([^)]*\)).*/\1/p' "$fixtures/$name.coil" | head -1)
+  host="$work/host_$name.coil"
+  # A fixture's main may take the host's arguments, and give any integer.
+  if grep -q "^(defn main \[(argc" "$fixtures/$name.coil"; then
+    printf '(module jit-host.%s)\n(import "%s" :as f0)\n(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64) (cast i64 (f0/main argc argv)))\n' "$name" "$mod" > "$host"
+  else
+    printf '(module jit-host.%s)\n(import "%s" :as f0)\n(defn main [] (-> i64) (cast i64 (f0/main)))\n' "$name" "$mod" > "$host"
+  fi
+  if ! COIL_NAMESPACE_ROOTS="$fixtures" CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$host" -o "$work/host-$name" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL $name: the host does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  local dir=$coil_root roots="" args=""
+  case "$g" in
+    project) dir=$project ;;
+    broken-project) dir=$broken ;;
+    providers) roots=$providers; args=$providers/dependency.coil ;;
+    sessions) roots=$fixtures ;;
+  esac
+  ( cd "$dir" && if [ -n "$roots" ]; then export COIL_NAMESPACE_ROOTS=$roots; fi
+    if [ "$g" = meta-main ]; then export COIL_META_MAIN=1; fi
+    CAP_SECONDS=600 "$cap" "$work/host-$name" $args ) >> "$out.log" 2>&1
+  local status=$?
+  if [ $status -eq 0 ]; then echo "ok   $name"; else echo "FAIL $name: exit $status: $(grep -m1 -i 'error\|panic\|assert' "$out.log" | cut -c1-160)"; fi
+}
+export -f run_one group
+export work fixtures rewrite cap coil_root project broken providers here
+
+# source_graph reads a graph from the files it is given, as the reference's
+# script runs it: a graph that loads, one whose dependency does not read,
+# and an entry that is not there.
+source_graph() {
+  local out=$work/results/source_graph host=$work/host_source_graph.coil consumer=$work/consumer
+  printf '(module jit-host.source-graph)\n(import "compiler.features.jit-source-graph" :as f0)\n(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64) (cast i64 (f0/main argc argv)))\n' > "$host"
+  if ! COIL_NAMESPACE_ROOTS="$fixtures" CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$host" -o "$work/host-source-graph" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL source_graph: the host does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  mkdir -p "$consumer"
+  printf '(module graph.entry)\n(import "coil.jit" :as jit)\n(import "graph.dependency" :as dep)\n(defn main [] (-> i64) (dep/value))\n' > "$consumer/entry.coil"
+  printf '(module graph.dependency)\n(defn value [] (-> i64) 42)\n' > "$consumer/arbitrary-file-name.coil"
+  local status=0
+  (cd / && COIL_NAMESPACE_ROOTS=$consumer "$cap" "$work/host-source-graph" "$consumer/entry.coil") >> "$out.log" 2>&1 || status=1
+  printf '(module graph.dependency)\n(defn value [\n' > "$consumer/arbitrary-file-name.coil"
+  (cd / && COIL_NAMESPACE_ROOTS=$consumer "$cap" "$work/host-source-graph" "$consumer/entry.coil" invalid) >> "$out.log" 2>&1 || status=2
+  (cd / && COIL_NAMESPACE_ROOTS=$consumer "$cap" "$work/host-source-graph" "$consumer/missing.coil" invalid) >> "$out.log" 2>&1 || status=3
+  if [ $status -eq 0 ]; then echo "ok   source_graph"; else echo "FAIL source_graph: step $status"; fi
+}
+export -f source_graph
+
+# adopted_state is built with --emit-state and run with its state: as it is,
+# with freed memory scribbled over; with the LLVM session; and with the state
+# of another build of the same source, which it must refuse.
+adopted_state() {
+  local out=$work/results/adopted_state dir=$work/adopted status=0
+  mkdir -p "$dir"
+  if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$fixtures/adopted_state.coil" -o "$dir/adopted" --emit-state "$dir/adopted.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL adopted_state: the program does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$fixtures/adopted_state.coil" -o "$dir/other" --emit-state "$dir/other.state" --quiet $JIT_BUILD_FLAGS >> "$out.log" 2>&1 || status=1
+  MallocScribble=1 MallocPreScribble=1 CAP_SECONDS=600 "$cap" "$dir/adopted" "$dir/adopted.state" >> "$out.log" 2>&1 || status=$((status == 0 ? 2 : status))
+  MallocScribble=1 MallocPreScribble=1 CAP_SECONDS=600 "$cap" "$dir/adopted" "$dir/adopted.state" llvm >> "$out.log" 2>&1 || status=$((status == 0 ? 3 : status))
+  CAP_SECONDS=600 "$cap" "$dir/adopted" "$dir/other.state" foreign >> "$out.log" 2>&1 || status=$((status == 0 ? 4 : status))
+  if [ $status -eq 0 ]; then echo "ok   adopted_state"; else echo "FAIL adopted_state: step $status"; fi
+}
+export -f adopted_state
+
+# namespace_file is built in a project of its own with --emit-state, then run
+# from another directory, with no project environment, on a module file
+# written into that project after the build.
+namespace_file() {
+  local out=$work/results/namespace_file proj=$work/ns-project status=0
+  mkdir -p "$proj"
+  cp "$fixtures/namespace_file.coil" "$proj/app.coil"
+  if ! COIL_NAMESPACE_ROOTS=$proj CAP_SECONDS=900 "$cap" "$rewrite" build "$proj/app.coil" -o "$work/ns-app" --emit-state "$work/ns-app.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL namespace_file: the program does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  printf '(module ns.helper)\n(defn value [] (-> i64) 1)\n' > "$proj/helper.coil"
+  local helper
+  helper=$(cd "$proj" && pwd -P)/helper.coil
+  (cd / && CAP_SECONDS=600 "$cap" "$work/ns-app" "$work/ns-app.state" "$helper") >> "$out.log" 2>&1 || status=$?
+  if [ $status -eq 0 ]; then echo "ok   namespace_file"; else echo "FAIL namespace_file: exit $status"; fi
+}
+export -f namespace_file
+
+# held_files: a program's state holds the files its build read. After the
+# build, the module it imports is changed, then removed; a session adopting
+# the state reads it as the build did (tests/jit/held_files.coil).
+held_files() {
+  local out=$work/results/held_files proj=$work/held-project status=0
+  mkdir -p "$proj"
+  cp "$here/src/compiler/tests/jit/held_files.coil" "$proj/app.coil"
+  printf '(module held.helper)\n(const LIMIT 5)\n' > "$proj/helper.coil"
+  if ! COIL_NAMESPACE_ROOTS=$proj CAP_SECONDS=900 "$cap" "$rewrite" build "$proj/app.coil" -o "$work/held-app" --emit-state "$work/held-app.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL held_files: the program does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  printf '(module held.helper)\n(const LIMIT 9)\n' > "$proj/helper.coil"
+  (cd / && CAP_SECONDS=600 "$cap" "$work/held-app" "$work/held-app.state") >> "$out.log" 2>&1 || status=$?
+  if [ $status -eq 0 ]; then
+    rm "$proj/helper.coil"
+    (cd / && CAP_SECONDS=600 "$cap" "$work/held-app" "$work/held-app.state") >> "$out.log" 2>&1 || status=$((10 + $?))
+  fi
+  if [ $status -eq 0 ]; then echo "ok   held_files"; else echo "FAIL held_files: exit $status"; fi
+}
+export -f held_files
+
+# This repository's fixtures (tests/jit) that are a host as they are: built
+# and run; exit 0 passes. safety_prelude: a first submission that imports
+# coil.safety, whose transform after expansion rewrites the library's
+# modules the session loads, as Jim's widget host does. checker_reports:
+# what a submission's checkers say is its diagnostic as the reference's.
+# refutable_default: after that prelude, a match with a refutable arm on a
+# library sum, whose lowered catch-all the checker reads (Jim's editor).
+own_one() {
+  local name=$1 out=$work/results/$1
+  if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/src/compiler/tests/jit/$name.coil" -o "$work/own-$name" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL $name: the host does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  (cd / && CAP_SECONDS=600 "$cap" "$work/own-$name") >> "$out.log" 2>&1
+  local status=$?
+  if [ $status -eq 0 ]; then echo "ok   $name"; else echo "FAIL $name: exit $status: $(head -1 "$out.log" | cut -c1-160)"; fi
+}
+export -f own_one
+
+# The demo in the reference's src/examples/jit_expose: its output is its
+# contract.
+jit_expose() {
+  local out=$work/results/jit_expose status=0
+  if ! COIL_NAMESPACE_ROOTS=$coil_root/src/examples CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$coil_root/src/examples/jit_expose/demo.coil" -o "$work/jit-expose-demo" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL jit_expose: the demo does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  (cd "$coil_root" && CAP_SECONDS=600 "$cap" "$work/jit-expose-demo") > "$out.out" 2>> "$out.log" || status=1
+  for line in "status 0" "calls = 1" "expects a reference to example.jit-expose.app.Point, got i64" "call to undefined function 'no-such-function'" "the program reads 41"; do
+    grep -qF "$line" "$out.out" || { status=2; echo "missing: $line" >> "$out.log"; }
+  done
+  if [ $status -eq 0 ]; then echo "ok   jit_expose"; else echo "FAIL jit_expose: step $status"; fi
+}
+export -f jit_expose
+
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files safety_prelude checker_reports refutable_default}
+# Each fixture run as its kind is (macOS's xargs -I takes a command of at
+# most 255 bytes, so the choice is a function of its own).
+dispatch() {
+  case $1 in
+    source_graph|adopted_state|namespace_file|jit_expose|held_files) $1 ;;
+    safety_prelude|checker_reports|refutable_default) own_one $1 ;;
+    *) run_one $1 ;;
+  esac
+}
+export -f dispatch
+echo "$names" | tr ' ' '\n' | xargs -P "$jobs" -I{} bash -c 'dispatch {}' | sort > "$work/summary"
+cat "$work/summary"
+echo "$(grep -c '^ok' "$work/summary") passed, $(grep -c '^FAIL' "$work/summary") failed"

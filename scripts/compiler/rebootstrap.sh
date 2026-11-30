@@ -2,8 +2,8 @@
 # Build the compiler from a stage zero and prove it reproduces itself, then
 # install it.
 #
-# The compiler is the package at the repository root (Coil.toml: src/, dsls/,
-# src/declarative). Stage zero is any compiler that builds it:
+# The compiler is the workspace's member package, src/compiler (its Coil.toml,
+# src/ and dsls/, with src/declarative beside it). Stage zero is any compiler that builds it:
 #   1. $STAGE0, when set;
 #   2. bootstrap/seeds/native/coil-seed (coil-seed-linux-x86_64 on Linux), the
 #      committed prebuilt compiler, when it builds this tree
@@ -46,10 +46,10 @@ cleanup_run_dir() {
 }
 trap cleanup_run_dir EXIT
 
-# A build of the package by COMPILER, optimized, to OUT.
+# A build of the compiler's package (src/compiler) by COMPILER, optimized, to OUT.
 build_with() {
   local compiler="$1" out="$2"
-  "$compiler" build . --release -o "$out" --quiet
+  (cd src/compiler && "$compiler" build . --release -o "$out" --quiet)
 }
 
 echo "=== stage1: stage0 builds the compiler ==="
@@ -81,8 +81,8 @@ build_with "$RB1" "$RL2" || { echo "stage2 FAILED"; exit 1; }
 
 echo "=== FIXPOINT: the objects stage1 and stage2 make of the compiler ==="
 # The two emissions are independent; run them at once.
-"$RB1" emit-obj . -o "$RUN_DIR/stage2.o" --backend native --quiet & stage2_pid=$!
-"$RL2" emit-obj . -o "$RUN_DIR/stage3.o" --backend native --quiet & stage3_pid=$!
+(cd src/compiler && "$RB1" emit-obj . -o "$RUN_DIR/stage2.o" --backend native --quiet) & stage2_pid=$!
+(cd src/compiler && "$RL2" emit-obj . -o "$RUN_DIR/stage3.o" --backend native --quiet) & stage3_pid=$!
 wait "$stage2_pid" || { wait "$stage3_pid"; echo "stage2 object emission FAILED"; exit 1; }
 wait "$stage3_pid" || { echo "stage3 object emission FAILED"; exit 1; }
 cmp "$RUN_DIR/stage2.o" "$RUN_DIR/stage3.o" \

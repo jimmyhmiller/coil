@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Rebuild + verify the compiler, then UPDATE this host's committed native seed.
 #
-# Run this whenever the compiler's sources (src/, dsls/) come to need something
+# Run this whenever the compiler's sources (src/compiler) come to need something
 # the current seed does not accept, so the seed can always build the next
 # revision (scripts/compiler/rebootstrap.sh starts from it). The seed is only
 # updated if the rebootstrap fully verifies, so a broken seed is never written.
@@ -21,12 +21,12 @@ case "$(uname -s):$(uname -m)" in
   Darwin:arm64)
     seed=bootstrap/seeds/native/coil-seed
     version=bootstrap/seeds/native/SEED_VERSION
-    source='the compiler package (Coil.toml: src/, dsls/; LLVM + arm64)'
+    source="src/compiler (the compiler's package; LLVM + arm64)"
     ;;
   Linux:x86_64)
     seed=bootstrap/seeds/native/coil-seed-linux-x86_64
     version=bootstrap/seeds/native/SEED_VERSION_LINUX
-    source='the compiler package (Coil.toml: src/, dsls/; LLVM + x64)'
+    source="src/compiler (the compiler's package; LLVM + x64)"
     ;;
   *)
     echo "unsupported seed refresh host: $(uname -s) $(uname -m)" >&2
