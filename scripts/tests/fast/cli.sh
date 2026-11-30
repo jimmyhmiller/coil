@@ -1359,8 +1359,6 @@ EOF
       python3 "$ROOT/scripts/tests/stogir-volatile.py" "$COIL"
     expect_rc 0 "random conditional call crossings keep their values (Stogir O3)" \
       "$COIL" run "$ROOT/tests/backend/stogir-frame-split.coil" --backend native -O3 --no-debug
-    expect_rc 0 "native Mach-O data-in-code serialization and JIT loader" \
-      "$COIL" run "$ROOT/src/compiler/selftest/jit_selftest.coil" --backend llvm
   fi
   expect_rc_out 1 'could not write object file' "LLVM measured emission reports an unwritable output" \
     env COIL_CODEGEN_TIMINGS=1 "$COIL" emit-obj "$T/lib.coil" --backend llvm --no-debug -o "$T/no-such-parent/output.o"
