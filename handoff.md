@@ -484,7 +484,7 @@ As the reference's metaprogram engine routes it (`../coil/src/compiler/meta/meta
 
 ## Switch-over status (2026-11-29, late; main ef1b76d)
 
-Good enough to be the implementation: every suite below passes except what is listed under "Harness", and those are the reference's fmt change not yet matched and its internal-trace counts (not imitated).
+Good enough to be the implementation. Every suite passes, and the harness fails only the reference's internal-trace counts, which we don't imitate. The keep-up round below brought the rest up to the reference's c4a680e9.
 
 - **A JIT session's memory** (842601b; its commit message has the mechanism): about 75 KB a submission where it was 1 MB. The 400-round check (`:compile` of a redefinition, then an evaluation, each round): 140 MB and 2.6 s, the reference 314 MB and 17.6 s; 200 rounds 111 MB (412 MB before); 20 rounds 87 MB. Output identical. Measured with `leaks` and `vmmap` per round and `/usr/bin/time -l` (scratchpad `cu/measure.sh`, `delta.py`).
   - **What still grows** (about 0.15 MB a round at 400): records a round's region copies out that a later state drops, and the syntax of retired definitions, which nothing gives back. Both need syntax and module records owned per state (given back when the last state holding them is), not a heap every state shares. Next work there.
@@ -492,16 +492,37 @@ Good enough to be the implementation: every suite below passes except what is li
   - **Compaction** (compact.loom, jit.logic `compacts?`): once nothing handed out is held and the facts have grown by half, the node-fact tables keep only what the state's roots reach, in place in the bottom map every copy reads through (rt: keep-only!). Not in a copy: a copy is retired and freed, and its tables with it.
 - **Also merged**: LLVM `nonnull` (30880fe; "Not matched" below is out of date there: parameters, results, calls and loads now carry it, tests/llvm-ir.sh); a macro named where a value is wanted is unbound, as the reference says it (ef1b76d; the harness's hygiene check passes).
 - **Suites on main** (release compiler, COIL_STDLIB the installed library): JIT sessions 61/61 under MallocScribble and LOOM_REGION_DEBUG (in the full run meta_accepted_impl and meta_generator_later failed to build their hosts, with no error, three 4 GB host builds running at once; alone they pass), golden parity 722/722, run.sh 183, projects 13, corpus 27, examples 45 (2 skipped), debuginfo 12, units 12, commands 42, llvm-ir 1, test-command 6, stdlib-suites 8, self-host fixpoint (14242136 bytes; stage 2 run.sh 183, corpus 27); meta harness 30/30.
-- **Harness**: 556 ok, 9 failed before ef1b76d, 8 after:
-  - The reference's fmt change (31d26813: blank lines kept, `cond` laid out as Clojure's): cli:fmt's layout_input, vertical_spacing_input and the fixpoint, and projects' two `verify` checks (`not formatted: src/deep/nested/place/clamp.coil`). The first thing to match.
-  - Internal traces, not imitated: cli:check's tower generations; readers' "do not reflect release their compilation" and "a reflecting reader keeps its program".
-- **Reference commits after 3b224d30, to go through next**:
-  - 31d26813: fmt.
-  - 2cb22658: an argument narrower than a word is read back as its type; check the native backend.
-  - e6d0558f: a session keeps a lifted forwarder's by-value C entry.
-  - 32c95335: `--timings`.
-  - 5c6fe289, 565225d3: x64 host JIT checks and Linux seeds.
-  - 8956eef8 reformats files; the others are README changes.
+- **Harness**: 556 ok, 9 failed before ef1b76d, 8 after; 562 ok, 3 failed after the round below. The 3 are internal traces, not imitated: cli:check's tower generations; readers' "do not reflect release their compilation" and "a reflecting reader keeps its program".
+
+## Keeping up with the reference (2026-11-29, night: 3b224d30 to c4a680e9)
+
+Every reference commit after 3b224d30, through c4a680e9, was gone through. The library, prelude, backend and docs are the reference's at c4a680e9 (vendor/PROVENANCE.md; the installed reference e6d0558f's).
+
+- **31d26813, fmt:** every blank line is kept, and `cond` is laid out as Clojure lays it out (format.pretty: blank?, blank_in?, inline_end, rows_after, row's hang, cond_form, listed's lead, the header's blank_before?). A lint suggestion renders a `cond` the same way (fix.logic: head_alone?, body_hang; render.loom). tests/fmt.sh: the reference's two goldens and the 847 .coil files of its src, tests, examples, docs and scripts, byte for byte. Harness cli:fmt 52/52, projects 81/81. tests/commands/lint-cond-suggestion covers the guide's nested-if checker.
+- **2cb22658, narrow arguments:** comes in through the vendored backend (direct/walk.pass, extend-arg), which our native backend compiles through. The backend's own tests/direct.coil, built by this compiler, passes, its new many-params case included. A C caller's negative i32 and a tenth u16 argument already read back right through export-c before.
+- **e6d0558f and c4a680e9, a lifted forwarder's by-value C entry:** jit `repl_second_submission` (the new case) passes. Ours makes the by-value entry at check (check.loom: by_value_entry?, EFnAddr), not as an export record, so neither export-c's validation nor unit.cexports (main.loom: write_unit lists c.exported, the program's own export-c) ever sees one.
+- **32c95335, `--timings`:** implemented. Before, it was accepted and did nothing. The table goes to standard error, in the reference's columns (timings.loom, timings.logic). The spans are the phases, one after another, from main.loom's phase marks (driver.setup, frontend.load, .transforms, .check, .checkers, backend.lower, .codegen, driver.link), and inside them meta.compile, meta.macros, meta.transforms and meta.checkers. Span names are ours, not the reference's. tests/timings.sh.
+- **Not the compiler's:** 5c6fe289 (x64 host test scripts), 565225d3 (Linux seeds), 8956eef8 (the reference's files reformatted) and the README commits.
+- **Also:**
+  - The compiler's sources are laid out by their .format files again (tests/dsl-fmt.sh, 110 files): seven had drifted.
+  - The runtime has 16 process-wide words (rt: words); timings holds word 8.
+  - tests/fmt.sh skips a checkout's .worktrees.
+- **Suites at the end** (release compiler, installed library):
+  - JIT sessions 61/61 under MallocScribble and LOOM_REGION_DEBUG;
+  - golden parity 722/722;
+  - run.sh 183;
+  - projects 13;
+  - corpus 27;
+  - examples 45 (2 skipped);
+  - debuginfo 12;
+  - units 12;
+  - commands 44;
+  - llvm-ir 1;
+  - test-command 6;
+  - stdlib-suites 8;
+  - timings 8;
+  - harness 562 ok, 3 failed (the traces above);
+  - self-host fixpoint (14332624 bytes; stage 2 run.sh 183, corpus 27).
 
 ## Keeping up with the reference (2026-11-29: a0b22467 to 3b224d30)
 
