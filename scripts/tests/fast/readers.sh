@@ -57,8 +57,8 @@ expect "brainfuck: a reader error is located in the input" 1 \
 # [readers] maps .json, .guest and .kv to three providers; [modules] names guest
 # files explicitly; one guest file declares its module on its first line. The
 # entry imports all of them: 48 is their sum.
-# None of the three reflects on its program, so the unit they are compiled in is
-# released once their engine is built.
+# Each provider is compiled into a library of its own, and what compiled it is
+# released once the library is open.
 out=$(cd $R/json_project && COIL_TRACE=1 "$COIL" run 2>&1); rc=$?
 [ "$rc" = 48 ] && ok "project: suffix readers and mapped guest modules import each other" \
   || bad "project: suffix readers and mapped guest modules import each other" "exit $rc, want 48: $out"
@@ -82,12 +82,14 @@ out=$(cd $R/json_project && "$COIL" check --target wasm32-unknown-unknown 2>&1);
   || bad "project: a cross build reads with readers compiled for the host" "exit $rc: $out"
 
 # A source provider may reflect on its own program: rd.shape counts a struct's
-# fields, so its compilation stays, and 7 is 4 fields plus the file's 3. A
-# precompiled provider may not.
+# fields, and 7 is 4 fields plus the file's 3. What it asks of the program the
+# compiler answers from the program it holds, so the provider's own
+# compilation is released as any provider's is. A precompiled provider may not
+# reflect.
 out=$(cd $R/reflect_project && COIL_TRACE=1 "$COIL" run 2>&1); rc=$?
 case "$rc|$out" in
-  "7|"*"coil-trace count reader.unit.kept 1"*) ok "project: a reader that reflects keeps its program" ;;
-  *) bad "project: a reader that reflects keeps its program" "exit $rc, want 7: $(printf '%s\n' "$out" | grep -v '^coil-')" ;;
+  "7|"*"coil-trace count reader.unit.released 1"*) ok "project: a reader that reflects reads its program, and its compilation is released" ;;
+  *) bad "project: a reader that reflects reads its program, and its compilation is released" "exit $rc, want 7: $(printf '%s\n' "$out" | grep -v '^coil-profile')" ;;
 esac
 mkdir -p "$WORK/reflect-artifact"
 out=$(cd $R/reflect_project && "$COIL" build-provider rd.shape read-shape -o "$WORK/reflect-artifact" 2>&1); rc=$?
