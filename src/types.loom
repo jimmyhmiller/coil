@@ -1,0 +1,1677 @@
+// Coil's types: how they are written, compared, printed, substituted and
+// laid out in memory for a 64-bit target.
+use rewrite.model *;
+use rewrite.diag *;
+use rewrite.load *;
+use rewrite.engine as engine;
+use rewrite.meta as meta;
+use rewrite.layout as layout;
+use rewrite.declarations as declarations;
+use rewrite.hostref as hostref;
+use rewrite.generics as generics;
+use rewrite.dispatch as dispatch;
+use rewrite.traits as traits;
+use rewrite.naming (versioned_name);
+use rewrite.diagnostics as diagnostics;
+use rewrite.calls as calls;
+use rewrite.check (check, module_fx);
+use rewrite.expansion as expansion;
+use rewrite.names as name_rules;
+use rewrite.host (ends_with?);
+
+const WORD: i64 = 8;
+
+fn i64_type() -> Type { TInt(64, true) }
+fn u8_type() -> Type { TInt(8, false) }
+fn bool_type() -> Type { TBool }
+fn text_type() -> Type { TSlice(TInt(8, false)) }
+
+// The integer type a name spells: i8..i128, u8..u128, isize, usize.
+fn integer_named(name: Text) -> Option[Type] {
+  // A pointer's width: the target's word (32 bits on wasm32), as the
+  // reference's parser has them.
+  if name == "isize" { return Some(TInt(pointer_bytes() * 8, true)); }
+  if name == "usize" { return Some(TInt(pointer_bytes() * 8, false)); }
+  if len(name) < 2 { return None; }
+  let head = name[0];
+  if head != 'i' and head != 'u' { return None; }
+  var bits = 0;
+  for i in 1..len(name) {
+    let d = name[i];
+    if d < '0' or d > '9' { return None; }
+    bits = bits * 10 + ((d - '0') as i64);
+  }
+  // Wider than 128 bits too, which only LLVM computes with (wide-ir.logic).
+  if name[1] == '0' or bits < 1 or bits > 65536 { return None; }
+  Some(TInt(bits, head == 'i'))
+}
+
+fn scalar_named(name: Text) -> Option[Type] {
+  match name {
+    "bool" => Some(TBool),
+    "void" => Some(TVoid),
+    "never" => Some(TNever),
+    "f32" => Some(TFloat(32)),
+    "f64" => Some(TFloat(64)),
+    "Code" => Some(TCode),
+    "CodeBuilder" => Some(TCodeBuilder),
+    "externref" => Some(TExternRef),
+    _ => integer_named(name),
+  }
+}
+
+// ---- resolving written types -------------------------------------------------
+
+// A type as written in module M, with the generic parameters TPARAMS in scope.
+fn resolve_type(c: Compiler, m: Module, tparams: List[Text], s: Syntax) -> Result[Type] {
+  // A bool written as a type argument: (F true).
+  if loom::syntax_symbol_is?(s, "true") { return Ok(TConst(CBool(true))); }
+  if loom::syntax_symbol_is?(s, "false") { return Ok(TConst(CBool(false))); }
+  if loom::syntax_symbol?(s) {
+    let name = loom::syntax_name(s);
+    if contains_text(tparams, name) { return Ok(TParam(name)); }
+    // A pack parameter, Args..., whose list names it Args.
+    if ends_with?(name, "...") and contains_text(tparams, loom::slice_text(name, 0, len(name) - 3)) {
+      return Ok(TParam(name));
+    }
+    if let Some(t) = scalar_named(name) { return Ok(t); }
+    return resolve_nominal(c, m, tparams, s, name, List[Syntax]());
+  }
+  if loom::syntax_keyword?(s) { return Ok(TConst(CKeyword(loom::syntax_keyword_name(s)))); }
+  if loom::syntax_int?(s) { return Ok(TConst(CInt(loom::syntax_int(s)))); }
+  match s {
+    // (const NAME) or (const VALUE): a constant's value, or one written, as
+    // a generic argument: (const 10), (const :yes).
+    #(const $name) => {
+      if loom::syntax_int?(name) or loom::syntax_keyword?(name) or loom::syntax_symbol_is?(name, "true")
+         or loom::syntax_symbol_is?(name, "false") {
+        return resolve_type(c, m, tparams, name);
+      }
+      if loom::syntax_symbol?(name) {
+        match try lookup(c, m, loom::syntax_name(name), name) {
+          Some(DConst(form, module)) => return Ok(TConst(try engine::constant_value(c, form, module))),
+          _ => {}
+        }
+      }
+      reject "(const NAME) names a constant, or writes an integer, keyword or bool" at s;
+    }
+    // (ptr) points at an i64, and what follows the pointee is not read, as
+    // the reference reads a pointer type (parser.coil: parse-type-list).
+    #(ptr) => Ok(TPtr(i64_type(), false)),
+    #(ptr $inner $rest...) => Ok(TPtr(try resolve_type(c, m, tparams, inner), false)),
+    // A pointer that is never 0, to the one type it names (parser.coil:
+    // parse-type's nonnull).
+    #(nonnull $inner) => Ok(TPtr(try resolve_type(c, m, tparams, inner), true)),
+    #(nonnull $rest...) => reject "nonnull: expects (nonnull TYPE)" at s,
+    #(ref $inner $rest...) => Ok(TRef(false, try resolve_type(c, m, tparams, inner))),
+    #(mut $inner $rest...) => Ok(TRef(true, try resolve_type(c, m, tparams, inner))),
+    #(slice $inner $rest...) => Ok(TSlice(try resolve_type(c, m, tparams, inner))),
+    // A type form missing what it is of.
+    #(ref) => reject "ref: expects (ref TYPE)" at s,
+    #(mut) => reject "mut: expects (mut TYPE)" at s,
+    #(slice) => reject "slice type: missing element type" at s,
+    #(array) => reject "array type: missing element type" at s,
+    #(array $inner) => {
+      try resolve_type(c, m, tparams, inner);
+      reject "array type: missing length; write (array T N) with N a non-negative integer, an integer constant or an integer value parameter" at s
+    }
+    #(vec) => reject "vec type: missing element type" at s,
+    #(vec $inner) => {
+      try resolve_type(c, m, tparams, inner);
+      reject "vec type: missing lane count" at s
+    }
+    #(mask) => reject "mask type: missing lane count" at s,
+    // (dyn TRAIT) is the type TRAIT-dyn names.
+    #(dyn $trait) => {
+      let name = try symbol_name(trait);
+      trait_object_type(c, m, tparams, trait, "{name}-dyn", name, List[Syntax]())
+    }
+    #(array $inner $count) => {
+      let elem = try resolve_type(c, m, tparams, inner);
+      if loom::syntax_int?(count) and loom::syntax_int(count) < 0 { reject "array type: a length cannot be negative" at count; }
+      // A name for a length: an integer constant, or a value parameter.
+      if loom::syntax_symbol?(count) and not contains_text(tparams, loom::syntax_name(count)) {
+        let name = loom::syntax_name(count);
+        match try lookup(c, m, name, count) {
+          Some(DConst(form, module)) => match try engine::constant_value(c, form, module) {
+            CInt(_) => {}
+            CBool(_) => reject "array length '{name}' is a bool constant; a length is an integer" at count,
+            CKeyword(_) => reject "array length '{name}' is a keyword constant; a length is an integer" at count,
+          },
+          // Read as written, it stands for itself (written_type).
+          _ => if c.written_types == 0 { reject "array length '{name}' names neither an integer constant nor an integer value parameter" at count; },
+        }
+      }
+      let n = try resolve_type_argument(c, m, tparams, count);
+      match n {
+        TConst(CInt(_)) => Ok(TArray(elem, n)),
+        TParam(_) => Ok(TArray(elem, n)),
+        // A length named as written stands for itself.
+        TUnknown(_, _) => if c.written_types > 0 { Ok(TArray(elem, n)) } else { reject "array length must be a non-negative integer, an integer constant or an integer value parameter" at count },
+        _ => reject "array length must be a non-negative integer, an integer constant or an integer value parameter" at count,
+      }
+    }
+    // (vec T N) and (mask N): lanes of a scalar, and of bools.
+    #(vec $inner $count) => {
+      let elem = try resolve_type(c, m, tparams, inner);
+      try lane_type(elem, inner);
+      Ok(TVec(elem, try vector_count(c, m, tparams, count)))
+    }
+    #(mask $count) => Ok(TVec(TBool, try vector_count(c, m, tparams, count))),
+    // (fnptr CC [PARAM...] RESULT), read as it is written first
+    // (declarations.logic: fnptr_misread), then resolved.
+    #(fnptr $parts...) => {
+      match declarations::fnptr_misread(s) { Some(wrong) => reject "{wrong.message}" at wrong.at, None => {} }
+      let cc = loom::syntax_nth(s, 1);
+      let params = loom::syntax_items_from(loom::syntax_nth(s, 2), 0);
+      for p in params {
+        if loom::syntax_symbol_is?(p, "...") { continue; }
+        match generics::unsupported_type_part(p) { Some(part) => reject "unsupported type: {loom::syntax_text(part)}" at part, None => {} }
+      }
+      if declarations::fnptr_result_missing?(s) { reject "fnptr type: missing return type" at s; }
+      let result = loom::syntax_nth(s, 3);
+      let ps = List[Type]();
+      var variadic = false;
+      for p in params {
+        if loom::syntax_symbol_is?(p, "...") { variadic = true; }
+        else { ps.push(try resolve_type(c, m, tparams, p)); }
+      }
+      let conv = match convention_name(c, m, cc) { Ok(x) => x, Err(d) => return Err(said_unless_alone(d, "fnptr type: ")) };
+      match pinned_convention(c, conv) {
+        Some(_) => reject "a function pointer follows a native convention such as (cc/C); a defcc convention pins values to registers only a direct call puts them in" at cc,
+        None => {}
+      }
+      Ok(TFn(conv, ps, try resolve_type(c, m, tparams, result), variadic))
+    }
+    #($head $args...) => {
+      if not loom::syntax_symbol?(head) { reject "expected a symbol head, got {loom::syntax_text(head)}" at head; }
+      // A macro written where a type is: what it expands to, where it
+      // expands (expansion.logic: type_macro_expands?).
+      match try lookup(c, m, loom::syntax_name(head), head) {
+        Some(DFunc(f)) => if expansion::type_macro_expands?(c.binder_types > 0) and try engine::macro?(c, f) {
+          let expansion = try engine::expand(c, m, f, args, s);
+          meta::within_begin();
+          let t = resolve_type(c, m, tparams, expansion);
+          meta::within_end();
+          return t;
+        },
+        _ => {}
+      }
+      // What it is applied to is read as types before the name is
+      // resolved (generics.logic: unsupported_type_part).
+      match generics::unsupported_type_part(s) {
+        Some(part) => reject "unsupported type: {loom::syntax_text(part)}" at part,
+        None => {}
+      }
+      // A name applied to arguments that names no type is no generic one
+      // (check.coil: "unknown generic type").
+      let applied = loom::syntax_name(head);
+      let named = loom::some?(try trait_object_named(c, m, applied, head)) or loom::some?(try lookup_type(c, m, applied, head));
+      if not named {
+        // Read as written, it stands for itself (written_type).
+        if c.written_types > 0 { return resolve_nominal(c, m, tparams, head, applied, args); }
+        try qualified_unpublished(c, m, applied, head);
+        // Its arguments are types there are first (check.coil:
+        // validate-app, validate-generic-args).
+        for arg in args { try resolve_type_argument(c, m, tparams, arg); }
+        reject "unknown generic type '{applied}'" at head;
+      }
+      let t = try resolve_nominal(c, m, tparams, head, applied, args);
+      // (Name) applies a type to no arguments, which only a generic one takes.
+      if len(args) == 0 and not generic_type?(t) {
+        let name = loom::syntax_name(head);
+        reject "'{name}' is not generic; write {name}, not ({name})" at s;
+      }
+      Ok(t)
+    }
+    #() => reject "empty list" at s,
+    _ => reject "unsupported type: {loom::syntax_text(s)}" at s,
+  }
+}
+
+// A type's argument, which may be a value: an array's length, or a value
+// parameter's argument. A name a const has stands for the const's value.
+fn resolve_type_argument(c: Compiler, m: Module, tparams: List[Text], s: Syntax) -> Result[Type] {
+  if loom::syntax_symbol?(s) {
+    let name = loom::syntax_name(s);
+    if not contains_text(tparams, name) and is_none(scalar_named(name)) {
+      match try lookup(c, m, name, s) {
+        Some(DConst(form, module)) => return Ok(TConst(try engine::constant_value(c, form, module))),
+        _ => {}
+      }
+    }
+  }
+  resolve_type(c, m, tparams, s)
+}
+
+fn is_none(t: Option[Type]) -> bool { match t { Some(_) => false, None => true } }
+
+// What a calling convention value names: (cc/C) is "C".
+// A convention as a function's :cc names it: C, Fast, ... for a value of
+// coil.cc.NativeCc, or MODULE.NAME for a defcc.
+fn convention_name(c: Compiler, m: Module, s: Syntax) -> Result[Text] {
+  if loom::syntax_symbol?(s) {
+    match try lookup(c, m, loom::syntax_name(s), s) {
+      Some(DConvention(conv)) => return Ok("{conv.module}.{conv.name}"),
+      // A NativeCc constructor named through its module is its convention,
+      // cc/C or coil.cc.C, as the reference qualifies a convention's name
+      // (resolve.coil: resolve-cc-ref); a bare name is a defcc's.
+      Some(DVariant(v)) => {
+        if v.sum.module == "coil.cc" and v.sum.name == "NativeCc" and not plain_name?(loom::syntax_name(s)) { return Ok(v.name); }
+        reject "unknown convention '{loom::syntax_name(s)}'{diagnostics::unknown_convention_hint(loom::syntax_name(s))}" at loom::null_syntax();
+      }
+      _ => reject "unknown convention '{loom::syntax_name(s)}'{diagnostics::unknown_convention_hint(loom::syntax_name(s))}" at loom::null_syntax(),
+    }
+  }
+  match s {
+    #($head) => {
+      if not loom::syntax_symbol?(head) { fail "declarations.logic: convention_misread reads no convention {loom::syntax_text(s)}"; }
+      // A variant of coil.cc's NativeCc, as the module names it.
+      match lookup(c, m, loom::syntax_name(head), head) {
+        Ok(Some(DVariant(v))) => if v.sum.module == "coil.cc" and v.sum.name == "NativeCc" { return Ok(v.name); },
+        _ => {}
+      }
+      // Said of no place, as the reference's resolve says it (resolve.coil:
+      // resolve-cc-ref); what wrote the convention may place it (placed_at).
+      reject "{loom::syntax_text(s)} is not a coil.cc.NativeCc constructor; a convention is (cc/C), (cc/Fast), (cc/Cold), (cc/Tail) or (cc/SwiftTail) with coil.cc imported :as cc, or the name of a defcc" at loom::null_syntax()
+    }
+    _ => fail "declarations.logic: convention_misread reads no convention {loom::syntax_text(s)}",
+  }
+}
+
+fn last_byte(t: Text, b: u8) -> i64 {
+  var at = -1;
+  for i in 0..len(t) { if t[i] == b { at = i; } }
+  at
+}
+
+fn resolve_nominal(c: Compiler, m: Module, tparams: List[Text], at: Syntax, name: Text,
+                   args: List[Syntax]) -> Result[Type] {
+  match name_rules::trait_object_trait(name) {
+    Some(trait) => return trait_object_type(c, m, tparams, at, name, trait, args),
+    None => {}
+  }
+  let found = try lookup_type(c, m, name, at);
+  match found { Some(d) => note_reference(c, at, "type", Some(d)), None => {} }
+  let resolved = List[Type]();
+  for a in args { resolved.push(try resolve_type_argument(c, m, tparams, a)); }
+  // What the name is as a type where M wrote it, for code-decl.
+  match found {
+    Some(DStruct(def)) => c.type_refs.put("{m.name} {name}", DStruct(def)),
+    Some(DSum(def)) => c.type_refs.put("{m.name} {name}", DSum(def)),
+    _ => {}
+  }
+  match found {
+    // Read as written, an application of the wrong number of arguments
+    // stands as written (written_type), said where a signature needs it
+    // (diagnostics.logic: written_type_mistake).
+    Some(DStruct(def)) => {
+      try ensure_struct(c, def);
+      if c.written_types > 0 and len(def.tparams) != len(resolved) { return Ok(TStruct(def, resolved)); }
+      try check_type_arguments(def.module, def.name, def.tparams, def.generics, resolved, at);
+      match generics::instance_mistake(TStruct(def, resolved)) { Some(m) => reject m at at, None => {} }
+      try check_type_bounds(c, def.module, def.name, def.generics, resolved, at);
+      Ok(TStruct(def, resolved))
+    }
+    Some(DSum(def)) => {
+      try ensure_sum(c, def);
+      if c.written_types > 0 and len(def.tparams) != len(resolved) { return Ok(TSum(def, resolved)); }
+      try check_type_arguments(def.module, def.name, def.tparams, def.generics, resolved, at);
+      match generics::instance_mistake(TSum(def, resolved)) { Some(m) => reject m at at, None => {} }
+      try check_type_bounds(c, def.module, def.name, def.generics, resolved, at);
+      Ok(TSum(def, resolved))
+    }
+    Some(DAlias(target, module, _)) => {
+      let owner = try require_module(c, module, at);
+      let t = try resolve_nominal(c, owner, tparams, at, target, args);
+      match t {
+        TStruct(def, _) => c.type_refs.put("{m.name} {name}", DStruct(def)),
+        TSum(def, _) => c.type_refs.put("{m.name} {name}", DSum(def)),
+        _ => {}
+      }
+      Ok(t)
+    }
+    Some(_) => reject "{name} is not a type" at at,
+    None => unknown_type(c, m, at, name, resolved),
+  }
+}
+
+// The type NAME, applied to ARGS, that M sees no declaration of.
+fn unknown_type(c: Compiler, m: Module, at: Syntax, name: Text, args: List[Type]) -> Result[Type] {
+  // Read as written, it stands for itself (written_type).
+  if c.written_types > 0 { return Ok(TUnknown(name, args)); }
+  try qualified_unpublished(c, m, name, at);
+  // Said by its module's name where an alias qualifies it.
+  let said = match qualified_target(c, m, name, at) {
+    Some(target) => match name_parts(name) { Aliased(_, rest) => "{target.name}.{rest}", _ => name },
+    None => name,
+  };
+  let hint = import_hint_unplaced(c, name);
+  if hint == "" { reject "unknown type '{said}'" at at; }
+  reject "unknown type '{said}'; {hint}" at at
+}
+
+// The trait whose trait object the type name NAME is, in M.
+fn trait_object_named(c: Compiler, m: Module, name: Text, at: Syntax) -> Result[Option[TraitDef]] {
+  match name_rules::trait_object_trait(name) {
+    Some(trait) => match try lookup_trait(c, m, trait, at) {
+      Some(DTrait(def)) => Ok(Some(def)),
+      _ => Ok(None),
+    },
+    None => Ok(None),
+  }
+}
+
+// The trait object of TRAIT, written as the type NAME, TRAIT-dyn, applied
+// to ARGS: the struct a trait with trait objects has (names.logic:
+// trait_object_trait). A name no trait has is an unknown type.
+fn trait_object_type(c: Compiler, m: Module, tparams: List[Text], at: Syntax, name: Text, trait: Text,
+                     args: List[Syntax]) -> Result[Type] {
+  let resolved = List[Type]();
+  for a in args { resolved.push(try resolve_type_argument(c, m, tparams, a)); }
+  match try lookup_trait(c, m, trait, at) {
+    Some(DTrait(def)) => {
+      note_reference(c, at, "type", Some(DTrait(def)));
+      // A trait without trait objects has no object type to name.
+      if not (try deftrait_dyn?(def.form)) { reject "unknown type '{def.module}.{def.name}-dyn'" at at; }
+      try check_type_arguments(def.module, "{def.name}-dyn", List[Text](), List[GenericParam](), resolved, at);
+      Ok(TDyn(def))
+    }
+    _ => unknown_type(c, m, at, name, resolved),
+  }
+}
+
+// ---- nominal declarations ----------------------------------------------------
+
+// Each parameter's kind: a (const NAME Type) is a constant of that type.
+fn generic_params(c: Compiler, m: Module, s: Syntax) -> Result[List[GenericParam]] {
+  let out = List[GenericParam]();
+  for p in loom::syntax_items_from(s, 0) {
+    match p {
+      #(const $name $ty) => out.push(ConstParam(try symbol_name(name), try binder_type(c, m, List[Text](), ty))),
+      #($name $bounds...) => {
+        for b in bounds { try bound_trait(c, m, b); }
+        out.push(TypeParam(try symbol_name(name), bounds))
+      }
+      _ => out.push(TypeParam(try symbol_name(p), List[Syntax]())),
+    }
+  }
+  Ok(out)
+}
+
+// The trait a bound B, Trait or (Trait Args...), names in M. One that names
+// no trait is said of no place, as the reference's resolve says it of every
+// bound (resolve.coil: qualify-trait-name).
+fn bound_trait(c: Compiler, m: Module, b: Syntax) -> Result[TraitDef] {
+  let head = if loom::syntax_list?(b) and loom::syntax_count(b) > 0 { loom::syntax_nth(b, 0) } else { b };
+  let name = try symbol_name(head);
+  match try lookup_trait(c, m, name, head) {
+    Some(DTrait(def)) => Ok(def),
+    _ => {
+      let hint = import_hint(c, m, name);
+      let more = if hint == "" { "" } else { "; {hint}" };
+      reject "unknown trait '{name}' in bound{more}" at loom::null_syntax()
+    }
+  }
+}
+
+fn tparam_names(s: Syntax) -> Result[List[Text]] {
+  let out = List[Text]();
+  for p in loom::syntax_items_from(s, 0) {
+    match p {
+      #(const $name $ty) => out.push(try symbol_name(name)),
+      // A bounded parameter, (T Trait...): checked where it is instantiated.
+      #($name $bounds...) => out.push(try symbol_name(name)),
+      _ => out.push(try symbol_name(p)),
+    }
+  }
+  Ok(out)
+}
+
+// A mistake, by where it is and what it says.
+fn diag_key(d: Diag) -> Text { "{d.source}:{d.lo}:{d.hi}:{d.msg}" }
+
+// (defstruct Name [T...]? [(field Type)...] options...)
+// Whether T has an externref in it anywhere: what hostref.logic is asked of.
+fn mentions_externref?(t: Type) -> bool {
+  match t {
+    TExternRef => true,
+    TPtr(x, _) => mentions_externref?(x),
+    TRef(_, x) => mentions_externref?(x),
+    TArray(x, _) => mentions_externref?(x),
+    TSlice(x) => mentions_externref?(x),
+    TVec(x, _) => mentions_externref?(x),
+    TStruct(_, args) => { for a in args { if mentions_externref?(a) { return true; } } false }
+    TSum(_, args) => { for a in args { if mentions_externref?(a) { return true; } } false }
+    _ => false,
+  }
+}
+
+fn ensure_struct(c: Compiler, def: StructDef) -> Result[bool] {
+  if def.state == 2 { return Ok(true); }
+  if def.state == 1 { return Ok(true); }
+  match resolve_struct(c, def) {
+    Ok(_) => Ok(true),
+    // Unresolved, to be resolved again from the start.
+    Err(d) => {
+      c.declaration_mistakes.put(diag_key(d), true);
+      def.state = 0;
+      def.tparams = List[Text]();
+      def.generics = List[GenericParam]();
+      def.fields = List[Field]();
+      def.hidden = List[Field]();
+      def.stored = List[Field]();
+      def.layout = "C"; def.layout_bytes = 0; def.size = -1; def.user_align = 0; def.backing = -1;
+      Err(d)
+    }
+  }
+}
+
+fn resolve_struct(c: Compiler, def: StructDef) -> Result[bool] {
+  def.state = 1;
+  // A struct a deftrait declares has the fields its trait gives it.
+  match def.of_trait {
+    Some(trait) => return trait_object_struct(c, def, trait),
+    None => {}
+  }
+  let m = try require_module(c, def.module, def.form);
+  // (defstruct Name :option value ... [T...]? [(field Type option...) ...]):
+  // what is an option, the type parameters and the fields
+  // (declarations.logic: struct_header).
+  let items = loom::syntax_items_from(def.form, 2);
+  let header = match declarations::struct_header(items) {
+    Some(h) => h,
+    None => match declarations::struct_header_mistake(def.name, items) {
+      Some(message) => reject "{message}" at def.form,
+      None => fail "declarations.logic reads no header of defstruct {def.name}",
+    },
+  };
+  let options = header.options;
+  if header.tparams >= 0 {
+    def.tparams = try tparam_names(items[header.tparams]);
+    def.generics = try generic_params(c, m, items[header.tparams]);
+  }
+  let fields_at = header.fields;
+  var layout: Option[Syntax] = None;
+  for at in options {
+    let key = loom::syntax_keyword_name(items[at]);
+    let value = items[at + 1];
+    match key {
+      "layout" => { layout = Some(value); }
+      "size" => { def.size = try integer_option(value, "size"); }
+      "align" => {
+        def.user_align = try integer_option(value, "align");
+        if def.user_align <= 0 or (def.user_align & (def.user_align - 1)) != 0 { reject ":align is a power of two" at value; }
+      }
+      "backing" => match try resolve_type(c, m, def.tparams, value) {
+        TInt(bits, _) => { def.backing = bits; }
+        _ => reject ":backing is an integer type" at value,
+      },
+      "hidden" => {
+        if not loom::syntax_vector?(value) { reject ":hidden takes [(name Type init) ...]" at value; }
+        for h in loom::syntax_items_from(value, 0) {
+          match h {
+            #($n $ty $init) => def.hidden.push(Field { name: "hidden {try symbol_name(n)}", ty: try binder_type(c, m, List[Text](), ty),
+                                                       at: h, offset: -1, width: -1, default: Some(init) }),
+            _ => reject "a hidden field is (name Type init)" at h,
+          }
+        }
+      }
+      _ => {
+        try type_annotation(c, key, value);
+        try check_annotation(c, m, key, value);
+      }
+    }
+  }
+  for f in loom::syntax_items_from(items[fields_at], 0) {
+    let field = try struct_field(c, m, def, f);
+    for other in def.fields {
+      if other.name == field.name { return Err(declaration_located(def.form, "struct '{def.module}.{def.name}': duplicate field '{field.name}'")); }
+    }
+    // Linear memory cannot hold a host reference (hostref.logic).
+    if mentions_externref?(field.ty) { reject hostref::field_mistake("{def.module}.{def.name}", field.name) at def.form; }
+    def.fields.push(field);
+  }
+  // With no layout a struct is C, or explicit when its fields give offsets.
+  match layout {
+    Some(value) => try layout_named(c, m, def, value),
+    None => {
+      var any_at = false;
+      for f in def.fields { if f.offset >= 0 { any_at = true; } }
+      if any_at { def.layout = "Explicit"; }
+    }
+  }
+  for fd in def.fields { def.stored.push(fd); }
+  for h in def.hidden { def.stored.push(h); }
+  // A layout written is decided as the program is set up, and its mistake
+  // said of the value, by the struct's full name (check.coil:
+  // setup-layouts); with none, as the struct is read (parser.coil:
+  // finalize-layout).
+  match layout::mistake(def) {
+    Some(message) => match layout {
+      Some(value) => reject "defstruct '{def.module}.{def.name}': {message}" at value,
+      None => reject "defstruct '{def.name}': {message}" at def.form,
+    },
+    None => {}
+  }
+  def.state = 2;
+  Ok(true)
+}
+
+// The fields of TRAIT's vtable or trait object DEF (traits.logic:
+// trait_object_fields): a vtable's are its methods' entries, each a C
+// function of its method's parameters with the receiver erased.
+fn trait_object_struct(c: Compiler, def: StructDef, trait: TraitDef) -> Result[bool] {
+  if name_rules::vtable_struct?(def.name) {
+    for tm in trait.methods {
+      try dispatch::ensure_method_signature(c, tm);
+      let params = List[Type]();
+      for k in 0..len(tm.params) {
+        match traits::vtable_param(tm, k) {
+          Some(t) => params.push(t),
+          None => fail "traits.logic gives no vtable parameter {k} of {trait.name}::{tm.name}",
+        }
+      }
+      match traits::vtable_entry(tm, params) {
+        Some(f) => def.fields.push(f),
+        None => fail "traits.logic gives no vtable entry of {trait.name}::{tm.name}",
+      }
+    }
+  } else {
+    for f in traits::object_fields(trait) { def.fields.push(f); }
+  }
+  for fd in def.fields { def.stored.push(fd); }
+  def.state = 2;
+  Ok(true)
+}
+
+// (name Type [:at N] [:default VALUE]), or a bitfield (name :bits N|iN|uN).
+fn struct_field(c: Compiler, m: Module, def: StructDef, f: Syntax) -> Result[Field] {
+  // Read as the reference reads a field (parser.coil: parse-field).
+  if not loom::syntax_list?(f) or loom::syntax_vector?(f) or loom::syntax_count(f) == 0 { reject "field must be (name type [:at N] [:default VALUE])" at f; }
+  if loom::syntax_count(f) < 2 { reject "field missing type" at def.form; }
+  let name = try symbol_name(loom::syntax_nth(f, 0));
+  note_binding_name(c, loom::syntax_nth(f, 0));
+  let second = loom::syntax_nth(f, 1);
+  if loom::syntax_keyword_is?(second, "bits") {
+    if loom::syntax_count(f) != 3 { reject "a bitfield is (name :bits N|iN|uN)" at f; }
+    let w = loom::syntax_nth(f, 2);
+    let ty = if loom::syntax_int?(w) { TInt(loom::syntax_int(w), false) } else { try binder_type(c, m, def.tparams, w) };
+    let width = match ty {
+      TInt(bits, _) => bits,
+      _ => reject "a bitfield's width is N, iN or uN" at w,
+    };
+    if width < 1 or width > 64 { reject "a bitfield is 1 to 64 bits wide" at w; }
+    return Ok(Field { name: name, ty: ty, at: f, offset: -1, width: width, default: None });
+  }
+  // A field's type that does not resolve is said of the field.
+  let ty = match binder_type(c, m, def.tparams, second) {
+    Ok(t) => t,
+    Err(d) => return Err(said_of_part(d, def.form, "struct '{def.module}.{def.name}' field '{name}': ")),
+  };
+  match generics::field_type_mistake(ty) {
+    Some(wrong) => return Err(declaration_located(def.form, "struct '{def.module}.{def.name}' field '{name}': {wrong}")),
+    None => {}
+  }
+  match diagnostics::return_only_mistake(ty) {
+    Some(wrong) => return Err(declaration_located(def.form, "struct '{def.module}.{def.name}' field '{name}': {wrong}")),
+    None => {}
+  }
+  let field = Field { name: name, ty: ty, at: f, offset: -1, width: -1, default: None };
+  var i = 2;
+  while i < loom::syntax_count(f) {
+    let option = loom::syntax_nth(f, i);
+    if i + 1 >= loom::syntax_count(f) { reject "a field option takes a value" at option; }
+    let value = loom::syntax_nth(f, i + 1);
+    if loom::syntax_keyword_is?(option, "at") { field.offset = try integer_option(value, "at"); }
+    else if loom::syntax_keyword_is?(option, "default") { field.default = Some(value); }
+    else { reject "unknown field option {loom::syntax_text(option)}" at option; }
+    i += 2;
+  }
+  Ok(field)
+}
+
+fn integer_option(s: Syntax, what: Text) -> Result[i64] {
+  if not loom::syntax_int?(s) { reject ":{what} is an integer" at s; }
+  Ok(loom::syntax_int(s))
+}
+
+// An annotation KEY on a type: one of the compiler's applies to other
+// declarations (diagnostics.logic); any other is one a defannotation made.
+// A mistake is said at its value, AT, as the reference points one at an
+// annotation (check.coil: annotation-located).
+fn type_annotation(c: Compiler, key: Text, at: Syntax) -> Result[bool] {
+  match diagnostics::compiler_annotation(key) {
+    Some(owner) => reject "annotation ':{key}' applies to {owner}, not types" at at,
+    None => if not c.annotations.has?(key) { reject "unknown annotation ':{key}'" at at; },
+  }
+  Ok(true)
+}
+
+// Whether the program has coil.layout's Layout, which a :layout names.
+fn layout_known?(c: Compiler) -> bool {
+  match c.modules.find("coil.layout") { Some(lm) => lm.decls.has?("type:Layout"), None => false }
+}
+
+// Whether the program has coil.cc's Lowering, which a defcc's :lower names.
+fn lowering_known?(c: Compiler) -> bool {
+  match c.modules.find("coil.cc") { Some(cm) => cm.decls.has?("type:Lowering"), None => false }
+}
+
+// A defcc's :lower: a constructor of coil.cc.Lowering, as written
+// (declarations.logic: lowering_takes).
+fn convention_lowering(c: Compiler, m: Module, conv: Convention) -> Result[bool] {
+  let value = conv.lower;
+  let full = "{conv.module}.{conv.name}";
+  // The value is read as an expression as the defcc is read (parser.coil:
+  // parse-defcc): what does not read is that reading's mistake
+  // (diagnostics.logic: stage 2), said before it is set up.
+  let checking = check(module_fx(c, m, value), value, None);
+  match checking { Err(d) => if diagnostics::stage(d.msg) == 2 { return Err(d); }, Ok(_) => {} }
+  if not lowering_known?(c) or not calls::declaration_literal?(c, m, value) {
+    match try lowering_staged_macro(c, m, value) {
+      Some(macro) => match declarations::lowering_staging_failure(macro, full) {
+        Some(said) => reject said at value,
+        None => fail "declarations.logic: lowering_staging_failure says nothing of {macro}",
+      },
+      None => reject declarations::lowering_takes(full) at value,
+    }
+  }
+  let checked = match checking {
+    Ok(e) => e,
+    Err(d) => return Err(said_unless_alone(d, "in '{full}': ")),
+  };
+  if not declarations::lowering_type?(checked.ty) { reject declarations::lowering_type_mistake(full, type_text(checked.ty)) at value; }
+  match checked.kind {
+    EVariant(_, _) => Ok(true),
+    _ => reject declarations::lowering_takes(full) at value,
+  }
+}
+
+// The macro the reference stages to read the :lower VALUE of a convention of
+// M (declarations.logic: lowering_staged): what its head names, a macro or
+// a function a macro's expansion wrote.
+fn lowering_staged_macro(c: Compiler, m: Module, value: Syntax) -> Result[Option[Text]] {
+  let head = match declarations::lowering_head(value) { Some(h) => h, None => return Ok(None) };
+  let f = match try lookup(c, m, loom::syntax_name(head), head) { Some(DFunc(f)) => f, _ => return Ok(None) };
+  let called = if try engine::macro?(c, f) { "{f.module}.{f.name}" } else { "" };
+  Ok(declarations::lowering_staged(called, written_call_macro(c, f.form)))
+}
+
+// The macro whose expansion made FORM, when the program wrote that macro's
+// call (a (defn NAME …) of a source file), or "": a form written, or one an
+// expansion made from a call another expansion made.
+fn written_call_macro(c: Compiler, form: Syntax) -> Text {
+  if loom::null?(form) { return ""; }
+  let made = expansion_mark(c, loom::made_in(form));
+  if made == 0 { return ""; }
+  let name = match c.mark_macros.find(made) { Some(n) => n, None => return "" };
+  let site = match c.mark_sites.find(made) { Some(s) => s, None => return "" };
+  if loom::null?(site) or expansion_mark(c, loom::made_in(site)) != 0 { return ""; }
+  name
+}
+
+// A struct's :layout: a value of coil.layout.Layout, as written; an
+// alignment a power-of-two literal.
+fn layout_named(c: Compiler, m: Module, def: StructDef, value: Syntax) -> Result[bool] {
+  let full = "{def.module}.{def.name}";
+  let takes = "defstruct '{full}': :layout takes a coil.layout.Layout, such as (layout/Packed) or (layout/Align 16), the alignment a power-of-two literal, with coil.layout imported :as layout";
+  // The spelling before Layout was a value (calls.logic: old_layout_spelling?).
+  if calls::old_layout_spelling?(value) {
+    reject ":layout {loom::syntax_text(value)} is now a coil.layout.Layout value, such as :layout (layout/Packed) or :layout (layout/Align 16), with (import \"coil.layout\" :as layout)" at value;
+  }
+  // A value read as written, before any code runs, of a program that has
+  // Layout (calls.logic: declaration_literal?); a mistake checking it is
+  // the struct's.
+  if not layout_known?(c) or not calls::declaration_literal?(c, m, value) { reject takes at value; }
+  let checked = match check(module_fx(c, m, value), value, None) {
+    Ok(e) => e,
+    Err(d) => return Err(said_unless_alone(d, "in '{full}': ")),
+  };
+  let layout_type = match checked.ty {
+    TSum(sum, _) => sum.module == "coil.layout" and sum.name == "Layout",
+    _ => false,
+  };
+  if not layout_type {
+    reject "in '{full}': defstruct '{full}' :layout value has type {type_text(checked.ty)} but expected coil.layout.Layout" at value;
+  }
+  match checked.kind {
+    EVariant(tag, fields) => {
+      let sum = match checked.ty { TSum(s, _) => s, _ => fail "unreachable" };
+      def.layout = sum.variants[tag].name;
+      if def.layout == "Align" {
+        match fields[0].value.kind {
+          EInt(n) => { def.layout_bytes = n; }
+          _ => reject takes at value,
+        }
+        if def.layout_bytes <= 0 or (def.layout_bytes & (def.layout_bytes - 1)) != 0 { reject takes at value; }
+      }
+      Ok(true)
+    }
+    _ => reject takes at value,
+  }
+}
+
+// (defsum Name [T...]? (Variant [(field Type)...])...)
+fn ensure_sum(c: Compiler, def: SumDef) -> Result[bool] {
+  if def.state != 0 { return Ok(true); }
+  match resolve_sum(c, def) {
+    Ok(_) => Ok(true),
+    Err(d) => {
+      c.declaration_mistakes.put(diag_key(d), true);
+      def.state = 0;
+      def.tparams = List[Text]();
+      def.generics = List[GenericParam]();
+      for v in def.variants { v.fields = List[Field](); }
+      Err(d)
+    }
+  }
+}
+
+fn resolve_sum(c: Compiler, def: SumDef) -> Result[bool] {
+  def.state = 1;
+  let m = try require_module(c, def.module, def.form);
+  // Its annotations, :key value, its type parameters and its variants, as
+  // it was read (declarations.logic: sum_header).
+  let items = loom::syntax_items_from(def.form, 2);
+  let header = match declarations::sum_header(items) {
+    Some(h) => h,
+    None => fail "declarations.logic reads no header of defsum {def.name}",
+  };
+  if header.tparams >= 0 {
+    def.tparams = try tparam_names(items[header.tparams]);
+    def.generics = try generic_params(c, m, items[header.tparams]);
+  }
+  for k in header.annotations {
+    let key = loom::syntax_keyword_name(items[k]);
+    try type_annotation(c, key, items[k + 1]);
+    try check_annotation(c, m, key, items[k + 1]);
+  }
+  for v in def.variants {
+    let parts = loom::syntax_items_from(v.at, 1);
+    for part in parts {
+      if loom::syntax_vector?(part) {
+        for f in loom::syntax_items_from(part, 0) {
+          // Read as the reference reads a variant's field (parser.coil).
+          if not loom::syntax_list?(f) or loom::syntax_vector?(f) or loom::syntax_count(f) == 0 { reject "field must be (name :type)" at f; }
+          if loom::syntax_count(f) < 2 { reject "field type" at def.form; }
+          let name = try symbol_name(loom::syntax_nth(f, 0));
+          let who = "sum '{def.module}.{def.name}' variant '{def.module}.{v.name}' field '{name}': ";
+          let ty = match binder_type(c, m, def.tparams, loom::syntax_nth(f, 1)) {
+            Ok(t) => t,
+            Err(d) => return Err(said_of_part(d, def.form, who)),
+          };
+          match generics::field_type_mistake(ty) { Some(wrong) => return Err(declaration_located(def.form, "{who}{wrong}")), None => {} }
+          match diagnostics::return_only_mistake(ty) { Some(wrong) => return Err(declaration_located(def.form, "{who}{wrong}")), None => {} }
+          note_binding_name(c, loom::syntax_nth(f, 0));
+          v.fields.push(Field { name: name, ty: ty, at: f, offset: -1, width: -1, default: None });
+        }
+      }
+    }
+  }
+  def.state = 2;
+  Ok(true)
+}
+
+// ---- comparing, printing, substituting ----------------------------------------
+
+fn same_types(a: List[Type], b: List[Type]) -> bool {
+  if len(a) != len(b) { return false; }
+  var same = true;
+  for i in 0..len(a) { if not same_type(a[i], b[i]) { same = false; } }
+  same
+}
+
+fn same_type(a: Type, b: Type) -> bool {
+  match a {
+    TInt(bits, signed) => match b { TInt(b2, s2) => bits == b2 and signed == s2, _ => false },
+    TFloat(bits) => match b { TFloat(b2) => bits == b2, _ => false },
+    TBool => match b { TBool => true, _ => false },
+    TVoid => match b { TVoid => true, _ => false },
+    TNever => match b { TNever => true, _ => false },
+    TCode => match b { TCode => true, _ => false },
+    TCodeBuilder => match b { TCodeBuilder => true, _ => false },
+    TExternRef => match b { TExternRef => true, _ => false },
+    TPtr(x, nx) => match b { TPtr(y, ny) => nx == ny and same_type(x, y), _ => false },
+    TRef(mx, x) => match b { TRef(my, y) => mx == my and same_type(x, y), _ => false },
+    TSlice(x) => match b { TSlice(y) => same_type(x, y), _ => false },
+    TArray(x, n) => match b { TArray(y, k) => same_type(n, k) and same_type(x, y), _ => false },
+    TVec(x, n) => match b { TVec(y, k) => same_type(n, k) and same_type(x, y), _ => false },
+    TStruct(d, args) => match b { TStruct(e, args2) => loom::same?(d, e) and same_types(args, args2), _ => false },
+    TSum(d, args) => match b { TSum(e, args2) => loom::same?(d, e) and same_types(args, args2), _ => false },
+    TFn(cc, ps, r, v) => match b {
+      TFn(cc2, ps2, r2, v2) => cc == cc2 and v == v2 and same_types(ps, ps2) and same_type(r, r2),
+      _ => false,
+    },
+    TParam(n) => match b { TParam(n2) => n == n2, _ => false },
+    TDyn(d) => match b { TDyn(e) => loom::same?(d, e), _ => false },
+    TConst(v) => match b { TConst(w) => same_const(v, w), _ => false },
+    TPack(xs) => match b { TPack(ys) => same_types(xs, ys), _ => false },
+    TUnknown(n, xs) => match b { TUnknown(n2, ys) => n == n2 and same_types(xs, ys), _ => false },
+    TError => match b { TError => true, _ => false },
+  }
+}
+
+fn same_const(a: ConstValue, b: ConstValue) -> bool {
+  match a {
+    CInt(x) => match b { CInt(y) => x == y, _ => false },
+    CBool(x) => match b { CBool(y) => x == y, _ => false },
+    CKeyword(x) => match b { CKeyword(y) => x == y, _ => false },
+  }
+}
+
+// A type as diagnostics say it, which is the reference's: a dyn is its
+// trait's object struct, TRAIT-dyn (a parameter or binding of one is seen
+// as a reference to it: conversions.logic: seen_local).
+fn type_text(t: Type) -> Text { spelled(t, false, false, false) }
+
+// A type as it is told apart from every other: as type_text says it, with a
+// struct's, sum's or trait's version when it has one (a JIT session's, which
+// may declare a name again: load.loom: type_version). What is kept by type
+// is kept by this.
+fn type_identity(t: Type) -> Text { spelled(t, false, true, false) }
+
+// A type as source writes it, which reflection answers: a dyn is (dyn Trait).
+fn source_type_text(t: Type) -> Text { spelled(t, true, false, false) }
+
+// A type as the reference's reflection answers it, type-of's and the
+// queries' that give a type (metastate.coil: ty->sexp): as type_text says
+// it, but never is `!` and a constant argument (const V); an array's
+// length is its number.
+fn reflected_type_text(t: Type) -> Text { spelled(t, false, false, true) }
+
+fn spelled(t: Type, source: bool, identity: bool, reflected: bool) -> Text {
+  match t {
+    TInt(bits, signed) => if signed { "i{bits}" } else { "u{bits}" },
+    TFloat(bits) => "f{bits}",
+    TBool => "bool",
+    TVoid => "void",
+    TNever => if reflected { "!" } else { "never" },
+    // As the reference says them in its messages.
+    TCode => "code",
+    TCodeBuilder => "codebuilder",
+    TExternRef => "externref",
+    TPtr(x, nonnull) => "({if nonnull { "nonnull" } else { "ptr" }} {spelled(x, source, identity, reflected)})",
+    TRef(m, x) => if m { "(mut {spelled(x, source, identity, reflected)})" } else { "(ref {spelled(x, source, identity, reflected)})" },
+    TSlice(x) => "(slice {spelled(x, source, identity, reflected)})",
+    TArray(x, n) => "(array {spelled(x, source, identity, reflected)} {spelled(n, source, identity, false)})",
+    TVec(x, n) => "(vec {spelled(x, source, identity, reflected)} {spelled(n, source, identity, false)})",
+    TStruct(d, args) => applied_text(versioned_name(d.module, d.name, d.version, identity), args, source, identity, reflected),
+    TSum(d, args) => applied_text(versioned_name(d.module, d.name, d.version, identity), args, source, identity, reflected),
+    TFn(cc, ps, r, _) => {
+      let b = loom::text_builder();
+      b.add_text("(fnptr (coil.cc.{cc}) [");
+      for i in 0..len(ps) {
+        if i > 0 { b.add_text(" "); }
+        b.add_text(spelled(ps[i], source, identity, reflected));
+      }
+      b.add_text("] {spelled(r, source, identity, reflected)})");
+      b.finish_text()
+    }
+    TParam(n) => n,
+    TDyn(d) => if source { "(dyn {versioned_name(d.module, d.name, d.version, identity)})" } else { "{versioned_name(d.module, d.name, d.version, identity)}-dyn" },
+    TConst(v) => {
+      let value = match v {
+        CInt(x) => "{x}",
+        CBool(x) => if x { "true" } else { "false" },
+        CKeyword(x) => ":{x}",
+      };
+      if reflected { "(const {value})" } else { value }
+    }
+    TPack(items) => {
+      let b = loom::text_builder();
+      b.add_text("[");
+      for n in 0..len(items) { if n > 0 { b.add_text(" "); } b.add_text(spelled(items[n], source, identity, reflected)); }
+      b.add_text("]");
+      b.finish_text()
+    }
+    // As it is written, there being no declaration to name it by.
+    TUnknown(n, args) => applied_text(n, args, source, identity, reflected),
+    // As the reference's dump says it (astdump.coil).
+    TError => "error",
+  }
+}
+
+fn applied_text(name: Text, args: List[Type], source: bool, identity: bool, reflected: bool) -> Text {
+  if len(args) == 0 { return name; }
+  let b = loom::text_builder();
+  b.add_text("({name}");
+  for a in args { b.add_text(" {spelled(a, source, identity, reflected)}"); }
+  b.add_text(")");
+  b.finish_text()
+}
+
+// T with each generic parameter NAMES[i] replaced by ARGS[i].
+fn subst(t: Type, names: List[Text], args: List[Type]) -> Type {
+  if len(names) == 0 { return t; }
+  match t {
+    TParam(n) => {
+      var out = t;
+      for i in 0..len(names) { if names[i] == n { out = args[i]; } }
+      out
+    }
+    TPtr(x, nonnull) => TPtr(subst(x, names, args), nonnull),
+    TRef(m, x) => TRef(m, subst(x, names, args)),
+    TSlice(x) => TSlice(subst(x, names, args)),
+    TArray(x, n) => TArray(subst(x, names, args), subst(n, names, args)),
+    TVec(x, n) => TVec(subst(x, names, args), subst(n, names, args)),
+    TStruct(d, xs) => TStruct(d, subst_all(xs, names, args)),
+    TSum(d, xs) => TSum(d, subst_all(xs, names, args)),
+    TFn(cc, ps, r, v) => TFn(cc, splice_packs(subst_all(ps, names, args)), subst(r, names, args), v),
+    TPack(xs) => TPack(subst_all(xs, names, args)),
+    TUnknown(n, xs) => TUnknown(n, subst_all(xs, names, args)),
+    _ => t,
+  }
+}
+
+fn subst_all(ts: List[Type], names: List[Text], args: List[Type]) -> List[Type] {
+  let out = List[Type]();
+  for t in ts { out.push(subst(t, names, args)); }
+  out
+}
+
+// ---- classification ----------------------------------------------------------
+
+fn is_int(t: Type) -> bool { match t { TInt(_, _) => true, _ => false } }
+fn is_float(t: Type) -> bool { match t { TFloat(_) => true, _ => false } }
+fn is_never(t: Type) -> bool { match t { TNever => true, _ => false } }
+
+// Whether T is what a recovering check typed a form whose mistake it said.
+fn is_error(t: Type) -> bool { match t { TError => true, _ => false } }
+
+// Whether a type of TS mentions a struct, sum or trait one of MODULES
+// declares.
+fn declared_in?(ts: List[Type], modules: List[Text]) -> bool {
+  for t in ts { if mentions_module?(t, modules) { return true; } }
+  false
+}
+
+fn mentions_module?(t: Type, modules: List[Text]) -> bool {
+  match t {
+    TPtr(x, _) => mentions_module?(x, modules),
+    TRef(_, x) => mentions_module?(x, modules),
+    TArray(x, _) => mentions_module?(x, modules),
+    TSlice(x) => mentions_module?(x, modules),
+    TVec(x, _) => mentions_module?(x, modules),
+    TStruct(d, args) => { for m in modules { if m == d.module { return true; } } declared_in?(args, modules) }
+    TSum(d, args) => { for m in modules { if m == d.module { return true; } } declared_in?(args, modules) }
+    TDyn(d) => { for m in modules { if m == d.module { return true; } } false }
+    TFn(_, ps, r, _) => declared_in?(ps, modules) or mentions_module?(r, modules),
+    TPack(xs) => declared_in?(xs, modules),
+    _ => false,
+  }
+}
+
+// Whether one of TS is, or is made of, the struct or sum D (by identity: a
+// JIT session's type declared again is another).
+fn made_of_any?(ts: List[Type], d: Decl) -> bool {
+  for t in ts { if made_of?(t, d) { return true; } }
+  false
+}
+
+fn made_of?(t: Type, d: Decl) -> bool {
+  match t {
+    TPtr(x, _) => made_of?(x, d),
+    TRef(_, x) => made_of?(x, d),
+    TArray(x, _) => made_of?(x, d),
+    TSlice(x) => made_of?(x, d),
+    TVec(x, _) => made_of?(x, d),
+    TStruct(s, args) => match d { DStruct(x) => loom::same?(s, x) or made_of_any?(args, d), _ => made_of_any?(args, d) },
+    TSum(s, args) => match d { DSum(x) => loom::same?(s, x) or made_of_any?(args, d), _ => made_of_any?(args, d) },
+    TFn(_, ps, r, _) => made_of_any?(ps, d) or made_of?(r, d),
+    TPack(xs) => made_of_any?(xs, d),
+    _ => false,
+  }
+}
+
+// Whether T has TError in it anywhere.
+fn mentions_error?(t: Type) -> bool {
+  match t {
+    TError => true,
+    TPtr(x, _) => mentions_error?(x),
+    TRef(_, x) => mentions_error?(x),
+    TArray(x, _) => mentions_error?(x),
+    TSlice(x) => mentions_error?(x),
+    TVec(x, _) => mentions_error?(x),
+    TStruct(_, args) => { for a in args { if mentions_error?(a) { return true; } } false }
+    TSum(_, args) => { for a in args { if mentions_error?(a) { return true; } } false }
+    TFn(_, ps, r, _) => { for p in ps { if mentions_error?(p) { return true; } } mentions_error?(r) }
+    TPack(xs) => { for x in xs { if mentions_error?(x) { return true; } } false }
+    _ => false,
+  }
+}
+fn is_void(t: Type) -> bool { match t { TVoid => true, _ => false } }
+fn is_pointer(t: Type) -> bool { match t { TPtr(_, _) => true, TRef(_, _) => true, _ => false } }
+
+// A value kept in a machine word (or two) rather than in memory.
+fn is_scalar(t: Type) -> bool {
+  match t {
+    TInt(bits, _) => bits <= 128,
+    TFloat(_) => true,
+    TBool => true,
+    TPtr(_, _) => true,
+    TRef(_, _) => true,
+    TFn(_, _, _, _) => true,
+    TCode => true,
+    TCodeBuilder => true,
+    // A host reference is one value, though no memory can hold it.
+    TExternRef => true,
+    TDyn(_) => false,
+    _ => false,
+  }
+}
+
+// ---- layout ------------------------------------------------------------------
+
+fn round_up(n: i64, align: i64) -> i64 {
+  if align <= 1 { n } else { (n + align - 1) / align * align }
+}
+
+fn size_of(t: Type) -> i64 {
+  match t {
+    // Wider than 128 bits: its bytes, in 16-byte steps, as LLVM lays it out.
+    TInt(bits, _) => if bits <= 8 { 1 } else if bits <= 16 { 2 } else if bits <= 32 { 4 } else if bits <= 64 { 8 } else if bits <= 128 { 16 } else { round_up((bits + 7) / 8, 16) },
+    TFloat(bits) => bits / 8,
+    TBool => 1,
+    TVoid => 0,
+    TNever => WORD,
+    TPtr(_, _) => pointer_bytes(),
+    TRef(_, _) => pointer_bytes(),
+    TFn(_, _, _, _) => pointer_bytes(),
+    TCode => pointer_bytes(),
+    TCodeBuilder => pointer_bytes(),
+    TExternRef => fail "an externref reached layout: hostref.logic keeps one out of linear memory",
+    TSlice(_) => 2 * WORD,
+    TDyn(_) => 2 * WORD,
+    TArray(e, n) => size_of(e) * array_count(t),
+    TVec(e, _) => vector_size(t),
+    TStruct(d, args) => struct_layout(d, args).size,
+    TSum(d, args) => tag_bytes(d, args) + WORD * sum_words(d, args),
+    TParam(n) => if provisional_layout?() { WORD } else { fail "generic parameter {n} reached layout" },
+    TConst(_) => fail "a generic constant reached layout",
+    TUnknown(n, _) => fail "the type '{n}', which no declaration gives, reached layout: a signature that needs it is said first",
+    // A form typed as its mistake is laid out as a word, as never is: what a
+    // recovering check types so is never made (check.loom: recovering_check).
+    TError => WORD,
+  }
+}
+
+// While a generic body is checked as itself (check.loom: check_generic_body),
+// its parameters have a provisional layout, a word's: nothing it gives is
+// laid out or run. Process-wide word 1 counts such checks under way.
+const provisional_word: i64 = 1;
+
+fn provisional_layout?() -> bool { loom::word(provisional_word) > 0 }
+
+// No generic body is being checked: one a compile that escaped was in.
+fn settle_provisional() { loom::set_word(provisional_word, 0); }
+
+fn provisionally(on: bool) { loom::set_word(provisional_word, loom::word(provisional_word) + if on { 1 } else { -1 }); }
+
+fn align_of(t: Type) -> i64 {
+  match t {
+    TInt(bits, _) => if bits <= 8 { 1 } else if bits <= 16 { 2 } else if bits <= 32 { 4 } else if bits <= 64 { 8 } else { 16 },
+    TFloat(bits) => bits / 8,
+    TBool => 1,
+    TVoid => 1,
+    TArray(e, _) => align_of(e),
+    TVec(_, _) => vector_size(t),
+    TStruct(d, args) => struct_layout(d, args).align,
+    TSum(_, _) => WORD,
+    TParam(n) => if provisional_layout?() { WORD } else { fail "generic parameter {n} reached layout" },
+    TPtr(_, _) => pointer_bytes(),
+    TRef(_, _) => pointer_bytes(),
+    TFn(_, _, _, _) => pointer_bytes(),
+    TCode => pointer_bytes(),
+    TCodeBuilder => pointer_bytes(),
+    TExternRef => fail "an externref reached layout: hostref.logic keeps one out of linear memory",
+    TUnknown(n, _) => fail "the type '{n}', which no declaration gives, reached layout: a signature that needs it is said first",
+    _ => WORD,
+  }
+}
+
+// The bytes of a pointer where code is laid out: the target's, or in a
+// cross build's host phase the host's (target.logic: pointer_bytes). It is
+// process word 5, set as a world is installed; 0 is the host's 8. A slice
+// and a trait object keep word-sized slots on either: {ptr, i64} is that
+// laid out on a 32-bit target too, and neither has a C layout otherwise.
+const pointer_word: i64 = 5;
+
+fn pointer_bytes() -> i64 {
+  let n = loom::word(pointer_word);
+  if n == 0 { 8 } else { n }
+}
+
+fn set_pointer_bytes(n: i64) { loom::set_word(pointer_word, n); }
+
+record Layout { size: i64, align: i64, offsets: List[i64] }
+
+// Where a struct's fields are, and its size and alignment: layout.logic.
+fn struct_layout(d: StructDef, args: List[Type]) -> Layout {
+  match layout::struct_layout(d, args) {
+    Some(l) => l,
+    None => fail "no layout rule applies to {d.name}",
+  }
+}
+
+fn types_identity(ts: List[Type]) -> Text {
+  let b = loom::text_builder();
+  for t in ts { b.add_text(type_identity(t)); b.add_text(" "); }
+  b.finish_text()
+}
+
+fn types_text(ts: List[Type]) -> Text {
+  let b = loom::text_builder();
+  for t in ts { b.add_text(type_text(t)); b.add_text(" "); }
+  b.finish_text()
+}
+
+fn field_type(d: StructDef, args: List[Type], i: i64) -> Type { subst(d.stored[i].ty, d.tparams, args) }
+
+// N-1 down to 0.
+fn descending(n: i64) -> List[i64] {
+  let out = List[i64]();
+  var i = n - 1;
+  while i >= 0 { out.push(i); i -= 1; }
+  out
+}
+
+fn zeros(n: i64) -> List[i64] {
+  let out = List[i64]();
+  for _ in 0..n { out.push(0); }
+  out
+}
+
+// The fields before the I-th.
+fn fields_before(fields: List[Field], i: i64) -> List[Field] {
+  let out = List[Field]();
+  for k in 0..i { out.push(fields[k]); }
+  out
+}
+
+// Offsets of a variant's fields in its sum: its payload starts one word
+// into the sum, after the tag, or at 0 in a sum with a niche (layout.logic:
+// sum_niche), and each field occupies an 8-byte-rounded region.
+fn payload_offsets(d: SumDef, v: Variant, args: List[Type]) -> List[i64] {
+  payload_offsets_from(tag_bytes(d, args), v.fields, d.tparams, args)
+}
+
+fn payload_offsets_from(base: i64, fields: List[Field], names: List[Text], args: List[Type]) -> List[i64] {
+  let out = List[i64]();
+  var at = 0;
+  for f in fields {
+    let t = subst(f.ty, names, args);
+    let a = align_of(t);
+    if a > WORD { at = round_up(at, a); }
+    out.push(base + at);
+    at = at + round_up(size_of(t), WORD);
+  }
+  out
+}
+
+// The niche of the sum D of ARGS, when it has one: then it has no tag.
+fn sum_niche(d: SumDef, args: List[Type]) -> Option[layout::Niche] { layout::sum_niche(d, args) }
+
+// The bytes the sum's tag takes before its payload: a word, or none for a
+// sum with a niche. It is also where the payload starts.
+fn tag_bytes(d: SumDef, args: List[Type]) -> i64 {
+  match sum_niche(d, args) { Some(_) => 0, None => WORD }
+}
+
+// The sum a value of T is, or what a borrow of or pointer to one reaches.
+fn sum_reached(t: Type) -> Option[Type] {
+  match t {
+    TSum(_, _) => Some(t),
+    TRef(_, x) => sum_reached(x),
+    TPtr(x, _) => sum_reached(x),
+    _ => None,
+  }
+}
+
+fn payload_bytes(fields: List[Field], names: List[Text], args: List[Type]) -> i64 {
+  var at = 0;
+  for f in fields {
+    let t = subst(f.ty, names, args);
+    let a = align_of(t);
+    if a > WORD { at = round_up(at, a); }
+    at = at + round_up(size_of(t), WORD);
+  }
+  at
+}
+
+fn sum_words(d: SumDef, args: List[Type]) -> i64 {
+  var best = 0;
+  for v in d.variants {
+    let n = payload_bytes(v.fields, d.tparams, args);
+    if n > best { best = n; }
+  }
+  (best + WORD - 1) / WORD
+}
+
+// ---- inference -----------------------------------------------------------------
+
+// Whether ACTUAL is an instance of PATTERN, binding the generic parameters
+// PATTERN mentions; a parameter already bound must agree.
+fn unify(pattern: Type, actual: Type, bound: Map[Text, Type]) -> bool {
+  match pattern {
+    TParam(n) => match bound.find(n) {
+      Some(t) => same_type(t, actual) or is_never(actual),
+      None => { bound.put(n, actual); true }
+    },
+    TPtr(x, _) => match actual { TPtr(y, _) => unify(x, y, bound), TRef(_, y) => unify(x, y, bound), _ => false },
+    TRef(m, x) => match actual { TRef(m2, y) => (m2 or not m) and unify(x, y, bound), TPtr(y, _) => unify_pointer_lent(x, y, bound), _ => false },
+    TSlice(x) => match actual { TSlice(y) => unify(x, y, bound), _ => false },
+    TArray(x, n) => match actual { TArray(y, k) => unify(n, k, bound) and unify(x, y, bound), _ => false },
+    TVec(x, n) => match actual { TVec(y, k) => unify(n, k, bound) and unify(x, y, bound), _ => false },
+    TStruct(d, xs) => match actual { TStruct(e, ys) => loom::same?(d, e) and unify_all(xs, ys, bound), _ => false },
+    TSum(d, xs) => match actual { TSum(e, ys) => loom::same?(d, e) and unify_all(xs, ys, bound), _ => false },
+    TFn(cc, ps, r, v) => match actual {
+      TFn(cc2, ps2, r2, v2) => cc == cc2 and v == v2 and unify_params(ps, ps2, bound) and unify(r, r2, bound),
+      _ => false,
+    },
+    _ => same_type(pattern, actual) or is_never(actual),
+  }
+}
+
+// Whether an impl's target PATTERN applies to ACTUAL, binding its
+// parameters: as unify, but a (nonnull T) takes only a nonnull pointer,
+// where a (ptr T) takes any, as a (nonnull U) argument widens to a (ptr U)
+// parameter; so an impl on (nonnull T) is the more specific of the two
+// (check.coil: unify-trait-extras).
+fn unify_target(pattern: Type, actual: Type, bound: Map[Text, Type]) -> bool {
+  unify(pattern, actual, bound) and not narrows_pointer?(pattern, actual)
+}
+
+// Whether PATTERN has a (nonnull T) where ACTUAL, which it unifies with,
+// has a pointer that may be 0.
+fn narrows_pointer?(pattern: Type, actual: Type) -> bool {
+  match pattern {
+    TPtr(x, pn) => match actual {
+      TPtr(y, an) => (pn and not an) or narrows_pointer?(x, y),
+      TRef(_, y) => narrows_pointer?(x, y),
+      _ => false,
+    },
+    TRef(_, x) => match actual { TRef(_, y) => narrows_pointer?(x, y), _ => false },
+    TSlice(x) => match actual { TSlice(y) => narrows_pointer?(x, y), _ => false },
+    TArray(x, _) => match actual { TArray(y, _) => narrows_pointer?(x, y), _ => false },
+    TStruct(_, xs) => match actual { TStruct(_, ys) => narrows_any?(xs, ys), _ => false },
+    TSum(_, xs) => match actual { TSum(_, ys) => narrows_any?(xs, ys), _ => false },
+    TFn(_, ps, r, _) => match actual { TFn(_, qs, r2, _) => narrows_any?(ps, qs) or narrows_pointer?(r, r2), _ => false },
+    _ => false,
+  }
+}
+
+fn narrows_any?(xs: List[Type], ys: List[Type]) -> bool {
+  for i in 0..len(xs) { if i < len(ys) and narrows_pointer?(xs[i], ys[i]) { return true; } }
+  false
+}
+
+// A pointer to Y given for a (ref X) or (mut X) parameter, as the reference
+// reads one (check.coil: unify): seen through, X against Y, unless X is a
+// bare type parameter, which takes the whole pointer (once it is bound to Y,
+// the pointer is the reference), or X is a pointer and Y none, a pointer
+// value borrowed.
+fn unify_pointer_lent(x: Type, y: Type, bound: Map[Text, Type]) -> bool {
+  match x {
+    TParam(n) => match bound.find(n) {
+      Some(t) => same_type(t, y) or unify(x, TPtr(y, false), bound),
+      None => unify(x, TPtr(y, false), bound),
+    },
+    TPtr(_, _) => match y { TPtr(_, _) => unify(x, y, bound), _ => unify(x, TPtr(y, false), bound) },
+    _ => unify(x, y, bound),
+  }
+}
+
+fn unify_all(xs: List[Type], ys: List[Type], bound: Map[Text, Type]) -> bool {
+  if len(xs) != len(ys) { return false; }
+  var ok = true;
+  for i in 0..len(xs) { if ok and not unify(xs[i], ys[i], bound) { ok = false; } }
+  ok
+}
+
+// Whether an impl's declared type GOT is the trait's WANT, whose
+// parameters EXTRAS (a trait's after Self) take whatever GOT has there, the
+// same at each place (BINDS): anything else is the same type exactly
+// (check.coil: unify-trait-extras).
+fn unify_extras(want: Type, got: Type, extras: List[Text], binds: Map[Text, Type]) -> bool {
+  match want {
+    TParam(n) => {
+      var extra = false;
+      for x in extras { if x == n { extra = true; } }
+      if not extra { return same_type(want, got); }
+      match binds.find(n) {
+        Some(b) => same_type(b, got),
+        None => { binds.put(n, got); true }
+      }
+    }
+    TRef(mw, x) => match got { TRef(mg, y) => mw == mg and unify_extras(x, y, extras, binds), _ => false },
+    // A (ptr T) takes a (nonnull U) as it takes any pointer, as a (nonnull
+    // U) argument widens to a (ptr U) parameter; a (nonnull T) takes only a
+    // nonnull pointer, so it is the more specific (check.coil:
+    // unify-trait-extras).
+    TPtr(x, wn) => match got { TPtr(y, gn) => (gn or not wn) and unify_extras(x, y, extras, binds), _ => false },
+    TSlice(x) => match got { TSlice(y) => unify_extras(x, y, extras, binds), _ => false },
+    TArray(x, n) => match got { TArray(y, k) => unify_extras(n, k, extras, binds) and unify_extras(x, y, extras, binds), _ => false },
+    TVec(x, n) => match got { TVec(y, k) => unify_extras(n, k, extras, binds) and unify_extras(x, y, extras, binds), _ => false },
+    TStruct(d, xs) => match got { TStruct(e, ys) => loom::same?(d, e) and unify_extras_list(xs, ys, extras, binds), _ => false },
+    TSum(d, xs) => match got { TSum(e, ys) => loom::same?(d, e) and unify_extras_list(xs, ys, extras, binds), _ => false },
+    TFn(cc, ps, r, v) => match got {
+      TFn(cc2, ps2, r2, v2) => cc == cc2 and v == v2 and unify_extras_list(ps, ps2, extras, binds) and unify_extras(r, r2, extras, binds),
+      _ => false,
+    },
+    _ => same_type(want, got),
+  }
+}
+
+// The lists WANTS and GOTS agree as unify_extras has it: a pack parameter
+// among WANTS, Args..., takes as one pack the types the others leave.
+fn unify_extras_list(wants: List[Type], gots: List[Type], extras: List[Text], binds: Map[Text, Type]) -> bool {
+  var k = -1;
+  for i in 0..len(wants) { match wants[i] { TParam(n) => if ends_with?(n, "...") { k = i; }, _ => {} } }
+  if k < 0 {
+    if len(wants) != len(gots) { return false; }
+    for i in 0..len(wants) { if not unify_extras(wants[i], gots[i], extras, binds) { return false; } }
+    return true;
+  }
+  let after = len(wants) - k - 1;
+  if len(gots) < k + after { return false; }
+  let middle = List[Type]();
+  for i in k..(len(gots) - after) { middle.push(gots[i]); }
+  let packed = TPack(middle);
+  let name = match wants[k] { TParam(n) => n, _ => "" };
+  match binds.find(name) {
+    Some(b) => if not same_type(b, packed) { return false; },
+    None => binds.put(name, packed),
+  }
+  for i in 0..k { if not unify_extras(wants[i], gots[i], extras, binds) { return false; } }
+  for i in 0..after { if not unify_extras(wants[k + 1 + i], gots[len(gots) - after + i], extras, binds) { return false; } }
+  true
+}
+
+// Whether T mentions a generic parameter.
+fn open?(t: Type) -> bool {
+  match t {
+    TParam(_) => true,
+    TPtr(x, _) => open?(x),
+    TRef(_, x) => open?(x),
+    TSlice(x) => open?(x),
+    TArray(x, n) => open?(x) or open?(n),
+    TVec(x, n) => open?(x) or open?(n),
+    TStruct(_, xs) => any_open?(xs),
+    TSum(_, xs) => any_open?(xs),
+    TFn(_, ps, r, _) => any_open?(ps) or open?(r),
+    TPack(xs) => any_open?(xs),
+    TUnknown(_, xs) => any_open?(xs),
+    _ => false,
+  }
+}
+
+fn any_open?(ts: List[Type]) -> bool {
+  var any = false;
+  for t in ts { if open?(t) { any = true; } }
+  any
+}
+
+// An array's length, once its type is concrete.
+fn array_count(t: Type) -> i64 {
+  match t {
+    TArray(_, n) => match n {
+      TConst(CInt(k)) => k,
+      TParam(_) => if provisional_layout?() { 1 } else { fail "the length of {type_text(t)} is not known yet" },
+      _ => fail "the length of {type_text(t)} is not known yet",
+    },
+    _ => fail "{type_text(t)} is not an array",
+  }
+}
+
+// A function pointer's parameters, matched: a parameter Args... takes, as
+// one pack, all the parameters the fixed ones before and after it leave.
+fn unify_params(ps: List[Type], actual: List[Type], bound: Map[Text, Type]) -> bool {
+  var k = -1;
+  for i in 0..len(ps) {
+    match ps[i] { TParam(name) => if ends_with?(name, "...") { k = i; }, _ => {} }
+  }
+  if k < 0 { return unify_all(ps, actual, bound); }
+  let after = len(ps) - k - 1;
+  if len(actual) < k + after { return false; }
+  for i in 0..k { if not unify(ps[i], actual[i], bound) { return false; } }
+  for i in 0..after { if not unify(ps[k + 1 + i], actual[len(actual) - after + i], bound) { return false; } }
+  let middle = List[Type]();
+  for i in k..(len(actual) - after) { middle.push(actual[i]); }
+  match ps[k] { TParam(name) => unify(TParam(name), TPack(middle), bound), _ => false }
+}
+
+// Parameters with each pack's types in its place.
+fn splice_packs(ps: List[Type]) -> List[Type] {
+  let out = List[Type]();
+  for p in ps {
+    match p {
+      TPack(items) => { for t in items { out.push(t); } }
+      _ => out.push(p),
+    }
+  }
+  out
+}
+
+// The defcc a convention name names, if it is one.
+fn pinned_convention(c: Compiler, cc: Text) -> Option[Convention] {
+  match defcc_convention(c, cc) {
+    Some(conv) => if reset_lowering?(conv) { None } else { Some(conv) },
+    None => None,
+  }
+}
+
+// The defcc convention CC names, whatever it lowers to.
+fn defcc_convention(c: Compiler, cc: Text) -> Option[Convention] {
+  let dot = last_byte(cc, '.');
+  if dot < 0 { return None; }
+  match c.modules.find(loom::slice_text(cc, 0, dot)) {
+    Some(m) => match m.decls.find(loom::slice_text(cc, dot + 1, len(cc))) {
+      Some(DConvention(conv)) => Some(conv),
+      _ => None,
+    },
+    None => None,
+  }
+}
+
+// Whether CONV is a freestanding reset entry, :lower (cc/Reset): a function
+// under it is the image's entry, a C function of its own (lower.loom), not
+// one whose values a trampoline pins to registers.
+fn reset_lowering?(conv: Convention) -> bool {
+  if loom::null?(conv.lower) or not loom::syntax_list?(conv.lower) or loom::syntax_count(conv.lower) == 0 { return false; }
+  let head = loom::syntax_nth(conv.lower, 0);
+  loom::syntax_symbol?(head) and (loom::syntax_name(head) == "Reset" or ends_with?(loom::syntax_name(head), "/Reset") or ends_with?(loom::syntax_name(head), ".Reset"))
+}
+
+// ---- vectors -------------------------------------------------------------------
+
+// A vector's lane count, once its type is concrete.
+// A vector's width: a positive integer written, or a value parameter.
+fn vector_count(c: Compiler, m: Module, tparams: List[Text], count: Syntax) -> Result[Type] {
+  if loom::syntax_int?(count) {
+    if loom::syntax_int(count) < 1 { reject "vec type: expected a positive lane count or generic width parameter" at count; }
+    return Ok(TConst(CInt(loom::syntax_int(count))));
+  }
+  if loom::syntax_symbol?(count) and contains_text(tparams, loom::syntax_name(count)) { return Ok(TParam(loom::syntax_name(count))); }
+  // A name is a value parameter or nothing; another form ((const 16), what
+  // a macro gives) is the value it writes.
+  if not loom::syntax_list?(count) { reject "vec width must be a positive integer or an integer value parameter" at count; }
+  match try resolve_type_argument(c, m, tparams, count) {
+    TConst(CInt(k)) => if k < 1 { reject "vec type: expected a positive lane count or generic width parameter" at count; } else { Ok(TConst(CInt(k))) },
+    TParam(n) => Ok(TParam(n)),
+    _ => reject "vec width must be a positive integer or an integer value parameter" at count,
+  }
+}
+
+// What a lane may be: an integer of 8 to 64 bits, a float, or a bool (a
+// mask's), or a parameter that will be one.
+fn lane_type(t: Type, at: Syntax) -> Result[bool] {
+  match t {
+    // Any integer names a vector type; what an operation takes, it says
+    // (check.loom: vector_lanes?).
+    TInt(_, _) => Ok(true),
+    TFloat(_) => Ok(true),
+    TBool => Ok(true),
+    TParam(_) => Ok(true),
+    _ => reject "a vector's lanes are integers of 8, 16, 32 or 64 bits, floats or bools, not {type_text(t)}" at at,
+  }
+}
+
+fn vector_lanes(t: Type) -> i64 {
+  match t {
+    TVec(_, n) => match n {
+      TConst(CInt(k)) => k,
+      // A generic body checked as itself: one lane, as an array of a
+      // parameter's length has one element there (array_count).
+      TParam(_) => if provisional_layout?() { 1 } else { fail "the lane count of {type_text(t)} is not known yet" },
+      _ => fail "the lane count of {type_text(t)} is not known yet",
+    },
+    _ => fail "{type_text(t)} is not a vector",
+  }
+}
+
+fn vector_size(t: Type) -> i64 {
+  match t {
+    TVec(e, _) => match layout::vector_bytes(e, vector_lanes(t)) {
+      Some(b) => b,
+      None => fail "{type_text(t)} has no layout",
+    },
+    _ => fail "{type_text(t)} is not a vector",
+  }
+}
+
+// An annotation's value, written on a definition: checked as the type its
+// (defannotation :key Type) declares, in the definition's module, so what it
+// calls is compiled with the definition.
+fn check_annotation(c: Compiler, m: Module, key: Text, value: Syntax) -> Result[bool] {
+  let declared = match c.annotations.find(key) { Some(t) => t, None => fail "no annotation :{key}" };
+  check_annotation_as(c, m, key, try resolve_type(c, m, List[Text](), declared), value)
+}
+
+// The value of annotation :KEY, an expression of type T in module M.
+fn check_annotation_as(c: Compiler, m: Module, key: Text, t: Type, value: Syntax) -> Result[bool] {
+  let fx = module_fx(c, m, value);
+  // A value of another type is said as such, whatever checking it against
+  // the declared type would say.
+  let v = match check(fx, value, Some(t)) { Ok(v) => v, Err(_) => try check(module_fx(c, m, value), value, None) };
+  if not same_type(v.ty, t) and not is_never(v.ty) {
+    reject "annotation ':{key}' value has type {type_text(v.ty)} but expected {type_text(t)}" at value;
+  }
+  Ok(true)
+}
+
+// D said of where it happened: PREFIX before its message.
+fn said_of(d: Diag, prefix: Text) -> Diag { reworded(d, "{prefix}{d.msg}") }
+
+// D said as MESSAGE: where it is, and the expansion that made what it is about.
+fn reworded(d: Diag, message: Text) -> Diag { loom::reworded(d, message) }
+
+// A generic type's arguments: as many as its parameters, each of the kind
+// generics.logic asks of it.
+fn check_type_arguments(module: Text, name: Text, tparams: List[Text], params: List[GenericParam],
+                        args: List[Type], at: Syntax) -> Result[bool] {
+  if len(tparams) != len(args) {
+    reject "generic type '{module}.{name}' expects {len(tparams)} type arguments, got {len(args)}" at at;
+  }
+  for i in 0..len(params) {
+    match generics::argument_mistake("{module}.{name}", params[i], args[i]) {
+      Some(m) => reject m at at,
+      None => {}
+    }
+  }
+  Ok(true)
+}
+
+// Each type argument implements what its parameter's bounds ask.
+fn check_type_bounds(c: Compiler, module: Text, name: Text, params: List[GenericParam], args: List[Type], at: Syntax) -> Result[bool] {
+  try dispatch::ensure_impls(c);
+  let names = List[Text]();
+  for g in params { match g { TypeParam(n, _) => names.push(n), ConstParam(n, _) => names.push(n) } }
+  for i in 0..len(params) {
+    if i < len(args) {
+      match generics::bound_mistake(c, module, "{module}.{name}", params[i], args[i]) {
+        Some(m) => reject m at at,
+        None => {}
+      }
+      // A bound (Trait Args...): what the impl makes the trait's other
+      // parameters must be those.
+      match params[i] {
+        TypeParam(_, bounds) => for spec in bounds {
+          if loom::syntax_list?(spec) and loom::syntax_count(spec) > 1 {
+            match dispatch::trait_named(c, module, loom::syntax_nth(spec, 0)) {
+              Some(DTrait(tr)) => {
+                let owner = try require_module(c, module, spec);
+                let wanted = List[Type]();
+                for k in 1..loom::syntax_count(spec) {
+                  wanted.push(subst(try resolve_type(c, owner, names, loom::syntax_nth(spec, k)), names, args));
+                }
+                match try dispatch::associated_mistake(c, tr, wanted, args[i]) {
+                  Some(m) => reject m at at,
+                  None => {}
+                }
+              }
+              _ => {}
+            }
+          }
+        },
+        ConstParam(_, _) => {}
+      }
+    }
+  }
+  Ok(true)
+}
+
+fn generic_type?(t: Type) -> bool {
+  match t { TStruct(d, _) => len(d.tparams) > 0, TSum(d, _) => len(d.tparams) > 0, _ => false }
+}
+
+// D said of where it happened, unless its message already says that.
+fn said_unless_alone(d: Diag, prefix: Text) -> Diag {
+  if loom::some?(diagnostics::stands_alone(d.msg)) { d } else { said_of(d, prefix) }
+}
+
+// The type S as an impl writes it (its target; its methods' types, as its
+// trait is owed them): a name no declaration gives stands for itself
+// (TUnknown), as the reference reads an impl.
+fn written_type(c: Compiler, m: Module, tparams: List[Text], s: Syntax) -> Result[Type] {
+  c.written_types += 1;
+  let t = resolve_type(c, m, tparams, s);
+  c.written_types -= 1;
+  t
+}
+
+// The type S as a binder vector writes it, read as written (written_type).
+fn written_binder_type(c: Compiler, m: Module, tparams: List[Text], s: Syntax) -> Result[Type] {
+  c.written_types += 1;
+  let t = binder_type(c, m, tparams, s);
+  c.written_types -= 1;
+  t
+}
+
+// The type S as a definition's binder vector writes it (a parameter's, a
+// field's, a generic constant's): no macro in it expands
+// (expansion.logic: type_macro_expands?).
+fn binder_type(c: Compiler, m: Module, tparams: List[Text], s: Syntax) -> Result[Type] {
+  c.binder_types += 1;
+  let t = resolve_type(c, m, tparams, s);
+  c.binder_types -= 1;
+  t
+}
+
+// D said at AT when it is said of no place.
+fn placed_at(d: Diag, at: Syntax) -> Diag { if d.source < 0 { error_at(at, d.msg) } else { d } }
+
+// A mistake in a part of a declaration, said of the declaration at AT,
+// PREFIX first, unless its message is said as it is: where it was found,
+// or of no place.
+fn said_of_part(d: Diag, at: Syntax, prefix: Text) -> Diag {
+  if loom::some?(diagnostics::stands_alone(d.msg)) { d } else { declaration_located(at, "{prefix}{d.msg}") }
+}
+
+// MESSAGE, a mistake of a struct's or sum's fields, said of its
+// declaration AT by span alone, as the reference's set-up says one
+// (check.coil: declaration-located): of no expansion, so a macro that wrote
+// the declaration is not noted.
+fn declaration_located(at: Syntax, message: Text) -> Diag {
+  if loom::null?(at) { error_at(at, message) } else { error_in(at.source, at.lo, at.hi, message) }
+}

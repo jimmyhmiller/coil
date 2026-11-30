@@ -1,0 +1,363 @@
+// The native backend for x86-64, as native.loom is for AArch64: each CIR
+// function compiled by the declarative backend's x86-64 plans and placed in
+// an image under its symbol, which the engine links into this process.
+use rewrite.lower *;
+use declarative.rt.image as image;
+use declarative.x64-direct.unit as dst;
+use declarative.x64-direct.plans as dplans;
+use declarative.x64.target as isa;
+use native.asm as asm;
+use rewrite.host *;
+use declarative.machine-x64 as machine;
+use declarative.rt.clock as clock;
+use declarative.x64-direct.regs as dregs;
+use declarative.view as view;
+use declarative.cir.ops as ops;
+use rewrite.native (Quick, no_quick, place_quick, compiled_debug, timing?, timing, compile_threads, is_none_trampoline, native_object, unit_image, routine_symbol,
+                    QuickWork, quick_work, compile_quick, quick_compiled?, outside?, bound_local?, followed);
+use rewrite.native-rules as rules;
+use rewrite.elf as elf;
+use object.rt as objects;
+use rewrite.debuginfo as debuginfo;
+use rewrite.machine as machine_rules;
+
+// The image of U for x86-64: each function by the quick direct plan (below
+// -O2, and code loaded into this process), else through the backend's
+// module (module_image). NEAR: whether a function calls another by its
+// symbol where it is, as native_image says.
+fn x64_native_image(u: Unit, near: bool, debug: List[debuginfo::DebugFunction]) -> Result[Ptr[val image::Image]] {
+  x64_image(u, near, false, debug)
+}
+
+// SHARED: the object goes into a shared library (a unit's, a provider's
+// image, --shared), where a symbol that is not the object's own alone may be
+// another's: it is reached through the GOT, as position-independent code
+// reaches it, and never by a distance its loader may not keep.
+fn x64_image(u: Unit, near: bool, shared: bool, debug: List[debuginfo::DebugFunction]) -> Result[Ptr[val image::Image]] {
+  let im = unit_image(u);
+  // Compiled on several threads, put in the image in order (native_image).
+  let work = quick_work(u, im, near, shared);
+  compile_quick(work, `fnptr-of`(x64_quick_compile));
+  for k in 0..len(u.funcs) {
+    let lowered = u.funcs[k];
+    // A trampoline into a Coil body under a pinned convention.
+    match lowered.trampoline {
+      Some(t) => {
+        try add_trampoline(im, lowered, t);
+        continue;
+      }
+      None => {}
+    }
+    // Machine code: its bytes, then a return unless it never returns.
+    if lowered.machine != "" {
+      let code = List[u8]();
+      for b in lowered.machine { code.push(b); }
+      if lowered.returns { code.push(rules::x64_return() as u8); }
+      image::add_function!(im, lowered.symbol, loom::deref(code.items), loom::deref(List[i64]().items),
+                           loom::deref(List[i64]().items), loom::deref(List[i64]().items), isa::ALIGN);
+      continue;
+    }
+    let q = work.compiled[k] as Quick;
+    if q.refusal != 0 {
+      return Err(loom::diag(loom::null_syntax(),
+                            "the native backend cannot compile {lowered.name} for x86-64 (refusal {q.refusal})"));
+    }
+    place_quick(im, u, k, q, debug, isa::ALIGN);
+  }
+  for d in u.data {
+    let base = image::add_data!(im, d.symbol, d.bytes, d.align);
+    for i in 0..len(d.pointers) { image::add_pointer!(im, base + d.pointers[i], d.pointees[i]); }
+  }
+  Ok(im)
+}
+
+// The function K of the work's unit, by x86-64's quick plan, on any thread
+// (native.loom: quick_compile).
+fn x64_quick_compile(arg: Ptr[i8], k: i64) -> i64 {
+  let work = (arg as i64) as QuickWork;
+  let u = work.u;
+  let lowered = u.funcs[k];
+  if not quick_compiled?(lowered) { return 0; }
+  let cx = loom::raw(dst::create(loom::heap()));
+  cx.f = lowered.body;
+  dst::begin!(cx);
+  cx.near_calls = work.near;
+  cx.near_routines = work.near;
+  cx.copy_routine = work.copy + 1;
+  cx.fill_routine = work.fill + 1;
+  cx.move_routine = work.shift + 1;
+  cx.divide_routine = work.divide + 1;
+  cx.udivide_routine = work.udivide + 1;
+  cx.remainder_routine = work.remainder + 1;
+  cx.uremainder_routine = work.uremainder + 1;
+  // What is defined outside the object is reached through the table.
+  for v in 0..view::value_count(lowered.body) {
+    if view::op(lowered.body, v) == ops::SYM and outside?(work, view::imm(lowered.body, v)) {
+      dregs::set_outside(cx, (v + 1) as i32, true);
+    }
+  }
+  cx.rows = u.debug;
+  if u.debug and len(lowered.follow) > 0 { cx.track = loom::deref(followed(lowered).items); }
+  let started = if work.timed { clock::now() } else { 0 };
+  dplans::quick(cx);
+  if work.timed { timing("native", started); }
+  work.compiled.set_at(k, x64_kept_quick(cx, lowered, u.debug) as i64);
+  // The state, its tables sized to this function, is given back here.
+  dst::release!(cx);
+  loom::unbox!(cx);
+  0
+}
+
+// What x86-64's quick plan made of LOWERED in CX, copied out of it, as
+// native.loom's kept_quick copies AArch64's.
+fn x64_kept_quick(cx: Ptr[val dst::State], lowered: Lowered, debug: bool) -> Quick {
+  if cx.refusal != 0 { return no_quick(cx.refusal as i64); }
+  let q = no_quick(0);
+  for i in 0..len(cx.code) { q.code.push(cx.code[i]); }
+  for i in 0..len(cx.reloc_at) { q.at.push(cx.reloc_at[i]); q.symbols.push(cx.reloc_symbol[i]); q.ops.push(cx.reloc_op[i]); }
+  if not debug { return q; }
+  for i in 0..len(cx.row_at) { q.row_at.push(cx.row_at[i]); q.row_from.push(cx.row_from[i]); }
+  for v in lowered.vars { q.offsets.push(if v.slot < 0 { 0 } else { 0 - dregs::object_distance(cx, (v.slot + 1) as i32) }); }
+  for i in 0..len(cx.loc_row) {
+    let row = cx.loc_row[i];
+    q.places.follow.push(cx.loc_track[i]);
+    q.places.at.push(if row < len(cx.row_at) { cx.row_at[row] } else { cx.code_bytes });
+    q.places.what.push(cx.loc_what[i] as i64);
+  }
+  q
+}
+
+// The ELF object of U, and for a build to be looked at as it runs, its
+// debugging information, as native_object writes AArch64's Mach-O.
+fn x64_native_object(u: Unit, level: i64, shared: bool) -> Result[Text] {
+  let debug = List[debuginfo::DebugFunction]();
+  // From -O2 with debugging information, each function on its own at the
+  // level, as native_object does for AArch64 (x64_debug_image).
+  let im = if level >= 2 and not u.debug { try x64_module_image(u, level, shared) }
+    else if level >= 2 { try x64_debug_image(u, level, shared, debug) }
+    else { try x64_image(u, true, shared, debug) };
+  let sections = if u.debug { debuginfo::debug_sections(u.sources, u, debug, len(im.code), u.debug_name, u.debug_dir, "elf") } else { objects::sections_new() };
+  for id in 0..len(u.names) {
+    match u.binding.find(id) { Some(b) => objects::bind!(sections, id, b), None => {} }
+  }
+  let bytes = elf::write(loom::deref(im), loom::deref(sections), loom::heap());
+  Ok(loom::array_slice(bytes))
+}
+
+// The program's functions through the backend's x86-64 module, wave by
+// wave from what must be there, as native.loom's module_image does for
+// AArch64.
+fn x64_module_image(u: Unit, level: i64, shared: bool) -> Result[Ptr[val image::Image]] {
+  let ta = x64_unit_asm(u, shared);
+  let compiled_here = Map[i64, bool]();
+  for lowered in u.funcs {
+    if lowered.machine == "" and is_none_trampoline(lowered) { compiled_here.put(lowered.symbol, true); }
+  }
+  let needed = Map[i64, bool]();
+  for r in u.roots { needed.put(r, true); }
+  for d in u.data { for t in d.pointees { needed.put(t, true); } }
+  let module = loom::raw(machine::module_create());
+  for lowered in u.funcs {
+    if compiled_here.has?(lowered.symbol) {
+      machine::module_add!(module, lowered.body, lowered.symbol as u32, lowered.inline == "Never",
+                           lowered.inline == "Always", not needed.has?(lowered.symbol));
+    }
+  }
+  machine::module_count!(module);
+  let reached = Map[i64, bool]();
+  let order = List[i64]();
+  for lowered in u.funcs {
+    if compiled_here.has?(lowered.symbol) and needed.has?(lowered.symbol) and not reached.has?(lowered.symbol) {
+      reached.put(lowered.symbol, true);
+      order.push(lowered.symbol);
+    }
+  }
+  // What trampolines call is needed.
+  for lowered in u.funcs {
+    match lowered.trampoline {
+      Some(t) => if compiled_here.has?(t.impl) and not reached.has?(t.impl) { reached.put(t.impl, true); order.push(t.impl); },
+      None => {}
+    }
+  }
+  var cursor = 0;
+  let wave = List[u32]();
+  let refs = List[u32]();
+  while cursor < len(order) {
+    let upto = len(order);
+    wave.truncate(0);
+    for k in cursor..upto { wave.push(order[k] as u32); }
+    let timed = timing?() and not u.compile_time;
+    let started = if timed { clock::now() } else { 0 };
+    machine::compile_wave!(module, ta, level as i32, compile_threads(), loom::array_slice(loom::deref(wave.items)));
+    if timed { timing("native", started); }
+    while cursor < upto {
+      let symbol = order[cursor];
+      cursor += 1;
+      refs.truncate(0);
+      machine::references!(module, symbol as u32, refs.items);
+      for named in refs {
+        let s = named as i64;
+        if compiled_here.has?(s) and not reached.has?(s) { reached.put(s, true); order.push(s); }
+      }
+    }
+  }
+  let im = unit_image(u);
+  let routines = Map[i64, i64]();
+  for symbol in order {
+    let c = module.compiled[symbol];
+    let at = List[i64]();
+    let symbols = List[i64]();
+    let ops_ = List[i64]();
+    for i in 0..len(c.reloc_at) {
+      at.push(c.reloc_at[i]);
+      let named = c.reloc_symbol[i];
+      symbols.push(if named >= machine::RUNTIME { routine_symbol(im, routines, named - machine::RUNTIME, machine::routine_name(named - machine::RUNTIME)) } else { named });
+      ops_.push(x64_reloc_op(c.reloc_kind[i]));
+    }
+    image::add_function!(im, symbol, c.code, loom::deref(at.items), loom::deref(symbols.items), loom::deref(ops_.items), isa::ALIGN);
+  }
+  try x64_place_written(im, u);
+  Ok(im)
+}
+
+// The assembler the backend's adapter is given U's symbols in. In a shared
+// library, what is not the object's own alone may be another's: the backend
+// reaches it as it reaches a symbol from outside.
+fn x64_unit_asm(u: Unit, shared: bool) -> Ptr[val asm::Asm] {
+  let defined = Map[i64, bool]();
+  for lowered in u.funcs { defined.put(lowered.symbol, true); }
+  for d in u.data { defined.put(d.symbol, true); }
+  let ta = loom::raw(`asm/Asm::new`());
+  for s in 0..len(u.names) {
+    if defined.has?(s) and not (shared and not bound_local?(u, s)) { asm::sym_add_def!(ta, u.names[s], asm::SEC_TEXT, 0, 0, 1 as u8); }
+    else { asm::sym_add_undef!(ta, u.names[s], 1 as u8); }
+  }
+  ta
+}
+
+// With debugging information from -O2: each function compiled on its own at
+// LEVEL, inlining nothing, as native.loom's debug_image does for AArch64.
+fn x64_debug_image(u: Unit, level: i64, shared: bool, debug: List[debuginfo::DebugFunction]) -> Result[Ptr[val image::Image]] {
+  let ta = x64_unit_asm(u, shared);
+  let settings = machine::settings_read();
+  let im = unit_image(u);
+  let routines = Map[i64, i64]();
+  for lowered in u.funcs {
+    if lowered.machine != "" or not is_none_trampoline(lowered) { continue; }
+    let c = loom::raw(machine::compiled_none());
+    machine::compile_to!(0 as Ptr[val machine::Module], settings, lowered.body, ta, lowered.symbol as u32, level as i32, -1, true, c);
+    let at = List[i64]();
+    let symbols = List[i64]();
+    let ops_ = List[i64]();
+    for i in 0..len(c.reloc_at) {
+      at.push(c.reloc_at[i]);
+      let named = c.reloc_symbol[i];
+      symbols.push(if named >= machine::RUNTIME { routine_symbol(im, routines, named - machine::RUNTIME, machine::routine_name(named - machine::RUNTIME)) } else { named });
+      ops_.push(x64_reloc_op(c.reloc_kind[i]));
+    }
+    image::add_function!(im, lowered.symbol, c.code, loom::deref(at.items), loom::deref(symbols.items), loom::deref(ops_.items), isa::ALIGN);
+    let rows = List[i64]();
+    for r in c.rows { rows.push(r as i64); }
+    let marks = List[i64]();
+    for m in c.marks { marks.push(m as i64); }
+    let objects = List[i64]();
+    for o in c.objects { objects.push(o); }
+    debug.push(compiled_debug(lowered, im.defined[lowered.symbol], len(c.code), rows, marks, objects));
+    machine::compiled_free!(c);
+  }
+  try x64_place_written(im, u);
+  Ok(im)
+}
+
+// U's trampolines and machine code, as they are written, and its data,
+// into IM.
+fn x64_place_written(im: Ptr[val image::Image], u: Unit) -> Result[bool] {
+  for lowered in u.funcs {
+    match lowered.trampoline {
+      Some(t) => { try add_trampoline(im, lowered, t); }
+      None => if lowered.machine != "" {
+        let code = List[u8]();
+        for b in lowered.machine { code.push(b); }
+        if lowered.returns { code.push(rules::x64_return() as u8); }
+        image::add_function!(im, lowered.symbol, loom::deref(code.items), loom::deref(List[i64]().items),
+                             loom::deref(List[i64]().items), loom::deref(List[i64]().items), isa::ALIGN);
+      },
+    }
+  }
+  for d in u.data {
+    let base = image::add_data!(im, d.symbol, d.bytes, d.align);
+    for i in 0..len(d.pointers) { image::add_pointer!(im, base + d.pointers[i], d.pointees[i]); }
+  }
+  Ok(true)
+}
+
+// The instruction whose relocation the image carries for an x86-64
+// relocation of KIND: each fills four bytes with a distance from their end.
+fn x64_reloc_op(kind: i64) -> i64 {
+  if kind == asm::R_PLT32 { return isa::CALL; }
+  if kind == asm::R_PCREL32 { return isa::LEA_SYMBOL; }
+  if kind == asm::R_GOTPCREL32 { return isa::MOV_GOT; }
+  fail "the optimizing backend gave an x86-64 relocation of kind {kind}, which the image does not carry"
+}
+
+// ---- trampolines ---------------------------------------------------------------------
+
+// The trampoline LOWERED is, into its Coil body T.impl, added to the image.
+fn add_trampoline(im: Ptr[val image::Image], lowered: Lowered, t: Trampoline) -> Result[bool] {
+  if len(t.params) > len(machine_rules::c_arguments("x86_64")) { reject rules::x64_trampoline_mistake(lowered.name) at loom::null_syntax(); }
+  let code = List[u8]();
+  let at = List[i64]();
+  let symbols = List[i64]();
+  let ops_ = List[i64]();
+  trampoline_code(t, code, at, symbols, ops_);
+  image::add_function!(im, lowered.symbol, loom::deref(code.items), loom::deref(at.items),
+                       loom::deref(symbols.items), loom::deref(ops_.items), isa::ALIGN);
+  Ok(true)
+}
+
+// A trampoline, as x86-64 bytes, as assembly.logic's x86_trampoline writes
+// it for LLVM: room on the stack that keeps the call 16-byte aligned (the
+// return address left rsp 8 off), the pinned registers stored there and
+// loaded into C's argument registers (so none is overwritten before it is
+// read), the call of the body, rax moved to the result register, and return.
+fn trampoline_code(t: Trampoline, code: List[u8], at: List[i64], symbols: List[i64], ops_: List[i64]) {
+  let n = len(t.params);
+  let frame = n * 8 + 8 * (1 - n % 2);
+  let cs = List[i64]();
+  for r in machine_rules::c_arguments("x86_64") { cs.push(r); }
+  // sub rsp, frame
+  put(code, 0x48); put(code, 0x81); put(code, 0xEC); put32(code, frame);
+  // mov [rsp + 8k], pinned_k
+  for k in 0..n { stack_move(code, 0x89, t.params[k], k * 8); }
+  // mov c_k, [rsp + 8k]
+  for k in 0..n { stack_move(code, 0x8B, cs[k], k * 8); }
+  // call IMPL: its four bytes are where the body's address goes.
+  put(code, 0xE8);
+  at.push(len(code));
+  symbols.push(t.impl);
+  ops_.push(isa::CALL);
+  put32(code, 0);
+  // mov ret, rax
+  if t.ret > 0 { put(code, 0x48 | (if t.ret >= 8 { 1 } else { 0 })); put(code, 0x89); put(code, 0xC0 | (t.ret & 7)); }
+  // add rsp, frame
+  put(code, 0x48); put(code, 0x81); put(code, 0xC4); put32(code, frame);
+  put(code, rules::x64_return());
+}
+
+// A move between register R and [rsp + DISP], by OPCODE: 0x89 stores R
+// there, 0x8B loads R from it.
+fn stack_move(code: List[u8], opcode: i64, r: i64, disp: i64) {
+  put(code, 0x48 | (if r >= 8 { 4 } else { 0 }));
+  put(code, opcode);
+  put(code, 0x44 | ((r & 7) << 3));
+  put(code, 0x24);
+  put(code, disp);
+}
+
+fn put(code: List[u8], b: i64) { code.push((b & 255) as u8); }
+fn put32(code: List[u8], w: i64) { for k in 0..4 { code.push(((w >> (k * 8)) & 255) as u8); } }
+
+// The object of U for its machine: x86-64's ELF, else AArch64's Mach-O.
+fn machine_object(u: Unit, level: i64, shared: bool) -> Result[Text] {
+  if u.arch == "x86_64" { x64_native_object(u, level, shared) } else { native_object(u, level) }
+}

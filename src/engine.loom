@@ -1,0 +1,2777 @@
+// The metaprogram engine: a macro is an ordinary Coil function over Code,
+// compiled by this compiler and run as native code in its process.
+//
+// To call a macro, the engine checks it and everything it calls, lowers what
+// has not run before into a unit of its own, compiles that straight to the
+// host's machine code, links it into the process (each symbol bound to code
+// that already ran, a host function of meta.loom, or the C library) and
+// calls it with the call's syntax. What it returns is the expansion.
+use rewrite.artifacts as artifacts;
+use rewrite.facts as facts;
+use rewrite.model *;
+use rewrite.cli as cli_rules;
+use rewrite.diag *;
+use rewrite.load *;
+use rewrite.types *;
+use rewrite.check *;
+use rewrite.dispatch (ensure_impls, instantiate, ensure_method_signature, target_mistake);
+use rewrite.lower *;
+use rewrite.native *;
+use rewrite.target as targets;
+use rewrite.jit-rules as jit_rules;
+use rewrite.transform-rules as transform_rules;
+use rewrite.expansion as expansion_rules;
+use rewrite.refutable as refutable;
+use rewrite.engine-rules as engine_rules;
+use rewrite.diagnostics as diagnostics;
+use rewrite.codeops as codeops;
+use rewrite.debuginfo as debuginfo;
+use rewrite.meta *;
+use rewrite.host *;
+use coil.reader as rd;
+use declarative.rt.image as image;
+use declarative.rt.jit as jit;
+use declarative.a64.target as isa;
+use declarative.x64.target as isa_x64;
+use rewrite.native-x64 as native_x64;
+use rewrite.native-rules as native_rules;
+use rewrite.timings as timings;
+use coil.os as os;
+use coil.primitive as primitive;
+// What compiles through LLVM: libLLVM's, unless the program this engine is
+// built into is a --jit=native one (a coil.jit program's), which links none.
+comptime if primitive::code_sym(primitive::jit_implementation()) == "llvm" {
+  use rewrite.llvm-jit as llvm_jit;
+} else {
+  use rewrite.no-llvm-jit as llvm_jit;
+}
+
+// A function whose parameters and result are all Code is a macro.
+fn macro?(c: Compiler, f: Func) -> Result[bool] {
+  if f.kind != "defn" { return Ok(false); }
+  try ensure_signature(c, f);
+  if not code_signature?(f) { return Ok(false); }
+  // One compiled against a struct or sum since retired is built again; one
+  // that does not build is no macro now (load.loom: retire_types).
+  if c.rebuild.has?(f.symbol) {
+    loom::remove(c.rebuild, f.symbol);
+    match compile_time_reachable(c, loom::list_of(f)) {
+      Ok(_) => {}
+      Err(_) => c.unbuilt.put(f.symbol, true),
+    }
+  }
+  Ok(not c.unbuilt.has?(f.symbol))
+}
+
+// ---- what a function needs -------------------------------------------------------
+
+// Every function a call from FUNCS can reach, checked, in the order found.
+// What a metaprogram reaches: compile-time code, in which a call of a
+// function that gives Code is a call, not an expansion.
+fn compile_time_reachable(c: Compiler, roots: List[Func]) -> Result[List[Func]] {
+  c.compile_time += 1;
+  // In a cross build, what runs inside the compiler is the host world's:
+  // each function by its counterpart there, checked in the host phase.
+  enter_host(c);
+  let out = reachable_as(c, roots, c.cross);
+  leave_host(c);
+  c.compile_time -= 1;
+  // COIL_META_INTERP=1 asks for the reference's interpreted metaprogram
+  // engine, which keeps every integer in 64 bits: compile-time code that
+  // computes with a wider one is refused, as it refuses it.
+  match env("COIL_META_INTERP") {
+    Some(v) => if v == "1" {
+      let funcs = try out;
+      for f in funcs {
+        match f.checked {
+          Some(body) => if loom::some?(wide_use(body, true)) { reject cli_rules::meta_interp_wide_mistake("{f.module}.{f.name}") at loom::null_syntax(); },
+          None => {}
+        }
+      }
+      return Ok(funcs);
+    },
+    None => {}
+  }
+  out
+}
+
+fn reachable(c: Compiler, roots: List[Func]) -> Result[List[Func]] { reachable_as(c, roots, false) }
+
+// F's counterpart in the host world, which is installed (a cross build's
+// host phase): the function of the same module and name there, a method by
+// its symbol among the impls there, an instance made there again of its
+// generic. Code made on the spot (an entry, a constant's thunk) has none:
+// it is the same code, and the symbols it calls are the host world's.
+fn host_copy(c: Compiler, f: Func) -> Result[Func] {
+  if f.kind != "defn" { return Ok(f); }
+  try ensure_signature(c, f);
+  match f.owner {
+    Some(imp) => {
+      // The impl read again from the same place, and its method of F's name,
+      // made again for F's type arguments when F is an instance.
+      try require_module(c, imp.module, imp.form);
+      try ensure_impls(c);
+      for other in c.impls {
+        if other.module == imp.module and other.form.lo == imp.form.lo and other.form.hi == imp.form.hi {
+          for m in other.methods {
+            if m.name == f.name {
+              try ensure_signature(c, m);
+              if len(f.targs) == 0 { return Ok(m); }
+              let targs = List[Type]();
+              for t in f.targs { targs.push(try host_type(c, t)); }
+              return instantiate(c, m, targs);
+            }
+          }
+        }
+      }
+      fail "the host world has no counterpart of {f.symbol}"
+    }
+    None => {}
+  }
+  if not c.paths.has?(f.module) and not c.modules.has?(f.module) { return Ok(f); }
+  let m = try require_module(c, f.module, f.form);
+  let base = match m.decls.find(f.name) { Some(DFunc(g)) => g, _ => return Ok(f) };
+  if len(f.targs) == 0 { return Ok(base); }
+  let targs = List[Type]();
+  for t in f.targs { targs.push(try host_type(c, t)); }
+  instantiate(c, base, targs)
+}
+
+// A type of the program world as the host world has it: each struct and sum
+// by its module and name there.
+fn host_type(c: Compiler, t: Type) -> Result[Type] {
+  match t {
+    TStruct(d, args) => {
+      let m = try require_module(c, d.module, d.form);
+      let found = match m.decls.find("{TYPES}{d.name}") { Some(DStruct(h)) => h, _ => fail "the host world has no struct {d.module}.{d.name}" };
+      Ok(TStruct(found, try host_types(c, args)))
+    }
+    TSum(d, args) => {
+      let m = try require_module(c, d.module, d.form);
+      let found = match m.decls.find("{TYPES}{d.name}") { Some(DSum(h)) => h, _ => fail "the host world has no sum {d.module}.{d.name}" };
+      Ok(TSum(found, try host_types(c, args)))
+    }
+    TPtr(x, n) => Ok(TPtr(try host_type(c, x), n)),
+    TRef(m, x) => Ok(TRef(m, try host_type(c, x))),
+    TSlice(x) => Ok(TSlice(try host_type(c, x))),
+    TArray(x, n) => Ok(TArray(try host_type(c, x), n)),
+    TVec(x, n) => Ok(TVec(try host_type(c, x), n)),
+    TFn(cc, ps, r, v) => Ok(TFn(cc, try host_types(c, ps), try host_type(c, r), v)),
+    _ => Ok(t),
+  }
+}
+
+fn host_types(c: Compiler, ts: List[Type]) -> Result[List[Type]] {
+  let out = List[Type]();
+  for t in ts { out.push(try host_type(c, t)); }
+  Ok(out)
+}
+
+fn reachable_as(c: Compiler, roots0: List[Func], host: bool) -> Result[List[Func]] {
+  let seen = Map[Text, bool]();
+  let out = List[Func]();
+  let roots = List[Func]();
+  for f in roots0 { roots.push(if host and f.symbol != "" and f.symbol != "main" { try host_copy(c, f) } else { f }); }
+  for f in roots {
+    if not seen.has?(f.symbol) or f.symbol == "" { try ensure_signature(c, f); seen.put(f.symbol, true); out.push(f); }
+  }
+  var i = 0;
+  while i < len(out) {
+    let f = out[i];
+    try check_function(c, f);
+    // A function still being checked when compile-time code needs it is one
+    // whose checking needs that code's value.
+    let unchecked = match f.checked { Some(_) => false, None => true };
+    if f.kind == "defn" and len(f.tparams) == 0 and f.state == 3 and unchecked {
+      if len(c.computing) > 0 {
+        reject "this compile-time value depends on itself: computing it reads the constant '{c.computing[len(c.computing) - 1]}', which needs that value" at f.form;
+      }
+      reject "this compile-time code calls '{f.module}.{f.name}', whose checking needs it" at f.form;
+    }
+    match f.checked {
+      Some(body) => {
+        let found = List[Func]();
+        calls_in(body, found);
+        // What its drops call.
+        match c.drop_deps.find(f.symbol) { Some(ds) => { for d in ds { found.push(d); } } None => {} }
+        // A function a prebuilt unit defines is the unit's to compile.
+        for g in found {
+          if g.kind == "defn" and not g.declared and not seen.has?(g.symbol) {
+            seen.put(g.symbol, true);
+            out.push(if host { try host_copy(c, g) } else { g });
+          }
+        }
+      }
+      None => {}
+    }
+    i += 1;
+  }
+  Ok(out)
+}
+
+// The functions an expression calls or takes the address of.
+fn calls_in(e: Expr, out: List[Func]) {
+  match e.kind {
+    ECall(f, args) => { out.push(f); for a in args { calls_in(a, out); } }
+    EFnAddr(f) => out.push(f),
+    ECallPtr(callee, args) => { calls_in(callee, out); for a in args { calls_in(a, out); } }
+    EAddrOf(place) => calls_in(place, out),
+    EStatic(_, init, _) => match init { Some(x) => calls_in(x, out), None => {} },
+    EMakeDyn(_, methods, pointer) => { for m in methods { out.push(m); } calls_in(pointer, out); }
+    EInlineIr(_, args) => { for a in args { calls_in(a, out); } }
+    EBytesOf(value) => calls_in(value, out),
+    EGlobal(g) => calls_in(g.init, out),
+    EDefer(cleanup, body) => { calls_in(cleanup, out); calls_in(body, out); }
+    EDrop(value) => calls_in(value, out),
+    EOwned(_, _, body) => calls_in(body, out),
+    ETemporary(_, body) => calls_in(body, out),
+    EDeferMark(cleanup) => calls_in(cleanup, out),
+    EDynCall(target, _, args) => { calls_in(target, out); for a in args { calls_in(a, out); } }
+    ELet(_, value, body) => { calls_in(value, out); calls_in(body, out); }
+    ESet(_, value) => calls_in(value, out),
+    EAssign(place, value) => { calls_in(place, out); calls_in(value, out); }
+    EDo(items) => { for x in items { calls_in(x, out); } }
+    EIf(c, y, n) => { calls_in(c, out); calls_in(y, out); calls_in(n, out); }
+    EAnd(a, b) => { calls_in(a, out); calls_in(b, out); }
+    EOr(a, b) => { calls_in(a, out); calls_in(b, out); }
+    ENot(a) => calls_in(a, out),
+    EPrim(_, args) => { for a in args { calls_in(a, out); } }
+    ELoop(_, body) => calls_in(body, out),
+    EBlock(_, body) => calls_in(body, out),
+    EBreak(_, value) => calls_in(value, out),
+    ELoad(p) => calls_in(p, out),
+    EStore(p, v) => { calls_in(p, out); calls_in(v, out); }
+    EOffset(p, _) => calls_in(p, out),
+    EIndex(p, i, _) => { calls_in(p, out); calls_in(i, out); }
+    ERecord(fields) => { for init in fields { calls_in(init.value, out); } }
+    EVariant(_, fields) => { for init in fields { calls_in(init.value, out); } }
+    EMember(base, _) => calls_in(base, out),
+    EMatch(subject, arms) => { calls_in(subject, out); for a in arms { calls_in(a.body, out); } }
+    _ => {}
+  }
+}
+
+// ---- running ---------------------------------------------------------------------
+
+// Compile and link what FUNCS needs that has not run yet; then the address
+// of each is in c.jitted.
+fn load_functions(c: Compiler, funcs: List[Func]) -> Result[bool] {
+  timings::span_begin("meta.compile");
+  // Lowered in the world it was checked in: in a cross build, the host's.
+  enter_host(c);
+  let loaded = load_into(c, funcs, c.jitted, true);
+  leave_host(c);
+  timings::span_end("meta.compile");
+  loaded
+}
+
+// FUNCS compiled and linked into this process, what is not LOADED yet; then
+// the address of each is in LOADED. Compile-time code reports a division by
+// zero where its divisor is; the program's own (`coil interp`) is the
+// program's, compiled as a build compiles it, in a table of its own.
+fn load_into(c: Compiler, funcs: List[Func], loaded_at: Map[Text, i64], compile_time: bool) -> Result[bool] {
+  let fresh = List[Func]();
+  for f in funcs { if not loaded_at.has?(f.symbol) { fresh.push(f); } }
+  if len(fresh) == 0 { return Ok(true); }
+  if compile_time and compile_time_route(false, false) == "library" { return load_library_into(c, funcs, fresh, loaded_at); }
+  let u = new_unit();
+  u.compile_time = compile_time;
+  for f in fresh { lower_function(u, c, f); }
+  lower_entries(u, c);
+  // What this process lacks, only a library linked with the program's link
+  // flags reaches.
+  if compile_time and compile_time_route(false, undefined_in_process(u, loaded_at) != "") == "library" {
+    release_unit(u);
+    return load_library_into(c, funcs, fresh, loaded_at);
+  }
+  // Each is found by its name once loaded.
+  for f in fresh { u.roots.push(symbol_id(u, f.symbol) as i64); }
+  for e in u.entries { u.roots.push(symbol_id(u, e.name) as i64); }
+  let loaded = try link_unit(c, u, loaded_at, compile_time);
+  c.meta_images.push(loaded as i64);
+  for f in fresh {
+    let id = symbol_id(u, f.symbol) as i64;
+    loaded_at.put(f.symbol, jit::address_of(loom::deref(loaded), id) as i64);
+  }
+  for e in u.entries {
+    let id = symbol_id(u, e.name) as i64;
+    loaded_at.put(e.name, jit::address_of(loom::deref(loaded), id) as i64);
+  }
+  release_unit(u);
+  Ok(true)
+}
+
+// A JIT session's code (session.loom): FUNCS that LOADED_AT does not have
+// yet lowered into a unit, with an entry under each of EXPORTED's C names,
+// compiled and linked into this process. Then LOADED_AT has every function
+// the unit defines, each export, and each static a C name is given to: what
+// later code and the session's host reach by name. The unit's strings and
+// unnamed statics are its own.
+fn load_published(c: Compiler, funcs: List[Func], exported: List[ExportedFunc], loaded_at: Map[Text, i64]) -> Result[Published] {
+  let u = session_unit(c, funcs, exported, loaded_at, true);
+  let imported = imported_by(u, loaded_at);
+  let ids = published_ids(u);
+  // The unit's lowered code is the image's once linked, and given back.
+  let linked = link_unit(c, u, loaded_at, false);
+  release_unit(u);
+  let loaded = try linked;
+  let defined = List[Text]();
+  for id in ids {
+    defined.push(u.names[id]);
+    loaded_at.put(u.names[id], jit::address_of(loom::deref(loaded), id) as i64);
+  }
+  Ok(Published { image: Some(loaded), library: 0 as Ptr[i8], file: "", defined: defined, imported: imported })
+}
+
+// The same code through LLVM at LEVEL (an Llvm session's): the unit as
+// LLVM IR, compiled by LLVM into a library of its own that is loaded so
+// the libraries after it bind to what it defines. WORK is the file it is
+// written to, without its extension.
+fn load_published_llvm(c: Compiler, funcs: List[Func], exported: List[ExportedFunc], loaded_at: Map[Text, i64], level: i64, work: Text, exit_hooks: List[i64]) -> Result[Published] {
+  let u = session_unit(c, funcs, exported, loaded_at, false);
+  let imported = imported_by(u, loaded_at);
+  // What it publishes is the process's to bind to; the rest (its strings,
+  // its unnamed statics) is its own.
+  let published = Map[i64, bool]();
+  let ids = published_ids(u);
+  for id in ids { published.put(id, true); u.binding.put(id, 0); }
+  for id in 0..len(u.names) { if not u.external[id] and not published.has?(id) { u.binding.put(id, 1); } }
+  let object = "{work}.o";
+  let library = "{work}{targets::shared_library_suffix(built_os())}";
+  let written = llvm_jit::unit_object(u, level, object);
+  release_unit(u);
+  if not (try written) { reject "cannot write {object}" at loom::null_syntax(); }
+  // With the session's atexit and __cxa_atexit (jit.logic: exit_shim_ir),
+  // unoptimized.
+  let shim = "{work}-exits";
+  if not (try llvm_jit::ir_object(jit_rules::exit_shim_ir(), 0, "{shim}.o")) {
+    remove_file(object);
+    reject "cannot write {shim}.o" at loom::null_syntax();
+  }
+  let linked = run_command("clang {targets::shared_library_flags(built_os())} -o {shell_quote(library)} {shell_quote(object)} {shell_quote(shim)}.o");
+  remove_file(object);
+  remove_file("{shim}.o");
+  if linked != 0 { reject "the session's code could not be linked as a library" at loom::null_syntax(); }
+  // RTLD_NOW | RTLD_GLOBAL.
+  let handle = dlopen(c_text(library), rtld_now_global());
+  if (handle as i64) == 0 { reject "the session's library does not load: {from_c(dlerror())}" at loom::null_syntax(); }
+  let slot = dlsym(handle, c_text(jit_rules::exit_hook_slot())) as i64;
+  if slot == 0 { reject "the session's library has no {jit_rules::exit_hook_slot()}" at loom::null_syntax(); }
+  loom::put_word!(slot as Ptr[i64], 0, exit_hooks[0]);
+  loom::put_word!(slot as Ptr[i64], 1, exit_hooks[1]);
+  let defined = List[Text]();
+  for id in ids {
+    let at = dlsym(handle, c_text(u.names[id])) as i64;
+    if at == 0 { reject "the session's library has no {u.names[id]}" at loom::null_syntax(); }
+    defined.push(u.names[id]);
+    loaded_at.put(u.names[id], at);
+  }
+  Ok(Published { image: None, library: handle, file: library, defined: defined, imported: imported })
+}
+
+// FUNCS that LOADED_AT does not have yet, lowered into a unit with an entry
+// under each of EXPORTED's C names; NATIVE, for the native backend (whose
+// leaf inlining LLVM leaves to LLVM). Its defs already published are named,
+// never laid out again (lower.loom: Unit.outside).
+fn session_unit(c: Compiler, funcs: List[Func], exported: List[ExportedFunc], loaded_at: Map[Text, i64], native: bool) -> Unit {
+  let u = new_unit();
+  u.outside = loaded_at;
+  u.leaf_inlining = native;
+  u.vector_ir = not native;
+  for f in funcs { if not loaded_at.has?(f.symbol) { lower_function(u, c, f); } }
+  lower_entries(u, c);
+  for e in exported { lower_entry_as(u, c, e.func, e.symbol, false); }
+  for l in u.funcs { u.roots.push(l.symbol); }
+  if c.process_bound { bind_process_cells(u, loaded_at); }
+  u
+}
+
+// Each static cell U would lay out that the program the session runs in
+// has already: that program's, named and not laid out again.
+fn bind_process_cells(u: Unit, loaded_at: Map[Text, i64]) {
+  let bound = Map[i64, bool]();
+  for id in u.cells {
+    let at = dlsym(rtld_default(), c_text(u.names[id])) as i64;
+    if at != 0 {
+      u.external.set_at(id, true);
+      loaded_at.put(u.names[id], at);
+      bound.put(id, true);
+    }
+  }
+  if len(bound) == 0 { return; }
+  let kept = List[Datum]();
+  for d in u.data { if not bound.has?(d.symbol) { kept.push(d); } }
+  u.data = kept;
+}
+
+// What U takes from the code already published, by name.
+fn imported_by(u: Unit, loaded_at: Map[Text, i64]) -> List[Text] {
+  let imported = List[Text]();
+  for i in 0..len(u.names) { if u.external[i] and loaded_at.has?(u.names[i]) { imported.push(u.names[i]); } }
+  imported
+}
+
+// What U publishes: each function it defines, each export, each static a C
+// name is given to, and each def's storage.
+fn published_ids(u: Unit) -> List[i64] {
+  let out = List[i64]();
+  for l in u.funcs { out.push(l.symbol); }
+  for d in u.data { if d.exported { out.push(d.symbol); } }
+  for id in u.defs { out.push(id); }
+  for id in u.cells { if not u.external[id] { out.push(id); } }
+  out
+}
+
+// Code a session published: where it is (the native backend's image, or an
+// LLVM session's library and its file), the symbols it defines, and those it
+// takes from code published before it.
+record Published { image: Option[Ptr[val jit::Loaded]], library: Ptr[i8], file: Text, defined: List[Text], imported: List[Text] }
+
+// The unit U compiled and linked into this process: each symbol it does not
+// define bound to code that already ran (LOADED_AT), a host function of
+// meta.loom, or the C library. In memory, code is the quick plan's, one
+// function at a time, whatever --meta-opt says (engine.logic: route).
+fn link_unit(c: Compiler, u: Unit, loaded_at: Map[Text, i64], compile_time: bool) -> Result[Ptr[val jit::Loaded]] {
+  // For the machine this compiler runs on (native.logic: engine_isa).
+  let x64 = native_rules::engine_isa(built_arch()) == "x64";
+  let im = if x64 {
+    try native_x64::x64_native_image(u, false, List[debuginfo::DebugFunction]())
+  } else {
+    try native_image(u, false, List[debuginfo::DebugFunction]())
+  };
+  let outside = List[u64]();
+  for s in 0..len(loom::deref(im).names) {
+    let name = loom::deref(im).names[s];
+    var at = 0;
+    if loom::deref(im).defined[s] >= 0 {
+      at = 0;
+    } else if s < len(u.external) and not u.external[s] {
+      fail "the metaprogram's {name} was to be compiled here, and has no code"
+    } else {
+      at = process_address(name, loaded_at);
+      if at == 0 {
+        if starts_with?(name, "coil.host.") { reject "a metaprogram uses the host operation {name}, which is not implemented" at loom::null_syntax(); }
+        reject "a metaprogram calls {name}, which is not defined" at loom::null_syntax();
+      }
+    }
+    outside.push(at as u64);
+  }
+  let patch = if x64 { `fnptr-of`(isa_x64::patch) } else { `fnptr-of`(isa::patch) };
+  Ok(loom::raw(jit::load_image(loom::deref(im), loom::array_of(outside), patch)))
+}
+
+// Where NAME, which a unit does not define, is in this process: code that
+// already ran or that the unit is given (LOADED_AT: a JIT session's code
+// takes the session's atexit, session.loom: publish), the runtime's
+// routines, a host operation, or what the process has; 0 when it has none.
+fn process_address(name: Text, loaded_at: Map[Text, i64]) -> i64 {
+  match loaded_at.find(name) { Some(a) => return a, None => {} }
+  if runtime_routine_address(name) != 0 { return runtime_routine_address(name); }
+  if starts_with?(name, "coil.host.") { return host_address(loom::slice_text(name, 10, len(name))); }
+  os::dlsym(rtld_default(), c_text(name)) as i64
+}
+
+// The first name U leaves to this process that it does not have, "" when
+// it has them all.
+fn undefined_in_process(u: Unit, loaded_at: Map[Text, i64]) -> Text {
+  for id in 0..len(u.names) {
+    if id < len(u.external) and u.external[id] and process_address(u.names[id], loaded_at) == 0 {
+      return u.names[id];
+    }
+  }
+  ""
+}
+
+// ---- compile-time code in a library (engine.logic) ---------------------------------
+
+// The route compile-time code takes: READING, a reader provider's;
+// UNDEFINED, in memory it would call what this process lacks.
+fn compile_time_route(reading: bool, undefined: bool) -> Text {
+  let interp = match env("COIL_META_INTERP") { Some(v) => v, None => "" };
+  let jit = env("COIL_META_JIT");
+  engine_rules::route(reading, engine_rules::interpreted?(interp), loom::some?(jit),
+                      match jit { Some(v) => v, None => "" }, undefined)
+}
+
+// The level compile-time code in a library is compiled at.
+fn library_level(c: Compiler) -> i64 { engine_rules::library_level(c.meta_level, c.opt_level) }
+
+// What ROOTS reach, compiled whole (none of it bound to code already in
+// this process) into a shared library at C's library level, opened, its
+// host operations and syntax filled in and its own meta runtime started:
+// the address of each of WANTED in it, by symbol.
+fn open_library(c: Compiler, roots: List[Func], wanted: List[Text]) -> Result[Map[Text, i64]] {
+  let all = List[Func]();
+  for f in roots { all.push(f); }
+  let install = artifacts::runtime_install(c);
+  match install { Some(f) => all.push(f), None => {} }
+  let funcs = try compile_time_reachable(c, all);
+  let u = new_unit();
+  u.compile_time = true;
+  u.host_slots = true;
+  u.leaf_inlining = false;
+  u.vector_ir = true;
+  enter_host(c);
+  for f in funcs { lower_function(u, c, f); }
+  lower_entries(u, c);
+  leave_host(c);
+  // What is found by name is the library's to export; the rest its own.
+  let exported = Map[Text, bool]();
+  for name in wanted { exported.put(name, true); }
+  match install { Some(f) => exported.put(f.symbol, true), None => {} }
+  for l in u.funcs { if not exported.has?(u.names[l.symbol]) { u.binding.put(l.symbol, 1); } }
+  let level = library_level(c);
+  let flags = loom::text_builder();
+  for f in c.meta_link_flags { flags.add_text(" {shell_quote(f)}"); }
+  let built = try library_built(u, level, flags.finish_text());
+  let handle = try open_private(built.path);
+  // Made for this opening alone, it is gone once open.
+  if not built.kept { remove_file(built.path); }
+  c.meta_libraries.push(handle as i64);
+  try fill_library(handle, u.names, u.syntax_nodes);
+  match install {
+    Some(f) => {
+      let at = dlsym(handle, c_text(f.symbol)) as i64;
+      if at == 0 { reject engine_rules::library_mistake("entry", f.symbol) at loom::null_syntax(); }
+      let words = meta_callbacks();
+      while len(words) < 8 { words.push(0); }
+      invoke(at, words);
+    }
+    None => {}
+  }
+  let out = Map[Text, i64]();
+  for name in wanted {
+    let at = dlsym(handle, c_text(name)) as i64;
+    if at == 0 { reject engine_rules::library_mistake("entry", name) at loom::null_syntax(); }
+    out.put(name, at);
+  }
+  release_unit(u);
+  Ok(out)
+}
+
+// A library made: its file, and whether the cache keeps it.
+record Built { path: Text, kept: bool }
+
+// U's library made (built_library) in an arena of its own, let go once the
+// library is: its LLVM IR, text the size of the code, and all that printing
+// it made are not looked at again, as the reference lets a metaprogram
+// unit's arena go once its engine is built.
+fn library_built(u: Unit, level: i64, flags: Text) -> Result[Built] {
+  let tables = loom::memo_size();
+  let before = loom::heap_arena_open!();
+  let made = built_library(u, level, flags);
+  let arena = loom::heap_arena_close!(before);
+  // What is kept of it, copied out.
+  let out = match made {
+    Ok(b) => Ok(Built { path: loom::concat(b.path, ""), kept: b.kept }),
+    Err(d) => Err(loom::reworded(d, loom::concat(d.msg, ""))),
+  };
+  loom::heap_arena_free!(arena);
+  // An answer a tabled relation kept meanwhile was the arena's.
+  if loom::memo_size() != tables { loom::memo_reset!(); }
+  out
+}
+
+// The library of U, compiled at LEVEL and linked with FLAGS: kept in the
+// cache under what it is, or made in a file of its own when nothing is
+// cached (engine.logic: cache_on?).
+fn built_library(u: Unit, level: i64, flags: Text) -> Result[Built] {
+  let code = try llvm_jit::unit_ir(u);
+  // REWRITE_DUMP_LIBRARY=DIR keeps each library's code there, by its key.
+  match env("REWRITE_DUMP_LIBRARY") {
+    Some(dir) => { write_file(join_path(dir, "{text_hash(engine_rules::cache_identity(level, flags, code))}.ll"), code); }
+    None => {}
+  }
+  let suffix = targets::shared_library_suffix(built_os());
+  let setting = match env("COIL_META_CACHE") { Some(v) => v, None => "" };
+  let home = match env("HOME") { Some(h) => h, None => "" };
+  if engine_rules::cache_on?(setting) and home != "" {
+    let dir = engine_rules::cache_directory(home);
+    let path = join_path(dir, "{text_hash(engine_rules::cache_identity(level, flags, code))}{suffix}");
+    if path_exists?(path) { return Ok(Built { path: path, kept: true }); }
+    make_directories(dir);
+    // Made beside its place, so putting it there is a rename.
+    let staging = "{path}.{process_id()}.staging";
+    try link_library(code, level, flags, staging);
+    if rename_file(staging, path) { return Ok(Built { path: path, kept: true }); }
+    remove_file(staging);
+    // Another compiler put it there first.
+    if path_exists?(path) { return Ok(Built { path: path, kept: true }); }
+    reject engine_rules::library_mistake("write", path) at loom::null_syntax();
+  }
+  let path = scratch_library("metaprogram{suffix}", loom::zeroed_words(1));
+  try link_library(code, level, flags, path);
+  Ok(Built { path: path, kept: false })
+}
+
+// A file of this process's own in the temporary directory, told from any
+// other this process makes meanwhile by OWNER, the address of something
+// alive while the file is.
+fn scratch_library(name: Text, owner: i64) -> Text {
+  let dir = match env("TMPDIR") { Some(d) => d, None => "/tmp" };
+  join_path(dir, "coil-metaprog-{process_id()}-{owner}-{name}")
+}
+
+// CODE, LLVM IR, compiled at LEVEL into an object and linked as a shared
+// library at PATH with FLAGS, its undefined names the process's.
+fn link_library(code: Text, level: i64, flags: Text, path: Text) -> Result[bool] {
+  let object = "{path}.o";
+  let compiled = match llvm_jit::ir_object(code, level, object) {
+    Ok(wrote) => if wrote { "" } else { ": cannot write {object}" },
+    Err(d) => ": {d.msg}",
+  };
+  if compiled != "" { remove_file(object); reject engine_rules::library_mistake("compile", compiled) at loom::null_syntax(); }
+  let linked = run_command("cc {targets::shared_library_flags(built_os())} -o {shell_quote(path)} {shell_quote(object)}{flags}");
+  remove_file(object);
+  if linked != 0 { remove_file(path); reject engine_rules::library_mistake("link", "") at loom::null_syntax(); }
+  Ok(true)
+}
+
+// The library at PATH opened as a copy of its own, so what it holds (its
+// statics, its slots) is this opening's and no other's, whoever else has
+// it open; the copy's name is removed once it is open.
+fn open_private(path: Text) -> Result[Ptr[i8]] {
+  let bytes = match read_file(path) { Some(b) => b, None => reject engine_rules::library_mistake("open", "cannot read {path}") at loom::null_syntax() };
+  let copy = scratch_library(base_name(path), loom::zeroed_words(1));
+  if not write_file(copy, bytes) { reject engine_rules::library_mistake("write", copy) at loom::null_syntax(); }
+  // RTLD_NOW | RTLD_LOCAL: bound whole now, its names its own.
+  let handle = dlopen(c_text(copy), 2 as i32);
+  remove_file(copy);
+  if (handle as i64) == 0 { reject engine_rules::library_mistake("open", from_c(dlerror())) at loom::null_syntax(); }
+  Ok(handle)
+}
+
+// A library's slots filled: each host operation's (coil.host-slot.OP, of
+// NAMES) with the operation, each syntax slot (coil.syntax-slot.K) with
+// NODES[K].
+fn fill_library(handle: Ptr[i8], names: List[Text], nodes: List[Syntax]) -> Result[bool] {
+  for name in names {
+    if starts_with?(name, "coil.host-slot.") {
+      let op = loom::slice_text(name, 15, len(name));
+      let slot = dlsym(handle, c_text(name));
+      if (slot as i64) == 0 { reject engine_rules::library_mistake("entry", name) at loom::null_syntax(); }
+      let at = host_address(op);
+      if at == 0 { reject "a metaprogram uses the host operation {op}, which is not implemented" at loom::null_syntax(); }
+      loom::put_word!(slot as Ptr[i64], 0, at);
+    }
+  }
+  for k in 0..len(nodes) {
+    let slot = dlsym(handle, c_text("coil.syntax-slot.{k}"));
+    if (slot as i64) == 0 { reject engine_rules::library_mistake("entry", "coil.syntax-slot.{k}") at loom::null_syntax(); }
+    loom::put_word!(slot as Ptr[i64], 0, nodes[k] as i64);
+  }
+  Ok(true)
+}
+
+// FUNCS, compile-time code, in a library: what LOADED_AT lacks of them, by
+// its address there. A library is whole, so what it reaches that already
+// ran in memory is its own copy.
+fn load_library_into(c: Compiler, funcs: List[Func], fresh: List[Func], loaded_at: Map[Text, i64]) -> Result[bool] {
+  let wanted = List[Text]();
+  for f in fresh { wanted.push(f.symbol); }
+  let addresses = try open_library(c, funcs, wanted);
+  for f in fresh {
+    match addresses.find(f.symbol) { Some(a) => loaded_at.put(f.symbol, a), None => fail "{f.symbol} was not in its library" }
+  }
+  Ok(true)
+}
+
+// Expand a call of the macro F with the syntax ARGS, at SITE.
+fn expand(c: Compiler, m: Module, f: Func, args: List[Syntax], site: Syntax) -> Result[Syntax] {
+  let state = meta_state();
+  state.macros += 1;
+  timings::span_begin("meta.macros");
+  let ran = run_macro(c, m, f, args, site);
+  timings::span_end("meta.macros");
+  state.macros -= 1;
+  let placed = match ran {
+    Ok(p) => p,
+    Err(d) => { c.expansion_mistakes.put("{d.source}:{d.lo}:{d.hi}", true); return Err(d); }
+  };
+  if not loom::null?(site) and c.host_phase == 0 {
+    // By the call node itself: syntax built at a place shares its id.
+    c.expansions.put(loom::handle(site), placed);
+  }
+  Ok(placed)
+}
+
+// D, why the compile-time code F could not be compiled: expansion's
+// mistake (diagnostics.logic: staged_stage), said as it is.
+fn staging_mistake(c: Compiler, f: Func, d: Diag) -> Diag {
+  let kind = diagnostics::staged_kind(f.name);
+  c.staging_mistakes.put(diag_key(d), kind);
+  d
+}
+
+// The program's macros compiled as each is defined, before anything
+// expands, as the reference stages them (expander.coil:
+// code-sig-funcs-except): of the modules ORDER, each function whose
+// parameters and result are Code, not a generic one and not a method. One
+// that does not compile is said (staging_mistake).
+fn stage_macros(c: Compiler, order: List[Module]) -> List[Diag] {
+  let out = List[Diag]();
+  for m in order {
+    for name in m.order {
+      match m.decls.find(name) {
+        Some(DFunc(f)) => {
+          if f.kind != "defn" or len(f.tparams) > 0 or loom::some?(f.owner) { continue; }
+          match ensure_signature(c, f) { Ok(_) => {}, Err(_) => continue }
+          if len(f.tparams) > 0 or not code_signature?(f) or c.metaprograms_loaded.has?(f.symbol) { continue; }
+          match compile_time_reachable(c, loom::list_of(f)) {
+            Ok(_) => {}
+            Err(d) => out.push(staging_mistake(c, f, d)),
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  out
+}
+
+// Whether F's parameters and result are all Code: a macro's signature.
+fn code_signature?(f: Func) -> bool {
+  match f.result { TCode => {}, _ => return false }
+  for p in f.params { match p.ty { TCode => {}, _ => return false } }
+  true
+}
+
+// Metaprogram F run on ARGS for SITE, what it gives placed there; not an
+// expansion of SITE (a reader's run at an import is not one).
+fn run_macro(c: Compiler, m: Module, f: Func, args: List[Syntax], site: Syntax) -> Result[Syntax] {
+  try install_meta_runtime(c, site);
+  // What a metaprogram calls is the same each time: found and loaded once.
+  if not c.metaprograms_loaded.has?(f.symbol) {
+    let roots = List[Func]();
+    roots.push(f);
+    let funcs = match compile_time_reachable(c, roots) { Ok(x) => x, Err(d) => return Err(staging_mistake(c, f, d)) };
+    try load_functions(c, funcs);
+    c.metaprograms_loaded.put(f.symbol, true);
+  }
+  let words = try macro_words(f, args, site);
+  // More words than registers: through an entry that takes them from
+  // memory and calls the macro as its convention says.
+  var address = 0;
+  var call_words = words;
+  if len(words) > 8 {
+    let at = loom::zeroed_words(len(words));
+    for i in 0..len(words) { loom::put_word!(at as Ptr[i64], i, words[i]); }
+    address = try macro_entry(c, f);
+    let one = List[i64]();
+    one.push(at);
+    while len(one) < 8 { one.push(0); }
+    call_words = one;
+  } else {
+    while len(words) < 8 { words.push(0); }
+    address = match c.jitted.find(f.symbol) {
+      Some(a) => a,
+      None => fail "the macro {f.name} was not loaded",
+    };
+  }
+  call_metaprogram(c, m.name, f.module, f.name, f.form, address, call_words, site)
+}
+
+// The words metaprogram F is called with on ARGS: fixed parameters take one
+// form each; a rest parameter takes the others as a list.
+fn macro_words(f: Func, args: List[Syntax], site: Syntax) -> Result[List[i64]] {
+  let n = len(f.params);
+  let words = List[i64]();
+  if f.variadic {
+    if len(args) < n - 1 { reject "macro '{f.module}.{f.name}' expects at least {n - 1} args, got {len(args)}" at site; }
+    for i in 0..(n - 1) { words.push(args[i] as i64); }
+    let rest = List[Syntax]();
+    for i in (n - 1)..len(args) { rest.push(args[i]); }
+    words.push(loom::make_sequence(rest, false, site) as i64);
+  } else {
+    if len(args) != n { reject "macro '{f.module}.{f.name}' expects {n} args, got {len(args)}" at site; }
+    for a in args { words.push(a as i64); }
+  }
+  Ok(words)
+}
+
+// The reader provider F, of the module M, run on ARGS for SITE: by the
+// route a provider's code takes (engine.logic: route), in a library
+// compiled once for the compilation, or in memory as a macro is.
+fn run_provider(c: Compiler, m: Module, f: Func, args: List[Syntax], site: Syntax) -> Result[Syntax] {
+  if compile_time_route(true, false) != "library" { return run_macro(c, m, f, args, site); }
+  let words = try macro_words(f, args, site);
+  // A provider is given one read context: never more words than registers.
+  if len(words) > 8 { fail "the reader provider {f.name} takes {len(words)} words, more than a library entry is called with" }
+  while len(words) < 8 { words.push(0); }
+  let address = match c.library_entries.find(f.symbol) {
+    Some(a) => a,
+    None => {
+      let roots = List[Func]();
+      roots.push(f);
+      let wanted = List[Text]();
+      wanted.push(f.symbol);
+      let addresses = try open_library(c, roots, wanted);
+      let a = match addresses.find(f.symbol) { Some(a) => a, None => fail "{f.symbol} was not in its library" };
+      c.library_entries.put(f.symbol, a);
+      a
+    }
+  };
+  call_metaprogram(c, m.name, f.module, f.name, f.form, address, words, site)
+}
+
+// Each node the expansion made (its identity past MADE_AFTER) once in each
+// place: one it put in several places, a fresh identifier its template
+// splices as a binder and as each read, is a node of its own in each, as
+// the reference's templates build every node they place; what the call
+// gave it (an argument, spliced twice) stays one node, as the program
+// wrote it once. SEEN: whether each identity made (past MADE_AFTER) was
+// met.
+fn mark_generated(node: Syntax, made_after: i64) {
+  if loom::null?(node) { return; }
+  let list = loom::syntax_list?(node) or loom::syntax_vector?(node);
+  // A list it made, and an atom it made with no place of its own (a datum,
+  // code-symbol's): an atom of its template is where the template has it.
+  if loom::syntax_id(node) > made_after and node.ctxt == 0 and (list or node.lo < 0) { loom::set_made_in!(node, GENERATED); }
+  if list {
+    for i in 0..loom::syntax_count(node) { mark_generated(loom::syntax_nth(node, i), made_after); }
+  }
+}
+
+// The provenance of what a metaprogram run from no place built.
+const GENERATED: i64 = -1;
+
+fn own_places(node: Syntax, made_after: i64, seen: List[bool]) {
+  if loom::null?(node) { return; }
+  let id = loom::syntax_id(node);
+  if id > made_after and id - made_after - 1 < len(seen) {
+    if seen[id - made_after - 1] { loom::renew_syntax_id!(node); } else { seen.set_at(id - made_after - 1, true); }
+  }
+  if loom::syntax_list?(node) or loom::syntax_vector?(node) {
+    for i in 0..loom::syntax_count(node) { own_places(loom::syntax_nth(node, i), made_after, seen); }
+  }
+}
+
+// Each list and vector of NODE the library's templates built in a run that
+// made the nodes past MADE_AFTER, placed at SITE, as the reference builds
+// them with no place of their own (expansion.logic: library_list_at_site?);
+// what the templates quote (a symbol, a literal) keeps its place in the
+// library, and what the run was given, and what it holds, keep theirs.
+fn place_library_nodes(c: Compiler, node: Syntax, site: Syntax, made_after: i64) {
+  if loom::null?(node) or not library_source?(c, node.source) { return; }
+  let list = loom::syntax_list?(node) or loom::syntax_vector?(node);
+  if expansion_rules::library_list_at_site?(list, true, loom::syntax_id(node) > made_after) {
+    loom::set_place!(node, site);
+    for i in 0..loom::syntax_count(node) { place_library_nodes(c, loom::syntax_nth(node, i), site, made_after); }
+  }
+}
+
+// NODE, of what the expansion OWN gave back, and what it holds, placed at
+// SITE, its call, where they stand there (expansion.logic:
+// stands_at_call?): with no place of their own, or lists the expansion's
+// templates built; and noted as the expansion's where nothing made them.
+fn place_at_call(c: Compiler, node: Syntax, site: Syntax, own: i64) {
+  if loom::null?(node) { return; }
+  let list = loom::syntax_list?(node) or loom::syntax_vector?(node);
+  let made_here = list and node.ctxt != 0 and expansion_mark(c, node.ctxt) == own;
+  if expansion_rules::stands_at_call?(node.lo >= 0, list, made_here) {
+    loom::set_place!(node, site);
+    if list and node.ctxt == 0 { loom::set_made_in!(node, own); }
+  }
+  if list {
+    for i in 0..loom::syntax_count(node) { place_at_call(c, loom::syntax_nth(node, i), site, own); }
+  }
+}
+
+// NODE, of what the transform run RUN gave back, and what it holds, placed
+// at REP where they have no place of their own (transforms.logic:
+// unplaced_output?).
+fn place_output(c: Compiler, node: Syntax, rep: Syntax, run: i64) {
+  if loom::null?(node) { return; }
+  let list = loom::syntax_list?(node) or loom::syntax_vector?(node);
+  let made_by_run = list and run > 0 and expansion_mark(c, loom::made_in(node)) == run;
+  if transform_rules::unplaced_output?(node.lo >= 0, list, made_by_run) { loom::set_place!(node, rep); }
+  if list {
+    for i in 0..loom::syntax_count(node) { place_output(c, loom::syntax_nth(node, i), rep, run); }
+  }
+}
+
+// The compiled metaprogram at ADDRESS called on CALL_WORDS, as a macro
+// MODULE.NAME (defined by FORM) expanding at SITE in the module HOME: its
+// syntax made in scratch, marked as that expansion's, and placed at SITE
+// where it has no place of its own.
+fn call_metaprogram(c: Compiler, home: Text, module: Text, name: Text, form: Syntax, address: i64, call_words: List[i64], site: Syntax) -> Result[Syntax] {
+  let state = meta_state();
+  let outer_mark = state.mark;
+  let outer_site = state.site;
+  let outer_module = state.module;
+  let outer_running = state.running;
+  state.running = "{module}/{name}";
+  state.mark = fresh_mark();
+  let own = state.mark;
+  c.mark_macros.put(own, "{module}.{name}");
+  c.mark_defs.put(own, form);
+  if len(state.within) > 0 { c.mark_parents.put(own, state.within.last()); }
+  if not loom::null?(site) { c.mark_sites.put(state.mark, pass_kept(site)); }
+  state.site = site;
+  state.module = home;
+  scratch_begin(true);
+  let made_after = loom::syntax_id_mark();
+  // What the run makes is its scratch's (syntax) and a region's (the
+  // compiler's values its callbacks make): what it returns is promoted out
+  // of the one, what it stored copied out of the other.
+  let result = region { scratch_end(invoke(address, call_words) as Syntax) as i64 };
+  // One mark per node made meanwhile, let go once walked.
+  let seen = List[bool]();
+  for _ in made_after..loom::syntax_id_mark() { seen.push(false); }
+  own_places(result as Syntax, made_after, seen);
+  loom::release(seen);
+  // The lists a metaprogram run from no place (a transform, a checker)
+  // built are generated, wherever they come to stand: no author wrote them,
+  // as the reference's transform output has no context (sx-ctxt -1).
+  if loom::null?(site) { mark_generated(result as Syntax, made_after); }
+  state.mark = outer_mark;
+  state.site = outer_site;
+  state.module = outer_module;
+  state.running = outer_running;
+  state.last_mark = own;
+  // What the macro built without a place of its own stands where it was
+  // called, so what is reported about it points there; and so does what the
+  // bundled library's templates built, whose places are the library's, not
+  // the program's.
+  let placed = loom::place_unplaced(result as Syntax, site);
+  if not loom::null?(site) { place_at_call(c, placed, site, own); }
+  // What it gives back standing at the call (made with no place of its
+  // own, or made there) is said there, in expansion of the macro.
+  if not loom::null?(site) and not loom::null?(placed) and placed.ctxt == 0
+     and placed.source == site.source and placed.lo == site.lo and placed.hi == site.hi {
+    loom::set_made_in!(placed, own);
+  }
+  // What it gives back otherwise keeps its place, an atom of its template
+  // too: a mistake about `"s` is said where the template has it, as the
+  // reference's template atoms keep theirs.
+  if not loom::null?(site) and not library_source?(c, site.source) { place_library_nodes(c, placed, site, made_after); }
+  Ok(placed)
+}
+
+// An entry for macro F, of one parameter: the address of its arguments'
+// words, which it passes on as F's parameters.
+fn macro_entry(c: Compiler, f: Func) -> Result[i64] { words_entry(c, f, "coil.macro-entry.{f.symbol}", c.jitted, true) }
+
+// An entry for F under SYMBOL, of one parameter: the address of its
+// arguments' words, passed on as F's parameters. What F reaches is loaded
+// into LOADED as compile-time code (a call that gives Code is a call) or,
+// not COMPILE_TIME, as the program's own.
+fn words_entry(c: Compiler, f: Func, symbol: Text, loaded_at: Map[Text, i64], compile_time: bool) -> Result[i64] {
+  match loaded_at.find(symbol) { Some(a) => return Ok(a), None => {} }
+  let words = Local { id: fresh_id(c), name: "words", mark: 0, ty: TPtr(i64_type(), false), mutable: false, addressed: false,
+                      positional: false, pattern: false, fills: false, init: None, binder: f.form, at: f.form, parts: List[Local](), whole: None, path: "" };
+  let base = expr(ELocal(words), TPtr(i64_type(), false), f.form);
+  let args = List[Expr]();
+  for i in 0..len(f.params) {
+    let t = f.params[i].ty;
+    args.push(expr(ELoad(expr(EOffset(base, i * 8), TPtr(t, false), f.form)), t, f.form));
+  }
+  let params = List[Local]();
+  params.push(words);
+  let entry = Func { declared: false, name: "<macro entry>", module: f.module, form: f.form, tparams: List[Text](),
+                     params: params, result: f.result, body: List[Syntax](), cc: "C",
+                     variadic: false, kind: "defn", symbol: symbol, opcode: "", state: 4,
+                     checked: Some(expr(ECall(f, args), f.result, f.form)), targs: List[Type](), generic: List[Text](),
+                     exported: false, owner: None, instances: Map[Text, Func](), bounds: List[Bound](), machine: None, inline: "", copies: "", generics: List[GenericParam]() };
+  let roots = List[Func]();
+  roots.push(entry);
+  let funcs = if compile_time { try compile_time_reachable(c, roots) } else { try reachable(c, roots) };
+  // Compile-time code is lowered in the world it was checked in.
+  if compile_time { enter_host(c); }
+  let loaded = load_into(c, funcs, loaded_at, compile_time);
+  if compile_time { leave_host(c); }
+  try loaded;
+  match loaded_at.find(symbol) {
+    Some(a) => Ok(a),
+    None => fail "the entry of {f.name} was not loaded",
+  }
+}
+
+// `coil interp`: the program run in this process, its code loaded as a
+// metaprogram's is, with no executable built. A main that declares
+// parameters is given the program's argc and argv: the source file, then
+// ARGS. What main gives is the exit status.
+fn interpret(c: Compiler, main: Func, file: Text, args: List[Text]) -> Result[i64] {
+  try ensure_signature(c, main);
+  let address = try words_entry(c, main, "coil.interp-entry", Map[Text, i64](), false);
+  let argv = List[Text]();
+  argv.push(file);
+  for a in args { argv.push(a); }
+  // main's parameters, as words in memory the entry reads.
+  let words = loom::zeroed_words(2);
+  loom::put_word!(words as Ptr[i64], 0, len(argv));
+  loom::put_word!(words as Ptr[i64], 1, c_argv(argv));
+  let registers = List[i64]();
+  registers.push(words);
+  while len(registers) < 8 { registers.push(0); }
+  let status = invoke(address, registers);
+  Ok(if is_void(main.result) { 0 } else { status })
+}
+
+// ARGS as C's argv: a null-terminated array of NUL-terminated strings,
+// alive for the rest of the process, as a program's own are.
+fn c_argv(args: List[Text]) -> i64 {
+  let array = calloc(len(args) + 1, 8) as Ptr[i64];
+  for i in 0..len(args) { loom::put_word!(array, i, c_text(args[i]) as i64); }
+  array as i64
+}
+
+fn invoke(address: i64, words: List[i64]) -> i64 {
+  let fp = (address as Ptr[u8]) as fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64;
+  primitive::call_ptr(fp, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7])
+}
+
+// ---- static assertions ---------------------------------------------------------
+
+// A static assertion's condition, checked where it is written, as the
+// function `static-assert`.
+fn assertion_condition(c: Compiler, a: Assertion) -> Result[Expr] {
+  let m = try require_module(c, a.module, a.form);
+  let fx = module_fx(c, m, a.form);
+  fx.f.name = "static-assert";
+  match check(fx, loom::syntax_nth(a.form, 1), Some(TBool)) {
+    Ok(e) => Ok(e),
+    Err(d) => Err(if loom::some?(diagnostics::stands_alone(d.msg)) { d } else { said_of(d, "in 'static-assert': ") }),
+  }
+}
+
+fn check_assertions(c: Compiler) -> Result[bool] {
+  for a in c.assertions { let _ = try assertion_condition(c, a); }
+  Ok(true)
+}
+
+// Each static-assert's condition from the FROMth on, run: a false one stops
+// the build (a JIT session's submission runs its own).
+fn run_assertions(c: Compiler, from: i64) -> Result[bool] {
+  for i in from..len(c.assertions) {
+    let a = c.assertions[i];
+    let checked = try assertion_condition(c, a);
+    let held = try run_scalar(c, checked, a.module, a.form, "coil.assert.{fresh_id(c)}");
+    if (held & 1) == 0 {
+      let message = if loom::syntax_count(a.form) > 2 { loom::syntax_string(loom::syntax_nth(a.form, 2)) } else { "static assertion failed" };
+      reject "static assertion failed: {message}" at a.form;
+    }
+  }
+  Ok(true)
+}
+
+// ---- where expansion happens -----------------------------------------------------
+
+// A top-level form that calls a macro, expanded; none when it is not one.
+fn expand_top_level(c: Compiler, m: Module, form: Syntax) -> Result[Option[Syntax]] {
+  if not loom::syntax_list?(form) or loom::syntax_count(form) == 0 { return Ok(None); }
+  let head = loom::syntax_nth(form, 0);
+  if not loom::syntax_symbol?(head) { return Ok(None); }
+  match try lookup(c, m, loom::syntax_name(head), head) {
+    Some(DFunc(f)) => {
+      if try macro?(c, f) {
+        note_reference(c, head, "macro", Some(DFunc(f)));
+        return Ok(Some(try expand(c, m, f, loom::syntax_items_from(form, 1), form)));
+      }
+      Ok(None)
+    }
+    _ => Ok(None),
+  }
+}
+
+// The engine, installed where the loader and checker reach it.
+fn install_engine(c: Compiler) {
+  c.expand_top = (`fnptr-of`(expand_top_level) as Ptr[u8]) as i64;
+  c.expand_call = (`fnptr-of`(expand) as Ptr[u8]) as i64;
+  c.is_macro = (`fnptr-of`(macro?) as Ptr[u8]) as i64;
+  let state = MetaState { compiler: c, chunk_starts: List[i64](), chunk_ends: List[i64](), cursor: 0, limit: 0,
+                          frames: List[ScratchFrame](), expanding: 0, macros: 0, running: "", module: "", mark: 0, next_mark: 0, within: List[i64](), last_mark: 0, site: loom::null_syntax(), sources: c.sources, reading: "", read_from: None,
+                          modules: c.source_modules, failed: None, caller: None,
+                          hoisted: Map[Text, Syntax](), opaque: Map[i64, bool](), decl_index: None };
+  install_meta_state(state);
+  install_syntax_scratch();
+}
+
+// ---- constants a type needs ------------------------------------------------------
+
+// The value of (const NAME VALUE) where a type needs it: VALUE is checked in
+// the const's module, compiled into a function of no arguments, and run.
+fn constant_value(c: Compiler, form: Syntax, module: Text) -> Result[ConstValue] {
+  let key = loom::syntax_id(form);
+  if let Some(v) = c.const_values.find(key) { return Ok(v); }
+  if match c.consts_active.find(key) { Some(b) => b, None => false } {
+    reject "this constant's value needs itself" at form;
+  }
+  let m = try require_module(c, module, form);
+  // A keyword is its name.
+  let written = declared_value(form);
+  if loom::syntax_keyword?(written) {
+    let k = CKeyword(loom::syntax_keyword_name(written));
+    c.const_values.put(key, k);
+    return Ok(k);
+  }
+  c.consts_active.put(key, true);
+  let checked = check(module_fx(c, m, form), declared_value(form), None);
+  c.consts_active.put(key, false);
+  let value = try checked;
+  let ty = value.ty;
+  match ty {
+    TInt(_, _) => {}
+    TBool => {}
+    _ => reject "a constant a type uses is an integer or bool, not {type_text(ty)}" at form,
+  }
+  let raw = try run_scalar(c, value, module, form, "coil.const.{key}");
+  let result = match ty {
+    TBool => CBool((raw & 1) == 1),
+    TInt(bits, signed) => CInt(extend(raw, bits, signed)),
+    _ => fail "unreachable constant type",
+  };
+  c.const_values.put(key, result);
+  Ok(result)
+}
+
+// A narrow result's bits, extended as its type says.
+fn extend(raw: i64, bits: i64, signed: bool) -> i64 {
+  if bits >= 64 { return raw; }
+  let shift = 64 - bits;
+  if signed { (raw << shift) >> shift } else { ((raw as u64) << (shift as u64) >> (shift as u64)) as i64 }
+}
+
+// A checked scalar expression, run while compiling: its value's bits.
+fn run_scalar(c: Compiler, value: Expr, module: Text, at: Syntax, symbol: Text) -> Result[i64] {
+  let thunk = Func { declared: false, name: "<constant>", module: module, form: at, tparams: List[Text](),
+                     params: List[Local](), result: value.ty, body: List[Syntax](), cc: "C",
+                     variadic: false, kind: "defn", symbol: symbol, opcode: "", state: 3,
+                     checked: Some(value), targs: List[Type](), generic: List[Text](), exported: false,
+                     owner: None, instances: Map[Text, Func](), bounds: List[Bound](), machine: None, inline: "", copies: "", generics: List[GenericParam]() };
+  let roots = List[Func]();
+  roots.push(thunk);
+  try load_functions(c, try compile_time_reachable(c, roots));
+  let address = match c.jitted.find(thunk.symbol) {
+    Some(a) => a,
+    None => fail "the constant was not loaded",
+  };
+  let words = List[i64]();
+  while len(words) < 8 { words.push(0); }
+  // A constant's value outlives the run that computes it.
+  scratch_begin(false);
+  let value = invoke(address, words);
+  scratch_end(loom::null_syntax());
+  Ok(value)
+}
+
+// A checked expression run while compiling, its value stored at the
+// address AT: for a value no register gives back whole.
+fn run_storing(c: Compiler, value: Expr, module: Text, at: i64) -> Result[bool] {
+  let out = Local { id: fresh_id(c), name: "out", mark: 0, ty: TPtr(value.ty, false), mutable: false, addressed: false,
+                    positional: false, pattern: false, fills: false, init: None, binder: value.at, at: value.at, parts: List[Local](), whole: None, path: "" };
+  let params = List[Local]();
+  params.push(out);
+  let store = expr(EStore(expr(ELocal(out), TPtr(value.ty, false), value.at), value), TVoid, value.at);
+  let thunk = Func { declared: false, name: "<constant>", module: module, form: value.at, tparams: List[Text](),
+                     params: params, result: TVoid, body: List[Syntax](), cc: "C",
+                     variadic: false, kind: "defn", symbol: "coil.fold.{fresh_id(c)}", opcode: "", state: 3,
+                     checked: Some(store), targs: List[Type](), generic: List[Text](), exported: false,
+                     owner: None, instances: Map[Text, Func](), bounds: List[Bound](), machine: None, inline: "", copies: "", generics: List[GenericParam]() };
+  let roots = List[Func]();
+  roots.push(thunk);
+  try load_functions(c, try compile_time_reachable(c, roots));
+  let address = match c.jitted.find(thunk.symbol) {
+    Some(a) => a,
+    None => fail "the constant was not loaded",
+  };
+  let words = List[i64]();
+  words.push(at);
+  while len(words) < 8 { words.push(0); }
+  scratch_begin(false);
+  invoke(address, words);
+  scratch_end(loom::null_syntax());
+  Ok(true)
+}
+
+// A def's value with each part a constant cannot hold as written (arithmetic,
+// calls) computed now: integers and bools become their literals. A
+// temporary the construction binds (to keep its fields' written order) is
+// folded where it is read.
+fn fold_constant(c: Compiler, e: Expr, module: Text) -> Result[Expr] {
+  fold_in(c, e, module, Map[i64, Expr]())
+}
+
+fn fold_in(c: Compiler, e: Expr, module: Text, env: Map[i64, Expr]) -> Result[Expr] {
+  match e.kind {
+    EInt(_) => Ok(e), EWide(_, _) => Ok(e), EBig(_) => Ok(e), EBool(_) => Ok(e), EFloat(_) => Ok(e), EStr(_) => Ok(e), ECStr(_) => Ok(e),
+    EUnit => Ok(e), EFnAddr(_) => Ok(e),
+    ELocal(l) => match env.find(l.id) {
+      Some(v) => Ok(v),
+      None => fold_scalar(c, e, module),
+    },
+    ELet(l, v, body) => {
+      env.put(l.id, try fold_in(c, v, module, env));
+      fold_in(c, body, module, env)
+    }
+    ERecord(fields) => {
+      let out = List[FieldInit]();
+      for f in fields { out.push(FieldInit { offset: f.offset, value: try fold_in(c, f.value, module, env) }); }
+      Ok(expr(ERecord(out), e.ty, e.at))
+    }
+    EVariant(tag, fields) => {
+      let out = List[FieldInit]();
+      for f in fields { out.push(FieldInit { offset: f.offset, value: try fold_in(c, f.value, module, env) }); }
+      Ok(expr(EVariant(tag, out), e.ty, e.at))
+    }
+    EBytesOf(v) => Ok(expr(EBytesOf(try fold_in(c, v, module, env)), e.ty, e.at)),
+    EStatic(t, init, symbol) => match init {
+      Some(v) => Ok(expr(EStatic(t, Some(try fold_in(c, v, module, env)), symbol), e.ty, e.at)),
+      None => Ok(e),
+    },
+    _ => fold_scalar(c, e, module),
+  }
+}
+
+// An integer or bool part, run now.
+fn fold_scalar(c: Compiler, e: Expr, module: Text) -> Result[Expr] {
+  match e.ty {
+    TInt(bits, signed) => if bits > 64 {
+      // Wider than the word a call gives back: the value is stored where
+      // the run is told, and read from there.
+      let at = loom::zeroed_words(2);
+      try run_storing(c, e, module, at);
+      Ok(expr(EWide(loom::peek(at, 0, 8, false), loom::peek(at, 8, 8, false)), e.ty, e.at))
+    } else {
+      let raw = try run_scalar(c, e, module, e.at, "coil.fold.{fresh_id(c)}");
+      Ok(expr(EInt(extend(raw, bits, signed)), e.ty, e.at))
+    },
+    TBool => {
+      let raw = try run_scalar(c, e, module, e.at, "coil.fold.{fresh_id(c)}");
+      Ok(expr(EBool((raw & 1) == 1), e.ty, e.at))
+    }
+    // A float comes back in a float register: it is stored where the run is
+    // told, and read from there as the double bits EFloat holds.
+    TFloat(bits) => {
+      let at = loom::zeroed_words(1);
+      try run_storing(c, e, module, at);
+      let raw = loom::peek(at, 0, bits / 8, false);
+      Ok(expr(EFloat(if bits == 32 { loom::f32_bits_to_f64_bits(raw) } else { raw }), e.ty, e.at))
+    }
+    _ => Ok(e),
+  }
+}
+
+// ---- whole-program checkers -------------------------------------------------------
+
+// Each (checker f), run over the program once it is checked: F is given the
+// modules, ((module form...) ...), each form as checking expanded it, and
+// what it reports fails the build. Its result is not used.
+// BEFORE: the checkers of the program as read; else of it checked.
+fn run_checkers(c: Compiler, before: bool) -> Result[bool] {
+  c.checkers_running = true;
+  // The checkers on the expanded program run once it checks: they read a
+  // complete model of it (model-status, code-dyn-trait); those before
+  // expansion, none (transforms.logic: checker_model).
+  let status = c.model_status;
+  c.model_status = transform_rules::checker_model(before);
+  c.model_hidden = before;
+  let held = c.program_held;
+  let source = c.source_held;
+  c.program_held = transform_rules::checker_reads_program?(before);
+  c.source_held = transform_rules::checker_reads_source?(before);
+  let ran = run_checkers_in(c, before);
+  c.program_held = held;
+  c.source_held = source;
+  c.model_hidden = false;
+  c.model_status = status;
+  c.checkers_running = false;
+  ran
+}
+
+fn run_checkers_in(c: Compiler, before: bool) -> Result[bool] {
+  // The program is composed once for the checkers that read it alike (the
+  // library's modules too, or the program's own alone): what a checker is
+  // given is syntax it reads, so they share it.
+  let composed = Map[i64, Syntax]();
+  for reg in c.checkers {
+    if reg.before != before { continue; }
+    let m = try require_module(c, reg.module, reg.form);
+    let f = try registered(c, m, reg.name, reg.form, reg.phase_wrong, reg.modules_wrong);
+    // A checker the lint profile holds runs as the profile compiled it.
+    match profile_checker(c, f) {
+      Some(at) => { c.jitted.put(f.symbol, at); c.metaprograms_loaded.put(f.symbol, true); }
+      None => {}
+    }
+    // A checker is called from no place in the program: the modules it is
+    // given are made at none, and what fails in it is said at none, unless
+    // it says where.
+    let program = match composed.find(if reg.own { 1 } else { 0 }) {
+      Some(p) => p,
+      None => {
+        let p = if before { try read_program_code(c, reg.own, loom::null_syntax()) } else { try program_code(c, reg.own, loom::null_syntax()) };
+        composed.put(if reg.own { 1 } else { 0 }, p);
+        p
+      }
+    };
+    let args = List[Syntax]();
+    args.push(program);
+    // Each checker's fixes are a group of their own unless it opens more.
+    c.fix_group += 1;
+    try run_macro(c, m, f, args, loom::null_syntax());
+  }
+  Ok(true)
+}
+
+// Where the checker F is in the lint profile, when one is given and holds
+// it. A profile that does not open is not used: the checkers are compiled.
+fn profile_checker(c: Compiler, f: Func) -> Option[i64] {
+  if c.lint_profile == "" { return None; }
+  match c.profile_checkers {
+    Some(_) => {}
+    None => {
+      c.profile_checkers = Some(match artifacts::open_profile(c, c.lint_profile) { Ok(m) => m, Err(_) => Map[Text, i64]() });
+    }
+  }
+  match c.profile_checkers { Some(m) => m.find(f.symbol), None => None }
+}
+
+// The program's checkers and transforms, before any of them runs: each
+// registration in the order the program writes it, the first that is
+// wrong said (transforms.logic: registration_mistake).
+fn check_registrations(c: Compiler) -> Result[bool] {
+  for name in c.module_order {
+    let m = match c.modules.find(name) { Some(x) => x, None => continue };
+    let ks = List[CheckerReg]();
+    for k in c.checkers { if k.module == name { ks.push(k); } }
+    let ts = List[TransformReg]();
+    for t in c.transforms { if t.module == name { ts.push(t); } }
+    var i = 0;
+    var j = 0;
+    while i < len(ks) or j < len(ts) {
+      if j >= len(ts) or (i < len(ks) and ks[i].form.lo <= ts[j].form.lo) {
+        let k = ks[i];
+        i += 1;
+        try registered(c, m, k.name, k.form, k.phase_wrong, k.modules_wrong);
+      } else {
+        let t = ts[j];
+        j += 1;
+        try registered(c, m, t.name, t.form, t.phase_wrong, t.modules_wrong);
+      }
+    }
+  }
+  Ok(true)
+}
+
+// The function registration FORM, written in M, names as NAME, or what is
+// wrong with the registration, said at no place.
+fn registered(c: Compiler, m: Module, name: Syntax, form: Syntax, phase_wrong: Option[Text], modules_wrong: Option[Text]) -> Result[Func] {
+  let found = macro_named(c, m, name);
+  match transform_rules::registration_mistake(form, phase_wrong, loom::some?(found), modules_wrong) {
+    Some(t) => return Err(error_in(-1, -1, -1, t)),
+    None => {}
+  }
+  match found {
+    Some(f) => Ok(f),
+    None => fail "transforms.logic accepts the registration {loom::syntax_text(form)}, whose function is no macro",
+  }
+}
+
+// The macro NAME names in M: a function over Code (transforms.logic:
+// macro?) whose own definition reads as compile-time code (unread?).
+fn macro_named(c: Compiler, m: Module, name: Syntax) -> Option[Func] {
+  if not loom::syntax_symbol?(name) { return None; }
+  let f = match lookup(c, m, loom::syntax_name(name), name) {
+    Ok(Some(DFunc(f))) => f,
+    _ => return None,
+  };
+  match ensure_signature(c, f) { Ok(_) => {}, Err(_) => return None }
+  if not transform_rules::macro?(f) { return None; }
+  // One compiled already, or held compiled by the lint profile, read.
+  if c.metaprograms_loaded.has?(f.symbol) or loom::some?(profile_checker(c, f)) { return Some(f); }
+  match compile_time_reachable(c, loom::list_of(f)) {
+    Ok(_) => Some(f),
+    Err(d) => if transform_rules::unread?(d.msg, said_within?(d, f.form)) { None } else { Some(f) },
+  }
+}
+
+// Whether D is said within FORM.
+fn said_within?(d: Diag, form: Syntax) -> bool {
+  not loom::null?(form) and d.source == form.source and d.lo >= form.lo and d.hi <= form.hi
+}
+
+// Each transform, given the program and giving it back changed, round after
+// round until no transform changes it (a transform-once in the first round
+// only). A module given back changed is indexed again from its new forms;
+// checking comes after.
+// BEFORE: the transforms that run on the program as read, which come
+// first; else those that run on it expanded, which read the checker's
+// model of it (type-of, code-decl, check-error, model-status).
+fn run_transforms(c: Compiler, before: bool) -> Result[bool] {
+  c.before_expansion = before;
+  // Composing the program the transforms are handed makes much that only
+  // they read: it is let go when they are done, what they changed of the
+  // program kept.
+  // Before expansion the syntax it makes is the pass's own too (meta.loom:
+  // pass_begin), freed with it, what the pass keeps promoted as it is stored.
+  let building = if before and len(c.transforms) > 0 { pass_begin() } else { -1 };
+  let ran = region { run_transforms_in(c, before) };
+  if building >= 0 { pass_end(building); }
+  c.before_expansion = false;
+  c.model_hidden = false;
+  try ran;
+  // What the transforms over the program as read report ends the compile
+  // before the program expands, what they said said first.
+  if before and c.reported > 0 {
+    facts::say_warnings(c);
+    return Err(error_in(-1, -1, -1, "compilation failed: checker reported error(s) above"));
+  }
+  Ok(true)
+}
+
+// Each function of the entry module M as it is written, then of the
+// program's other modules: every body checked, whatever the one before
+// held. The first mistake, with all of them kept for the report.
+fn check_bodies(c: Compiler, m: Module) -> Result[bool] {
+  // The modules the entry imports first, as they are read before it; then
+  // the entry's own.
+  let order = List[Module]();
+  for module in c.module_order {
+    if module == m.name { continue; }
+    match c.modules.find(module) { Some(other) => if user_module?(c, other) { order.push(other); }, None => {} }
+  }
+  order.push(m);
+  // What each export list names that its module does not publish.
+  // As the reference's resolve finds them, which reads the entry's imports
+  // first: every module's :use lists, then every module's export lists
+  // (resolve.coil: check-use-exports!, check-export-lists!).
+  let listing = List[Module]();
+  listing.push(m);
+  for um in order { if um.name != m.name { listing.push(um); } }
+  // What does not read as a declaration (diagnostics.logic: stage 2).
+  for um in order { for d in um.stray { c.body_errors.push(d); } }
+  for um in listing {
+    for d in use_mistakes(c, um) { c.module_mistakes.put(diag_key(d), true); c.body_errors.push(d); }
+  }
+  for um in listing {
+    for d in export_mistakes(c, um) { c.module_mistakes.put(diag_key(d), true); c.body_errors.push(d); }
+  }
+  // The declarations set up first; their first mistake is said alone.
+  match setup_mistake(c, order) {
+    Some(d) => {
+      c.setup_mistakes.put(diag_key(d), true);
+      c.body_errors.push(d);
+      // Every declaration is read, and its names resolved, before any is
+      // set up, as the reference parses every form and then resolves them:
+      // one read wrong, or naming what is not there, is said before the
+      // set-up's.
+      for r in reading_mistakes(c, order) { c.body_errors.push(r); }
+    }
+    None => {}
+  }
+  // The conventions set up as compile-time code is first staged
+  // (diagnostics.logic: staged_first?), then the macros compiled as they
+  // are defined, before anything expands.
+  match convention_mistake(c, order) {
+    Some(d) => { c.staging_mistakes.put(diag_key(d), "convention"); c.body_errors.push(d); }
+    None => {}
+  }
+  for d in stage_macros(c, order) { c.body_errors.push(d); }
+  for um in order {
+    for name in um.order {
+      if let Some(DFunc(f)) = um.decls.find(name) {
+        // In a cross build, a function compile-time code runs is the host's,
+        // checked there: one compile-time code ran, and a compile-time
+        // definition (one that takes or returns Code), whose body always runs
+        // in the compiler, as the reference decides phases by definition.
+        if c.cross {
+          match ensure_signature(c, f) { Ok(_) => {}, Err(d) => { c.body_errors.push(d); continue; } }
+          if c.jitted.has?(f.symbol) or compile_time_signature?(f) { continue; }
+        }
+        body_mistakes(c, f);
+      }
+    }
+  }
+  // Each impl's methods too, whether anything calls them or not; a generic
+  // impl's once as itself, as a generic function is.
+  match ensure_impls(c) { Ok(_) => {}, Err(d) => c.body_errors.push(d) }
+  for um in order {
+    for imp in c.impls {
+      if imp.module != um.name { continue; }
+      for method in imp.methods {
+        body_mistakes(c, method);
+      }
+      match target_mistake(c, imp) { Some(d) => c.body_errors.push(d), None => {} }
+    }
+  }
+  match crossing_mistake(c, order) { Some(d) => c.body_errors.push(d), None => {} }
+  // What the declarations' lengths read, their types resolved by now.
+  for um in order { note_length_dependencies(c, um); }
+  if len(c.body_errors) > 0 { return Err(c.body_errors[0]); }
+  Ok(true)
+}
+
+// What is wrong with how the type declarations of the modules ORDER are
+// written, each read whatever the set-up met first (diagnostics.logic:
+// stage 2, a form read wrong), or with the names they resolve
+// (resolve_failure?).
+fn reading_mistakes(c: Compiler, order: List[Module]) -> List[Diag] {
+  let out = List[Diag]();
+  for um in order {
+    for i in um.accepted..len(um.order) {
+      let read = match um.decls.find(um.order[i]) {
+        Some(DStruct(def)) => ensure_struct(c, def),
+        Some(DSum(def)) => ensure_sum(c, def),
+        Some(DTrait(t)) => {
+          var r: Result[bool] = Ok(true);
+          for tm in t.methods { match ensure_method_signature(c, tm) { Ok(_) => {}, Err(d) => { r = Err(d); } } }
+          r
+        }
+        _ => Ok(true),
+      };
+      match read {
+        Ok(_) => {},
+        Err(d) => if diagnostics::stage(d.msg) == 2 or loom::some?(diagnostics::resolve_failure?(d.msg)) { out.push(d); },
+      }
+    }
+  }
+  out
+}
+
+// What checking F's body finds, kept for the report: its first mistake,
+// those a check that went on past it found (check.loom: recovering_check),
+// and those of the macro uses the check did not reach; then its generic
+// body's, checked as itself.
+fn body_mistakes(c: Compiler, f: Func) {
+  match check_function(c, f) {
+    Ok(_) => match check_generic_body(c, f) {
+      Ok(_) => {}
+      Err(d) => { c.body_errors.push(d); recovered_mistakes(c, f); }
+    },
+    Err(d) => {
+      c.body_errors.push(d);
+      recovered_mistakes(c, f);
+      for later in expansion_mistakes_after(c, f) { c.body_errors.push(later); }
+    }
+  }
+}
+
+// The mistakes after the first a check of F that went on past them found,
+// each said as F's.
+fn recovered_mistakes(c: Compiler, f: Func) {
+  for d in c.recovered { c.body_errors.push(in_function(c, f, d)); }
+  c.recovered = List[Diag]();
+}
+
+// The program's compile-time code, made to run once it checks: each
+// metaprogram the modules ORDER define, and what it reaches, gives the
+// compiler's operations only what can be given them. The first that does
+// not, as a metaprogram reaches it, is said (codeops.logic:
+// crossing_mistake).
+fn crossing_mistake(c: Compiler, order: List[Module]) -> Option[Diag] {
+  let reached = List[Func]();
+  let seen = Map[Text, bool]();
+  for um in order {
+    for name in um.order {
+      if let Some(DFunc(f)) = um.decls.find(name) {
+        if f.kind == "defn" and len(f.tparams) == 0 and metaprogram?(f) and not seen.has?(f.symbol) { seen.put(f.symbol, true); reached.push(f); }
+      }
+    }
+    for imp in c.impls {
+      if imp.module != um.name { continue; }
+      for f in imp.methods {
+        if len(f.tparams) == 0 and metaprogram?(f) and not seen.has?(f.symbol) { seen.put(f.symbol, true); reached.push(f); }
+      }
+    }
+  }
+  var i = 0;
+  while i < len(reached) {
+    let f = reached[i];
+    match c.code_crossings.find(f.symbol) {
+      Some(at) => return Some(error_at(at, codeops::crossing_mistake())),
+      None => {}
+    }
+    match f.checked {
+      Some(body) => {
+        let found = List[Func]();
+        calls_in(body, found);
+        for g in found {
+          if g.kind == "defn" and not g.declared and not seen.has?(g.symbol) { seen.put(g.symbol, true); reached.push(g); }
+        }
+      }
+      None => {}
+    }
+    i += 1;
+  }
+  None
+}
+
+// The mistakes the program holds as check_bodies finds them, each once,
+// leaving what the compile has found so far as it was.
+fn program_mistakes(c: Compiler) -> List[Diag] {
+  let kept = c.body_errors;
+  c.body_errors = List[Diag]();
+  // Each body checked on past its mistakes, as the reference checks the
+  // program a transform's model is made of (check.coil: recover_statements).
+  c.recover_bodies = true;
+  match c.modules.find(c.entry) { Some(m) => { let _ = check_bodies(c, m); }, None => {} }
+  c.recover_bodies = false;
+  c.recovered = List[Diag]();
+  let found = distinct_errors(c, c.body_errors);
+  c.body_errors = kept;
+  found
+}
+
+fn run_transforms_in(c: Compiler, before: bool) -> Result[bool] {
+  if len(c.transforms) == 0 { return Ok(true); }
+  c.handed_mistakes = List[Diag]();
+  match run_transform_passes(c, before) {
+    Ok(b) => { c.handed_mistakes = List[Diag](); Ok(b) }
+    Err(d) => {
+      // What the program the transforms were handed holds, said in place
+      // of their failure when there is more than one (transforms.logic:
+      // failure_said_as_mistakes?).
+      if transform_rules::failure_said_as_mistakes?(len(c.handed_mistakes)) { c.body_errors = c.handed_mistakes; }
+      Err(d)
+    }
+  }
+}
+
+fn run_transform_passes(c: Compiler, before: bool) -> Result[bool] {
+  // A transform after expansion reads the checked program: the model is
+  // built before the first, and again after one changes the program.
+  var stale = not before;
+  c.import_failure = None;
+  // Whether the model is hidden from the pass that ran last.
+  var hidden = false;
+  // Whether a transform has given the program back yet.
+  var given_back = false;
+  // Each pass's transforms in the order they are registered (transforms.logic:
+  // passes); a pass to a fixpoint round after round while a round changes
+  // the program.
+  for pass in transform_rules::passes(before) {
+    let fixpoint = transform_rules::fixpoint?(pass);
+    var round = 0;
+    var changing = true;
+    while changing {
+      if fixpoint {
+        match transform_rules::unsettled(before, round) { Some(t) => return Err(error_in(-1, -1, -1, t)), None => {} }
+      }
+      changing = false;
+      var ran = false;
+      var i = 0;
+      while i < len(c.transforms) {
+        let reg = c.transforms[i];
+        i += 1;
+        if reg.before != before or transform_rules::pass(reg.phase, reg.once) != pass { continue; }
+        if not fixpoint and reg.done { continue; }
+        let m = try require_module(c, reg.module, reg.form);
+        let f = match reg.func {
+          Some(f) => f,
+          None => try registered(c, m, reg.name, reg.form, reg.phase_wrong, reg.modules_wrong),
+        };
+        reg.func = Some(f);
+        // The program after expansion is what checking expanded; a pass
+        // that reads no model (transforms.logic: modelless?) is told none.
+        let modelless = transform_rules::modelless?(pass);
+        c.model_hidden = false;
+        if stale or (hidden and not modelless) {
+          try build_model(c);
+          // What the model's check found, said if the transforms fail; a
+          // pass that reads no model is handed none, and a model that
+          // checks holds none (its program's mistakes are looked for only
+          // when it does not: a check of the whole program again).
+          c.handed_mistakes = if modelless or c.model_status != "ModelPartial" { List[Diag]() } else { program_mistakes(c) };
+          stale = false;
+          hidden = false;
+        }
+        if modelless { c.model_status = "NoModel"; hidden = true; }
+        // No model either of a program that does not read or set up
+        // (build_model).
+        c.model_hidden = c.model_status == "NoModel";
+        // A transform runs from no place in the program: the modules it is
+        // given are made at none, and what fails in it without saying where
+        // is said with its name.
+        let program = if before { try read_program_code(c, reg.own, loom::null_syntax()) } else { try program_code(c, reg.own, loom::null_syntax()) };
+        let args = List[Syntax]();
+        args.push(program);
+        let held = c.program_held;
+        c.program_held = transform_rules::reads_program?(pass, loom::some?(c.submission), c.model_status != "NoModel");
+        let ran_transform = transform_run(c, m, f, args);
+        c.program_held = held;
+        let out = try ran_transform;
+        // The run's own expansion: what its templates made is its.
+        let run = meta_state().last_mark;
+        let result = if before { try staged(c, out, reg.form) } else { out };
+        reg.done = true;
+        ran = true;
+        c.deferring_imports = true;
+        let applying = apply_program(c, program, result, before, pass, run, reg.form);
+        c.deferring_imports = false;
+        let applied = try applying;
+        if len(applied.changed) > 0 {
+          // A JIT session's submission given back changed is checked again from
+          // the session's state (session.loom), not here.
+          match c.submission { Some(sub) => if loom::some?(sub.given_back) { return Ok(true); }, None => {} }
+          changing = true;
+          // What was checked of the program before is of another program, as
+          // far as the change reaches.
+          forget_changed(c, applied);
+          stale = not before;
+        }
+      }
+      if fixpoint and ran and round == 0 and transform_rules::first_round_changes?(given_back) { changing = true; }
+      if ran { given_back = true; }
+      if not fixpoint { changing = false; }
+      round += 1;
+    }
+    // What the pass's modules failed to import, said once it is over, or
+    // never (transforms.logic: import_failure_said?).
+    let failure = c.import_failure;
+    c.import_failure = None;
+    match failure {
+      Some(d) => if transform_rules::import_failure_said?(pass) { return Err(error_in(-1, -1, -1, d.msg)); },
+      None => {}
+    }
+  }
+  Ok(true)
+}
+
+// Transform F of M run on ARGS: what fails in it without a place of its own
+// is said with its name, at none (transforms.logic: unplaced_failure).
+fn transform_run(c: Compiler, m: Module, f: Func, args: List[Syntax]) -> Result[Syntax] {
+  let prefix = transform_rules::unplaced_failure(transform_rules::transform_name(f));
+  let state = meta_state();
+  let outer = state.reading;
+  state.reading = prefix;
+  let ran = run_macro(c, m, f, args, loom::null_syntax());
+  state.reading = outer;
+  match ran {
+    Ok(r) => Ok(r),
+    Err(d) => if d.lo < 0 { Err(error_in(-1, -1, -1, "{prefix}{d.msg}")) } else { Err(d) },
+  }
+}
+
+// ---- staged metacompilation -----------------------------------------------------
+//
+// A before-expand transform may give back, among a module's forms:
+//
+//   (stage MARKER FORM…)   an increment of the program that runs while
+//                          compiling: FORM… are compiled apart and never join
+//                          the program; each increment has the ones before it
+//                          in scope.
+//   (MARKER ENTRY ARG…)    a request: the staged ENTRY run on ARG…, its result
+//                          standing where the request was; the transforms then
+//                          run again on what that made (the language resumes).
+//
+// A request is known by a marker a (stage …) declared, never by its spelling,
+// so quoted syntax and runtime data spelled alike stay what they are.
+fn staged(c: Compiler, result: Syntax, at: Syntax) -> Result[Syntax] {
+  if not loom::syntax_list?(result) { return Ok(result); }
+  let wrapped = loom::syntax_count(result) > 0 and loom::syntax_symbol_is?(loom::syntax_nth(result, 0), "do");
+  let records = List[Syntax]();
+  for item in loom::syntax_items_from(result, if wrapped { 1 } else { 0 }) {
+    if not loom::syntax_list?(item) or loom::syntax_count(item) < 1 or not loom::syntax_symbol?(loom::syntax_nth(item, 0)) {
+      records.push(item);
+      continue;
+    }
+    let name = loom::syntax_name(loom::syntax_nth(item, 0));
+    let kept = List[Syntax]();
+    kept.push(loom::syntax_nth(item, 0));
+    var any = false;
+    for f in loom::syntax_items_from(item, 1) {
+      match f {
+        #(stage $marker $body...) => { try stage_increment(c, name, marker, body); any = true; }
+        _ => kept.push(f),
+      }
+    }
+    records.push(if any { loom::make_sequence(kept, false, item) } else { item });
+  }
+  // The requests, each answered by its entry.
+  let out = List[Syntax]();
+  if wrapped { out.push(loom::syntax_nth(result, 0)); }
+  for r in records { out.push(try requests_answered(c, r)); }
+  Ok(loom::make_sequence(out, false, result))
+}
+
+fn marker_key(s: Syntax) -> Text { "{loom::syntax_name(s)}#{s.hyg}" }
+
+// An increment of MODULE's compile-time program: its forms as data (a
+// separate compilation, its names its own), with the earlier increments'
+// definitions in scope.
+fn stage_increment(c: Compiler, module: Text, marker: Syntax, body: List[Syntax]) -> Result[bool] {
+  if not loom::syntax_symbol?(marker) { reject "stage: expected (stage MARKER FORM...), MARKER a symbol" at marker; }
+  c.stage_markers.put(marker_key(marker), true);
+  let earlier = match c.stages.find(module) { Some(xs) => xs, None => { let xs = List[Module](); c.stages.put(module, xs); xs } };
+  let name = "{module}%stage{len(earlier) + 1}";
+  let forms = List[Syntax]();
+  for e in earlier {
+    let imp = List[Syntax]();
+    imp.push(loom::make_symbol("import", marker));
+    imp.push(loom::make_string(e.name, marker));
+    imp.push(loom::make_keyword("use", marker));
+    imp.push(loom::make_symbol("*", marker));
+    forms.push(loom::make_sequence(imp, false, marker));
+  }
+  for f in body { forms.push(as_datum(f)); }
+  // Kept past a transform pass that staged it, and indexed as outside one.
+  let m = new_module(name, marker.source, "", pass_kept_all(forms));
+  c.modules.put(name, m);
+  c.module_order.push(name);
+  earlier.push(m);
+  let building = pass_suspend();
+  let indexed = index_module(c, m);
+  pass_resume(building);
+  try indexed;
+  Ok(true)
+}
+
+// S with every identifier's context removed, as syntax->datum removes one's.
+fn as_datum(s: Syntax) -> Syntax {
+  if loom::syntax_list?(s) or loom::syntax_vector?(s) {
+    let items = List[Syntax]();
+    for x in loom::syntax_items_from(s, 0) { items.push(as_datum(x)); }
+    return loom::make_sequence(items, loom::syntax_vector?(s), s);
+  }
+  if loom::syntax_symbol?(s) {
+    let node = loom::make_symbol(loom::syntax_name(s), s);
+    node.hyg = 0;
+    node.hmod = rd::no_hmod();
+    return node;
+  }
+  s
+}
+
+// S with each request in it answered, innermost first.
+fn requests_answered(c: Compiler, s: Syntax) -> Result[Syntax] {
+  if not loom::syntax_list?(s) and not loom::syntax_vector?(s) { return Ok(s); }
+  let items = List[Syntax]();
+  var changed = false;
+  for x in loom::syntax_items_from(s, 0) {
+    let y = try requests_answered(c, x);
+    if loom::handle(y) != loom::handle(x) { changed = true; }
+    items.push(y);
+  }
+  if loom::syntax_list?(s) and len(items) >= 2 and loom::syntax_symbol?(items[0]) and c.stage_markers.has?(marker_key(items[0])) {
+    let entry = items[1];
+    if not loom::syntax_symbol?(entry) { reject "stage: a request names its entry, (MARKER ENTRY ARG...)" at s; }
+    let local = last_name_part(loom::syntax_name(entry));
+    let args = List[Syntax]();
+    for i in 2..len(items) { args.push(items[i]); }
+    // The newest increment that declares it, of any module's program.
+    for module in c.module_order {
+      match c.stages.find(module) {
+        Some(increments) => {
+          var k = len(increments) - 1;
+          while k >= 0 {
+            let inc = increments[k];
+            match inc.decls.find(local) {
+              Some(DFunc(f)) => return run_macro(c, inc, f, args, s),
+              _ => {}
+            }
+            k -= 1;
+          }
+        }
+        None => {}
+      }
+    }
+    reject "stage: no staged entry named {loom::syntax_name(entry)}" at entry;
+  }
+  // A node with no request in it is itself.
+  if not changed { return Ok(s); }
+  Ok(loom::make_sequence(items, loom::syntax_vector?(s), s))
+}
+
+// The modules RESULT gives back that are not those PROGRAM gave the
+// transform (one that runs BEFORE expansion, or after), indexed again:
+// whether any was.
+// What a transform's result changed: the modules it gave back changed, and
+// whether what it changed reaches every module (transforms.logic:
+// reaches_every_module?, impl_reaches_beyond?).
+record Applied { changed: List[Text], everywhere: bool }
+
+fn apply_program(c: Compiler, program: Syntax, result: Syntax, before: bool, pass: Text, run: i64, at: Syntax) -> Result[Applied] {
+  let given = Map[Text, Syntax]();
+  for item in loom::syntax_items_from(program, 0) {
+    given.put(loom::syntax_name(loom::syntax_nth(item, 0)), item);
+  }
+  // The module records, each (module-name form...) (transforms.logic: records);
+  // the records that name one module give it their forms.
+  let written = transform_rules::records(result);
+  for item in written {
+    match transform_rules::record_mistake(item) { Some(t) => return Err(error_in(-1, -1, -1, t)), None => {} }
+  }
+  let records = List[Syntax]();
+  for name in transform_rules::record_modules(written) {
+    let items = List[Syntax]();
+    items.push(loom::make_symbol(name, loom::null_syntax()));
+    for form in transform_rules::module_forms(written, name) { items.push(form); }
+    let item = loom::make_sequence(items, false, loom::null_syntax());
+    // What the transform made with no place of its own stands at the
+    // module's first form as it was given (transforms.logic: representative,
+    // unplaced_output?); in a module it made, at none.
+    let nowhere = loom::make_sequence(List[Syntax](), false, loom::null_syntax());
+    let rep = match given.find(name) {
+      Some(was) => match transform_rules::representative(was) { Some(r) => r, None => nowhere },
+      None => nowhere,
+    };
+    for form in loom::syntax_items_from(item, 1) { place_output(c, form, rep, run); }
+    records.push(item);
+  }
+  // What a pass after expansion gives back is never expanded again
+  // (transforms.logic: output_mistake): the first form that is no core form
+  // is said where it stands.
+  for item in records {
+    for form in loom::syntax_items_from(item, 1) {
+      match transform_rules::output_mistake(pass, form) { Some(t) => reject t at form, None => {} }
+    }
+  }
+  let applied = Applied { changed: List[Text](), everywhere: false };
+  for item in records {
+    let name = loom::syntax_name(loom::syntax_nth(item, 0));
+    // A module given back as it was, however rebuilt, is unchanged: its
+    // forms the same, atom for atom, whatever expansions marked their names
+    // (the reference's fixpoint compares forms so: forms-equal).
+    match given.find(name) { Some(was) => if same_syntax(was, item) { continue; }, None => {} }
+    // In a JIT session the program is the submission: the whole of what the
+    // transform gave back replaces it.
+    match c.submission {
+      Some(sub) => {
+        // Each module as the next round takes it (jit.logic: given_back_as).
+        let back = List[SubmittedModule]();
+        let replaced = List[SubmittedModule]();
+        for x in records {
+          let back_name = loom::syntax_name(loom::syntax_nth(x, 0));
+          var submitted = false;
+          for sm in sub.modules { if sm.name == back_name { submitted = true; } }
+          var earlier: Option[SubmittedModule] = None;
+          for r in sub.replaced { if r.name == back_name { earlier = Some(r); } }
+          let seen = given.find(back_name);
+          let changed = match seen { Some(was) => not same_syntax(was, x), None => true };
+          let taken = jit_rules::given_back_as(submitted, loom::some?(seen), before, changed, loom::some?(earlier));
+          if taken == "unchanged" { continue; }
+          match env("REWRITE_DUMP_TRANSFORM") { Some(dump) => if dump == back_name { loom::print_error(loom::syntax_source(x)); }, None => {} }
+          // It keeps what of it the transform was not handed (unjoined_forms).
+          var had = List[Syntax]();
+          for sm in sub.modules { if sm.name == back_name { had = sm.forms; } }
+          let kept = match c.modules.find(back_name) {
+            Some(m) => try unjoined_forms(c, m, if submitted { had } else { m.forms }, not before),
+            None => List[Syntax](),
+          };
+          // Kept past the pass (meta.loom: pass_kept), its name too.
+          let module = SubmittedModule { name: loom::heap_text(back_name), forms: pass_kept_all(with_unjoined(kept, loom::syntax_items_from(x, 1))) };
+          if taken == "replacement" {
+            // A transform before expansion was handed the module as read: its
+            // program is still the earlier round's replacement.
+            replaced.push(match earlier { Some(r) => if before { r } else { module }, None => module });
+          } else { back.push(module); }
+        }
+        sub.given_back = Some(GivenBack { modules: back, replaced: replaced });
+        applied.changed.push(loom::heap_text(name));
+        applied.everywhere = true;
+        return Ok(applied);
+      }
+      None => {}
+    }
+    if c.trace { loom::print_error("transform changed {name}"); }
+    // REWRITE_DUMP_TRANSFORM=MODULE: what a transform made of it, printed.
+    match env("REWRITE_DUMP_TRANSFORM") { Some(dump) => if dump == name { loom::print_error(loom::syntax_source(item)); }, None => {} }
+    // The module keeps what of it the transform was not handed: its
+    // declaration, the loader's declarations and, after expansion, its
+    // registrations (unjoined_forms).
+    let kept = match c.modules.find(name) { Some(old) => try unjoined_forms(c, old, old.forms, not before), None => List[Syntax]() };
+    if transform_rules::reaches_every_module?(name, c.core, provider_activation(c)) { applied.everywhere = true; }
+    for imp in c.impls { if imp.module == name and transform_rules::impl_reaches_beyond?(imp) { applied.everywhere = true; } }
+    // What it is now kept past the pass, and indexed as outside one.
+    let kept_name = loom::heap_text(name);
+    let forms = pass_kept_all(with_unjoined(kept, loom::syntax_items_from(item, 1)));
+    let building = pass_suspend();
+    let indexed = reindex_module(c, kept_name, forms);
+    pass_resume(building);
+    try indexed;
+    if not transform_rules::expanded_again?(pass) { c.settled.put(kept_name, true); }
+    applied.changed.push(kept_name);
+  }
+  // Before expansion nothing is checked yet that a change could leave.
+  if before { applied.everywhere = true; }
+  Ok(applied)
+}
+
+// The checking a transform's change (APPLIED) left wrong, forgotten: every
+// function's when the change reaches every module; else that of the
+// changed modules and of every module that imports or names one, directly
+// or through others (transforms.logic: stale_module?), and every instance
+// made for a type of a changed module.
+fn forget_changed(c: Compiler, applied: Applied) {
+  // What the changed modules implement now, set up as checking will set it
+  // up next, reaches as far.
+  if not applied.everywhere {
+    match ensure_impls(c) {
+      Ok(_) => for imp in c.impls {
+        for name in applied.changed { if imp.module == name and transform_rules::impl_reaches_beyond?(imp) { applied.everywhere = true; } }
+      },
+      Err(_) => { applied.everywhere = true; }
+    }
+  }
+  if applied.everywhere { forget_checking(c); return; }
+  let stale = Map[Text, bool]();
+  for name in applied.changed { stale.put(name, true); }
+  var growing = true;
+  while growing {
+    growing = false;
+    for name in c.module_order {
+      if stale.has?(name) { continue; }
+      match c.modules.find(name) {
+        Some(m) => if transform_rules::stale_module?(m, stale) { stale.put(name, true); growing = true; },
+        None => {}
+      }
+    }
+  }
+  forget_checking_of(c, stale, applied.changed);
+}
+
+// The checker's model of the program for its transforms: every function
+// main and the exports reach, and every function of the program's own
+// modules, checked as far as each checks. What does not check is noted
+// where it fails (check-error), and the model is partial (model-status).
+fn build_model(c: Compiler) -> Result[bool] {
+  c.model_status = "ModelComplete";
+  c.model_unread = false;
+  let roots = List[Func]();
+  for name in c.module_order {
+    match c.modules.find(name) {
+      Some(m) => if user_module?(c, m) {
+        for key in m.order {
+          if let Some(DFunc(f)) = m.decls.find(key) { if f.kind == "defn" { roots.push(f); } }
+        }
+      },
+      None => {}
+    }
+  }
+  // By the function itself: a symbol is known only once its signature is.
+  let seen = Map[i64, bool]();
+  let queue = List[Func]();
+  for f in roots { if not seen.has?(loom::handle(f)) { seen.put(loom::handle(f), true); queue.push(f); } }
+  var i = 0;
+  while i < len(queue) {
+    let f = queue[i];
+    i += 1;
+    match ensure_signature(c, f) {
+      Ok(_) => {}
+      Err(d) => { model_failure(c, d); continue; }
+    }
+    if len(f.tparams) > 0 { continue; }
+    match check_function(c, f) {
+      Ok(_) => {}
+      Err(d) => { model_failure(c, d); continue; }
+    }
+    match f.checked {
+      Some(body) => {
+        let found = List[Func]();
+        calls_in(body, found);
+        for g in found {
+          if g.kind == "defn" and not seen.has?(loom::handle(g)) { seen.put(loom::handle(g), true); queue.push(g); }
+        }
+      }
+      None => {}
+    }
+  }
+  // The reference resolves and sets the program up before it checks it,
+  // and has no model of one that does not read or set up
+  // (expander.coil: try-resolve-check); one whose functions do not all
+  // check is partial.
+  if c.model_unread or unset_up?(c) { c.model_status = "NoModel"; }
+  Ok(true)
+}
+
+fn model_failure(c: Compiler, d: Diag) {
+  if c.trace { loom::print_error("model: {d.msg}"); }
+  c.model_status = "ModelPartial";
+  // A form read wrong (diagnostics.logic: stage 2).
+  if diagnostics::stage(d.msg) == 2 { c.model_unread = true; }
+  c.check_errors.put("{d.source}:{d.lo}:{d.hi}", d.msg);
+}
+
+// Whether the program's declarations do not read or set up: a top-level
+// form that is no declaration, a type declared twice, a declaration read
+// wrong or naming what is not there, or a set-up mistake (check.loom:
+// setup_mistake), its own modules' in the order check_bodies sets them up.
+fn unset_up?(c: Compiler) -> bool {
+  if loom::some?(stray_mistake(c)) or loom::some?(twice_mistake(c)) { return true; }
+  let entry = match c.modules.find(c.entry) { Some(m) => m, None => return false };
+  let order = List[Module]();
+  for module in c.module_order {
+    if module == entry.name { continue; }
+    match c.modules.find(module) { Some(other) => if user_module?(c, other) { order.push(other); }, None => {} }
+  }
+  order.push(entry);
+  if len(reading_mistakes(c, order)) > 0 { return true; }
+  if loom::some?(setup_mistake(c, order)) { return true; }
+  // An impl that did not read or resolve (dispatch.loom: ensure_impls).
+  for imp in c.impls { if imp.state == 3 { return true; } }
+  false
+}
+
+// Whether A and B are the same code: the same node, or nodes of the same
+// shape whose identifiers are spelled and scoped alike.
+fn same_code(a: Syntax, b: Syntax) -> bool {
+  if loom::handle(a) == loom::handle(b) { return true; }
+  if loom::syntax_symbol?(a) { return loom::syntax_symbol?(b) and loom::syntax_name(a) == loom::syntax_name(b) and a.hyg == b.hyg; }
+  if loom::syntax_list?(a) or loom::syntax_vector?(a) {
+    if loom::syntax_list?(a) != loom::syntax_list?(b) or loom::syntax_vector?(a) != loom::syntax_vector?(b) { return false; }
+    if loom::syntax_count(a) != loom::syntax_count(b) { return false; }
+    for i in 0..loom::syntax_count(a) {
+      if not same_code(loom::syntax_nth(a, i), loom::syntax_nth(b, i)) { return false; }
+    }
+    return true;
+  }
+  same_syntax(a, b)
+}
+
+// The program as a checker sees it: each module as (name form...), the
+// library's too unless OWN, each form with the macro calls in it replaced
+// by what they expanded to.
+fn program_code(c: Compiler, own: bool, at: Syntax) -> Result[Syntax] {
+  let modules = List[Syntax]();
+  match c.submission {
+    // A JIT session's submission: its modules and those it loads, in the
+    // order the program is read (composed_program), as the reference hands
+    // a session's program; a submitted module's forms this submission's.
+    Some(sub) => {
+      let loaded = Map[Text, bool]();
+      for m in loaded_by_submission(c, sub, own) { loaded.put(m.name, true); }
+      // Only the modules it hands over are read through: the submission's
+      // and those it loads.
+      let wanted = loom::copy_map(loaded);
+      for sm in sub.modules { wanted.put(sm.name, true); }
+      let p = try program_parts_of(c, true, Some(wanted));
+      for name in p.order {
+        var submitted: Option[SubmittedModule] = None;
+        for sm in sub.modules { if sm.name == name { submitted = Some(sm); } }
+        let items = List[Syntax]();
+        items.push(loom::make_symbol(name, at));
+        match submitted {
+          Some(sm) => {
+            try joined_pieces(c, sm.name, sm.forms, true, p.done, p.active, items);
+            match c.modules.find(sm.name) { Some(m) => try joined_pieces(c, sm.name, m.hoisted, true, p.done, p.active, items), None => {} }
+          }
+          None => {
+            if not loaded.has?(name) { continue; }
+            match p.forms.find(name) { Some(fs) => for f in fs { items.push(f); }, None => {} }
+          }
+        }
+        modules.push(loom::make_sequence(items, false, at));
+      }
+      return Ok(loom::make_sequence(modules, false, at));
+    }
+    None => {}
+  }
+  try expand_handed(c, own);
+  composed_program(c, own, true, at)
+}
+
+// Each function and method of the modules a whole-program metaprogram
+// after expansion is handed (the program's own alone when OWN), expanded
+// through as transforms.logic: handed_expansion says, before the program is
+// composed from what its forms expanded to. What fails to expand, or to
+// check, is not said here: such a use is handed as written, and the
+// program, checked after its metaprograms, says what is wrong with what it
+// reaches.
+fn expand_handed(c: Compiler, own: bool) -> Result[bool] {
+  // What a checker reaches is compile-time code, checked as such when it is
+  // compiled, where a call of a macro over Code is a call (check.loom:
+  // code_arguments), never walked as a use to expand. One the lint profile
+  // holds was compiled elsewhere: its closure is checked here, as it would
+  // have been to compile it.
+  let roots = List[Func]();
+  for reg in c.checkers {
+    let m = try require_module(c, reg.module, reg.form);
+    let f = try registered(c, m, reg.name, reg.form, reg.phase_wrong, reg.modules_wrong);
+    if loom::some?(profile_checker(c, f)) { roots.push(f); }
+  }
+  if len(roots) > 0 { match compile_time_reachable(c, roots) { Ok(_) => {}, Err(_) => {} } }
+  for name in c.module_order {
+    let m = match c.modules.find(name) { Some(m) => m, None => continue };
+    if own and not user_module?(c, m) { continue; }
+    for key in m.order {
+      if let Some(DFunc(f)) = m.decls.find(key) { if f.module == m.name { expand_handed_body(c, m, f); } }
+    }
+  }
+  try ensure_impls(c);
+  for imp in c.impls {
+    let m = match c.modules.find(imp.module) { Some(m) => m, None => continue };
+    if own and not user_module?(c, m) { continue; }
+    for method in imp.methods { expand_handed_body(c, m, method); }
+  }
+  Ok(true)
+}
+
+fn expand_handed_body(c: Compiler, m: Module, f: Func) {
+  match ensure_signature(c, f) { Ok(_) => {}, Err(_) => return }
+  match transform_rules::handed_expansion(f, loom::some?(f.checked), metaprogram?(f)) {
+    "check" => match check_function(c, f) {
+      Ok(_) => match check_generic_body(c, f) { Ok(_) => {}, Err(_) => {} },
+      Err(_) => {}
+    },
+    "walk" => {
+      let w = Expanding { mistakes: List[Diag](), calls: List[Syntax]() };
+      let fx = body_fx(c, m, f);
+      for form in f.body { expand_uses(fx, form, w); }
+    }
+    _ => {}
+  }
+}
+
+// The program a whole-program metaprogram is handed, as the loader read it
+// (transforms.logic: loads_first, joins?): coil.core and the core providers
+// it imports, the entry, then the program's other modules; each module
+// read through, an import reading the module it names first. Each module is
+// a record (name form...) of the forms of it that join, placed where its
+// first one joined; the library's are left out when OWN. EXPANDED: each form
+// as checking expanded it; else as read.
+fn composed_program(c: Compiler, own: bool, expanded: bool, at: Syntax) -> Result[Syntax] {
+  let p = try program_parts(c, expanded);
+  let modules = List[Syntax]();
+  for name in p.order {
+    match c.modules.find(name) { Some(m) => if own and not user_module?(c, m) { continue; }, None => {} }
+    let items = List[Syntax]();
+    items.push(loom::make_symbol(name, at));
+    match p.forms.find(name) { Some(fs) => for f in fs { items.push(f); }, None => {} }
+    modules.push(loom::make_sequence(items, false, at));
+  }
+  Ok(loom::make_sequence(modules, false, at))
+}
+
+// The program read through as composed_program reads it: each module that
+// joins it, in the order it joins, with its forms that join.
+fn program_parts(c: Compiler, expanded: bool) -> Result[ProgramParts] { program_parts_of(c, expanded, None) }
+
+// The program read through as program_parts reads it, only the forms of
+// the modules WANTED names read, when it names some.
+fn program_parts_of(c: Compiler, expanded: bool, wanted: Option[Map[Text, bool]]) -> Result[ProgramParts] {
+  let p = ProgramParts { wanted: wanted, order: List[Text](), forms: Map[Text, List[Syntax]](), read: Map[Text, bool](),
+                         done: Map[i64, Syntax](), active: Map[i64, bool](), expanded: expanded,
+                         sequence: List[Syntax](), owners: List[Text]() };
+  if c.prelude {
+    try read_module(c, p, c.core);
+    for provider in provider_activation(c) {
+      try read_module(c, p, provider);
+      match transform_rules::provider_import(provider) { Some(f) => joined(p, c.core, f), None => {} }
+    }
+  }
+  try read_module(c, p, c.entry);
+  // A staged increment is compiled apart and never joins the program.
+  for increments in loom::map_values(c.stages) { for inc in increments { p.read.put(inc.name, true); } }
+  for name in c.module_order {
+    match c.modules.find(name) { Some(m) => if user_module?(c, m) { try read_module(c, p, name); }, None => {} }
+  }
+  Ok(p)
+}
+
+// Module NAME's forms as the program reads them, alone: what its imports
+// read is left to them.
+fn module_parts(c: Compiler, name: Text, expanded: bool) -> Result[ProgramParts] {
+  let p = ProgramParts { wanted: None, order: List[Text](), forms: Map[Text, List[Syntax]](), read: Map[Text, bool](),
+                         done: Map[i64, Syntax](), active: Map[i64, bool](), expanded: expanded,
+                         sequence: List[Syntax](), owners: List[Text]() };
+  for other in c.module_order { if other != name { p.read.put(other, true); } }
+  try read_module(c, p, name);
+  Ok(p)
+}
+
+// What composing the program has read so far. SEQUENCE: every form joined,
+// each module's interleaved with those its imports joined first, in the
+// order the reference's loader reads them (its program's tables are in this
+// order); OWNERS: the module of each.
+// WANTED: the modules whose forms are read through, when not every one's
+// is; the others are only gone through for the modules they read first.
+record ProgramParts {
+  wanted: Option[Map[Text, bool]],
+  order: List[Text],
+  forms: Map[Text, List[Syntax]],
+  read: Map[Text, bool],
+  done: Map[i64, Syntax],
+  active: Map[i64, bool],
+  expanded: bool,
+  sequence: List[Syntax],
+  owners: List[Text],
+}
+
+// Module NAME read into P, once: each of its forms, an import's module
+// first, then what of the form joins the program.
+fn read_module(c: Compiler, p: ProgramParts, name: Text) -> Result[bool] {
+  if p.read.has?(name) { return Ok(true); }
+  p.read.put(name, true);
+  let m = match c.modules.find(name) { Some(m) => m, None => return Ok(true) };
+  let forms = List[Syntax]();
+  for f in m.forms { forms.push(f); }
+  for f in m.hoisted { forms.push(f); }
+  let reading = match p.wanted { Some(w) => w.has?(name), None => true };
+  for form in forms {
+    match transform_rules::loads_first(form) { Some(target) => try read_module(c, p, target), None => {} }
+    if not reading { continue; }
+    for piece in try form_pieces(c, form, p.expanded, p.done, p.active) {
+      if transform_rules::joins?(c, m, piece, p.expanded) { joined(p, m.name, piece); }
+    }
+  }
+  Ok(true)
+}
+
+fn joined(p: ProgramParts, module: Text, form: Syntax) {
+  let fs = match p.forms.find(module) {
+    Some(fs) => fs,
+    None => { let fs = List[Syntax](); p.forms.put(module, fs); p.order.push(module); fs }
+  };
+  fs.push(form);
+  p.sequence.push(form);
+  p.owners.push(module);
+}
+
+// The forms top-level FORM is in the program: after expansion (EXPANDED),
+// what checking expanded it to, a (do …) of them spliced; else as written,
+// unless the expander rewrites it before any metaprogram runs
+// (transforms.logic: read_as_written?).
+fn form_pieces(c: Compiler, form: Syntax, expanded: bool, done: Map[i64, Syntax], active: Map[i64, bool]) -> Result[List[Syntax]] {
+  let out = List[Syntax]();
+  if expanded {
+    spliced_top_level(try expanded_form(c, form, done, active), out);
+  } else if transform_rules::read_as_written?(form) {
+    out.push(form);
+  } else {
+    spliced_top_level(match c.expansions.find(loom::handle(form)) { Some(x) => x, None => form }, out);
+  }
+  Ok(out)
+}
+
+// A module's forms as a transform gave them back, GIVEN, with what of it
+// it was not handed (KEPT): its declaration first, the rest after what it
+// gave, so a registration follows the definitions it names.
+fn with_unjoined(kept: List[Syntax], given: List[Syntax]) -> List[Syntax] {
+  let out = List[Syntax]();
+  for f in kept { match f { #(module $n) => out.push(f), _ => {} } }
+  for f in given { out.push(f); }
+  for f in kept { match f { #(module $n) => {}, _ => out.push(f) } }
+  out
+}
+
+// What of module NAME's FORMS (a JIT session's submission's, or its
+// loaded module's) joins the program a whole-program metaprogram is handed
+// (EXPANDED: after expansion), into ITEMS (transforms.logic: joins?).
+fn joined_pieces(c: Compiler, name: Text, forms: List[Syntax], expanded: bool, done: Map[i64, Syntax], active: Map[i64, bool], items: List[Syntax]) -> Result[bool] {
+  let m = c.modules.find(name);
+  for form in forms {
+    for piece in try form_pieces(c, form, expanded, done, active) {
+      match m { Some(mod) => if transform_rules::joins?(c, mod, piece, expanded) { items.push(piece); }, None => items.push(piece) }
+    }
+  }
+  Ok(true)
+}
+
+// The forms of FORMS, of module M, a whole-program metaprogram (EXPANDED: one after
+// expansion) is not handed (transforms.logic: joins?): its declaration, the
+// loader's own and, after expansion, its registrations. A module a
+// transform gives back keeps them.
+fn unjoined_forms(c: Compiler, m: Module, forms: List[Syntax], expanded: bool) -> Result[List[Syntax]] {
+  let done = Map[i64, Syntax]();
+  let active = Map[i64, bool]();
+  let out = List[Syntax]();
+  for form in forms {
+    for piece in try form_pieces(c, form, expanded, done, active) {
+      if not transform_rules::joins?(c, m, piece, expanded) { out.push(piece); }
+    }
+  }
+  Ok(out)
+}
+
+// The modules a JIT session's submission SUB loads that its state did not
+// have, the library's too unless OWN: part of the program its transforms see.
+fn loaded_by_submission(c: Compiler, sub: Submission, own: bool) -> List[Module] {
+  let out = List[Module]();
+  for name in c.module_order {
+    if sub.known.has?(name) { continue; }
+    var submitted = false;
+    for sm in sub.modules { if sm.name == name { submitted = true; } }
+    if submitted { continue; }
+    match c.modules.find(name) {
+      Some(m) => if m.state == 2 and (not own or user_module?(c, m)) { out.push(m); },
+      None => {}
+    }
+  }
+  out
+}
+
+// A top-level form as the expanded program has it: a (do form...) a macro
+// gave is its forms, each at the top level (defprop's two functions).
+fn spliced_top_level(form: Syntax, into: List[Syntax]) {
+  if loom::syntax_list?(form) and loom::syntax_count(form) > 0 and loom::syntax_symbol_is?(loom::syntax_nth(form, 0), "do") {
+    for item in loom::syntax_items_from(form, 1) { spliced_top_level(item, into); }
+    return;
+  }
+  into.push(form);
+}
+
+// The program as read: each module as (name form...), its forms as written.
+fn read_program_code(c: Compiler, own: bool, at: Syntax) -> Result[Syntax] {
+  let modules = List[Syntax]();
+  // A JIT session's program is its submission's forms.
+  match c.submission {
+    Some(sub) => {
+      let done = Map[i64, Syntax]();
+      let active = Map[i64, bool]();
+      for sm in sub.modules {
+        let items = List[Syntax]();
+        items.push(loom::make_symbol(sm.name, at));
+        try joined_pieces(c, sm.name, sm.forms, false, done, active, items);
+        modules.push(loom::make_sequence(items, false, at));
+      }
+      for m in loaded_by_submission(c, sub, own) {
+        let items = List[Syntax]();
+        items.push(loom::make_symbol(m.name, at));
+        try joined_pieces(c, m.name, m.forms, false, done, active, items);
+        modules.push(loom::make_sequence(items, false, at));
+      }
+      return Ok(loom::make_sequence(modules, false, at));
+    }
+    None => {}
+  }
+  composed_program(c, own, false, at)
+}
+
+// FORM with each macro call in it its expansion, itself expanded. DONE has
+// what each node already became, so syntax that expansions share is built
+// once, not once for every way to reach it; a node under way is a call
+// whose expansion contains itself.
+fn expanded_form(c: Compiler, form: Syntax, done: Map[i64, Syntax], active: Map[i64, bool]) -> Result[Syntax] {
+  if loom::null?(form) { return Ok(form); }
+  let id = loom::handle(form);
+  if let Some(x) = done.find(id) { return Ok(x); }
+  if active.has?(id) and match active.find(id) { Some(b) => b, None => false } {
+    reject "a macro's expansion contains the call it expands" at form;
+  }
+  active.put(id, true);
+  var out = form;
+  // A node checking checked as a copy of its own (a literal match's arm
+  // body, checked within the chain it is read as) expanded as that copy.
+  let expansion = match c.expansions.find(id) {
+    Some(x) => Some(x),
+    None => match c.checked_copies.find(id) { Some(copy) => c.expansions.find(copy), None => None },
+  };
+  match expansion {
+    Some(x) => { out = try expanded_form(c, x, done, active); }
+    None => if c.code_matches.has?(id) and transform_rules::arms_normalized?(form) {
+      out = try normalized_match(c, form, done, active);
+    } else if c.code_matches.has?(id) and transform_rules::match_lowered?(form) {
+      out = try lowered_refutable(c, form, done, active);
+    } else if loom::syntax_list?(form) or loom::syntax_vector?(form) {
+      out = try expanded_items(c, form, done, active);
+    },
+  }
+  active.put(id, false);
+  done.put(id, out);
+  Ok(out)
+}
+
+// FORM, a list or vector, with each of its items expanded through.
+fn expanded_items(c: Compiler, form: Syntax, done: Map[i64, Syntax], active: Map[i64, bool]) -> Result[Syntax] {
+  let parts = List[Syntax]();
+  var changed = false;
+  for item in loom::syntax_items_from(form, 0) {
+    let e = try expanded_form(c, item, done, active);
+    if loom::handle(e) != loom::handle(item) { changed = true; }
+    parts.push(e);
+  }
+  if not changed { return Ok(form); }
+  // The node checking checked, its parts expanded: what checking decided
+  // of it (type-of, code-decl) is still of it. Made of the same parts as
+  // before, it is the node made then.
+  let key = loom::handle(form);
+  match c.remade.find(key) {
+    Some(r) => if remade_of?(r.parts, parts) { return Ok(r.node); },
+    None => {}
+  }
+  let ids = List[i64]();
+  for p in parts { ids.push(loom::handle(p)); }
+  let node = loom::remade_sequence(parts, loom::syntax_vector?(form), form);
+  c.remade.put(key, Remade { parts: ids, node: node });
+  Ok(node)
+}
+
+// Whether PARTS are the nodes IDS name, in order.
+fn remade_of?(ids: List[i64], parts: List[Syntax]) -> bool {
+  if len(ids) != len(parts) { return false; }
+  for i in 0..len(ids) { if ids[i] != loom::handle(parts[i]) { return false; } }
+  true
+}
+
+// The match FORM with a refutable arm, code of the program's, as the
+// program after expansion has it: lowered into plain matches
+// (refutable.logic), what the lowering wrote placed where the match is, and
+// that expanded through, its matches normalized arm by arm. One the
+// lowering cannot read is as written: its mistake is the checker's to say.
+fn lowered_refutable(c: Compiler, form: Syntax, done: Map[i64, Syntax], active: Map[i64, bool]) -> Result[Syntax] {
+  // The vocabulary, made once a compilation: its words are a template's,
+  // whatever match they are written for.
+  if len(c.match_vocabulary) == 0 {
+    let binding = try require_module(c, "coil.binding", form);
+    let vocabulary = match binding.decls.find("match-vocabulary") {
+      Some(DFunc(f)) => f,
+      _ => reject "coil.binding has no match-vocabulary to lower a match with" at form,
+    };
+    c.match_vocabulary = loom::syntax_items_from(try run_macro(c, binding, vocabulary, loom::list_of(form), loom::null_syntax()), 0);
+  }
+  let vocab = c.match_vocabulary;
+  // The value and each arm's body expanded first: the lowering copies what
+  // it places into the lists it makes, and an expansion is known by its
+  // node.
+  let prepared = try with_bodies_expanded(c, form, done, active);
+  // The tree, the rows and the code are worked out in an arena of their
+  // own, let go once what the lowering wrote is copied out (as a match's
+  // coverage is: check.loom, unreachable_arm). What the lowering makes that
+  // the program keeps (fresh names, labels, destructurings) is made outside
+  // it (lowering_fresh, lowering_label, destructured).
+  let tables = loom::memo_size();
+  let before = loom::heap_arena_open!();
+  let found = refutable::lowered_match(c, prepared, vocab);
+  let inside = loom::heap_arena_leave!();
+  let kept = match found { Some(l) => Some(copied_out(l)), None => None };
+  loom::heap_arena_return!(inside);
+  let arena = loom::heap_arena_close!(before);
+  loom::heap_arena_free!(arena);
+  // An answer a tabled relation kept meanwhile was the arena's.
+  if loom::memo_size() != tables { loom::memo_reset!(); }
+  match kept {
+    Some(lowered) => {
+      place_generated(lowered, form);
+      note_generated_matches(c, lowered, vocab[0]);
+      expanded_form(c, lowered, done, active)
+    }
+    None => expanded_items(c, form, done, active),
+  }
+}
+
+// The match FORM with its value and each arm's body expanded through, its
+// arms' heads and patterns as written.
+fn with_bodies_expanded(c: Compiler, form: Syntax, done: Map[i64, Syntax], active: Map[i64, bool]) -> Result[Syntax] {
+  let items = List[Syntax]();
+  items.push(loom::syntax_nth(form, 0));
+  items.push(try expanded_form(c, loom::syntax_nth(form, 1), done, active));
+  for arm in loom::syntax_items_from(form, 2) {
+    if not loom::syntax_list?(arm) or loom::syntax_vector?(arm) or loom::syntax_count(arm) == 0 { items.push(arm); continue; }
+    let start = refutable::body_start(arm);
+    let parts = List[Syntax]();
+    for i in 0..loom::syntax_count(arm) {
+      let item = loom::syntax_nth(arm, i);
+      parts.push(if i < start { item } else { try expanded_form(c, item, done, active) });
+    }
+    items.push(loom::make_sequence(parts, false, arm));
+  }
+  Ok(loom::make_sequence(items, false, form))
+}
+
+// What the lowering of a match wrote (its lists, with no place of their
+// own), copied where it outlives the lowering's arena; what it holds that
+// was made outside the arena is copied as it is.
+fn copied_out(node: Syntax) -> Syntax {
+  if loom::null?(node) or node.lo >= 0 or not (loom::syntax_list?(node) or loom::syntax_vector?(node)) { return node; }
+  let items = List[Syntax]();
+  for i in 0..loom::syntax_count(node) { items.push(copied_out(loom::syntax_nth(node, i))); }
+  loom::make_sequence(items, loom::syntax_vector?(node), loom::null_syntax())
+}
+
+// What the lowering of a match wrote with no place of its own, placed at
+// the match AT, as the reference stamps it.
+fn place_generated(node: Syntax, at: Syntax) {
+  if loom::null?(node) or node.lo >= 0 { return; }
+  loom::set_place!(node, at);
+  if loom::syntax_list?(node) or loom::syntax_vector?(node) {
+    for i in 0..loom::syntax_count(node) { place_generated(loom::syntax_nth(node, i), at); }
+  }
+}
+
+// Each match the lowering wrote (headed by the vocabulary's MATCH) is a
+// match the program reads as code.
+fn note_generated_matches(c: Compiler, node: Syntax, match_word: Syntax) {
+  if not loom::syntax_list?(node) or loom::syntax_vector?(node) {
+    if loom::syntax_vector?(node) { for i in 0..loom::syntax_count(node) { note_generated_matches(c, loom::syntax_nth(node, i), match_word); } }
+    return;
+  }
+  if loom::syntax_count(node) > 0 {
+    let head = loom::syntax_nth(node, 0);
+    if loom::syntax_symbol?(head) and loom::syntax_name(head) == loom::syntax_name(match_word) and head.hyg == match_word.hyg {
+      c.code_matches.put(loom::handle(node), true);
+    }
+  }
+  for i in 0..loom::syntax_count(node) { note_generated_matches(c, loom::syntax_nth(node, i), match_word); }
+}
+
+// A fresh identifier the lowering of a match writes, as fresh-identifier
+// makes one.
+fn lowering_fresh(name: Text) -> Syntax {
+  let arena = loom::heap_arena_leave!();
+  let node = loom::make_symbol(name, loom::null_syntax());
+  node.hyg = fresh_mark();
+  node.horigin = 2;
+  loom::heap_arena_return!(arena);
+  node
+}
+
+// A fresh block label the lowering of a match writes.
+fn lowering_label() -> Syntax {
+  let arena = loom::heap_arena_leave!();
+  let mark = fresh_mark();
+  let label = loom::make_keyword("$g{mark}", loom::null_syntax());
+  loom::heap_arena_return!(arena);
+  label
+}
+
+// PATTERN bound to VALUE as coil.binding's destructure binds it: the let*
+// pairs; none when it refuses the pattern.
+fn destructured(c: Compiler, pattern: Syntax, value: Syntax) -> Option[List[Syntax]] {
+  let arena = loom::heap_arena_leave!();
+  let pairs = destructured_outside(c, pattern, value);
+  loom::heap_arena_return!(arena);
+  pairs
+}
+
+fn destructured_outside(c: Compiler, pattern: Syntax, value: Syntax) -> Option[List[Syntax]] {
+  let binding = match require_module(c, "coil.binding", loom::null_syntax()) { Ok(m) => m, Err(_) => return None };
+  let f = match binding.decls.find("destructure") { Some(DFunc(f)) => f, _ => return None };
+  let pair = List[Syntax]();
+  pair.push(pattern);
+  pair.push(value);
+  match run_macro(c, binding, f, loom::list_of(loom::make_sequence(pair, true, loom::null_syntax())), loom::null_syntax()) {
+    Ok(out) => if loom::syntax_list?(out) { Some(loom::syntax_items_from(out, 0)) } else { None },
+    Err(_) => None,
+  }
+}
+
+// The match FORM, code of the program's, as the program after expansion has
+// it: its value expanded, and each arm with its body expanded, as the
+// library normalizes the arm when it does (transforms.logic:
+// arm_normalized?). An arm the library refuses is as written: its mistake
+// is the checker's to say.
+// D, said of the match arm ARM, as said of the do the library's
+// normalize-match-arm makes of an arm of several forms: in that macro's
+// expansion at the arm (rendered notes it), as the reference, which reads
+// its arms through it, says it.
+fn said_in_normalized_arm(c: Compiler, d: Diag, arm: Syntax) -> Diag {
+  let binding = match require_module(c, "coil.binding", arm) { Ok(m) => m, Err(_) => return d };
+  let normalizer = match binding.decls.find("normalize-match-arm") { Some(DFunc(f)) => f, _ => return d };
+  let mark = fresh_mark();
+  c.mark_macros.put(mark, "coil.binding.normalize-match-arm");
+  c.mark_defs.put(mark, normalizer.form);
+  c.mark_sites.put(mark, arm);
+  let at = loom::relocate(arm, arm);
+  loom::set_made_in!(at, mark);
+  loom::diag(at, d.msg)
+}
+
+fn normalized_match(c: Compiler, form: Syntax, done: Map[i64, Syntax], active: Map[i64, bool]) -> Result[Syntax] {
+  let binding = try require_module(c, "coil.binding", form);
+  let normalizer = match binding.decls.find("normalize-match-arm") {
+    Some(DFunc(f)) => f,
+    _ => reject "coil.binding has no normalize-match-arm to read a match's arms with" at form,
+  };
+  let items = List[Syntax]();
+  items.push(loom::syntax_nth(form, 0));
+  items.push(try expanded_form(c, loom::syntax_nth(form, 1), done, active));
+  for arm in loom::syntax_items_from(form, 2) {
+    if not transform_rules::arm_normalized?(arm) { items.push(try expanded_form(c, arm, done, active)); continue; }
+    let parts = List[Syntax]();
+    parts.push(loom::syntax_nth(arm, 0));
+    parts.push(loom::syntax_nth(arm, 1));
+    for b in loom::syntax_items_from(arm, 2) { parts.push(try expanded_form(c, b, done, active)); }
+    let expanded = loom::make_sequence(parts, false, arm);
+    let made_after = loom::syntax_id_mark();
+    items.push(match run_macro(c, binding, normalizer, loom::list_of(expanded), loom::null_syntax()) {
+      // The lists the library's template built stand where the arm is.
+      Ok(normal) => { place_library_nodes(c, normal, arm, made_after); normal }
+      Err(_) => expanded,
+    });
+  }
+  // The match checking checked, its parts expanded (expanded_form).
+  Ok(loom::remade_sequence(items, false, form))
+}
+
+// S as source the reader reads back as S: a character literal as written
+// (it reads as its integer), anything else as loom::syntax_source prints it.
+fn source_text(c: Compiler, s: Syntax) -> Text {
+  if loom::syntax_list?(s) or loom::syntax_vector?(s) {
+    let b = loom::text_builder();
+    b.add_text(if loom::syntax_vector?(s) { "[" } else { "(" });
+    let items = loom::syntax_items_from(s, 0);
+    for i in 0..len(items) {
+      if i > 0 { b.add_text(" "); }
+      b.add_text(source_text(c, items[i]));
+    }
+    b.add_text(if loom::syntax_vector?(s) { "]" } else { ")" });
+    return b.finish_text();
+  }
+  if loom::syntax_int?(s) and s.lo >= 0 and s.hi > s.lo + 1 {
+    match source_of(c.sources, s.source) {
+      Some(src) => if s.hi <= len(src.text) and src.text[s.lo] == '#' and src.text[s.lo + 1] == '\\' {
+        return loom::slice_text(src.text, s.lo, s.hi);
+      },
+      None => {}
+    }
+  }
+  loom::syntax_source(s)
+}
+
+// A module the program's author wrote: not one of the standard library's.
+fn user_module?(c: Compiler, m: Module) -> bool {
+  // The library: its directory, and the prelude beside it (not whatever
+  // else shares the directory above, as the reference's examples do).
+  if starts_with?(m.path, c.sources.within) or m.path == c.sources.prelude { return false; }
+  // The compiler coil.jit links into a program is the toolchain's, as its
+  // library is, as are the SDK's namespaces (load.loom: load_sdk).
+  not linked_compiler_path?(c, m.path) and not sdk_path?(c, m.path)
+}
+
+// coil.meta-runtime's cells, given the compiler's callbacks once, before a
+// metaprogram first runs.
+// What compile-time code's runtime is started by, once per compilation:
+// coil.meta-runtime's meta-runtime-install!, given the compiler's
+// allocation callbacks; none when the library has no such module.
+fn meta_runtime_entry(c: Compiler, at: Syntax) -> Result[Option[Func]] {
+  if not c.paths.has?("coil.meta-runtime") { return Ok(None); }
+  let m = try require_module(c, "coil.meta-runtime", at);
+  match m.decls.find("meta-runtime-install!") {
+    Some(DFunc(f)) => Ok(Some(f)),
+    _ => fail "coil.meta-runtime has no meta-runtime-install!",
+  }
+}
+
+fn install_meta_runtime(c: Compiler, at: Syntax) -> Result[bool] {
+  if c.meta_runtime_ready { return Ok(true); }
+  c.meta_runtime_ready = true;
+  let install = match try meta_runtime_entry(c, at) { Some(f) => f, None => return Ok(true) };
+  let roots = List[Func]();
+  roots.push(install);
+  try load_functions(c, try compile_time_reachable(c, roots));
+  let address = match c.jitted.find(install.symbol) { Some(a) => a, None => fail "meta-runtime-install! was not loaded" };
+  let words = meta_callbacks();
+  while len(words) < 8 { words.push(0); }
+  invoke(address, words);
+  Ok(true)
+}
+
+// The runtime's routines as this compiler was linked with them: 128-bit
+// division (compiler-rt's in Darwin's libSystem, libgcc's linked into the
+// compiler on Linux) and what glibc links statically, which dlsym cannot
+// see. 0 for any other name.
+extern fn rt_divti3() as "__divti3";
+extern fn rt_udivti3() as "__udivti3";
+extern fn rt_modti3() as "__modti3";
+extern fn rt_umodti3() as "__umodti3";
+// glibc links atexit into each program from libc_nonshared.a, so no
+// library exports it for dlsym: compile-time code takes this compiler's.
+extern fn rt_atexit(handler: fn() -> i64) -> i32 as "atexit";
+
+fn runtime_routine_address(name: Text) -> i64 {
+  if name == "__divti3" { return (`fnptr-of`(rt_divti3) as Ptr[i8]) as i64; }
+  if name == "__udivti3" { return (`fnptr-of`(rt_udivti3) as Ptr[i8]) as i64; }
+  if name == "__modti3" { return (`fnptr-of`(rt_modti3) as Ptr[i8]) as i64; }
+  if name == "__umodti3" { return (`fnptr-of`(rt_umodti3) as Ptr[i8]) as i64; }
+  if name == "atexit" { return (`fnptr-of`(rt_atexit) as Ptr[i8]) as i64; }
+  0
+}
+
+// The compile-time code compilation C mapped, given back: nothing calls it
+// again (a generated module's owner, once its object is written).
+fn unload_meta_images(c: Compiler) {
+  for img in c.meta_images { jit::unload!(loom::deref(img as Ptr[val jit::Loaded])); }
+  c.meta_images.truncate(0);
+  for h in c.meta_libraries { dlclose(h as Ptr[i8]); }
+  c.meta_libraries.truncate(0);
+}

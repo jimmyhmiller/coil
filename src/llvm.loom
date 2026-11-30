@@ -1,0 +1,2324 @@
+// The LLVM backend: CIR printed as LLVM IR, which the LLVM this compiler is
+// linked with compiles (llvm-object.loom).
+//
+// Every CIR integer is an i64 word kept extended from its width; floating
+// values are float or double. Each operation is spelled with what CIR says it
+// means (native/cir/cir.ops): division by zero gives zero, the smallest number
+// divided by -1 is itself, shifts read their count modulo 64, and a float to
+// integer conversion saturates.
+use rewrite.lower *;
+use rewrite.sanitize as sanitize;
+use declarative.view as view;
+use declarative.cir.ops as ops;
+use native.cir as cir;
+use native.cir-ops as cop;
+use coil.str as str;
+use rewrite.machine as machine;
+use rewrite.assembly as assembly;
+use rewrite.target as targets;
+use rewrite.llvmdebug as dbg;
+use rewrite.llvmir-rules as llrules;
+use rewrite.hostref as hostref;
+use rewrite.host (lines, starts_with?, ends_with?, write_file);
+use rewrite.llvm-object as llvm_object;
+use rewrite.partitions as partitions;
+
+// Function bodies go to `out`; declarations of what they use from outside
+// go to `top`, which comes first. BODIES: the symbols that are trampolines
+// into Coil bodies, which a call under a pinned convention reaches.
+record Printer { out: Ptr[val str::StrBuf], top: Ptr[val str::StrBuf], u: Unit, f: cir::Func, temp: i64, declared: Map[Text, bool],
+                 bodies: Map[i64, bool],
+                 // Debug information (llvmdebug.loom): the module's metadata,
+                 // the function's subprogram, and the location each
+                 // instruction emitted has (-1: none).
+                 meta: dbg::Meta, scope: i64, loc: i64,
+                 // The function being printed, by its symbol.
+                 symbol: i64,
+                 // How the LLVM that reads the module spells a host
+                 // reference, and its null (hostref.logic); "" when the
+                 // module holds none.
+                 reference: Text, null_reference: Text,
+                 // The function's result as C has it, and its C calls'
+                 // (Lowered.result_flags, c_results).
+                 result_flags: i64, c_results: Map[i64, i64],
+                 // What is never 0, and each call's arguments that are
+                 // (Lowered.nonnull, nonnull_calls).
+                 nonnull: Map[i64, bool], nonnull_calls: Map[i64, List[i64]],
+                 // A value that is an address, by the name of the pointer it
+                 // is in LLVM (classify_pointers): an alloca, a parameter C
+                 // passes as a pointer, a C result that is one, a word loaded
+                 // to be one, one of those moved by a constant or an index or
+                 // copied, and a phi of them. Memory is reached through it, so
+                 // LLVM sees where an address comes from and keeps a local in
+                 // registers; a use as a number converts it there (ref), as
+                 // converting it where it is made would tell LLVM the local
+                 // escapes.
+                 pointers: Map[i64, Text],
+                 // The blocks control reaches from the entry; no other is
+                 // printed, nor what a phi takes from one.
+                 reachable: Map[i64, bool],
+                 // Addresses a phi takes, which have their number where made.
+                 words: Map[i64, bool],
+                 // Values memory is reached through, or that are passed where
+                 // C takes a pointer: a word loaded from memory that is one is
+                 // loaded as a pointer (print_load).
+                 addresses: Map[i64, bool],
+                 // The values used as words (note_words): a truth value
+                 // (truth_bit) is made a word only when it is one.
+                 numbered: Map[i64, bool],
+                 // What this module holds of the program (a partition's
+                 // plan, or the whole program).
+                 plan: Plan }
+
+// U's module written to PATH, made in an arena of its own that is let go
+// once it is written: the text, the size of the program's code, and all
+// that printing it made are not looked at again. Whether it was written.
+fn write_llvm_module(u: Unit, path: Text) -> bool {
+  let tables = loom::memo_size();
+  let before = loom::heap_arena_open!();
+  let wrote = write_file(path, llvm_module(u));
+  let arena = loom::heap_arena_close!(before);
+  loom::heap_arena_free!(arena);
+  // An answer a tabled relation kept meanwhile was the arena's.
+  if loom::memo_size() != tables { loom::memo_reset!(); }
+  wrote
+}
+
+// U's module where LLVM reads it from (llvm-object.loom: module_buffer),
+// printed in an arena of its own that is let go once it is copied there:
+// the text, the size of the program's code, and all that printing it made
+// are not looked at again.
+fn llvm_module_buffer(u: Unit) -> Ptr[i8] {
+  let tables = loom::memo_size();
+  let before = loom::heap_arena_open!();
+  let buffer = llvm_object::module_buffer(llvm_module(u));
+  let arena = loom::heap_arena_close!(before);
+  loom::heap_arena_free!(arena);
+  // An answer a tabled relation kept meanwhile was the arena's.
+  if loom::memo_size() != tables { loom::memo_reset!(); }
+  buffer
+}
+
+// What one module of a program's object holds: the functions and data it
+// defines and those it copies (by their indexes in Unit.funcs and
+// Unit.data), and how each symbol of the program is bound in it. A module
+// of the whole program defines everything, bound as the unit binds it; a
+// partition's (partitions.logic, partition_plans) defines its own, copies
+// what it inlines from others, and declares the rest of what it uses.
+record Plan { whole: bool, funcs: Map[i64, bool], func_copies: Map[i64, bool], data: Map[i64, bool], data_copies: Map[i64, bool],
+              // Each function and datum of the program, by its symbol.
+              func_index: Map[i64, i64], datum_index: Map[i64, i64],
+              // How each symbol the program defines is bound in a partition
+              // (partitions.logic: partition_binding; 3 hidden).
+              bound: Map[i64, i64],
+              // What the module's functions, its own and its copies, weigh
+              // (partitions.logic: partition_weight).
+              weight: i64 }
+
+fn whole_plan() -> Plan {
+  Plan { weight: 0, whole: true, funcs: Map[i64, bool](), func_copies: Map[i64, bool](), data: Map[i64, bool](), data_copies: Map[i64, bool](),
+         func_index: Map[i64, i64](), datum_index: Map[i64, i64](), bound: Map[i64, i64]() }
+}
+
+// The whole program U as one module of LLVM IR.
+fn llvm_module(u: Unit) -> Text { module_text(u, whole_plan()) }
+
+// One partition of the program U, as PLAN says (partition_plans), where
+// LLVM reads it from, printed in an arena of its own on the thread that
+// compiles it and let go once it is copied there, as llvm_module_buffer's
+// whole module is: kept, the eight partitions' texts of the reference's
+// compiler held 160 MB while LLVM compiled them. DUMP: a path the text is
+// written to as well, after its weight, or "".
+fn llvm_partition_buffer(u: Unit, plan: Plan, dump: Text) -> Ptr[i8] {
+  let tables = loom::memo_size();
+  let before = loom::heap_arena_open!();
+  let text = module_text(u, plan);
+  if dump != "" { let _ = write_file(dump, "; weight {plan.weight}\n{text}"); }
+  let buffer = llvm_object::module_buffer(text);
+  let arena = loom::heap_arena_close!(before);
+  loom::heap_arena_free!(arena);
+  // An answer a tabled relation kept meanwhile was the arena's.
+  if loom::memo_size() != tables { loom::memo_reset!(); }
+  buffer
+}
+
+fn module_text(u: Unit, plan: Plan) -> Text {
+  let top = loom::text_builder();
+  let out = loom::text_builder();
+  top.add_text("; generated by the Coil rewrite compiler\n");
+  top.add_text("source_filename = \"coil\"\n");
+  match targets::data_layout(u.arch, u.os) {
+    Some(layout) => top.add_text("target datalayout = \"{layout}\"\n"),
+    None => fail "llvm: no data layout is known for {u.arch}",
+  }
+  top.add_text("target triple = \"{u.triple}\"\n");
+  // What the module defines or copies is declared by being there.
+  let declared = Map[Text, bool]();
+  for i in 0..len(u.funcs) { if holds_function?(plan, i) { declared.put(u.names[u.funcs[i].symbol], true); } }
+  for i in 0..len(u.data) { if holds_datum?(plan, i) { declared.put(u.names[u.data[i].symbol], true); } }
+  for g in u.ir_functions { declared.put(u.names[g.symbol], true); }
+  // Bare metal: the module defines the C library's memory functions.
+  let freestanding = targets::freestanding?(u.triple);
+  if freestanding { for name in ["memcpy", "memmove", "memset", "memcmp"] { declared.put(name, true); } }
+  // WebAssembly: what LLVM may call that no host provides, defined in the
+  // module unless it defines it itself (target.logic: wasm_runtime_names).
+  if targets::wasm_target?(u.triple) {
+    let size = if targets::pointer_bytes(u.arch) == 4 { "i32" } else { "i64" };
+    for name in targets::wasm_runtime_names() {
+      if not declared.has?(name) {
+        declared.put(name, true);
+        match targets::wasm_runtime_function(name, size) {
+          Some(text) => top.add_text("{text}\n"),
+          None => fail "llvm: the WebAssembly runtime has no {name}",
+        }
+      }
+    }
+    for line in targets::wasm_runtime_intrinsics(size) {
+      if not declared.has?(line) { declared.put(line, true); top.add_text("{line}\n"); }
+    }
+    top.add_text("{targets::wasm_runtime_helpers()}\n");
+  }
+  let bodies = Map[i64, bool]();
+  for lowered in u.funcs { if loom::some?(lowered.trampoline) { bodies.put(lowered.symbol, true); } }
+  let meta = dbg::meta_new(u.sources, u.debug_name, u.debug_dir);
+  // A host reference is spelled as the LLVM that reads the module spells it.
+  let major = if holds_references?(u) { llvm_major() } else { 0 };
+  let reference = if major > 0 { hostref::llvm_reference_type(major) } else { "" };
+  let null_reference = if major > 0 { hostref::llvm_null_reference(major) } else { "" };
+  if u.debug { top.add_text("declare void @llvm.dbg.declare(metadata, metadata, metadata)\n"); }
+  let base = Printer { out: out, top: top, u: u, f: u.scratch, temp: 0, declared: declared, bodies: bodies, symbol: -1,
+                       meta: meta, scope: -1, loc: -1, reference: reference, null_reference: null_reference,
+                       result_flags: 0, c_results: Map[i64, i64](), nonnull: Map[i64, bool](), nonnull_calls: Map[i64, List[i64]](),
+                       pointers: Map[i64, Text](), reachable: Map[i64, bool](),
+                       words: Map[i64, bool](), addresses: Map[i64, bool](), numbered: Map[i64, bool](), plan: plan };
+  for i in 0..len(u.data) { if holds_datum?(plan, i) { print_datum(base, u.data[i], datum_linkage(base, i)); } }
+  // Every symbol used but not defined here is declared from its first use.
+  // Each function is printed in an arena of its own, let go once it is
+  // printed: what lasts is in the module's text (OUT and TOP, which grow
+  // where they were made), the names it declared, and the debugger's
+  // metadata (llvmdebug.loom keeps that outside the arena). A partition is
+  // printed so on the thread that compiles it (main.loom: compile_partition):
+  // each thread's arena is its own (loom.rt: arena-slot). Kept in the heap,
+  // what eight threads printed stayed among what LLVM freed, and difflang's
+  // build held 60 MB more than one thread's did.
+  // One arena, emptied for each function (loom.rt: heap-arena-reopen!).
+  var arena = 0;
+  for i in 0..len(u.funcs) {
+    if holds_function?(plan, i) {
+      let lowered = u.funcs[i];
+      let tables = loom::memo_size();
+      let outside = if arena == 0 { loom::heap_arena_open!() } else { loom::heap_arena_reopen!(arena) };
+      let p = Printer { out: out, top: top, u: u, f: lowered.body, temp: 0, declared: declared, bodies: bodies, symbol: lowered.symbol,
+                        meta: meta, scope: -1, loc: -1, reference: reference, null_reference: null_reference,
+                        result_flags: lowered.result_flags, c_results: lowered.c_results,
+                        nonnull: lowered.nonnull, nonnull_calls: lowered.nonnull_calls,
+                        pointers: Map[i64, Text](), reachable: Map[i64, bool](), words: Map[i64, bool](), addresses: Map[i64, bool](),
+                        numbered: Map[i64, bool](), plan: plan };
+      meta.in_arena = true;
+      print_function(p, lowered, function_linkage(p, i));
+      meta.in_arena = false;
+      arena = loom::heap_arena_close!(outside);
+      // An answer a tabled relation kept meanwhile was the arena's.
+      if loom::memo_size() != tables { loom::memo_reset!(); }
+    }
+  }
+  if arena != 0 { loom::heap_arena_free!(arena); }
+  // What the data here point to that nothing here defines or has declared.
+  for i in 0..len(u.data) {
+    if holds_datum?(plan, i) {
+      for id in u.data[i].pointees {
+        if not declared.has?(u.names[id]) and not declare_program_symbol(base, id) {
+          declared.put(u.names[id], true);
+          top.add_text("@{global_name(u.names[id])} = external global i8\n");
+        }
+      }
+    }
+  }
+  // The functions written in LLVM IR (vector-ir.logic), and what they call.
+  for line in u.ir_declares { top.add_text("{line}\n"); }
+  for g in u.ir_functions {
+    out.add_text("define internal {g.ret} @{global_name(u.names[g.symbol])}({g.params}) alwaysinline{llrules::function_attributes(u.arch, u.os)} \{\n{g.body}\n}\n\n");
+  }
+  top.add_text("\n");
+  top.add_text(out.finish_text());
+  if u.debug { top.add_text(dbg::meta_text(meta)); }
+  match sanitize::function_attribute(u.sanitizer) {
+    Some(attribute) => top.add_text("attributes #0 = \{ {attribute} }\n"),
+    None => {}
+  }
+  if freestanding {
+    top.add_text("\n{targets::freestanding_memory(if targets::pointer_bytes(u.arch) == 4 { "i32" } else { "i64" })}\n");
+    top.add_text("attributes #2 = \{ \"no-builtins\" }\n");
+  }
+  top.finish_text()
+}
+
+// Whether any function of U holds a host reference: only code for a machine
+// that keeps one can (hostref.logic: keeps_references?).
+fn holds_references?(u: Unit) -> bool {
+  if not hostref::keeps_references?(u.arch) { return false; }
+  for lowered in u.funcs {
+    for v in 0..view::value_count(lowered.body) { if view::ty(lowered.body, v) == cop::T_REF { return true; } }
+  }
+  false
+}
+
+// The major version of the LLVM that reads the module: the one this
+// compiler is linked with.
+fn llvm_major() -> i64 { llvm_object::llvm_version_major() }
+
+// A host reference's type, as the module's LLVM spells it.
+fn reference_type(p: Printer) -> Text {
+  if p.reference == "" { fail "llvm: a host reference in a module for {p.u.arch}, which has no place for one" }
+  p.reference
+}
+
+// Whether the module PLAN says defines or copies function I of the unit.
+fn holds_function?(plan: Plan, i: i64) -> bool { plan.whole or plan.funcs.has?(i) or plan.func_copies.has?(i) }
+fn holds_datum?(plan: Plan, i: i64) -> bool { plan.whole or plan.data.has?(i) or plan.data_copies.has?(i) }
+
+// How a symbol is bound where it is defined: in the whole program as the
+// unit binds it (units.logic: binding, program_binding; a function's default
+// external, a datum's local unless C names it); in a partition as its plan
+// says (partitions.logic: partition_binding).
+fn bound_function(p: Printer, symbol: i64) -> i64 {
+  if not p.plan.whole { return match p.plan.bound.find(symbol) { Some(b) => b, None => 0 }; }
+  match p.u.binding.find(symbol) { Some(b) => b, None => 0 }
+}
+
+fn bound_datum(u: Unit, d: Datum) -> i64 {
+  match u.binding.find(d.symbol) { Some(b) => b, None => if d.exported { 0 } else { 1 } }
+}
+
+// A definition's linkage and visibility as LLVM spells them: a copy is
+// available_externally (the definition linked is another module's).
+fn linkage_text(bound: i64, local: Text, copy: bool) -> Text {
+  let visibility = if bound == 3 { "hidden " } else { "" };
+  if copy { return "available_externally {visibility}"; }
+  if bound == 1 { local } else if bound == 2 { "weak " } else { visibility }
+}
+
+fn function_linkage(p: Printer, i: i64) -> Text {
+  linkage_text(bound_function(p, p.u.funcs[i].symbol), "internal ", p.plan.func_copies.has?(i))
+}
+
+fn datum_linkage(p: Printer, i: i64) -> Text {
+  let d = p.u.data[i];
+  let bound = if p.plan.whole { bound_datum(p.u, d) } else { match p.plan.bound.find(d.symbol) { Some(b) => b, None => 0 } };
+  linkage_text(bound, "private ", p.plan.data_copies.has?(i))
+}
+
+// A symbol of the program that another module defines, declared here as
+// what it is: a function with its definition's signature, a datum as
+// opaque storage; hidden when the program's other modules alone see it.
+// False when ID is no function or datum of the program.
+fn declare_program_symbol(p: Printer, id: i64) -> bool {
+  if p.plan.whole { return false; }
+  let name = p.u.names[id];
+  let visibility = match p.plan.bound.find(id) { Some(b) => if b == 3 { "hidden " } else { "" }, None => "" };
+  match p.plan.func_index.find(id) {
+    Some(i) => {
+      p.declared.put(name, true);
+      p.top.add_text("declare {visibility}{signature(p, p.u.funcs[i])}\n");
+      return true;
+    }
+    None => {}
+  }
+  match p.plan.datum_index.find(id) {
+    Some(_) => {
+      p.declared.put(name, true);
+      p.top.add_text("@{global_name(name)} = external {visibility}global i8\n");
+      true
+    }
+    None => false,
+  }
+}
+
+// A function's result, name and parameters, as its definition has them.
+fn signature(p: Printer, lowered: Lowered) -> Text {
+  let name = global_name(p.u.names[lowered.symbol]);
+  match lowered.trampoline { Some(_) => return "void @{name}()", None => {} }
+  "{defined_result(p, lowered)} @{name}({function_params(p, lowered.body, lowered.nonnull)})"
+}
+
+// Data as a packed struct of its byte runs and the pointers among them.
+fn print_datum(p: Printer, d: Datum, linkage: Text) {
+  let out = p.top;
+  let u = p.u;
+  let kind = if d.writable { "global" } else { "constant" };
+  let types = loom::text_builder();
+  let values = loom::text_builder();
+  var at = 0;
+  var first = true;
+  for i in 0..(len(d.pointers) + 1) {
+    let next = if i < len(d.pointers) { d.pointers[i] } else { len(d.bytes) };
+    // The bytes before the pointer: a run of zeros long enough
+    // (llvmir.logic: zero_run?) is a zeroinitializer, the rest strings.
+    var k = at;
+    while k < next {
+      var zeros = k;
+      while zeros < next and d.bytes[zeros] == 0 { zeros += 1; }
+      var end = zeros;
+      if not llrules::zero_run?(zeros - k) {
+        // Bytes up to the next run of zeros that is one.
+        end = k;
+        while end < next {
+          var run = end;
+          while run < next and d.bytes[run] == 0 { run += 1; }
+          if run > end and llrules::zero_run?(run - end) { break; }
+          end = if run > end { run } else { end + 1 };
+        }
+      }
+      if not first { types.add_text(", "); values.add_text(", "); }
+      first = false;
+      types.add_text("[{end - k} x i8]");
+      if zeros == end {
+        values.add_text("[{end - k} x i8] zeroinitializer");
+      } else {
+        values.add_text("[{end - k} x i8] c\"");
+        for j in k..end {
+          let b = d.bytes[j];
+          if b >= ' ' and b <= '~' and b != '"' and b != '\\' { loom::add_byte(values, b); }
+          else { values.add_text("\\{hex2(b as i64)}"); }
+        }
+        values.add_text("\"");
+      }
+      k = end;
+    }
+    if i < len(d.pointers) {
+      if not first { types.add_text(", "); values.add_text(", "); }
+      first = false;
+      types.add_text("ptr");
+      values.add_text("ptr @{global_name(u.names[d.pointees[i]])}");
+      // A pointer is the target's; what is left of an 8-byte slot (a
+      // vtable's, a slice's) is in BYTES, zero.
+      at = next + targets::pointer_bytes(u.arch);
+    }
+  }
+  // Data C names keeps its name for the linker; the rest are the object's
+  // own, unless a unit binds it otherwise (datum_linkage).
+  out.add_text("@{global_name(u.names[d.symbol])} = {linkage}{kind} <\{ {types.finish_text()} }> <\{ {values.finish_text()} }>, align {d.align}\n");
+}
+
+fn hex2(n: i64) -> Text {
+  let digits = "0123456789ABCDEF";
+  let b = loom::text_builder();
+  loom::add_byte(b, digits[(n >> 4) & 15]);
+  loom::add_byte(b, digits[n & 15]);
+  b.finish_text()
+}
+
+// A symbol as LLVM names it; quoted, so any byte is allowed.
+// A name as LLVM quotes it: a quote, a backslash or a control byte as \XX.
+fn global_name(name: Text) -> Text {
+  let b = loom::text_builder();
+  let digits = "0123456789ABCDEF";
+  loom::add_byte(b, '"');
+  for ch in name {
+    if ch == '"' or ch == '\\' or ch < 32 { loom::add_byte(b, '\\'); loom::add_byte(b, digits[(ch >> 4) as i64]); loom::add_byte(b, digits[(ch & 15) as i64]); }
+    else { loom::add_byte(b, ch); }
+  }
+  loom::add_byte(b, '"');
+  b.finish_text()
+}
+
+fn value_type(p: Printer, t: i64) -> Text {
+  if t == cop::T_REF { return reference_type(p); }
+  if t == cop::T_F32 { "float" } else if t == cop::T_F64 { "double" } else if t == cop::T_V128 { "<16 x i8>" }
+  else if t == cop::T_I128 { "i128" } else if t == cop::T_VOID { "void" } else { "i64" }
+}
+
+fn emit(p: Printer, line: Text) {
+  p.out.add_text("  ");
+  p.out.add_text(line);
+  if p.loc >= 0 { p.out.add_text(", !dbg !{p.loc}"); }
+  p.out.add_text("\n");
+}
+
+// The locals of LOWERED in frame object V, declared there: a parameter as
+// its function's Nth.
+fn declare_locals(p: Printer, lowered: Lowered, v: i64) {
+  var arg = 0;
+  for var_ in lowered.vars {
+    if var_.param { arg += 1; }
+    if var_.slot == v {
+      match dbg::variable(p.meta, var_, p.scope, if var_.param { arg } else { 0 }) {
+        Some(node) => {
+          let at = dbg::declare_at(p.meta, var_, p.scope);
+          p.out.add_text("  call void @llvm.dbg.declare(metadata ptr %a{v}, metadata !{node}, metadata !DIExpression()), !dbg !{at}\n");
+        }
+        None => {}
+      }
+    }
+  }
+}
+
+fn tmp(p: Printer) -> Text {
+  p.temp += 1;
+  "%t{p.temp}"
+}
+
+// A value as an operand: constants and symbols inline, others by name.
+fn ref(p: Printer, v: i64) -> Text {
+  let op = view::op(p.f, v);
+  if op == ops::CONST {
+    let ty = view::ty(p.f, v);
+    if ty == cop::T_I128 { return "u0x{hex16(view::imm2(p.f, v))}{hex16(view::imm(p.f, v))}"; }
+    if ty == cop::T_F64 { return "bitcast (i64 {view::imm(p.f, v)} to double)"; }
+    if ty == cop::T_F32 { return "bitcast (i32 {view::imm(p.f, v) & 0xFFFFFFFF} to float)"; }
+    // CIR's only reference constant: none (cir.pass: undef!).
+    if ty == cop::T_REF { reference_type(p); return p.null_reference; }
+    return "{view::imm(p.f, v)}";
+  }
+  if op == ops::SYM {
+    let name = p.u.names[view::imm(p.f, v)];
+    let addend = view::imm2(p.f, v);
+    if not p.declared.has?(name) and not declare_program_symbol(p, view::imm(p.f, v)) {
+      // A data symbol from outside: declared as an opaque global.
+      p.declared.put(name, true);
+      p.top.add_text("@{global_name(name)} = external global i8\n");
+    }
+    if addend == 0 { return "ptrtoint (ptr @{global_name(name)} to i64)"; }
+    return "ptrtoint (ptr getelementptr (i8, ptr @{global_name(name)}, i64 {addend}) to i64)";
+  }
+  match p.pointers.find(v) {
+    Some(ptr) => if not p.words.has?(v) {
+      let t = tmp(p);
+      emit(p, "{t} = ptrtoint ptr {ptr} to i64");
+      return t;
+    },
+    None => {}
+  }
+  "%v{v}"
+}
+
+// Value V as a pointer, when it is an address: a symbol's, or one in
+// Printer.pointers.
+fn pointer_of(p: Printer, v: i64) -> Option[Text] {
+  if view::op(p.f, v) == ops::SYM {
+    let _ = ref(p, v);
+    let name = global_name(p.u.names[view::imm(p.f, v)]);
+    let addend = view::imm2(p.f, v);
+    if addend == 0 { return Some("@{name}"); }
+    return Some("getelementptr (i8, ptr @{name}, i64 {addend})");
+  }
+  p.pointers.find(v)
+}
+
+// V, an address, is POINTER: its name is that pointer, and its number is
+// made where a phi needs it.
+fn define_pointer(p: Printer, v: i64, pointer: Text) {
+  let name = pointer_name(p, v);
+  if pointer != name { emit(p, "{name} = getelementptr i8, ptr {pointer}, i64 0"); }
+  pointer_made(p, v);
+}
+
+// The name of V, an address: what the instruction making it is named, so
+// it is made under its own name and not renamed after.
+fn pointer_name(p: Printer, v: i64) -> Text {
+  match p.pointers.find(v) { Some(n) => n, None => fail "llvm: value {v} is defined as an address it was not found to be" }
+}
+
+// V, an address, made under its name: its number too, where a phi takes it.
+fn pointer_made(p: Printer, v: i64) {
+  if p.words.has?(v) { emit(p, "%v{v} = ptrtoint ptr {pointer_name(p, v)} to i64"); }
+}
+
+// The blocks control reaches from the entry, block 0.
+fn reachable_blocks(p: Printer) {
+  let f = p.f;
+  let todo = List[i64]();
+  todo.push(0);
+  p.reachable.put(0, true);
+  while len(todo) > 0 {
+    let b = todo[len(todo) - 1];
+    todo.truncate(len(todo) - 1);
+    let t = view::term(f, b);
+    if t < 0 { continue; }
+    for k in 0..view::targets(f, t) {
+      let next = view::target(f, t, k);
+      if not p.reachable.has?(next) { p.reachable.put(next, true); todo.push(next); }
+    }
+  }
+}
+
+// Which values are addresses, by the pointer each is named (Printer.pointers).
+// Some are so by what they are (an alloca, a parameter C passes as a pointer,
+// a C result that is one, a word loaded to be one); what is moved or copied
+// from an address is one; and a phi is one when every value it takes from a
+// reachable block is an address or a constant and one comes, through moves
+// and phis, from an address that is one by what it is. So a counter, a phi
+// of 0 and itself plus 1, stays a number.
+fn classify_pointers(p: Printer) {
+  let f = p.f;
+  let base = List[i64]();
+  let names = List[Text]();
+  for k in 0..view::arg_count(f) {
+    let a = view::arg(f, k);
+    if sret_param?(f, k) or address_flags?(view::arg_flags(f, k)) or byval_flags?(view::arg_flags(f, k)) { base.push(a); names.push("%s{a}"); }
+  }
+  for v in 0..view::value_count(f) { if view::op(f, v) == ops::ALLOCA { base.push(v); names.push("%a{v}"); } }
+  let insts = List[i64]();
+  let phis = List[i64]();
+  for b in 0..view::block_count(f) {
+    if not p.reachable.has?(b) { continue; }
+    for i in 0..view::phi_count(f, b) { let v = view::phi(f, b, i); if view::ty(f, v) == cop::T_I64 { phis.push(v); } }
+    for k in view::block_first(f, b)..view::block_end(f, b) { insts.push(view::inst(f, k)); }
+  }
+  for v in insts {
+    let op = view::op(f, v);
+    var address = op == ops::DYNALLOCA
+      or (op == ops::LOAD and (view::imm2(f, v) & 255) == 8 and view::ty(f, v) == cop::T_I64 and (p.addresses.has?(v) or p.nonnull.has?(v)));
+    if (op == ops::CALL or op == ops::TAILCALL) and view::aux(f, v) == 1 {
+      match p.c_results.find(v) { Some(flags) => if address_flags?(flags) { address = true; }, None => {} }
+    }
+    if address { base.push(v); names.push("%q{v}"); }
+  }
+  // Every phi may be one, until it is seen not to be.
+  let candidates = Map[i64, bool]();
+  for v in phis { candidates.put(v, true); }
+  var settled = false;
+  while not settled {
+    settled = true;
+    // What the candidates allow: the addresses, the candidate phis, and
+    // what is moved from them. A candidate taking anything else is none.
+    let allowed = pointer_set(p, base, names, phis, candidates, insts, false);
+    for v in phis { if candidates.has?(v) and not phi_of?(p, v, allowed) { loom::remove(candidates, v); settled = false; } }
+    if not settled { continue; }
+    // What comes from an address by what it is: a candidate that is not
+    // reached so, or takes what is not, is none.
+    let rooted = pointer_set(p, base, names, phis, candidates, insts, true);
+    for v in phis {
+      if candidates.has?(v) and (not rooted.has?(v) or not phi_of?(p, v, rooted)) { loom::remove(candidates, v); settled = false; }
+    }
+    if settled { p.pointers = rooted; }
+  }
+}
+
+// Whether every value phi V takes from a reachable block is in SET or a
+// constant.
+fn phi_of?(p: Printer, v: i64, set: Map[i64, Text]) -> bool {
+  let f = p.f;
+  let n = view::nops(f, v);
+  for k in 0..n {
+    if not p.reachable.has?(view::operand(f, v, n + k)) { continue; }
+    let x = view::operand(f, v, k);
+    if not (view::op(f, x) == ops::SYM or set.has?(x) or view::op(f, x) == ops::CONST) { return false; }
+  }
+  true
+}
+
+// The addresses BASE (named NAMES) and what is moved or copied from them;
+// with every candidate phi among them, or (ROOTED) a candidate only when a
+// value it takes from a reachable block is among them.
+fn pointer_set(p: Printer, base: List[i64], names: List[Text], phis: List[i64], candidates: Map[i64, bool], insts: List[i64], rooted: bool) -> Map[i64, Text] {
+  let f = p.f;
+  let set = Map[i64, Text]();
+  for i in 0..len(base) { set.put(base[i], names[i]); }
+  if not rooted { for v in phis { if candidates.has?(v) { set.put(v, "%q{v}"); } } }
+  var grew = true;
+  while grew {
+    grew = false;
+    for v in insts {
+      if set.has?(v) { continue; }
+      let op = view::op(f, v);
+      if op == ops::ADDI or op == ops::PTRADD or (op == ops::COPY and view::ty(f, v) == cop::T_I64) {
+        let x = view::operand(f, v, 0);
+        if view::op(f, x) == ops::SYM or set.has?(x) { set.put(v, "%q{v}"); grew = true; }
+      }
+    }
+    if rooted {
+      for v in phis {
+        if set.has?(v) or not candidates.has?(v) { continue; }
+        let n = view::nops(f, v);
+        for k in 0..n {
+          if not p.reachable.has?(view::operand(f, v, n + k)) { continue; }
+          let x = view::operand(f, v, k);
+          if not set.has?(v) and (view::op(f, x) == ops::SYM or set.has?(x)) { set.put(v, "%q{v}"); grew = true; }
+        }
+      }
+    }
+  }
+  set
+}
+
+// Whether value V is an address: a symbol, or one classify_pointers found.
+fn addressing?(p: Printer, v: i64) -> bool { view::op(p.f, v) == ops::SYM or p.pointers.has?(v) }
+
+// The address OFFSET bytes past value V, as a pointer: from V's pointer
+// when it has one, else from its number.
+fn pointer(p: Printer, v: i64, offset: i64) -> Text {
+  match pointer_of(p, v) {
+    Some(base) => {
+      if offset == 0 { return base; }
+      let t = tmp(p);
+      emit(p, "{t} = getelementptr i8, ptr {base}, i64 {offset}");
+      t
+    }
+    None => address(p, ref(p, v), offset),
+  }
+}
+
+fn typed_ref(p: Printer, v: i64) -> Text { "{value_type(p, view::ty(p.f, v))} {ref(p, v)}" }
+
+// F's parameters as its definition names them.
+// NONNULL: its parameters that are never 0 (Lowered.nonnull).
+fn function_params(p: Printer, f: cir::Func, nonnull: Map[i64, bool]) -> Text {
+  let params = loom::text_builder();
+  for k in 0..view::arg_count(f) {
+    if k > 0 { params.add_text(", "); }
+    let a = view::arg(f, k);
+    // The address of a result too large for registers is C's: in the
+    // register C's convention keeps for it (x8 on AArch64).
+    if sret_param?(f, k) { params.add_text("ptr sret(i8) %s{a}"); }
+    else if byval_flags?(view::arg_flags(f, k)) { params.add_text("{byval_type(view::arg_flags(f, k))} %s{a}"); }
+    else if address_flags?(view::arg_flags(f, k)) { params.add_text(if nonnull.has?(a) { "ptr nonnull %s{a}" } else { "ptr %s{a}" }); }
+    else if view::ty(f, a) == cop::T_REF { params.add_text("{value_type(p, cop::T_REF)} %v{a}"); }
+    else { params.add_text("{param_type(p, view::arg_flags(f, k), view::ty(f, a))} %p{a}"); }
+  }
+  params.finish_text()
+}
+
+// LOWERED's definition, bound as LINKAGE says (function_linkage).
+fn print_function(p: Printer, lowered: Lowered, linkage: Text) {
+  let f = p.f;
+  let name = p.u.names[lowered.symbol];
+  let params = function_params(p, f, p.nonnull);
+  // A trampoline into a Coil body under a pinned convention, as assembly
+  // (assembly.logic: trampoline).
+  match lowered.trampoline {
+    Some(t) => {
+      let impl = assembly::assembly_symbol(p.u.os, asm_symbol(p.u.names[t.impl]));
+      let text = match assembly::trampoline(p.u.arch, t.params, t.ret, impl) {
+        Some(x) => x,
+        None => fail "llvm: no trampoline is written for {p.u.arch}",
+      };
+      p.out.add_text("define void @{global_name(name)}() naked noinline{llrules::function_attributes(p.u.arch, p.u.os)} \{\n");
+      p.out.add_text("entry:\n");
+      emit(p, "call void asm sideeffect \"{asm_string(text)}\", \"~\{memory}\"()");
+      emit(p, "unreachable");
+      p.out.add_text("}\n\n");
+      return;
+    }
+    None => {}
+  }
+  // Machine code is a naked function: no prologue, its bytes, then a return
+  // unless it never returns. The assembler carries the bytes.
+  if lowered.machine != "" {
+    p.out.add_text("define {defined_result(p, lowered)} @{global_name(name)}({params}) naked noinline{llrules::function_attributes(p.u.arch, p.u.os)} \{\n");
+    p.out.add_text("entry:\n");
+    let text = directives(p, lowered.machine);
+    let body = if lowered.returns { "{text}\n\tret" } else { text };
+    emit(p, "call void asm sideeffect \"{asm_string(body)}\", \"\"()");
+    emit(p, "unreachable");
+    p.out.add_text("}\n\n");
+    return;
+  }
+  // A sanitizer's pass instruments the functions marked for it (#0).
+  let marked = if loom::some?(sanitize::function_attribute(p.u.sanitizer)) { " #0" } else { "" };
+  // For a debugger: the function's subprogram, and where it is defined as
+  // the place of what has no place of its own.
+  var attached = "";
+  if p.u.debug {
+    p.scope = dbg::subprogram(p.meta, name, lowered.at);
+    p.loc = dbg::location_at(p.meta, dbg::where_at(p.meta, lowered.at), p.scope);
+    attached = " !dbg !{p.scope}";
+  }
+  let policy = llrules::inline_attribute(lowered.inline);
+  let builtins = if targets::freestanding?(p.u.triple) { " #2" } else { "" };
+  p.out.add_text("define {linkage}{defined_result(p, lowered)} @{global_name(name)}({params}){policy}{llrules::function_attributes(p.u.arch, p.u.os)}{marked}{builtins}{section_of(lowered)}{attached} \{\n");
+  p.out.add_text("entry:\n");
+  // The blocks that run, the values used as addresses, and which are.
+  reachable_blocks(p);
+  for b in 0..view::block_count(f) {
+    if not p.reachable.has?(b) { continue; }
+    for k in view::block_first(f, b)..view::block_end(f, b) { note_addresses(p, view::inst(f, k)); }
+  }
+  classify_pointers(p);
+  note_words(p);
+  // The numbers a phi of numbers takes.
+  for b in 0..view::block_count(f) {
+    if not p.reachable.has?(b) { continue; }
+    for i in 0..view::phi_count(f, b) {
+      let phi = view::phi(f, b, i);
+      if p.pointers.has?(phi) { continue; }
+      let n = view::nops(f, phi);
+      for k in 0..n { if p.reachable.has?(view::operand(f, phi, n + k)) { p.words.put(view::operand(f, phi, k), true); } }
+    }
+  }
+  // Parameters arrive at their C width; CIR wants them as extended words.
+  for k in 0..view::arg_count(f) {
+    let a = view::arg(f, k);
+    if sret_param?(f, k) or address_flags?(view::arg_flags(f, k)) or byval_flags?(view::arg_flags(f, k)) { define_pointer(p, a, "%s{a}"); }
+    else if view::ty(f, a) == cop::T_REF {}
+    else { widen_param(p, a, view::arg_flags(f, k), view::ty(f, a)); }
+  }
+  // Every alloca of the function is made on entry; a local a debugger is
+  // told of is declared to be in its own.
+  for v in 0..view::value_count(f) {
+    if view::op(f, v) == ops::ALLOCA {
+      emit(p, "%a{v} = alloca i8, i64 {view::imm(f, v)}, align {max(view::imm2(f, v), 1)}");
+      define_pointer(p, v, "%a{v}");
+      if p.u.debug { declare_locals(p, lowered, v); }
+    }
+  }
+  emit(p, "br label %b0");
+  for b in 0..view::block_count(f) {
+    if not p.reachable.has?(b) { continue; }
+    p.out.add_text("b{b}:\n");
+    for i in 0..view::phi_count(f, b) { print_phi(p, view::phi(f, b, i)); }
+    // A phi of addresses another phi takes as a number.
+    for i in 0..view::phi_count(f, b) {
+      let phi = view::phi(f, b, i);
+      match p.pointers.find(phi) { Some(name) => if p.words.has?(phi) { emit(p, "%v{phi} = ptrtoint ptr {name} to i64"); }, None => {} }
+    }
+    for k in view::block_first(f, b)..view::block_end(f, b) {
+      let inst = view::inst(f, k);
+      if p.u.debug {
+        match dbg::location(p.meta, f.locs[inst], p.scope) { Some(l) => { p.loc = l; } None => {} }
+      }
+      print_inst(p, inst);
+    }
+    if view::term(f, b) < 0 { emit(p, "unreachable"); }
+  }
+  p.out.add_text("}\n\n");
+}
+
+fn max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+// The values used as words (Printer.numbered): every operand of what runs,
+// but the condition a branch or a select tests, and what a phi takes from a
+// block that runs.
+fn note_words(p: Printer) {
+  let f = p.f;
+  for b in 0..view::block_count(f) {
+    if not p.reachable.has?(b) { continue; }
+    for i in 0..view::phi_count(f, b) {
+      let phi = view::phi(f, b, i);
+      let n = view::nops(f, phi);
+      for k in 0..n { if p.reachable.has?(view::operand(f, phi, n + k)) { p.numbered.put(view::operand(f, phi, k), true); } }
+    }
+    for k in view::block_first(f, b)..view::block_end(f, b) {
+      let v = view::inst(f, k);
+      let op = view::op(f, v);
+      // A truth kept to its bit reads the truth's i1 (truth_bit).
+      let tested = op == ops::CONDBR or op == ops::SELECT
+        or (op == ops::ZEXT and view::imm(f, v) == 1 and loom::some?(truth_bit(p, view::operand(f, v, 0))))
+        or (op == ops::RET and bit_result?(p.result_flags) and loom::some?(truth_bit(p, view::operand(f, v, 0))));
+      for i in 0..view::nops(f, v) { if not (tested and i == 0) { p.numbered.put(view::operand(f, v, i), true); } }
+    }
+  }
+}
+
+// The operands instruction V reaches memory through or passes as a pointer.
+fn note_addresses(p: Printer, v: i64) {
+  let f = p.f;
+  let op = view::op(f, v);
+  if op == ops::LOAD or op == ops::STORE or op == ops::ATOMIC_LOAD or op == ops::ATOMIC_STORE or op == ops::ATOMIC_RMW
+     or op == ops::CMPXCHG or op == ops::MEMSETV or op == ops::PTRADD or op == ops::ADDI {
+    p.addresses.put(view::operand(f, v, 0), true);
+  } else if op == ops::MEMCPY or op == ops::MEMZERO or op == ops::MEMCPYV or op == ops::MEMMOVEV {
+    p.addresses.put(view::operand(f, v, 0), true);
+    if op != ops::MEMZERO { p.addresses.put(view::operand(f, v, 1), true); }
+  } else if op == ops::CALL or op == ops::TAILCALL {
+    let symbol = view::imm(f, v);
+    var first = 0;
+    if symbol < 0 or symbol >= len(p.u.names) { p.addresses.put(view::operand(f, v, 0), true); first = 1; }
+    for i in first..view::nops(f, v) {
+      let flags = view::operand_flags(f, v, i);
+      if (flags & cir::AF_SRET) != 0 or byval_flags?(flags) or address_flags?(flags) { p.addresses.put(view::operand(f, v, i), true); }
+    }
+  }
+}
+
+// The result a definition declares: as C has it, for a function C calls
+// (Lowered.result_flags), with its extension; else its CIR types'.
+fn defined_result(p: Printer, lowered: Lowered) -> Text {
+  if lowered.result_flags != 0 and len(lowered.results) == 1 {
+    "{result_attributes(lowered.result_flags)}{c_result_type(lowered.result_flags)}"
+  } else { results_type(p, lowered.results) }
+}
+
+// A result as C has it, by its flags (lower.loom: c_result_flags): an
+// address is a pointer, a narrow integer its width.
+fn c_result_type(flags: i64) -> Text {
+  if bit_result?(flags) { "i1" } else if address_flags?(flags) { "ptr" } else { "i{c_size(flags) * 8}" }
+}
+
+// Whether a result is one bit: a Coil function's bool (lower.loom:
+// coil_result_flags).
+fn bit_result?(flags: i64) -> bool { (flags & result_bit) != 0 }
+
+// What a result's flags tell LLVM of it besides its type: its extension, and
+// that a (nonnull T) is never 0 (lower.loom: nonnull_result).
+fn result_attributes(flags: i64) -> Text {
+  "{result_extension(flags)}{if (flags & nonnull_result) != 0 { "nonnull " } else { "" }}"
+}
+
+fn result_extension(flags: i64) -> Text {
+  if (flags & cir::AF_SEXT) != 0 { "signext " } else if (flags & cir::AF_ZEXT) != 0 { "zeroext " } else { "" }
+}
+
+// The word WORD as a result C has as FLAGS says: the operand of a `ret`.
+fn c_result(p: Printer, flags: i64, word: Text) -> Text {
+  let t = tmp(p);
+  if address_flags?(flags) { emit(p, "{t} = inttoptr i64 {word} to ptr"); }
+  else { emit(p, "{t} = trunc i64 {word} to i{c_size(flags) * 8}"); }
+  "{c_result_type(flags)} {t}"
+}
+
+// The word value V returned: as C has the function's result, if it does.
+fn return_word(p: Printer, v: i64) {
+  if p.result_flags != 0 { emit(p, "ret {returned(p, v)}"); } else { emit(p, "ret i64 {ref(p, v)}"); }
+}
+
+// Value V as the operand of a `ret` of the function's result as C has it,
+// or as one bit: its truth (truth_bit) or its word's low bit.
+fn returned(p: Printer, v: i64) -> Text {
+  if not bit_result?(p.result_flags) { return c_result(p, p.result_flags, ref(p, v)); }
+  match truth_bit(p, v) {
+    Some(bit) => "i1 {bit}",
+    None => {
+      let t = tmp(p);
+      emit(p, "{t} = trunc i64 {ref(p, v)} to i1");
+      "i1 {t}"
+    }
+  }
+}
+
+// A result C gave as FLAGS says, VALUE, as the word value V.
+fn c_result_word(p: Printer, v: i64, flags: i64, value: Text) {
+  if bit_result?(flags) { widen_bool(p, v, value); }
+  else if address_flags?(flags) { define_pointer(p, v, value); }
+  else if (flags & cir::AF_SEXT) != 0 { emit(p, "%v{v} = sext i{c_size(flags) * 8} {value} to i64"); }
+  else { emit(p, "%v{v} = zext i{c_size(flags) * 8} {value} to i64"); }
+}
+
+// The LLVM type of a function's results: void, one value, or a struct of
+// the registers they come back in.
+fn results_type(p: Printer, results: List[i64]) -> Text {
+  if len(results) == 0 { return "void"; }
+  if len(results) == 1 { return value_type(p, results[0]); }
+  let b = loom::text_builder();
+  b.add_text("\{");
+  for i in 0..len(results) {
+    if i > 0 { b.add_text(", "); }
+    b.add_text(value_type(p, results[i]));
+  }
+  b.add_text("}");
+  b.finish_text()
+}
+
+// An integer passed at its C size: bits 24..26 of the flags are log2 of its
+// bytes plus one; 0 is a whole word.
+fn c_size(flags: i64) -> i64 {
+  let code = (flags >> 24) & 7;
+  if code == 1 { 1 } else if code == 2 { 2 } else if code == 3 { 4 } else { 8 }
+}
+
+// A narrow integer argument at a call, as C's convention has the caller
+// extend it (Apple's AArch64 and x86-64 to 32 bits): by its sign when it
+// is signed, else by zeros.
+fn argument_type(p: Printer, flags: i64, ty: i64) -> Text {
+  if ty != cop::T_I64 { return value_type(p, ty); }
+  let size = c_size(flags);
+  if size == 8 { return "i64"; }
+  let signed = (flags & (cir::AF_SIGNED | cir::AF_SEXT)) != 0;
+  "i{size * 8}{if signed { " signext" } else { " zeroext" }}"
+}
+
+fn param_type(p: Printer, flags: i64, ty: i64) -> Text {
+  if ty != cop::T_I64 { return value_type(p, ty); }
+  let size = c_size(flags);
+  if size == 8 { return "i64"; }
+  let ext = if (flags & cir::AF_SEXT) != 0 { " signext" } else if (flags & cir::AF_ZEXT) != 0 { " zeroext" } else { "" };
+  "i{size * 8}{ext}"
+}
+
+// Whether an argument with FLAGS is an address: passed as a pointer, of
+// the target's width (on a 32-bit target, not the word lowering holds it in).
+// An address (a pointer argument); not a by-value aggregate, whose size the
+// flags' high bits hold (cir.pass: af-byval).
+fn contains_index?(xs: List[i64], i: i64) -> bool {
+  for x in xs { if x == i { return true; } }
+  false
+}
+
+fn address_flags?(flags: i64) -> bool { not byval_flags?(flags) and (flags & cir::AF_ADDRESS) != 0 }
+
+// An aggregate System V passes in memory: the caller copies it onto the
+// stack, which LLVM's byval says; its size in bytes.
+fn byval_flags?(flags: i64) -> bool { (flags & cir::AF_BYVAL) != 0 }
+fn byval_size(flags: i64) -> i64 { flags >> 12 }
+fn byval_type(flags: i64) -> Text { "ptr byval([{byval_size(flags)} x i8]) align 8" }
+
+// Whether parameter K of F is where its result goes (CIR's sret).
+fn sret_param?(f: cir::Func, k: i64) -> bool { (view::arg_passing(f, k) & 256) != 0 }
+
+fn widen_param(p: Printer, a: i64, flags: i64, ty: i64) {
+  if ty == cop::T_V128 { emit(p, "%v{a} = freeze <16 x i8> %p{a}"); return; }
+  let size = c_size(flags);
+  if ty != cop::T_I64 or size == 8 {
+    emit(p, "%v{a} = {if ty == cop::T_F32 or ty == cop::T_F64 { "fadd" } else { "add" }} {value_type(p, ty)} %p{a}, {zero_of(ty)}");
+    return;
+  }
+  let how = if (flags & cir::AF_ZEXT) != 0 { "zext" } else { "sext" };
+  emit(p, "%v{a} = {how} i{size * 8} %p{a} to i64");
+}
+
+fn zero_of(ty: i64) -> Text { if ty == cop::T_F32 or ty == cop::T_F64 { "-0.0" } else { "0" } }
+
+// A phi, of what it takes from the reachable blocks: of pointers when it is
+// an address (a constant then a pointer of that number).
+fn print_phi(p: Printer, v: i64) {
+  let f = p.f;
+  let n = view::nops(f, v);
+  let b = loom::text_builder();
+  let named = p.pointers.find(v);
+  match named {
+    Some(name) => b.add_text("{name} = phi ptr "),
+    None => b.add_text("%v{v} = phi {value_type(p, view::ty(f, v))} "),
+  }
+  var first = true;
+  for k in 0..n {
+    let from = view::operand(f, v, n + k);
+    if not p.reachable.has?(from) { continue; }
+    if not first { b.add_text(", "); }
+    first = false;
+    let x = view::operand(f, v, k);
+    let value = match named {
+      Some(_) => match pointer_of(p, x) {
+        Some(q) => q,
+        None => if view::imm(f, x) == 0 { "null" } else { "inttoptr (i64 {view::imm(f, x)} to ptr)" },
+      },
+      None => ref(p, x),
+    };
+    b.add_text("[ {value}, %b{from} ]");
+  }
+  emit(p, b.finish_text());
+}
+
+fn operand(p: Printer, v: i64, i: i64) -> Text { ref(p, view::operand(p.f, v, i)) }
+
+// Value V as the i1 a branch or a select tests: its truth when it is one
+// (truth_bit), else whether the word is not zero.
+fn condition(p: Printer, v: i64) -> Text {
+  match truth_bit(p, v) {
+    Some(bit) => bit,
+    None => {
+      let t = tmp(p);
+      emit(p, "{t} = icmp ne i64 {ref(p, v)}, 0");
+      t
+    }
+  }
+}
+
+// The i1 that truth value V is made as: a comparison's result, or a bool
+// kept to its bit (a ZEXT of one bit), which is the truth it keeps when that
+// is one. A test reads it as it is, so V is made a word only where one is
+// used (Printer.numbered). Named by its value, whatever order the blocks
+// are printed in.
+fn truth_bit(p: Printer, v: i64) -> Option[Text] {
+  let op = view::op(p.f, v);
+  if op == ops::ICMP or op == ops::FCMP { return Some("%c{v}"); }
+  // A call whose result is one bit (bit_result?).
+  if op == ops::CALL or op == ops::TAILCALL {
+    match p.c_results.find(v) { Some(flags) => if bit_result?(flags) { return Some("%c{v}"); }, None => {} }
+  }
+  if op == ops::ZEXT and view::imm(p.f, v) == 1 and view::ty(p.f, v) == cop::T_I64 {
+    match truth_bit(p, view::operand(p.f, v, 0)) { Some(bit) => return Some(bit), None => return Some("%c{v}") }
+  }
+  None
+}
+
+fn truth_name(p: Printer, v: i64) -> Text {
+  match truth_bit(p, v) { Some(bit) => bit, None => fail "llvm: value {v} is made as a truth it is not" }
+}
+
+fn widen_bool(p: Printer, v: i64, bit: Text) {
+  emit(p, "%v{v} = zext i1 {bit} to i64");
+}
+
+fn int_op(name: Text, op: i64) -> Text {
+  if op == ops::ADD { "add" } else if op == ops::SUB { "sub" } else if op == ops::MUL { "mul" }
+  else if op == ops::AND { "and" } else if op == ops::OR { "or" } else if op == ops::XOR { "xor" }
+  else { name }
+}
+
+fn print_inst(p: Printer, v: i64) {
+  let f = p.f;
+  let op = view::op(f, v);
+  let ty = view::ty(f, v);
+  if op == ops::ADD or op == ops::SUB or op == ops::MUL or op == ops::AND or op == ops::OR or op == ops::XOR {
+    emit(p, "%v{v} = {int_op("", op)} {value_type(p, ty)} {operand(p, v, 0)}, {operand(p, v, 1)}");
+  } else if op == ops::SHL or op == ops::LSHR or op == ops::ASHR {
+    // The count modulo the width.
+    let t = value_type(p, ty);
+    let n = tmp(p);
+    emit(p, "{n} = and {t} {as_type(p, view::operand(f, v, 1), ty)}, {if ty == cop::T_I128 { 127 } else { 63 }}");
+    let name = if op == ops::SHL { "shl" } else if op == ops::LSHR { "lshr" } else { "ashr" };
+    emit(p, "%v{v} = {name} {t} {operand(p, v, 0)}, {n}");
+  } else if op == ops::LO {
+    emit(p, "%v{v} = trunc i128 {operand(p, v, 0)} to i64");
+  } else if op == ops::HI {
+    let t = tmp(p);
+    emit(p, "{t} = lshr i128 {operand(p, v, 0)}, 64");
+    emit(p, "%v{v} = trunc i128 {t} to i64");
+  } else if op == ops::PAIR {
+    let lo = tmp(p);
+    let hi = tmp(p);
+    let up = tmp(p);
+    emit(p, "{lo} = zext i64 {operand(p, v, 0)} to i128");
+    emit(p, "{hi} = zext i64 {operand(p, v, 1)} to i128");
+    emit(p, "{up} = shl i128 {hi}, 64");
+    emit(p, "%v{v} = or i128 {up}, {lo}");
+  } else if op == ops::SDIV or op == ops::SREM or op == ops::UDIV or op == ops::UREM {
+    print_division(p, v, op);
+  } else if op == ops::NEG {
+    emit(p, "%v{v} = sub {value_type(p, ty)} 0, {operand(p, v, 0)}");
+  } else if op == ops::NOT {
+    emit(p, "%v{v} = xor {value_type(p, ty)} {operand(p, v, 0)}, -1");
+  } else if (op == ops::SEXT or op == ops::ZEXT) and ty == cop::T_I128 {
+    // A word's low BITS, extended to 128 bits.
+    let bits = view::imm(f, v);
+    let how = if op == ops::SEXT { "sext" } else { "zext" };
+    if bits >= 64 { emit(p, "%v{v} = {how} i64 {operand(p, v, 0)} to i128"); }
+    else {
+      let t = tmp(p);
+      emit(p, "{t} = trunc i64 {operand(p, v, 0)} to i{bits}");
+      emit(p, "%v{v} = {how} i{bits} {t} to i128");
+    }
+  } else if op == ops::ZEXT and view::imm(f, v) == 1 {
+    // A bool kept to its bit: that bit is its truth, a truth's own when
+    // what it keeps is one.
+    let x = view::operand(f, v, 0);
+    let bit = truth_name(p, v);
+    if not loom::some?(truth_bit(p, x)) { emit(p, "{bit} = trunc i64 {ref(p, x)} to i1"); }
+    if p.numbered.has?(v) { widen_bool(p, v, bit); }
+  } else if op == ops::SEXT or op == ops::ZEXT {
+    let bits = view::imm(f, v);
+    if bits >= 64 { emit(p, "%v{v} = add i64 {operand(p, v, 0)}, 0"); }
+    else {
+      let t = tmp(p);
+      emit(p, "{t} = trunc i64 {operand(p, v, 0)} to i{bits}");
+      emit(p, "%v{v} = {if op == ops::SEXT { "sext" } else { "zext" }} i{bits} {t} to i64");
+    }
+  } else if op == ops::ICMP {
+    let pred = icmp_name(view::imm(f, v));
+    let t = truth_name(p, v);
+    let operand_type = value_type(p, view::ty(f, view::operand(f, v, 0)));
+    emit(p, "{t} = icmp {pred} {operand_type} {operand(p, v, 0)}, {operand(p, v, 1)}");
+    if p.numbered.has?(v) { widen_bool(p, v, t); }
+  } else if op == ops::SELECT {
+    let c = condition(p, view::operand(f, v, 0));
+    emit(p, "%v{v} = select i1 {c}, {value_type(p, ty)} {operand(p, v, 1)}, {value_type(p, ty)} {operand(p, v, 2)}");
+  } else if op == ops::FADD or op == ops::FSUB or op == ops::FMUL or op == ops::FDIV {
+    let name = if op == ops::FADD { "fadd" } else if op == ops::FSUB { "fsub" } else if op == ops::FMUL { "fmul" } else { "fdiv" };
+    emit(p, "%v{v} = {name} {value_type(p, ty)} {operand(p, v, 0)}, {operand(p, v, 1)}");
+  } else if op == ops::FNEG {
+    emit(p, "%v{v} = fneg {value_type(p, ty)} {operand(p, v, 0)}");
+  } else if op == ops::FCMP {
+    let a = view::operand(f, v, 0);
+    let t = truth_name(p, v);
+    emit(p, "{t} = fcmp {fcmp_name(view::imm(f, v))} {value_type(p, view::ty(f, a))} {operand(p, v, 0)}, {operand(p, v, 1)}");
+    if p.numbered.has?(v) { widen_bool(p, v, t); }
+  } else if op == ops::FPEXT {
+    emit(p, "%v{v} = fpext float {operand(p, v, 0)} to double");
+  } else if op == ops::FPTRUNC {
+    emit(p, "%v{v} = fptrunc double {operand(p, v, 0)} to float");
+  } else if op == ops::SITOFP or op == ops::UITOFP {
+    emit(p, "%v{v} = {if op == ops::SITOFP { "sitofp" } else { "uitofp" }} i64 {operand(p, v, 0)} to {value_type(p, ty)}");
+  } else if op == ops::FPTOSI or op == ops::FPTOUI {
+    let a = view::operand(f, v, 0);
+    let from = value_type(p, view::ty(f, a));
+    let bits = view::imm(f, v);
+    let signed = op == ops::FPTOSI;
+    let name = if signed { "fptosi" } else { "fptoui" };
+    let t = tmp(p);
+    emit(p, "{t} = call i{bits} @llvm.{name}.sat.i{bits}.{if from == "float" { "f32" } else { "f64" }}({from} {operand(p, v, 0)})");
+    if bits == 64 { emit(p, "%v{v} = add i64 {t}, 0"); }
+    else { emit(p, "%v{v} = {if signed { "sext" } else { "zext" }} i{bits} {t} to i64"); }
+    declare_intrinsic(p, "declare i{bits} @llvm.{name}.sat.i{bits}.{if from == "float" { "f32" } else { "f64" }}({from})");
+  } else if op == ops::BITCAST {
+    let a = view::operand(f, v, 0);
+    let from = view::ty(f, a);
+    if from == ty { emit(p, "%v{v} = {if ty == cop::T_I64 { "add i64" } else { "fadd {value_type(p, ty)}" }} {operand(p, v, 0)}, {zero_of(ty)}"); }
+    else if ty == cop::T_I64 and from == cop::T_F32 {
+      let t = tmp(p);
+      emit(p, "{t} = bitcast float {operand(p, v, 0)} to i32");
+      emit(p, "%v{v} = zext i32 {t} to i64");
+    } else if ty == cop::T_F32 and from == cop::T_I64 {
+      let t = tmp(p);
+      emit(p, "{t} = trunc i64 {operand(p, v, 0)} to i32");
+      emit(p, "%v{v} = bitcast i32 {t} to float");
+    } else {
+      emit(p, "%v{v} = bitcast {value_type(p, from)} {operand(p, v, 0)} to {value_type(p, ty)}");
+    }
+  } else if op == ops::COPY and p.pointers.has?(v) {
+    define_pointer(p, v, pointer(p, view::operand(f, v, 0), 0));
+  } else if op == ops::COPY {
+    emit(p, "%v{v} = {if ty == cop::T_F32 or ty == cop::T_F64 { "fadd" } else { "add" }} {value_type(p, ty)} {operand(p, v, 0)}, {zero_of(ty)}");
+  } else if op == ops::LOAD {
+    print_load(p, v);
+  } else if op == ops::STORE {
+    print_store(p, v);
+  } else if op == ops::PTRADD and p.pointers.has?(v) {
+    // A constant index is one offset; another is scaled, then offset.
+    let base = pointer(p, view::operand(f, v, 0), 0);
+    let name = pointer_name(p, v);
+    match constant_index(p, v) {
+      Some(offset) => emit(p, "{name} = getelementptr i8, ptr {base}, i64 {offset}"),
+      None => {
+        let scaled = scaled_index(p, v);
+        if view::imm2(f, v) == 0 { emit(p, "{name} = getelementptr i8, ptr {base}, i64 {scaled}"); }
+        else {
+          let u = tmp(p);
+          emit(p, "{u} = getelementptr i8, ptr {base}, i64 {scaled}");
+          emit(p, "{name} = getelementptr i8, ptr {u}, i64 {view::imm2(f, v)}");
+        }
+      }
+    }
+    pointer_made(p, v);
+  } else if op == ops::PTRADD {
+    match constant_index(p, v) {
+      Some(offset) => emit(p, "%v{v} = add i64 {operand(p, v, 0)}, {offset}"),
+      None => {
+        let u = tmp(p);
+        emit(p, "{u} = add i64 {operand(p, v, 0)}, {scaled_index(p, v)}");
+        emit(p, "%v{v} = add i64 {u}, {view::imm2(f, v)}");
+      }
+    }
+  } else if op == ops::ADDI and p.pointers.has?(v) {
+    emit(p, "{pointer_name(p, v)} = getelementptr i8, ptr {pointer(p, view::operand(f, v, 0), 0)}, i64 {view::imm(f, v)}");
+    pointer_made(p, v);
+  } else if op == ops::ADDI {
+    emit(p, "%v{v} = add i64 {operand(p, v, 0)}, {view::imm(f, v)}");
+  } else if op == ops::MEMCPY or op == ops::MEMZERO {
+    let dst = pointer(p, view::operand(f, v, 0), 0);
+    if op == ops::MEMCPY {
+      let src = pointer(p, view::operand(f, v, 1), 0);
+      emit(p, "call void @llvm.memcpy.p0.p0.i64(ptr align 1 {dst}, ptr align 1 {src}, i64 {view::imm(f, v)}, i1 false)");
+      declare_intrinsic(p, "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
+    } else {
+      emit(p, "call void @llvm.memset.p0.i64(ptr align 1 {dst}, i8 0, i64 {view::imm(f, v)}, i1 false)");
+      declare_intrinsic(p, "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)");
+    }
+  } else if op == ops::CALL {
+    print_call(p, v, false);
+  } else if op == ops::TAILCALL {
+    print_call(p, v, true);
+  } else if op == ops::SHIMCALL {
+    print_shim_call(p, v);
+  } else if op == ops::RET {
+    let n = view::nops(f, v);
+    if n == 0 { emit(p, "ret void"); }
+    else if n == 1 and p.result_flags != 0 { emit(p, "ret {returned(p, view::operand(f, v, 0))}"); }
+    else if n == 1 { emit(p, "ret {typed_ref(p, view::operand(f, v, 0))}"); }
+    else {
+      let types = List[i64]();
+      for k in 0..n { types.push(view::ty(f, view::operand(f, v, k))); }
+      let agg = results_type(p, types);
+      var acc = "undef";
+      for k in 0..n {
+        let t = tmp(p);
+        emit(p, "{t} = insertvalue {agg} {acc}, {typed_ref(p, view::operand(f, v, k))}, {k}");
+        acc = t;
+      }
+      emit(p, "ret {agg} {acc}");
+    }
+  } else if op == ops::BR {
+    emit(p, "br label %b{view::target(f, v, 0)}");
+  } else if op == ops::CONDBR {
+    let c = condition(p, view::operand(f, v, 0));
+    emit(p, "br i1 {c}, label %b{view::target(f, v, 0)}, label %b{view::target(f, v, 1)}");
+  } else if op == ops::UNREACHABLE {
+    emit(p, "unreachable");
+  } else if op == ops::ATOMIC_LOAD {
+    let ptr = pointer(p, view::operand(f, v, 0), 0);
+    let bytes = view::imm2(f, v);
+    let t = tmp(p);
+    emit(p, "{t} = load atomic i{bytes * 8}, ptr {ptr} seq_cst, align {bytes}");
+    widen(p, v, t, bytes, false);
+  } else if op == ops::ATOMIC_STORE {
+    let ptr = pointer(p, view::operand(f, v, 0), 0);
+    let bytes = view::imm2(f, v);
+    let value = narrow(p, operand(p, v, 1), bytes);
+    emit(p, "store atomic i{bytes * 8} {value}, ptr {ptr} seq_cst, align {bytes}");
+  } else if op == ops::ATOMIC_RMW {
+    let ptr = pointer(p, view::operand(f, v, 0), 0);
+    let bytes = view::imm2(f, v);
+    let value = narrow(p, operand(p, v, 1), bytes);
+    let update = view::imm(f, v);
+    let name = if update == 0 { "add" } else if update == 1 { "sub" } else if update == 2 { "and" }
+      else if update == 3 { "or" } else if update == 4 { "xor" } else if update == 5 { "xchg" }
+      else if update == 6 { "max" } else if update == 7 { "min" } else if update == 8 { "umax" } else { "umin" };
+    let t = tmp(p);
+    emit(p, "{t} = atomicrmw {name} ptr {ptr}, i{bytes * 8} {value} seq_cst");
+    widen(p, v, t, bytes, false);
+  } else if op == ops::CMPXCHG {
+    let ptr = pointer(p, view::operand(f, v, 0), 0);
+    let bytes = view::imm2(f, v);
+    let expected = narrow(p, operand(p, v, 1), bytes);
+    let desired = narrow(p, operand(p, v, 2), bytes);
+    let pair = tmp(p);
+    emit(p, "{pair} = cmpxchg ptr {ptr}, i{bytes * 8} {expected}, i{bytes * 8} {desired} seq_cst seq_cst");
+    let t = tmp(p);
+    emit(p, "{t} = extractvalue \{ i{bytes * 8}, i1 } {pair}, 0");
+    widen(p, v, t, bytes, false);
+  } else if op == ops::FENCE {
+    emit(p, "fence seq_cst");
+  } else if op == ops::FSQRT or op == ops::FABS {
+    let name = if op == ops::FSQRT { "sqrt" } else { "fabs" };
+    float_intrinsic(p, v, name, 1);
+  } else if op == ops::FRINT {
+    let mode = view::imm(f, v);
+    let name = if mode == 0 { "roundeven" } else if mode == 1 { "ceil" } else if mode == 2 { "floor" } else if mode == 3 { "trunc" } else { "round" };
+    float_intrinsic(p, v, name, 1);
+  } else if op == ops::FMA {
+    float_intrinsic(p, v, "fma", 3);
+  } else if op == ops::FMIN or op == ops::FMAX or op == ops::FMINNM or op == ops::FMAXNM {
+    let name = if op == ops::FMIN { "minimum" } else if op == ops::FMAX { "maximum" } else if op == ops::FMINNM { "minnum" } else { "maxnum" };
+    float_intrinsic(p, v, name, 2);
+  } else if op == ops::BSWAP and view::imm(f, v) == 8 {
+    // One byte's byte order is itself; LLVM has no 8-bit bswap.
+    widen(p, v, operand(p, v, 0), 8, false);
+  } else if op == ops::CLZ or op == ops::CTZ or op == ops::POPCNT or op == ops::BSWAP or op == ops::BITREV {
+    let w = view::imm(f, v);
+    let name = if op == ops::CLZ { "ctlz" } else if op == ops::CTZ { "cttz" } else if op == ops::POPCNT { "ctpop" } else if op == ops::BSWAP { "bswap" } else { "bitreverse" };
+    let x = narrow_bits(p, operand(p, v, 0), w);
+    let t = tmp(p);
+    let extra = if op == ops::CLZ or op == ops::CTZ { ", i1 false" } else { "" };
+    emit(p, "{t} = call i{w} @llvm.{name}.i{w}(i{w} {x}{extra})");
+    declare_intrinsic(p, "declare i{w} @llvm.{name}.i{w}(i{w}{if extra == "" { "" } else { ", i1" }})");
+    widen_bits(p, v, t, w);
+  } else if op == ops::ROTL or op == ops::ROTR {
+    // The count modulo the width, taken in the word: at a width that is no
+    // power of two, the narrowed count would wrap first.
+    let w = view::imm(f, v);
+    let x = narrow_bits(p, operand(p, v, 0), w);
+    let m = tmp(p);
+    emit(p, "{m} = urem i64 {operand(p, v, 1)}, {w}");
+    let n = narrow_bits(p, m, w);
+    let name = if op == ops::ROTL { "fshl" } else { "fshr" };
+    let t = tmp(p);
+    emit(p, "{t} = call i{w} @llvm.{name}.i{w}(i{w} {x}, i{w} {x}, i{w} {n})");
+    declare_intrinsic(p, "declare i{w} @llvm.{name}.i{w}(i{w}, i{w}, i{w})");
+    widen_bits(p, v, t, w);
+  } else if op == ops::SMULH or op == ops::UMULH {
+    let ext = if op == ops::SMULH { "sext" } else { "zext" };
+    let a = tmp(p);
+    let b = tmp(p);
+    emit(p, "{a} = {ext} i64 {operand(p, v, 0)} to i128");
+    emit(p, "{b} = {ext} i64 {operand(p, v, 1)} to i128");
+    let m = tmp(p);
+    emit(p, "{m} = mul i128 {a}, {b}");
+    let h = tmp(p);
+    emit(p, "{h} = lshr i128 {m}, 64");
+    emit(p, "%v{v} = trunc i128 {h} to i64");
+  } else if op == ops::ADDO or op == ops::SUBO or op == ops::MULO {
+    let w = view::imm(f, v);
+    let signed = view::imm2(f, v) != 0;
+    let name = "{if signed { "s" } else { "u" }}{if op == ops::ADDO { "add" } else if op == ops::SUBO { "sub" } else { "mul" }}";
+    let a = narrow(p, operand(p, v, 0), w / 8);
+    let b = narrow(p, operand(p, v, 1), w / 8);
+    let pair = tmp(p);
+    emit(p, "{pair} = call \{ i{w}, i1 } @llvm.{name}.with.overflow.i{w}(i{w} {a}, i{w} {b})");
+    declare_intrinsic(p, "declare \{ i{w}, i1 } @llvm.{name}.with.overflow.i{w}(i{w}, i{w})");
+    let bit = tmp(p);
+    emit(p, "{bit} = extractvalue \{ i{w}, i1 } {pair}, 1");
+    widen_bool(p, v, bit);
+  } else if op == ops::MEMCPYV or op == ops::MEMMOVEV {
+    let dst = pointer(p, view::operand(f, v, 0), 0);
+    let src = pointer(p, view::operand(f, v, 1), 0);
+    let name = if op == ops::MEMCPYV { "memcpy" } else { "memmove" };
+    emit(p, "call void @llvm.{name}.p0.p0.i64(ptr align 1 {dst}, ptr align 1 {src}, i64 {operand(p, v, 2)}, i1 false)");
+    declare_intrinsic(p, "declare void @llvm.{name}.p0.p0.i64(ptr, ptr, i64, i1)");
+  } else if op == ops::MEMSETV {
+    let dst = pointer(p, view::operand(f, v, 0), 0);
+    let byte = tmp(p);
+    emit(p, "{byte} = trunc i64 {operand(p, v, 1)} to i8");
+    emit(p, "call void @llvm.memset.p0.i64(ptr align 1 {dst}, i8 {byte}, i64 {operand(p, v, 2)}, i1 false)");
+    declare_intrinsic(p, "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)");
+  } else if op == ops::DYNALLOCA {
+    emit(p, "{pointer_name(p, v)} = alloca i8, i64 {operand(p, v, 0)}, align {max(view::imm(f, v), 16)}");
+    pointer_made(p, v);
+  } else if op == ops::SWITCH {
+    let b = loom::text_builder();
+    b.add_text("switch i64 {operand(p, v, 0)}, label %b{view::target(f, v, 0)} [");
+    for k in 0..view::case_count(f, v) {
+      b.add_text(" i64 {view::case_value(f, v, k) as i64}, label %b{view::target(f, v, k + 1)}");
+    }
+    b.add_text(" ]");
+    emit(p, b.finish_text());
+  } else if op == ops::CONST or op == ops::SYM or op == ops::ARG or op == ops::ALLOCA or op == ops::CALLRES {
+    // Not instructions: printed where they are used, or on entry.
+  } else {
+    fail "the LLVM backend cannot print CIR operation {ops::name(op)} yet";
+  }
+}
+
+fn declare_intrinsic(p: Printer, line: Text) {
+  if not p.declared.has?(line) {
+    p.declared.put(line, true);
+    p.top.add_text("{line}\n");
+  }
+}
+
+fn icmp_name(predicate: i64) -> Text {
+  if predicate == cir::P_EQ { "eq" } else if predicate == cir::P_NE { "ne" }
+  else if predicate == cir::P_SLT { "slt" } else if predicate == cir::P_SLE { "sle" }
+  else if predicate == cir::P_SGT { "sgt" } else if predicate == cir::P_SGE { "sge" }
+  else if predicate == cir::P_ULT { "ult" } else if predicate == cir::P_ULE { "ule" }
+  else if predicate == cir::P_UGT { "ugt" } else { "uge" }
+}
+
+fn fcmp_name(predicate: i64) -> Text {
+  if predicate == cir::F_OEQ { "oeq" } else if predicate == cir::F_ONE { "one" }
+  else if predicate == cir::F_OLT { "olt" } else if predicate == cir::F_OLE { "ole" }
+  else if predicate == cir::F_OGT { "ogt" } else if predicate == cir::F_OGE { "oge" }
+  else if predicate == cir::F_UNE { "une" } else if predicate == cir::F_UEQ { "ueq" }
+  else if predicate == cir::F_ORD { "ord" } else if predicate == cir::F_UNO { "uno" }
+  else if predicate == cir::F_ULT { "ult" } else if predicate == cir::F_ULE { "ule" }
+  else if predicate == cir::F_UGT { "ugt" } else { "uge" }
+}
+
+// Division as CIR defines it: by zero gives 0; the smallest number divided by
+// -1 gives itself (and its remainder 0).
+fn print_division(p: Printer, v: i64, op: i64) {
+  let t = value_type(p, view::ty(p.f, v));
+  let a = operand(p, v, 0);
+  let b = operand(p, v, 1);
+  let zero = tmp(p);
+  emit(p, "{zero} = icmp eq {t} {b}, 0");
+  let signed = op == ops::SDIV or op == ops::SREM;
+  var unsafe = zero;
+  if signed {
+    let minus = tmp(p);
+    emit(p, "{minus} = icmp eq {t} {b}, -1");
+    unsafe = tmp(p);
+    emit(p, "{unsafe} = or i1 {zero}, {minus}");
+  }
+  let divisor = tmp(p);
+  emit(p, "{divisor} = select i1 {unsafe}, {t} 1, {t} {b}");
+  let name = if op == ops::SDIV { "sdiv" } else if op == ops::SREM { "srem" } else if op == ops::UDIV { "udiv" } else { "urem" };
+  let q = tmp(p);
+  emit(p, "{q} = {name} {t} {a}, {divisor}");
+  if signed {
+    let minus = tmp(p);
+    emit(p, "{minus} = icmp eq {t} {b}, -1");
+    let by_minus = tmp(p);
+    if op == ops::SDIV { emit(p, "{by_minus} = sub {t} 0, {a}"); } else { emit(p, "{by_minus} = add {t} 0, 0"); }
+    let r = tmp(p);
+    emit(p, "{r} = select i1 {minus}, {t} {by_minus}, {t} {q}");
+    emit(p, "%v{v} = select i1 {zero}, {t} 0, {t} {r}");
+  } else {
+    emit(p, "%v{v} = select i1 {zero}, {t} 0, {t} {q}");
+  }
+}
+
+// The bytes PTRADD V moves its address by, when its index is a constant:
+// the index times the scale, plus the offset.
+fn constant_index(p: Printer, v: i64) -> Option[i64] {
+  let x = view::operand(p.f, v, 1);
+  if view::op(p.f, x) != ops::CONST or view::ty(p.f, x) != cop::T_I64 { return None; }
+  Some(view::imm(p.f, x) * view::imm(p.f, v) + view::imm2(p.f, v))
+}
+
+// PTRADD V's index times its scale (the index itself at a scale of 1).
+fn scaled_index(p: Printer, v: i64) -> Text {
+  let scale = view::imm(p.f, v);
+  if scale == 1 { return operand(p, v, 1); }
+  let t = tmp(p);
+  emit(p, "{t} = mul i64 {operand(p, v, 1)}, {scale}");
+  t
+}
+
+fn address(p: Printer, base: Text, offset: i64) -> Text {
+  let a = tmp(p);
+  emit(p, "{a} = add i64 {base}, {offset}");
+  let ptr = tmp(p);
+  emit(p, "{ptr} = inttoptr i64 {a} to ptr");
+  ptr
+}
+
+fn print_load(p: Printer, v: i64) {
+  let f = p.f;
+  let shape = view::imm2(f, v);
+  let bytes = shape & 255;
+  let signed = ((shape >> 8) & 1) == 1;
+  let ty = view::ty(f, v);
+  let ptr = pointer(p, view::operand(f, v, 0), view::imm(f, v));
+  let load = if cir::volatile?(f, v as u32) { "load volatile" } else { "load" };
+  if ty == cop::T_F32 or ty == cop::T_F64 or ty == cop::T_V128 {
+    emit(p, "%v{v} = {load} {value_type(p, ty)}, ptr {ptr}, align 1");
+    return;
+  }
+  // A word that is an address is loaded as one.
+  if p.pointers.has?(v) {
+    // A (nonnull T) the program reads is never 0 (!nonnull).
+    let never = if p.nonnull.has?(v) { ", !nonnull !\{}" } else { "" };
+    emit(p, "{pointer_name(p, v)} = {load} ptr, ptr {ptr}, align 1{never}");
+    pointer_made(p, v);
+    return;
+  }
+  if bytes == 8 { emit(p, "%v{v} = {load} i64, ptr {ptr}, align 1"); return; }
+  if ty == cop::T_I128 { emit(p, "%v{v} = {load} i128, ptr {ptr}, align 1"); return; }
+  let t = tmp(p);
+  emit(p, "{t} = {load} i{bytes * 8}, ptr {ptr}, align 1");
+  emit(p, "%v{v} = {if signed { "sext" } else { "zext" }} i{bytes * 8} {t} to i64");
+}
+
+fn print_store(p: Printer, v: i64) {
+  let f = p.f;
+  let bytes = view::imm2(f, v);
+  let value = view::operand(f, v, 1);
+  let vty = view::ty(f, value);
+  let ptr = pointer(p, view::operand(f, v, 0), view::imm(f, v));
+  let store = if cir::volatile?(f, v as u32) { "store volatile" } else { "store" };
+  if vty == cop::T_F32 or vty == cop::T_F64 or vty == cop::T_V128 {
+    emit(p, "{store} {value_type(p, vty)} {ref(p, value)}, ptr {ptr}, align 1");
+    return;
+  }
+  // An address is stored as one.
+  if bytes == 8 and vty == cop::T_I64 {
+    match pointer_of(p, value) {
+      Some(q) => { emit(p, "{store} ptr {q}, ptr {ptr}, align 1"); return; }
+      None => {}
+    }
+  }
+  if bytes == 8 { emit(p, "{store} i64 {ref(p, value)}, ptr {ptr}, align 1"); return; }
+  if vty == cop::T_I128 { emit(p, "{store} i128 {ref(p, value)}, ptr {ptr}, align 1"); return; }
+  let t = tmp(p);
+  emit(p, "{t} = trunc i64 {ref(p, value)} to i{bytes * 8}");
+  emit(p, "{store} i{bytes * 8} {t}, ptr {ptr}, align 1");
+}
+
+// TAIL: a call in tail position, whose results are the caller's own.
+fn print_call(p: Printer, v: i64, tail: bool) {
+  let f = p.f;
+  let symbol = view::imm(f, v);
+  let results = view::aux(f, v);
+  let result_types = List[i64]();
+  for k in 0..results { result_types.push(view::ty(f, v + k)); }
+  // A C call's result as C has it (lower.loom: c_result_flags).
+  let c_flags = if results == 1 { match p.c_results.find(v) { Some(x) => x, None => 0 } } else { 0 };
+  let rtype = if c_flags != 0 { c_result_type(c_flags) } else { results_type(p, result_types) };
+  var first = 0;
+  var callee = "";
+  if symbol < 0 or symbol >= len(p.u.names) {
+    callee = pointer(p, view::operand(f, v, 0), 0);
+    first = 1;
+  } else {
+    callee = "@{global_name(p.u.names[symbol])}";
+  }
+  let args = loom::text_builder();
+  let fixed_types = loom::text_builder();
+  let fixed_plain = loom::text_builder();
+  let never_null = match p.nonnull_calls.find(v) { Some(xs) => xs, None => List[i64]() };
+  var variadic = false;
+  var fixed = 0;
+  for i in first..view::nops(f, v) {
+    let a = view::operand(f, v, i);
+    let flags = view::operand_flags(f, v, i);
+    let aty = view::ty(f, a);
+    if (flags & cir::AF_VARIADIC) != 0 { variadic = true; }
+    // The result's address goes where C's convention keeps it (sret).
+    let sret = (flags & cir::AF_SRET) != 0;
+    let byval = not sret and byval_flags?(flags);
+    let address = not sret and not byval and address_flags?(flags) and aty == cop::T_I64;
+    let pty = if sret { "ptr sret(i8)" } else if byval { byval_type(flags) }
+      else if address { if contains_index?(never_null, i - first) { "ptr nonnull" } else { "ptr" } }
+      else { argument_type(p, flags, aty) };
+    var passed = "";
+    if sret or address or byval { passed = pointer(p, a, 0); }
+    else { passed = ref(p, a); }
+    if sret or address or byval {
+    } else if aty == cop::T_I64 and c_size(flags) < 8 {
+      let t = tmp(p);
+      emit(p, "{t} = trunc i64 {passed} to i{c_size(flags) * 8}");
+      passed = t;
+    }
+    if i > first { args.add_text(", "); }
+    args.add_text("{pty} {passed}");
+    if (flags & cir::AF_VARIADIC) == 0 {
+      if fixed > 0 { fixed_types.add_text(", "); fixed_plain.add_text(", "); }
+      fixed_types.add_text(pty);
+      fixed_plain.add_text(if sret or address or byval { "ptr" } else if aty == cop::T_I64 and c_size(flags) < 8 { "i{c_size(flags) * 8}" } else { value_type(p, aty) });
+      fixed += 1;
+    }
+  }
+  let fixed_text = fixed_types.finish_text();
+  let plain_text = fixed_plain.finish_text();
+  // A one-bit result is called as its definition declares it, zeroext: a
+  // musttail call, which a function's call of itself in tail position is,
+  // must match the caller's result attributes.
+  let called = if c_flags != 0 and (bit_result?(c_flags) or (c_flags & nonnull_result) != 0) { "{result_attributes(c_flags)}{rtype}" } else { rtype };
+  let signature = if variadic { "{called} ({plain_text}, ...)" } else { called };
+  if symbol >= 0 and symbol < len(p.u.names) {
+    let name = p.u.names[symbol];
+    if not p.declared.has?(name) and not declare_program_symbol(p, symbol) {
+      p.declared.put(name, true);
+      let params = if variadic { "{fixed_text}, ..." } else { fixed_text };
+      // The setjmp family: its callers keep their frames for the second return.
+      let twice = match machine::returns_twice(name) { Some(_) => " returns_twice", None => "" };
+      let extension = if c_flags != 0 { result_attributes(c_flags) } else { "" };
+      p.top.add_text("declare {extension}{rtype} @{global_name(name)}({params}){twice}\n");
+    }
+  }
+  let arg_text = args.finish_text();
+  // LLVM's tail marker promises the callee no access to this frame: where
+  // its address escapes, the call stays an ordinary one, returned.
+  // A tail call gives up the frame: not when its address escapes, nor in a
+  // function a call returns to twice, whose frame the second return needs.
+  // A function's call of itself in tail position, of scalars only, is a
+  // guaranteed tail call: a recursion of any depth runs in one frame.
+  var scalars = true;
+  for i in first..view::nops(f, v) {
+    let flags = view::operand_flags(f, v, i);
+    if (flags & (cir::AF_SRET | cir::AF_ADDRESS | cir::AF_INDIRECT | cir::AF_BYVAL)) != 0 { scalars = false; }
+  }
+  let own = symbol == p.symbol and scalars and results <= 1;
+  let call = if tail and not p.f.frame_escapes and not p.f.returns_twice { if own and not variadic { "musttail call" } else { "tail call" } } else { "call" };
+  if results == 0 {
+    emit(p, "{call} {signature} {callee}({arg_text})");
+    if tail { emit(p, "ret void"); }
+  } else if results == 1 and c_flags != 0 {
+    // One bit is the call's truth (truth_bit), a word only where one is used.
+    let bit = bit_result?(c_flags);
+    let t = if bit { "%c{v}" } else { tmp(p) };
+    emit(p, "{t} = {call} {signature} {callee}({arg_text})");
+    // In tail position: returned as it came when the function returns it as
+    // C does too; else made a word first.
+    if tail and c_flags == p.result_flags { emit(p, "ret {rtype} {t}"); }
+    else {
+      if not bit or tail or p.numbered.has?(v) { c_result_word(p, v, c_flags, t); }
+      if tail { return_word(p, v); }
+    }
+  } else if results == 1 {
+    emit(p, "%v{v} = {call} {signature} {callee}({arg_text})");
+    if tail and p.result_flags != 0 { return_word(p, v); }
+    else if tail { emit(p, "ret {rtype} %v{v}"); }
+  } else {
+    let agg = tmp(p);
+    emit(p, "{agg} = {call} {signature} {callee}({arg_text})");
+    if tail { emit(p, "ret {rtype} {agg}"); }
+    else { for k in 0..results { emit(p, "%v{v + k} = extractvalue {rtype} {agg}, {k}"); } }
+  }
+}
+
+// The low BYTES bytes of a word, as an integer of that width.
+fn narrow(p: Printer, word: Text, bytes: i64) -> Text {
+  if bytes >= 8 { return word; }
+  let t = tmp(p);
+  emit(p, "{t} = trunc i64 {word} to i{bytes * 8}");
+  t
+}
+
+// An integer of BYTES bytes as the word %vV, extended.
+// A word's low BITS, and an integer of BITS zero-extended to the word.
+fn narrow_bits(p: Printer, word: Text, bits: i64) -> Text {
+  if bits >= 64 { return word; }
+  let t = tmp(p);
+  emit(p, "{t} = trunc i64 {word} to i{bits}");
+  t
+}
+fn widen_bits(p: Printer, v: i64, value: Text, bits: i64) {
+  if bits >= 64 { emit(p, "%v{v} = add i64 {value}, 0"); }
+  else { emit(p, "%v{v} = zext i{bits} {value} to i64"); }
+}
+fn widen(p: Printer, v: i64, value: Text, bytes: i64, signed: bool) {
+  if bytes >= 8 { emit(p, "%v{v} = add i64 {value}, 0"); }
+  else { emit(p, "%v{v} = {if signed { "sext" } else { "zext" }} i{bytes * 8} {value} to i64"); }
+}
+
+fn float_intrinsic(p: Printer, v: i64, name: Text, arity: i64) {
+  let ty = value_type(p, view::ty(p.f, v));
+  let suffix = if ty == "float" { "f32" } else { "f64" };
+  let args = loom::text_builder();
+  let types = loom::text_builder();
+  for k in 0..arity {
+    if k > 0 { args.add_text(", "); types.add_text(", "); }
+    args.add_text("{ty} {operand(p, v, k)}");
+    types.add_text(ty);
+  }
+  emit(p, "%v{v} = call {ty} @llvm.{name}.{suffix}({args.finish_text()})");
+  declare_intrinsic(p, "declare {ty} @llvm.{name}.{suffix}({types.finish_text()})");
+}
+
+// ---- calls that follow no convention --------------------------------------------
+
+// Machine code as the target's assembler directives (assembly.logic).
+fn directives(p: Printer, bytes: Text) -> Text {
+  match assembly::machine_directives(p.u.arch, bytes) {
+    Some(text) => text,
+    None => fail "llvm: {p.u.arch} has no machine code",
+  }
+}
+
+// TEXT inside an LLVM string: a quote, a backslash and each control
+// character as \XX.
+fn asm_string(text: Text) -> Text {
+  let b = loom::text_builder();
+  for ch in text {
+    if ch == '"' or ch == '\\' or ch < 32 { b.add_text("\\{hex2(ch as i64)}"); } else { loom::add_byte(b, ch); }
+  }
+  b.finish_text()
+}
+
+fn has_register?(regs: List[i64], r: i64) -> bool {
+  var found = false;
+  for x in regs { if x == r { found = true; } }
+  found
+}
+
+// SHIMCALL: inline assembly whose operands are pinned to the convention's
+// registers. Its bytes, or a call of the symbol, which also changes what a
+// call does (machine.logic: call_changes). A register an argument is in
+// that the call changes is an output too, as LLVM requires; the frame
+// pointer, which LLVM keeps, is saved around the call when it is changed.
+// Each operand is a register's width, a word narrowed to it on a 32-bit
+// target. The stack is aligned for the assembly as for a call, which also
+// keeps LLVM from leaving data below the stack pointer.
+fn print_shim_call(p: Printer, v: i64) {
+  let f = p.f;
+  let arch = p.u.arch;
+  let n = view::nops(f, v);
+  let symbol = view::imm(f, v);
+  let mask = view::imm2(f, v);
+  let ret = view::aux(f, v);
+  let returns = view::ty(f, v) != cop::T_VOID and ret != 255;
+  let changed = List[i64]();
+  for r in 0..64 { if ((mask >> r) & 1) != 0 { changed.push(r); } }
+  if symbol >= 0 {
+    for r in machine::call_changes(arch) { if not has_register?(changed, r) { changed.push(r); } }
+  }
+  let frame = machine::frame_register(arch);
+  let outputs = List[i64]();
+  if returns { outputs.push(ret); }
+  let params = List[i64]();
+  for i in 0..n { params.push(view::pinned_register(f, v, i)); }
+  for r in params { if has_register?(changed, r) and not has_register?(outputs, r) { outputs.push(r); } }
+  let parts = List[Text]();
+  for r in outputs { parts.push("=\{{assembly::constraint_register(arch, r)}}"); }
+  for r in params { parts.push("\{{assembly::constraint_register(arch, r)}}"); }
+  for r in changed {
+    if not has_register?(outputs, r) and r != frame { parts.push("~\{{assembly::constraint_register(arch, r)}}"); }
+  }
+  let coil_body = symbol >= 0 and p.bodies.has?(symbol);
+  for c in assembly::flag_clobbers(arch, coil_body) { parts.push("~\{{c}}"); }
+  parts.push("~\{memory}");
+  let constraints = loom::text_builder();
+  for i in 0..len(parts) { if i > 0 { constraints.add_text(","); } constraints.add_text(parts[i]); }
+  var body = "";
+  if symbol < 0 {
+    let bytes = loom::text_builder();
+    for k in 0..view::inline_count(f, v) { loom::add_byte(bytes, view::inline_byte(f, v, k) as u8); }
+    body = directives(p, bytes.finish_text());
+  } else {
+    let callee = assembly::assembly_symbol(p.u.os, asm_symbol(p.u.names[symbol]));
+    body = match assembly::call_text(arch, callee) { Some(t) => t, None => fail "llvm: {arch} has no calls under a pinned convention" };
+  }
+  if has_register?(changed, frame) {
+    body = match assembly::saving_frame(arch, body) { Some(t) => t, None => fail "llvm: {arch} keeps no frame pointer" };
+  }
+  let bits = machine::register_bits(arch);
+  let word = "i{bits}";
+  let args = loom::text_builder();
+  for i in 0..n {
+    if i > 0 { args.add_text(", "); }
+    let value = ref(p, view::operand(f, v, i));
+    if bits == 64 { args.add_text("i64 {value}"); } else {
+      let t = tmp(p);
+      emit(p, "{t} = trunc i64 {value} to {word}");
+      args.add_text("{word} {t}");
+    }
+  }
+  let asm = "asm sideeffect alignstack \"{asm_string(body)}\", \"{constraints.finish_text()}\"({args.finish_text()})";
+  let nout = len(outputs);
+  if nout == 0 { emit(p, "call void {asm}"); return; }
+  // The result is the first output: the value itself where a register is a
+  // word, else widened back to one.
+  let result = if not returns { "" } else if bits == 64 { "%v{v}" } else { tmp(p) };
+  if nout == 1 {
+    if returns { emit(p, "{result} = call {word} {asm}"); } else { emit(p, "call {word} {asm}"); }
+  } else {
+    let agg = loom::text_builder();
+    agg.add_text("\{");
+    for i in 0..nout { if i > 0 { agg.add_text(", "); } agg.add_text(word); }
+    agg.add_text("}");
+    let agg_type = agg.finish_text();
+    let t = tmp(p);
+    emit(p, "{t} = call {agg_type} {asm}");
+    if returns { emit(p, "{result} = extractvalue {agg_type} {t}, 0"); }
+  }
+  if returns and bits != 64 { emit(p, "%v{v} = zext {word} {result} to i64"); }
+}
+
+// A symbol as inline assembly names it: each $ doubled, since a lone one
+// introduces an operand.
+fn asm_symbol(name: Text) -> Text {
+  let b = loom::text_builder();
+  for ch in name { if ch == '$' { b.add_text("$$"); } loom::add_byte(b, ch); }
+  b.finish_text()
+}
+
+// ---- 128-bit values ----------------------------------------------------------------
+
+fn hex16(n: i64) -> Text {
+  let b = loom::text_builder();
+  var shift = 60;
+  while shift >= 0 {
+    loom::add_byte(b, "0123456789ABCDEF"[(n >> shift) & 15]);
+    shift -= 4;
+  }
+  b.finish_text()
+}
+
+// Value V as CIR type TY: a word widened to 128 bits where that is wanted.
+fn as_type(p: Printer, v: i64, ty: i64) -> Text {
+  let have = view::ty(p.f, v);
+  if have == ty or ty != cop::T_I128 { return ref(p, v); }
+  let t = tmp(p);
+  emit(p, "{t} = zext i64 {ref(p, v)} to i128");
+  t
+}
+
+// The section a function is put in, as LLVM IR writes it.
+fn section_of(lowered: Lowered) -> Text { if lowered.section == "" { "" } else { " section \"{lowered.section}\"" } }
+
+// ---- reference selects -----------------------------------------------------
+
+// How the module's LLVM spells a host reference, when any function of U
+// holds one; "" when none does.
+fn module_reference(u: Unit) -> Text {
+  if holds_references?(u) { hostref::llvm_reference_type(llvm_major()) } else { "" }
+}
+
+// LLVM's WebAssembly backend writes a select of host references as the
+// untyped select (0x1b), which every engine refuses: a select of references
+// must be the typed one (llvm-project issue 206650, open in LLVM 23). The
+// optimizer forms them from branches, an `if` choosing between two
+// externrefs, and the backend writes a branch and a phi correctly; so, as
+// the reference's codegen does after optimizing a wasm module
+// (llvm-branch-reference-selects!), each select of references in IR, the
+// optimized module as LLVM prints it, becomes a branch and a phi again.
+// REFERENCE: how that LLVM spells a host reference.
+fn branch_reference_selects(ir: Text, reference: Text) -> Text {
+  if at_text(ir, 0, "coil.refsel.") >= 0 { fail "llvm: the optimized module already names a block coil.refsel." }
+  let out = loom::text_builder();
+  // The function being read: its lines, and for each of its blocks a select
+  // split, the block it was and the join its way out now leaves from.
+  let body = List[Text]();
+  let was = List[Text]();
+  let now = List[Text]();
+  var inside = false;
+  var label = "";
+  var current = "";
+  var made = 0;
+  for line in lines(ir) {
+    if not inside {
+      out.add_text(line);
+      out.add_text("\n");
+      if starts_with?(line, "define ") and ends_with?(line, "\{") {
+        inside = true;
+        label = entry_label(line);
+        current = label;
+      }
+      continue;
+    }
+    if line == "}" {
+      if current != label { was.push(label); now.push(current); }
+      for b in body {
+        out.add_text(if at_text(b, 0, " = phi ") >= 0 { joined_phi(b, was, now) } else { b });
+        out.add_text("\n");
+      }
+      out.add_text("}\n");
+      body.truncate(0);
+      was.truncate(0);
+      now.truncate(0);
+      inside = false;
+      continue;
+    }
+    match block_label(line) {
+      Some(name) => {
+        if current != label { was.push(label); now.push(current); }
+        label = name;
+        current = name;
+        body.push(line);
+        continue;
+      }
+      None => {}
+    }
+    match reference_select(line, reference) {
+      Some(sel) => {
+        let base = "coil.refsel.{made}";
+        made += 1;
+        body.push("  br i1 {sel.condition}, label %{base}.then, label %{base}.else");
+        body.push("{base}.then:");
+        body.push("  br label %{base}.join");
+        body.push("{base}.else:");
+        body.push("  br label %{base}.join");
+        body.push("{base}.join:");
+        body.push("  {sel.name} = phi {reference} [ {sel.left}, %{base}.then ], [ {sel.right}, %{base}.else ]");
+        current = "%{base}.join";
+      }
+      None => body.push(line),
+    }
+  }
+  if inside { fail "llvm: the optimized module ends inside a function" }
+  out.finish_text()
+}
+
+// A select of host references: what it is named, its condition and the two
+// references it chooses between.
+record ReferenceSelect { name: Text, condition: Text, left: Text, right: Text }
+
+// LINE as a select of references: `  %x = select i1 C, REF A, REF B`, and
+// what LLVM attaches after it (`, !dbg !7`).
+fn reference_select(line: Text, reference: Text) -> Option[ReferenceSelect] {
+  let marker = " = select i1 ";
+  let at = at_text(line, 0, marker);
+  if at < 0 { return None; }
+  let typed = ", {reference} ";
+  let start = at + len(marker);
+  let first = at_text(line, start, typed);
+  if first < 0 { return None; }
+  let second = at_text(line, first + len(typed), typed);
+  if second < 0 { return None; }
+  let tail = at_text(line, second + len(typed), ", !");
+  let end = if tail < 0 { len(line) } else { tail };
+  Some(ReferenceSelect { name: trimmed(loom::slice_text(line, 0, at)),
+                         condition: loom::slice_text(line, start, first),
+                         left: loom::slice_text(line, first + len(typed), second),
+                         right: loom::slice_text(line, second + len(typed), end) })
+}
+
+// The block LINE begins, as a phi names it (`%b3`, `%5`, `%"a b"`), when it
+// is a label.
+fn block_label(line: Text) -> Option[Text] {
+  if len(line) == 0 or line[0] == ' ' or line[0] == ';' { return None; }
+  if line[0] == '"' {
+    var close = -1;
+    for i in 1..len(line) { if close < 0 and line[i] == '"' { close = i; } }
+    if close < 0 or close + 1 >= len(line) or line[close + 1] != ':' { return None; }
+    return Some("%{loom::slice_text(line, 0, close + 1)}");
+  }
+  var colon = -1;
+  for i in 0..len(line) { if colon < 0 and line[i] == ':' { colon = i; } }
+  if colon <= 0 { return None; }
+  Some("%{loom::slice_text(line, 0, colon)}")
+}
+
+// The entry block of the function DEFINE begins, as a phi names it when it
+// has no label: LLVM numbers it after the parameters it numbers.
+fn entry_label(define: Text) -> Text {
+  // The parameters: after the function's name, which LLVM quotes when it
+  // must (a quote inside is written \22).
+  var at = at_text(define, 0, "@");
+  if at < 0 { fail "llvm: a definition with no name: {define}" }
+  at += 1;
+  if at < len(define) and define[at] == '"' {
+    at += 1;
+    while at < len(define) and define[at] != '"' { at += 1; }
+    at += 1;
+  } else {
+    while at < len(define) and define[at] != '(' { at += 1; }
+  }
+  if at >= len(define) or define[at] != '(' { fail "llvm: a definition whose parameters cannot be found: {define}" }
+  var depth = 0;
+  var quoted = false;
+  var numbered = 0;
+  var i = at;
+  var done = false;
+  while not done and i < len(define) {
+    let ch = define[i];
+    if quoted { if ch == '"' { quoted = false; } }
+    else if ch == '"' { quoted = true; }
+    else if ch == '(' { depth += 1; }
+    else if ch == ')' { depth -= 1; if depth == 0 { done = true; } }
+    else if ch == '%' and depth == 1 {
+      var j = i + 1;
+      while j < len(define) and define[j] >= '0' and define[j] <= '9' { j += 1; }
+      if j > i + 1 and j < len(define) and (define[j] == ',' or define[j] == ')') { numbered += 1; }
+    }
+    i += 1;
+  }
+  "%{numbered}"
+}
+
+// A phi of LINE with each block in WAS that a select split named by the
+// join in NOW its way out leaves from.
+fn joined_phi(line: Text, was: List[Text], now: List[Text]) -> Text {
+  var t = line;
+  for k in 0..len(was) { t = replaced(t, ", {was[k]} ]", ", {now[k]} ]"); }
+  t
+}
+
+// T with every PART in it written WITH.
+fn replaced(t: Text, part: Text, with: Text) -> Text {
+  let found = at_text(t, 0, part);
+  if found < 0 { return t; }
+  let b = loom::text_builder();
+  var from = 0;
+  var at = found;
+  while at >= 0 {
+    b.add_text(loom::slice_text(t, from, at));
+    b.add_text(with);
+    from = at + len(part);
+    at = at_text(t, from, part);
+  }
+  b.add_text(loom::slice_text(t, from, len(t)));
+  b.finish_text()
+}
+
+// Where PART is in T at or after FROM, or -1.
+fn at_text(t: Text, from: i64, part: Text) -> i64 {
+  var i = from;
+  while i + len(part) <= len(t) {
+    var same = true;
+    var j = 0;
+    while same and j < len(part) { if t[i + j] != part[j] { same = false; } j += 1; }
+    if same { return i; }
+    i += 1;
+  }
+  -1
+}
+
+fn trimmed(t: Text) -> Text {
+  var lo = 0;
+  var hi = len(t);
+  while lo < hi and t[lo] == ' ' { lo += 1; }
+  while hi > lo and t[hi - 1] == ' ' { hi -= 1; }
+  loom::slice_text(t, lo, hi)
+}
+
+// ---- partitions ------------------------------------------------------------
+
+// The symbols a function's code names: those its IR refers to (a call's
+// callee, an address taken) and those only its assembly names (a call under
+// a pinned convention, a trampoline's body), which no declaration serves
+// and no copy inlines.
+record References { ir: List[i64], asm: List[i64], looped: List[i64], loops: bool }
+
+// LOOPED: the functions it calls inside a loop, which each turn of the loop
+// runs; LOOPS, whether it has a loop. A loop is the blocks from where a
+// branch back goes to the branch, in the order lowering makes blocks, a
+// loop's head before its body.
+fn references(u: Unit, lowered: Lowered) -> References {
+  let r = References { ir: List[i64](), asm: List[i64](), looped: List[i64](), loops: false };
+  match lowered.trampoline { Some(t) => r.asm.push(t.impl), None => {} }
+  let f = lowered.body;
+  for v in 0..view::value_count(f) {
+    let op = view::op(f, v);
+    if op == ops::SYM { r.ir.push(view::imm(f, v)); }
+    else if op == ops::CALL or op == ops::TAILCALL {
+      let symbol = view::imm(f, v);
+      if symbol >= 0 and symbol < len(u.names) { r.ir.push(symbol); }
+    }
+    else if op == ops::SHIMCALL {
+      let symbol = view::imm(f, v);
+      if symbol >= 0 { r.asm.push(symbol); }
+    }
+  }
+  // Each block's loop depth, by the branches back.
+  let blocks = view::block_count(f);
+  let depth = List[i64]();
+  for _ in 0..blocks + 1 { depth.push(0); }
+  for b in 0..blocks {
+    let t = view::term(f, b);
+    if t >= 0 {
+      for k in 0..view::targets(f, t) {
+        let to = view::target(f, t, k);
+        if to <= b {
+          r.loops = true;
+          depth.set_at(to, depth[to] + 1);
+          depth.set_at(b + 1, depth[b + 1] - 1);
+        }
+      }
+    }
+  }
+  var level = 0;
+  for b in 0..blocks {
+    level += depth[b];
+    if level > 0 {
+      for k in view::block_first(f, b)..view::block_end(f, b) {
+        let v = view::inst(f, k);
+        let op = view::op(f, v);
+        if op == ops::CALL or op == ops::TAILCALL {
+          let symbol = view::imm(f, v);
+          if symbol >= 0 and symbol < len(u.names) { r.looped.push(symbol); }
+        }
+      }
+    }
+  }
+  r
+}
+
+// The instructions of a function's body, as lowered.
+fn instruction_count(f: cir::Func) -> i64 {
+  var n = 0;
+  for b in 0..view::block_count(f) { n += view::block_end(f, b) - view::block_first(f, b); }
+  n
+}
+
+// The functions' indexes in the order partitions are cut from
+// (partitions.logic: placed_before?), by where each is in the source, merged
+// in runs.
+fn placed_order(sources: List[i64], ats: List[i64], names: List[Text]) -> List[i64] {
+  let n = len(names);
+  var from = List[i64]();
+  for i in 0..n { from.push(i); }
+  var width = 1;
+  while width < n {
+    let into = List[i64]();
+    var lo = 0;
+    while lo < n {
+      let mid = if lo + width < n { lo + width } else { n };
+      let hi = if lo + 2 * width < n { lo + 2 * width } else { n };
+      var a = lo;
+      var b = mid;
+      while a < mid or b < hi {
+        if b >= hi or (a < mid and not partitions::placed_before?(sources[from[b]], ats[from[b]], names[from[b]],
+                                                                  sources[from[a]], ats[from[a]], names[from[a]])) {
+          into.push(from[a]);
+          a += 1;
+        }
+        else { into.push(from[b]); b += 1; }
+      }
+      lo = hi;
+    }
+    from = into;
+    width = width * 2;
+  }
+  from
+}
+
+// The functions in the order the cut takes them (partitions.logic:
+// root_first?, follows_user?): from each root in PLACED order, then from each
+// function not yet taken, what it uses before what it uses after, depth
+// first, each where its first user put it.
+fn call_order(u: Unit, refs: List[References], func_index: Map[i64, i64], users: List[i64], placed: List[i64]) -> List[i64] {
+  let out = List[i64]();
+  let seen = Map[i64, bool]();
+  let stack = List[i64]();
+  let roots = List[i64]();
+  for i in placed { if partitions::root_first?(users[i]) { roots.push(i); } }
+  for i in placed { roots.push(i); }
+  for root in roots {
+    stack.push(root);
+    while len(stack) > 0 {
+      let i = stack.pop();
+      if not seen.has?(i) {
+        seen.put(i, true);
+        out.push(i);
+        let uses = refs[i].ir;
+        var k = len(uses) - 1;
+        while k >= 0 {
+          match func_index.find(uses[k]) {
+            Some(j) => if not seen.has?(j) and partitions::follows_user?(u.funcs[j].machine != "", loom::some?(u.funcs[j].trampoline)) { stack.push(j); },
+            None => {}
+          }
+          k -= 1;
+        }
+      }
+    }
+  }
+  out
+}
+
+// The program U as COUNT modules optimized at LEVEL, as partitions.logic
+// cuts it: each defines a contiguous run of its functions in call order, of
+// about equal weight, and then the functions its own draw to it (users_home);
+// and the data its functions are first to use. Each copies what it may
+// inline from the others (copied?, datum_copied?), and what those copies use
+// in turn, and declares the rest. A local definition another module uses is
+// promoted (partition_binding). Each module needs only the program and
+// these, not another module.
+fn partition_plans(u: Unit, count: i64, level: i64) -> List[Plan] {
+  let n = len(u.funcs);
+  let func_index = Map[i64, i64]();
+  for i in 0..n { func_index.put(u.funcs[i].symbol, i); }
+  let datum_index = Map[i64, i64]();
+  for i in 0..len(u.data) { datum_index.put(u.data[i].symbol, i); }
+  // Each function's weight, what it names, and where it is.
+  let weights = List[i64]();
+  let refs = List[References]();
+  let sources = List[i64]();
+  let ats = List[i64]();
+  let names = List[Text]();
+  var total = 0;
+  for l in u.funcs {
+    let w = partitions::partition_weight(instruction_count(l.body));
+    weights.push(w);
+    total += w;
+    refs.push(references(u, l));
+    let placed = not loom::null?(l.at) and l.at.source >= 0;
+    sources.push(if placed { l.at.source } else { -1 });
+    ats.push(if placed { l.at.lo } else { 0 });
+    names.push(u.names[l.symbol]);
+  }
+  // The functions that use each function, and those data point to.
+  let callers = List[List[i64]]();
+  let users = List[i64]();
+  let pinned = Map[i64, bool]();
+  for _ in 0..n { callers.push(List[i64]()); users.push(0); }
+  for i in 0..n {
+    for s in refs[i].ir {
+      match func_index.find(s) { Some(j) => if j != i { callers[j].push(i); users.set_at(j, users[j] + 1); }, None => {} }
+    }
+  }
+  for d in u.data {
+    for s in d.pointees {
+      match func_index.find(s) { Some(j) => { pinned.put(j, true); users.set_at(j, users[j] + 1); }, None => {} }
+    }
+  }
+  // The cut: in call order, each module takes functions until it weighs its
+  // share (partition_after); the last takes the rest.
+  let owner = List[i64]();
+  let loads = List[i64]();
+  for _ in 0..n { owner.push(-1); }
+  for _ in 0..count { loads.push(0); }
+  var current = 0;
+  let order = call_order(u, refs, func_index, users, placed_order(sources, ats, names));
+  for i in order {
+    current = partitions::partition_after(loads[current], weights[i], total, current, count);
+    owner.set_at(i, current);
+    loads.set_at(current, loads[current] + weights[i]);
+  }
+  // What a loop runs: a function with a loop, one called inside a loop,
+  // and what those call.
+  let looping = Map[i64, bool]();
+  let stack = List[i64]();
+  for i in 0..n {
+    if refs[i].loops { stack.push(i); }
+    for s in refs[i].looped { match func_index.find(s) { Some(j) => stack.push(j), None => {} } }
+  }
+  while len(stack) > 0 {
+    let j = stack.pop();
+    if not looping.has?(j) {
+      looping.put(j, true);
+      for s in refs[j].ir { match func_index.find(s) { Some(t) => stack.push(t), None => {} } }
+    }
+  }
+  // Each function its users draw to their module (drawn?, users_home), while
+  // that has room (holds?), until none moves. One data point to stays where
+  // it was cut.
+  var moved = true;
+  var passes = 0;
+  while moved and passes <= n {
+    moved = false;
+    passes += 1;
+    for j in order {
+      if not pinned.has?(j) and partitions::drawn?(looping.has?(j)) {
+        let homes = List[i64]();
+        for c in callers[j] { homes.push(owner[c]); }
+        let to = partitions::users_home(homes, owner[j]);
+        if to != owner[j] and partitions::holds?(loads[to] + weights[j], total, count) {
+          loads.set_at(owner[j], loads[owner[j]] - weights[j]);
+          loads.set_at(to, loads[to] + weights[j]);
+          owner.set_at(j, to);
+          moved = true;
+        }
+      }
+    }
+  }
+  // Each datum's home: the first module whose own functions use it.
+  let data_users = List[List[i64]]();
+  for _ in 0..len(u.data) { data_users.push(List[i64]()); }
+  for i in 0..n {
+    for s in refs[i].ir { match datum_index.find(s) { Some(d) => data_users[d].push(owner[i]), None => {} } }
+  }
+  let home = List[i64]();
+  for d in 0..len(u.data) { home.push(partitions::datum_home(data_users[d])); }
+  // Each module's definitions and what it copies, and which definitions
+  // another module uses. What the module uses is taken in the order it is
+  // reached, each with how many copies it is reached through (DEPTH), so a
+  // function is first met where it is nearest (copy_limit).
+  let elsewhere = Map[i64, bool]();
+  let plans = List[Plan]();
+  let bound = Map[i64, i64]();
+  for k in 0..count {
+    let plan = Plan { weight: 0, whole: false, funcs: Map[i64, bool](), func_copies: Map[i64, bool](), data: Map[i64, bool](),
+                      data_copies: Map[i64, bool](), func_index: func_index, datum_index: datum_index, bound: bound };
+    let work = List[i64]();
+    let depths = List[i64]();
+    let met = Map[i64, bool]();
+    for i in 0..n {
+      if owner[i] == k {
+        plan.funcs.put(i, true);
+        plan.weight += weights[i];
+        for s in refs[i].ir { work.push(s); depths.push(0); }
+        for s in refs[i].asm { note_asm_use(func_index, owner, k, s, elsewhere); }
+      }
+    }
+    for d in 0..len(u.data) {
+      if home[d] == k {
+        plan.data.put(d, true);
+        for s in u.data[d].pointees { work.push(s); depths.push(0); }
+      }
+    }
+    var next = 0;
+    while next < len(work) {
+      let s = work[next];
+      let depth = depths[next];
+      next += 1;
+      if not met.has?(s) {
+        met.put(s, true);
+        match func_index.find(s) {
+          Some(i) => if owner[i] != k {
+            elsewhere.put(s, true);
+            let l = u.funcs[i];
+            if partitions::copied?(weights[i], partitions::copy_limit(level, depth), l.inline, l.machine != "", loom::some?(l.trampoline), l.section != "") {
+              plan.func_copies.put(i, true);
+              plan.weight += weights[i];
+              for t in refs[i].ir { work.push(t); depths.push(depth + 1); }
+              for t in refs[i].asm { note_asm_use(func_index, owner, k, t, elsewhere); }
+            }
+          },
+          None => match datum_index.find(s) {
+            Some(d) => if home[d] != k {
+              elsewhere.put(s, true);
+              if partitions::datum_copied?(u.data[d].writable) {
+                plan.data_copies.put(d, true);
+                for t in u.data[d].pointees { work.push(t); depths.push(depth + 1); }
+              }
+            },
+            None => {}
+          },
+        }
+      }
+    }
+    plans.push(plan);
+  }
+  // How each definition is bound. Machine code and a trampoline are always
+  // the object's external symbols (print_function writes them so).
+  for l in u.funcs {
+    let fixed = l.machine != "" or loom::some?(l.trampoline);
+    let b = if fixed { 0 } else { match u.binding.find(l.symbol) { Some(x) => x, None => 0 } };
+    bound.put(l.symbol, partitions::partition_binding(b, elsewhere.has?(l.symbol)));
+  }
+  for d in u.data { bound.put(d.symbol, partitions::partition_binding(bound_datum(u, d), elsewhere.has?(d.symbol))); }
+  plans
+}
+
+// A function module K's assembly calls, which the linker must find outside
+// K's object when another module defines it.
+fn note_asm_use(func_index: Map[i64, i64], owner: List[i64], k: i64, s: i64, elsewhere: Map[i64, bool]) {
+  match func_index.find(s) { Some(i) => if owner[i] != k { elsewhere.put(s, true); }, None => {} }
+}
+
+// The order PLANS' modules are printed and compiled in (partitions.logic:
+// started_before?).
+fn started_order(plans: List[Plan]) -> List[i64] {
+  let order = List[i64]();
+  for k in 0..len(plans) {
+    var at = len(order);
+    order.push(k);
+    while at > 0 and partitions::started_before?(plans[k].weight, plans[order[at - 1]].weight) {
+      order.set_at(at, order[at - 1]);
+      at -= 1;
+    }
+    order.set_at(at, k);
+  }
+  order
+}

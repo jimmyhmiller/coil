@@ -1,0 +1,2994 @@
+// Lowering: checked functions become CIR, the IR every backend reads.
+//
+// CIR's integers are 64-bit words kept extended from their type's width, so
+// an operation that can carry past the width is followed by an extension.
+// A scalar is a CIR value; an aggregate (struct, sum, slice, array) is the
+// address of its bytes. Whoever keeps an aggregate copies it into storage of
+// its own: a local's slot, a field, an argument. Scalar locals are CIR
+// variables, from which CIR builds the phis; a local whose address is taken,
+// or that holds an aggregate, lives in a slot in the frame.
+use rewrite.model *;
+use rewrite.load *;
+use rewrite.types *;
+use rewrite.host (starts_with?);
+use rewrite.abi *;
+use rewrite.ownership as ownership;
+use rewrite.check (expr, plain_value?, computes?, expr_children);
+use rewrite.storage as storage;
+use declarative.view as view;
+use rewrite.abi as abi;
+use rewrite.primitive-rules *;
+use rewrite.primitive-table as table;
+use native.cir as cir;
+use native.cir-ops as cop;
+use rewrite.inline-ir as inline;
+use rewrite.machine as machine;
+use rewrite.diag (Sources, new_sources, source_of);
+use rewrite.debuginfo-rules as debug_rules;
+use rewrite.matching as matching;
+use rewrite.target as targets;
+use rewrite.inlining as inlining;
+use rewrite.sanitize as sanitize;
+use rewrite.wide as wide;
+use rewrite.big as big;
+use rewrite.lanes-lower as lanes;
+
+// What lowering produces: functions and data under symbols, numbered in
+// the order they were first named.
+record Unit {
+  // The architecture and operating system it is for: the target's, or for
+  // code the compiler runs, the host's.
+  arch: Text,
+  os: Text,
+  // The triple an LLVM module of it declares (objects.logic: object_triple
+  // completes it for the target machine).
+  triple: Text,
+  // Compiled to be looked at as it runs (debuginfo.loom): each expression's
+  // code says where in the source it came from, and each local the program
+  // names is where a debugger finds it.
+  debug: bool,
+  // Whether the backend says where it keeps the values of the locals no
+  // assignment changes, which then need no frame object (the native
+  // backend's quick plan does; LLVM is told of frame objects).
+  debug_follows: bool,
+  // For debug information: the sources places are in, the unit's name (the
+  // file compiled, as named) and the directory it was compiled in.
+  sources: Sources,
+  debug_name: Text,
+  debug_dir: Text,
+  // How each symbol it defines is bound in its object, when not external:
+  // 1 local, 2 weak (units.logic: binding); and the statics of generics'
+  // instances, which a prebuilt unit and its consumer share.
+  binding: Map[i64, i64],
+  instance_statics: Map[i64, bool],
+  // Code a JIT session already loaded: each symbol it defines, by name. A
+  // def's storage there is that def's, named, never laid out again; DEFS is
+  // the storage of each def this unit lays out.
+  outside: Map[Text, i64],
+  defs: List[i64],
+  // The static cells of functions it lays out (lower: EStatic), which a JIT
+  // session publishes with its code.
+  cells: List[i64],
+  // Code the compiler runs while compiling (a comptime, a metaprogram): its
+  // divisions check for zero, which there is a mistake in the program.
+  compile_time: bool,
+  // A provider image (artifacts.loom): compile-time code built ahead of
+  // time into a library. Its calls of the compiler's host operations go
+  // through a slot each, coil.host-slot.OP, that the loader fills with the
+  // operation's address; SLOTS, the slot of each operation by its name.
+  host_slots: bool,
+  slots: Map[Text, i64],
+  // In a provider image, the syntax its code holds (a template, a quoted
+  // form): each in a slot of its own, coil.syntax-slot.K, which the loader
+  // fills with the node made again from where it was written.
+  syntax_nodes: List[Syntax],
+  // Whether a call of a small :inline (Always) function is lowered as its
+  // body (inlining.logic); the LLVM path leaves inlining to LLVM.
+  leaf_inlining: bool,
+  // Whether LLVM prints it: the vector operations LLVM has instructions for
+  // are then given to it as LLVM's own (vector-ir.logic), each a function of
+  // IR_FUNCTIONS, which the printer writes as they are.
+  vector_ir: bool,
+  ir_functions: List[IrFunction],
+  ir_declares: List[Text],
+  // The sanitizer it is built with: what the LLVM printer marks functions
+  // for, and under "undefined", what lowering checks (sanitize.logic).
+  sanitizer: Text,
+  // The function each is lowered into, again and again: what is kept of one
+  // is a copy at its size (cir: copy-finished!), without the growing room
+  // and the variable tables lowering needed.
+  scratch: cir::Func,
+  names: List[Text],
+  ids: Map[Text, i64],
+  funcs: List[Lowered],
+  data: List[Datum],
+  // Whether each symbol is defined outside the unit.
+  external: List[bool],
+  strings: Map[Text, i64],
+  // Coil functions whose address is taken for a C function pointer, which
+  // need an entry that receives their values as C passes them.
+  entries: List[Entry],
+  entry_symbols: Map[Text, bool],
+  // What must be in the object whatever calls it: main, the entries C calls
+  // by name, the bodies trampolines call.
+  roots: List[i64],
+}
+
+// A function written in LLVM IR, for the LLVM printer alone: its symbol,
+// result type, parameters and body.
+record IrFunction { symbol: i64, ret: Text, params: Text, body: Text }
+
+// A function as the backends take it: its CIR, or for machine code, its
+// parameters alone and the bytes it is (and whether a return follows them).
+record Lowered { symbol: i64, body: cir::Func, name: Text, results: List[i64], machine: Text, returns: bool,
+                 trampoline: Option[Trampoline], inline: Text,
+                 // The object section it is put in ("": the backend's own).
+                 section: Text,
+                 // For a debugger: where the function is defined, and the
+                 // locals it names.
+                 at: Syntax, vars: List[DebugVar],
+                 // A function C calls (an entry, machine code): its result as
+                 // C has it, as an argument's flags say (param_flags; 0, a
+                 // whole word); a Coil function's, a bool's one bit
+                 // (coil_result_flags). Each call's result in its body,
+                 // likewise, by the call's value. A code generator that types
+                 // values as C does (llvm.loom) reads them.
+                 result_flags: i64, c_results: Map[i64, i64],
+                 // The CIR values that are (nonnull T) pointers, a parameter
+                 // or what a load read, and each call's arguments that are,
+                 // by their place among its arguments: LLVM is told they are
+                 // never 0, as the reference tells it (codegen.coil:
+                 // cg-nonnull-at!, cg-mark-nonnull-load!).
+                 nonnull: Map[i64, bool], nonnull_calls: Map[i64, List[i64]],
+                 // For a debugger: the CIR values whose places the backend
+                 // follows as it compiles (DebugVar.follow).
+                 follow: List[i64] }
+
+// A local a debugger is told of: its name and type, the frame object it is
+// in, where it is declared, and the CIR values from whose code on it holds
+// its value until its scope ends (END -1: the end of the function). A
+// parameter holds its value throughout. A local no assignment changes, as
+// the reference's native lowering describes one (dbg-bind!), is in no frame
+// object (SLOT -1): it is a constant (CONSTANT), or the value the function's
+// FOLLOW-th followed CIR value is, wherever the backend keeps that.
+record DebugVar { name: Text, ty: Type, slot: i64, at: Syntax, start: i64, end: i64, param: bool,
+                  follow: i64, constant: Option[i64] }
+
+// The entry of a function with a Coil body under a pinned convention: it
+// moves the arguments from the registers PARAMS into C's, calls the body
+// (IMPL, compiled for C), and moves C's result into RET (-1: none).
+record Trampoline { impl: i64, params: List[i64], ret: i64 }
+// Data under a symbol; eight bytes at each of `pointers` hold the address
+// of the symbol beside it in `pointees`.
+// EXPORTED: its symbol is one C code names (alloc-static ... :as), seen
+// outside the object.
+record Datum { symbol: i64, bytes: Text, align: i64, writable: bool, pointers: List[i64], pointees: List[i64], exported: bool }
+
+fn new_unit() -> Unit {
+  Unit { debug: false, sources: new_sources(), debug_name: "", debug_dir: "", binding: Map[i64, i64](), instance_statics: Map[i64, bool](), outside: Map[Text, i64](), defs: List[i64](), cells: List[i64](), arch: host_arch(), os: host_os(), triple: targets::host_object_triple(), compile_time: false, host_slots: false, slots: Map[Text, i64](), syntax_nodes: List[Syntax](), leaf_inlining: true, debug_follows: false, vector_ir: false, ir_functions: List[IrFunction](), ir_declares: List[Text](), sanitizer: "none", scratch: loom::raw(`cir/Func::new`()), names: List[Text](), ids: Map[Text, i64](), funcs: List[Lowered](),
+         data: List[Datum](), external: List[bool](), strings: Map[Text, i64](),
+         entries: List[Entry](), entry_symbols: Map[Text, bool](), roots: List[i64]() }
+}
+
+fn symbol_id(u: Unit, name: Text) -> u32 {
+  match u.ids.find(name) {
+    Some(id) => id as u32,
+    None => {
+      let id = len(u.names);
+      u.names.push(name);
+      u.ids.put(name, id);
+      u.external.push(true);
+      id as u32
+    }
+  }
+}
+
+// The symbol of a string literal's bytes, one per distinct text. Every
+// literal ends in a NUL byte, as the reference lays them out, so a slice
+// literal's data is a C string too (its length does not count the NUL).
+fn string_symbol(u: Unit, text: Text, terminated: bool) -> u32 {
+  let key = text;
+  match u.strings.find(key) {
+    Some(id) => id as u32,
+    None => {
+      let id = symbol_id(u, "coil.str.{len(u.data)}");
+      u.external.set_at(id as i64, false);
+      let bytes = loom::concat(text, "\0");
+      u.data.push(Datum { symbol: id as i64, bytes: bytes, align: 1, writable: false,
+                          pointers: List[i64](), pointees: List[i64](), exported: false });
+      u.strings.put(key, id as i64);
+      id
+    }
+  }
+}
+
+// A loop's or block's blocks, and how many cleanups were running when it was
+// entered: a jump to it runs the ones begun since.
+record Jump { head: u32, exit: u32, result: u32, has_result: bool, depth: i64 }
+
+record Lx {
+  u: Unit,
+  c: Compiler,
+  f: cir::Func,
+  // A scalar local's CIR variable, or a memory local's slot.
+  vars: Map[i64, i64],
+  slots: Map[i64, i64],
+  // For a debugger: the frame object a scalar local a debugger is told of
+  // is written to whenever it is given a value. The local is its variable,
+  // kept in a register; the debugger reads the copy (as the reference's
+  // native backend spills a named local's value, never reloading it).
+  shadows: Map[i64, i64],
+  // Whether each (mut x) local decided so far is kept in a register though
+  // its address is taken (decide_cells).
+  cells: Map[i64, bool],
+  // The value each local that is never assigned holds (hold_scalar).
+  values: Map[i64, i64],
+  // For a debugger: the CIR values the backend is to say the places of
+  // (Lowered.follow).
+  follow: List[i64],
+  jumps: Map[i64, Jump],
+  // The cleanups of the defers and owners control is inside, outermost first.
+  cleanups: List[Expr],
+  // Each owner local's flag: a variable that is 1 while it holds a value.
+  flags: Map[i64, i64],
+  // Where the result goes when it is returned through memory.
+  sret: u32,
+  result: Type,
+  // The calls in tail position, by their expressions' handles: made as tail
+  // calls when nothing is left to do after them (the backend makes one an
+  // ordinary call again when the frame must outlive it).
+  tails: Map[i64, bool],
+  // The results of the C calls made, as C has them (Lowered.c_results).
+  c_results: Map[i64, i64],
+  // What is never 0, and each call's arguments that are (Lowered.nonnull).
+  nonnull: Map[i64, bool],
+  nonnull_calls: Map[i64, List[i64]],
+  // Set for the one call being made in tail position.
+  tail_now: bool,
+  // Leaf inlining (inlining.logic): how deep inlined bodies are here, what
+  // the function has left of its budget, and the functions being inlined.
+  inline_depth: i64,
+  inline_budget: i64,
+  inline_active: List[Text],
+  // For a debugger: the locals it is told of (DebugVar); the source the
+  // code made now is said to come from (-1 for none yet) and where in it
+  // (debug_place).
+  debug_vars: List[DebugVar],
+  debug_source: i64,
+  debug_lo: i64,
+  // For a debugger: the call being made that never returns, whose end is
+  // said to come from it (debuginfo.logic: diverging_call?); null for none.
+  never_at: Syntax,
+  // The function's symbol, and how many of its statics are named: a static
+  // with no name of its own is the function's Kth (static_name); whether
+  // the function is a generic's instance.
+  symbol: Text,
+  statics: i64,
+  instance: bool,
+}
+
+// ---- programs ------------------------------------------------------------------
+
+// The host's architecture and operating system (target.logic).
+fn host_arch() -> Text { match targets::target_arch(targets::host_triple()) { Some(a) => a, None => fail "the host triple names no architecture" } }
+fn host_os() -> Text { match targets::target_os(targets::host_triple(), "macosx") { Some(o) => o, None => fail "the host triple names no operating system" } }
+
+fn lower_program(c: Compiler, leaf_inlining: bool) -> Unit {
+  let u = new_unit();
+  u.debug = c.debug_info;
+  u.sources = c.sources;
+  u.arch = c.target_arch;
+  u.os = c.target_os;
+  if c.target != "" { u.triple = c.target; }
+  u.leaf_inlining = leaf_inlining;
+  u.debug_follows = leaf_inlining;
+  u.vector_ir = not leaf_inlining;
+  u.sanitizer = c.sanitizer;
+  var i = 0;
+  while i < len(c.instances) {
+    lower_function(u, c, c.instances[i]);
+    i += 1;
+  }
+  lower_entries(u, c);
+  // Each export-c's C symbol: an entry that receives its values as C does.
+  for e in c.exported {
+    lower_entry_as(u, c, e.func, e.symbol, false);
+    u.roots.push(symbol_id(u, e.symbol) as i64);
+  }
+  u
+}
+
+fn cir_type(t: Type) -> i64 {
+  match t {
+    TFloat(bits) => if bits == 32 { cop::T_F32 } else { cop::T_F64 },
+    TInt(bits, _) => if bits > 64 { cop::T_I128 } else { cop::T_I64 },
+    TExternRef => cop::T_REF,
+    TVoid => cop::T_VOID,
+    TNever => cop::T_VOID,
+    _ => cop::T_I64,
+  }
+}
+
+fn aggregate?(t: Type) -> bool { not is_scalar(t) and not is_void(t) and not is_never(t) }
+
+// A local needs a slot when it holds an aggregate or its address is taken,
+// unless that address is only where load and store! find it (Lx.cells).
+fn in_memory?(lx: Lx, l: Local) -> bool {
+  let register = match lx.cells.find(l.id) { Some(r) => r, None => false };
+  (l.addressed and not register) or aggregate?(l.ty)
+}
+
+// Which (mut x) locals bound in BODY, the scope of a let of one that may
+// live in a register, do (storage.logic: cell_in_register?): those each of
+// whose addresses is a load or store! of it (cell_use) where a value is
+// made, not a place. A local is used only in its scope, so the locals bound
+// in BODY are decided too, and a let among them looks no further; a
+// function with no such let is not looked at, as the reference's
+// scan-let-lazily! has it.
+fn decide_cells(lx: Lx, body: Expr) {
+  let uses = Map[i64, i64]();
+  let direct = Map[i64, i64]();
+  let locals = Map[i64, Local]();
+  count_cell_uses(body, false, uses, direct, locals);
+  for l in loom::map_values(locals) {
+    if not lx.cells.has?(l.id) {
+      lx.cells.put(l.id, storage::cell_in_register?(l, count_of(uses, l.id), count_of(direct, l.id)));
+    }
+  }
+}
+
+// In E (a place where PLACE), each use of a local's address, and those of
+// them that are its cell's reads and writes.
+fn count_cell_uses(e: Expr, place: bool, uses: Map[i64, i64], direct: Map[i64, i64], locals: Map[i64, Local]) {
+  match e.kind {
+    EAddr(l) => { uses.put(l.id, count_of(uses, l.id) + 1); locals.put(l.id, l); }
+    // take!'s address of a local: a use no load or store! makes.
+    EMoveOut(l) => { uses.put(l.id, count_of(uses, l.id) + 1); locals.put(l.id, l); }
+    _ => {}
+  }
+  if not place {
+    match storage::cell_use(e) { Some(l) => direct.put(l.id, count_of(direct, l.id) + 1), None => {} }
+  }
+  // What an address is taken of, or assigned, is a place; so is a member
+  // of a place.
+  match e.kind {
+    EAddrOf(p) => count_cell_uses(p, true, uses, direct, locals),
+    EAssign(p, v) => { count_cell_uses(p, true, uses, direct, locals); count_cell_uses(v, false, uses, direct, locals); }
+    EMember(b, _) => count_cell_uses(b, place, uses, direct, locals),
+    _ => for x in expr_children(e) { count_cell_uses(x, false, uses, direct, locals); },
+  }
+}
+
+fn count_of(m: Map[i64, i64], id: i64) -> i64 { match m.find(id) { Some(n) => n, None => 0 } }
+
+fn none() -> u32 { cir::none() }
+
+fn lower_function(u: Unit, c: Compiler, func: Func) {
+  // A freestanding reset entry is the image's _start (machine.logic).
+  let reset = func.kind == "defn" and is_reset_convention(defcc_convention(c, func.cc));
+  lower_function_as(u, c, func, if reset { machine::reset_symbol() } else { func.symbol }, false);
+}
+
+fn is_reset_convention(conv: Option[Convention]) -> bool {
+  match conv { Some(cv) => reset_lowering?(cv), None => false }
+}
+
+// FUNC's body under the symbol OUT (its own, or an export-c's that takes its
+// values as it does: C_ENTRY, which returns its result as C does); its static
+// cells are FUNC's whichever.
+// What lowering a function makes is a region's (loom.region): its code, the
+// unit's tables it adds to, outlive it; the rest is given back as it ends.
+fn lower_function_as(u: Unit, c: Compiler, func: Func, out: Text, c_entry: bool) {
+  region { lower_function_in(u, c, func, out, c_entry); }
+}
+
+fn lower_function_in(u: Unit, c: Compiler, func: Func, out: Text, c_entry: bool) {
+  if c.trace { loom::print_error("lowering {func.module}/{func.name}"); }
+  // A Coil body under a pinned convention: the body is compiled for C as
+  // SYMBOL__impl, and SYMBOL is the trampoline into it.
+  // A reset entry is a C function of its own: no trampoline reaches it.
+  let reset = func.kind == "defn" and is_reset_convention(defcc_convention(c, func.cc));
+  let pinned = match func.machine { Some(_) => None, None => if func.kind == "defn" { pinned_convention(c, func.cc) } else { None } };
+  let own_symbol = match pinned { Some(_) => "{out}__impl", None => out };
+  match pinned {
+    Some(conv) => {
+      let impl_id = symbol_id(u, own_symbol);
+      let tramp = symbol_id(u, out);
+      u.external.set_at(tramp as i64, false);
+      let params = List[i64]();
+      for i in 0..len(func.params) {
+        match machine::register_number(c.target_arch, conv.params[i]) { Some(r) => params.push(r), None => fail "a pinned register of {conv.name}" }
+      }
+      let returns = not is_void(func.result) and not is_never(func.result);
+      let ret = if returns { match machine::register_number(c.target_arch, conv.ret) { Some(r) => r, None => fail "the result register of {conv.name}" } } else { -1 };
+      let empty = loom::raw(`cir/Func::new`());
+      let entry = cir::new_block!(empty);
+      cir::set_block!(empty, entry);
+      cir::unreachable!(empty);
+      cir::finish!(empty);
+      u.funcs.push(Lowered { symbol: tramp as i64, body: empty, name: out, results: List[i64](), machine: "", returns: true,
+                             trampoline: Some(Trampoline { impl: impl_id as i64, params: params, ret: ret }), inline: "",
+                             section: "", at: defined_at(func), vars: List[DebugVar](), result_flags: 0, c_results: Map[i64, i64](), nonnull: Map[i64, bool](), nonnull_calls: Map[i64, List[i64]](),
+                             follow: List[i64]() });
+      u.roots.push(impl_id as i64);
+    }
+    None => {}
+  }
+  let id = symbol_id(u, own_symbol);
+  u.external.set_at(id as i64, false);
+  let f = u.scratch;
+  cir::reset!(f, own_symbol);
+  // The function's code is said to come from nowhere until a form of it
+  // says where (debug_place): not from the last function's.
+  cir::set_loc!(f, 0 as u64);
+  let lx = Lx { u: u, c: c, f: f, vars: Map[i64, i64](), slots: Map[i64, i64](), shadows: Map[i64, i64](), cells: Map[i64, bool](), values: Map[i64, i64](), follow: List[i64](), c_results: Map[i64, i64](), nonnull: Map[i64, bool](), nonnull_calls: Map[i64, List[i64]](),
+                jumps: Map[i64, Jump](), cleanups: List[Expr](), flags: Map[i64, i64](),
+                sret: none(), result: func.result, tails: Map[i64, bool](), tail_now: false,
+                inline_depth: 0, inline_budget: inlining::leaf_function_budget(), inline_active: List[Text](),
+                debug_vars: List[DebugVar](), debug_source: -1, debug_lo: -1, never_at: loom::null_syntax(), symbol: static_base(c, func.symbol, own_symbol), statics: 0, instance: len(func.targs) > 0 };
+  let entry = cir::new_block!(f);
+  cir::set_block!(f, entry);
+  // Machine code: its parameters as C passes them, for a backend that
+  // declares them, and its bytes.
+  match func.machine {
+    Some(code) => {
+      for p in func.params { receive_param(lx, p, false); }
+      cir::unreachable!(f);
+      cir::finish!(f);
+      u.funcs.push(Lowered { symbol: id as i64, body: kept_copy(f), name: out, results: result_cir_types(u, func.result),
+                             machine: bytes_text(code.bytes), returns: not is_never(func.result), trampoline: None, inline: "", section: "",
+                             at: defined_at(func), vars: List[DebugVar](), result_flags: c_result_flags(u, func.result), c_results: Map[i64, i64](), nonnull: Map[i64, bool](), nonnull_calls: Map[i64, List[i64]](),
+                             follow: List[i64]() });
+      return;
+    }
+    None => {}
+  }
+  let rclass = if is_void(func.result) or is_never(func.result) { Empty } else { classify(u, func.result) };
+  match rclass {
+    Indirect => { lx.sret = cir::arg_flagged!(f, cop::T_I64, true, cir::AF_ADDRESS as u32); }
+    Memory => { lx.sret = cir::arg_flagged!(f, cop::T_I64, true, cir::AF_ADDRESS as u32); }
+    _ => {}
+  }
+  for p in func.params { receive_param(lx, p, coil_callee?(func) and not is_some_conv(pinned)); }
+  // A parameter that owns its value drops it as the function returns, unless
+  // it moved out; forget keeps what it is given.
+  let keeps = match ownership::keeps_params(func) { Some(_) => true, None => false };
+  if not keeps {
+    for p in func.params { if owner?(lx, p.ty) { own(lx, p, 1); } }
+  }
+  // What a (mut T) parameter refers to is all there as the function begins,
+  // but for what an (out T) one refers to.
+  for p in func.params { match p.ty { TRef(true, _) => hold_parts(lx, p), _ => {} } }
+  for q in ownership::unfilled(func) { set_flag(lx, q, 0); }
+  match func.checked {
+    Some(body) => {
+      // With nothing to drop as it returns and its result in registers, the
+      // body's calls in tail position may be tail calls.
+      match rclass {
+        Indirect => {}
+        Memory => {}
+        _ => if len(lx.cleanups) == 0 and not is_some_conv(pinned) and not func.variadic { mark_tails(lx, func, body); },
+      }
+      let v = lower(lx, body);
+      if not cir::terminated?(f) {
+        if unreachable?(lx) {
+          // The body ended in a call that never returns.
+          cir::unreachable!(f);
+        } else {
+          let kept = kept_past(lx, v, body.ty, 0);
+          run_cleanups(lx, 0);
+          if not cir::terminated?(f) { return_value(lx, kept); }
+        }
+      }
+    }
+    None => fail "lowering {func.name}, which was never checked",
+  }
+  cir::finish!(f);
+  u.funcs.push(Lowered { symbol: id as i64, body: kept_copy(f), name: own_symbol, results: result_cir_types(u, func.result),
+                         machine: "", returns: true, trampoline: None,
+                         inline: if reset { "Never" } else { func.inline },
+                         section: if reset { machine::reset_section() } else { "" }, at: defined_at(func), vars: lx.debug_vars,
+                         result_flags: if c_entry { c_result_flags(u, func.result) }
+                         else if coil_callee?(func) and not is_some_conv(pinned) { coil_result_flags(func.result) } else { 0 },
+                         c_results: lx.c_results, nonnull: lx.nonnull, nonnull_calls: lx.nonnull_calls,
+                         follow: lx.follow });
+  if reset { u.roots.push(id as i64); }
+  if own_symbol == "main" { u.roots.push(id as i64); }
+}
+
+// The CIR types of the registers a function's result comes back in, for
+// backends that declare them.
+fn result_cir_types(u: Unit, t: Type) -> List[i64] {
+  let out = List[i64]();
+  if is_void(t) or is_never(t) { return out; }
+  match classify(u, t) {
+    Scalar => out.push(cop::T_I64),
+    Wide => out.push(cop::T_I128),
+    Float => out.push(cir_type(t)),
+    Reference => out.push(cop::T_REF),
+    Word => out.push(cop::T_I64),
+    Pair => { out.push(cop::T_I64); out.push(cop::T_I64); }
+    Floats(count, bits) => { for _ in 0..count { out.push(float_type(bits)); } }
+    Eightbytes(lo, hi, bytes) => {
+      out.push(eb_type(lo, eb_lo_bytes(size_of(t))));
+      if hi != 0 { out.push(eb_type(hi, bytes)); }
+    }
+    _ => {}
+  }
+  out
+}
+
+// How a parameter arrives, as its class says. COIL: the function is a Coil
+// function, which takes a struct, sum or array by its address.
+fn receive_param(lx: Lx, p: Local, coil: bool) {
+  let f = lx.f;
+  let class = if coil { coil_class(lx.u, p.ty) } else { classify(lx.u, p.ty) };
+  match class {
+    ByAddress => {
+      let v = cir::arg_flagged!(f, cop::T_I64, false, cir::AF_ADDRESS as u32);
+      lx.slots.put(p.id, v as i64);
+      debug_address(lx, p, v);
+    }
+    Scalar => {
+      let v = cir::arg_flagged!(f, cop::T_I64, false, param_flags(p.ty));
+      if nonnull_pointer?(p.ty) { lx.nonnull.put(v as i64, true); }
+      bind_scalar(lx, p, v, true);
+    }
+    Wide => {
+      let v = cir::arg_flagged!(f, cop::T_I128, false, 0 as u32);
+      bind_scalar(lx, p, v, true);
+    }
+    Reference => {
+      let v = cir::arg_flagged!(f, cop::T_REF, false, 0 as u32);
+      bind_scalar(lx, p, v, true);
+    }
+    Float => {
+      let v = cir::arg_flagged!(f, cir_type(p.ty), false, 0 as u32);
+      bind_scalar(lx, p, v, true);
+    }
+    Word => {
+      let slot = new_slot(lx, p.ty);
+      let w = cir::arg_flagged!(f, cop::T_I64, false, 0 as u32);
+      store_bytes(lx, slot, 0, w, size_of(p.ty));
+      lx.slots.put(p.id, slot as i64);
+    }
+    Pair => {
+      let slot = new_slot(lx, p.ty);
+      let lo = cir::arg_flagged!(f, cop::T_I64, false, 0 as u32);
+      let hi = cir::arg_flagged!(f, cop::T_I64, false, 0 as u32);
+      cir::store_mem!(f, slot, lo, 0, 8);
+      store_bytes(lx, slot, 8, hi, size_of(p.ty) - 8);
+      lx.slots.put(p.id, slot as i64);
+    }
+    Floats(count, bits) => {
+      let slot = new_slot(lx, p.ty);
+      let ty = float_type(bits);
+      for k in 0..count {
+        let v = cir::arg_flagged!(f, ty, false, ((count - k - 1) << 16) as u32);
+        cir::store_mem!(f, slot, v, k * (bits / 8), bits / 8);
+      }
+      lx.slots.put(p.id, slot as i64);
+    }
+    Indirect => {
+      // The caller's private copy is this parameter's storage.
+      let v = cir::arg_flagged!(f, cop::T_I64, false, cir::AF_ADDRESS as u32);
+      lx.slots.put(p.id, v as i64);
+      debug_address(lx, p, v);
+    }
+    Eightbytes(lo, hi, bytes) => {
+      let slot = new_slot(lx, p.ty);
+      let n = eb_lo_bytes(size_of(p.ty));
+      let first = cir::arg_flagged!(f, eb_type(lo, n), false, if hi != 0 { eb_pair_flags(lo, hi) } else { 0 as u32 });
+      eb_store(lx, slot, lo, 0, first, n);
+      if hi != 0 {
+        let second = cir::arg_flagged!(f, eb_type(hi, bytes), false, 0 as u32);
+        eb_store(lx, slot, hi, 8, second, bytes);
+      }
+      lx.slots.put(p.id, slot as i64);
+    }
+    Memory => {
+      // The copy the caller put on the stack is this parameter's storage.
+      let v = cir::arg_flagged!(f, cop::T_I64, false, cir::af_byval(size_of(p.ty)));
+      lx.slots.put(p.id, v as i64);
+      debug_address(lx, p, v);
+    }
+    Empty => { lx.slots.put(p.id, new_slot(lx, p.ty) as i64); }
+  }
+  // A parameter in a frame object of its own is told of where it is; one
+  // that arrives as an address, as a pointer to its value (debug_address).
+  match class {
+    ByAddress => {}
+    Indirect => {}
+    Memory => {}
+    _ => if shown?(lx, p) {
+      match lx.slots.find(p.id) {
+        Some(slot) => { note_var(lx, p, p.ty, slot, -1, true); }
+        None => match lx.shadows.find(p.id) { Some(slot) => { note_var(lx, p, p.ty, slot, -1, true); } None => {} },
+      }
+    },
+  }
+}
+
+// Whether a debugger is told of local L: in a build for one, a name the
+// program wrote (debuginfo.logic: shown?), not one of a body put in place
+// of a call.
+fn shown?(lx: Lx, l: Local) -> bool { lx.u.debug and lx.inline_depth == 0 and debug_rules::shown?(l.name, l.mark, l.ty) }
+
+fn note_var(lx: Lx, l: Local, ty: Type, slot: i64, start: i64, param: bool) -> i64 {
+  lx.debug_vars.push(DebugVar { name: l.name, ty: ty, slot: slot, at: l.at, start: start, end: -1, param: param,
+                                follow: -1, constant: None });
+  len(lx.debug_vars) - 1
+}
+
+// Local L, which nothing assigns, holding V, for a debugger: a constant is
+// its value, as the reference's native lowering describes one; another is
+// wherever the backend keeps V (Lowered.follow).
+fn note_value(lx: Lx, l: Local, v: u32, start: i64) -> i64 {
+  let constant = view::op(lx.f, v as i64) == cop::OP_CONST and view::ty(lx.f, v as i64) == cop::T_I64;
+  let follow = if constant { -1 } else { lx.follow.push(v as i64); len(lx.follow) - 1 };
+  lx.debug_vars.push(DebugVar { name: l.name, ty: l.ty, slot: -1, at: l.at, start: start, end: -1, param: false,
+                                follow: follow, constant: if constant { Some(view::imm(lx.f, v as i64)) } else { None } });
+  len(lx.debug_vars) - 1
+}
+
+// A parameter that arrives as an address, for a debugger: the address in a
+// frame object of its own, told of as a pointer to the value.
+fn debug_address(lx: Lx, p: Local, v: u32) {
+  if not shown?(lx, p) { return; }
+  let pointer = TPtr(p.ty, false);
+  let slot = new_slot(lx, pointer);
+  store_value(lx, slot, 0, v, pointer);
+  note_var(lx, p, pointer, slot as i64, -1, true);
+}
+
+// A scalar L holding V. A debugger is told of a parameter (TOLD), whose
+// copy in its frame object is made here; a local a match binds is not told
+// of, as the reference's lowering describes only parameters and lets.
+fn bind_scalar(lx: Lx, l: Local, v: u32, told: bool) {
+  if in_memory?(lx, l) {
+    let slot = new_slot(lx, l.ty);
+    store_value(lx, slot, 0, v, l.ty);
+    lx.slots.put(l.id, slot as i64);
+  } else {
+    if told and shown?(lx, l) {
+      let shadow = new_slot(lx, l.ty);
+      store_value(lx, shadow, 0, v, l.ty);
+      lx.shadows.put(l.id, shadow as i64);
+    }
+    hold_scalar(lx, l, v);
+  }
+}
+
+// The scalar local L, kept in a register, holding V: a (mut x) local in a
+// variable, which each assignment defines again; any other is V itself, as
+// the reference's native lowering binds a let's name to its value. A
+// variable that no path changes is still carried around each loop it is
+// live in, as many register moves at each turn.
+fn hold_scalar(lx: Lx, l: Local, v: u32) {
+  if not l.mutable {
+    lx.values.put(l.id, v as i64);
+    return;
+  }
+  let slot = cir::new_var!(lx.f, cir_type(l.ty));
+  if v != none() { cir::def_var!(lx.f, slot, v); }
+  lx.vars.put(l.id, slot as i64);
+}
+
+// What C says about a narrow integer parameter: its size, and that it
+// arrives extended from that width, by its sign when signed, else by zeros.
+fn param_flags(t: Type) -> u32 {
+  match t {
+    TInt(bits, signed) => if bits < 64 {
+      let ext = if signed { (cir::AF_SEXT | bits) as u32 } else { cir::AF_ZEXT as u32 };
+      cir::af_size(size_of(t)) | ext
+    } else { 0 as u32 },
+    TBool => cir::af_size(1) | (cir::AF_ZEXT as u32),
+    TPtr(_, _) => cir::AF_ADDRESS as u32,
+    TRef(_, _) => cir::AF_ADDRESS as u32,
+    TFn(_, _, _, _) => cir::AF_ADDRESS as u32,
+    _ => 0 as u32,
+  }
+}
+
+// What C says about a function's result, as param_flags says of a parameter:
+// a narrow integer's size and extension, an address; 0 for a whole word or a
+// result not in one integer register.
+fn c_result_flags(u: Unit, t: Type) -> i64 {
+  if is_void(t) or is_never(t) { return 0; }
+  match classify(u, t) {
+    Scalar => (param_flags(t) as i64) | (if nonnull_pointer?(t) { nonnull_result } else { 0 }),
+    _ => 0,
+  }
+}
+
+// A (nonnull T): a pointer that is never 0, which LLVM is told of.
+fn nonnull_pointer?(t: Type) -> bool { match t { TPtr(_, nonnull) => nonnull, _ => false } }
+
+// A Coil function's result, when it is not a word as LLVM has it: a bool
+// is one bit, zeroext i1 (abi.logic: coil_result_bit?), marked by
+// RESULT_BIT beside C's flags. The native backend's code keeps every result
+// a word, and a caller keeps it to its width either way (emit_call: canon).
+const result_bit: i64 = 4294967296;
+// A result that is a (nonnull T) is an address never 0: NONNULL_RESULT
+// beside C's flags, and a Coil function's result is then the address it is,
+// so LLVM is told so.
+const nonnull_result: i64 = 8589934592;
+fn coil_result_flags(t: Type) -> i64 {
+  if abi::coil_result_bit?(t) { result_bit | (cir::AF_ZEXT as i64) | (cir::af_size(1) as i64) }
+  else if nonnull_pointer?(t) { (cir::AF_ADDRESS as i64) | nonnull_result }
+  else { 0 }
+}
+
+// What C says about a narrow integer argument at a call: its size, and
+// whether it is signed. The value is already extended.
+fn arg_flags(t: Type) -> u32 {
+  match t {
+    TInt(bits, signed) => if bits < 64 {
+      let sign = if signed { cir::AF_SIGNED as u32 } else { 0 as u32 };
+      cir::af_size(size_of(t)) | sign
+    } else { 0 as u32 },
+    TBool => cir::af_size(1),
+    TPtr(_, _) => cir::AF_ADDRESS as u32,
+    TRef(_, _) => cir::AF_ADDRESS as u32,
+    TFn(_, _, _, _) => cir::AF_ADDRESS as u32,
+    _ => 0 as u32,
+  }
+}
+
+fn return_value(lx: Lx, v: u32) {
+  let f = lx.f;
+  let t = lx.result;
+  if is_void(t) or is_never(t) { cir::ret0!(f); return; }
+  match classify(lx.u, t) {
+    Scalar => cir::ret1!(f, v),
+    Wide => cir::ret1!(f, v),
+    Float => cir::ret1!(f, v),
+    Reference => cir::ret1!(f, v),
+    Word => cir::ret1!(f, load_bytes(lx, v, 0, size_of(t))),
+    Pair => {
+      let values = List[u32]();
+      values.push(cir::load_mem!(f, cop::T_I64, v, 0, 8, false));
+      values.push(load_bytes(lx, v, 8, size_of(t) - 8));
+      cir::ret!(f, values.items);
+    }
+    Floats(count, bits) => {
+      let values = List[u32]();
+      let ty = float_type(bits);
+      for k in 0..count { values.push(cir::load_mem!(f, ty, v, k * (bits / 8), bits / 8, false)); }
+      cir::ret!(f, values.items);
+    }
+    Indirect => { copy_bytes(lx, lx.sret, v, size_of(t)); cir::ret0!(f); }
+    Memory => { copy_bytes(lx, lx.sret, v, size_of(t)); cir::ret0!(f); }
+    Eightbytes(lo, hi, bytes) => {
+      let values = List[u32]();
+      values.push(eb_load(lx, v, lo, 0, eb_lo_bytes(size_of(t))));
+      if hi != 0 { values.push(eb_load(lx, v, hi, 8, bytes)); }
+      cir::ret!(f, values.items);
+    }
+    Empty => cir::ret0!(f),
+    ByAddress => fail "a result is never passed by address",
+  }
+}
+
+// ---- memory --------------------------------------------------------------------
+
+fn new_slot(lx: Lx, t: Type) -> u32 {
+  let size = round_up(size_of(t), 8);
+  cir::alloca!(lx.f, if size == 0 { 8 } else { size }, if align_of(t) > 8 { align_of(t) } else { 8 })
+}
+
+// BYTES zero bytes at SLOT; nothing for none.
+// A piece of a value being built: VALUE, of type TY, at OFFSET.
+record Piece { offset: i64, value: u32, ty: Type }
+
+// A fresh value of SIZE bytes at SLOT made of PARTS, word by word, as the
+// reference's lowering builds a sum (tl-construct, pack-sum-field!): a word
+// holding only whole integers (a bool, a pointer) is made in a register,
+// each part masked and shifted into place, and stored once, zeroes where no
+// part is; another is zeroed where no part covers it, and its parts stored
+// as they are. No byte is left as the slot held it, so values that are
+// equal are equal byte for byte (a map hashes and compares keys so).
+fn store_parts(lx: Lx, slot: u32, parts: List[Piece], size: i64) {
+  let f = lx.f;
+  let words = round_up(size, 8) / 8;
+  // Each part's size, and the parts each word holds some of, in order:
+  // a word looks only at its own, so a value of many parts (a large array
+  // literal) is not every part looked at for every word.
+  let sizes = List[i64]();
+  for p in parts { sizes.push(size_of(p.ty)); }
+  let in_word = List[List[i64]]();
+  for w in 0..words { in_word.push(List[i64]()); }
+  for i in 0..len(parts) {
+    let n = sizes[i];
+    if n > 0 {
+      let last = (parts[i].offset + n - 1) / 8;
+      for w in parts[i].offset / 8..last + 1 { if w < words { in_word[w].push(i); } }
+    }
+  }
+  let packed = List[bool]();
+  for w in 0..words {
+    let lo = w * 8;
+    let hi = lo + 8;
+    var packable = true;
+    var covered = 0;
+    for i in in_word[w] {
+      let p = parts[i];
+      let n = sizes[i];
+      if not (word_part?(p.ty) and p.offset >= lo and p.offset + n <= hi) { packable = false; }
+      covered += (if p.offset + n < hi { p.offset + n } else { hi }) - (if p.offset > lo { p.offset } else { lo });
+    }
+    packed.push(packable);
+    if packable {
+      var word = none();
+      for i in in_word[w] {
+        let p = parts[i];
+        let n = sizes[i];
+        if p.offset >= lo and p.offset + n <= hi and p.value != none() {
+          let masked = if n < 8 { cir::op2!(f, cop::OP_AND, cop::T_I64, p.value, int_const(lx, (1 << (n * 8)) - 1), 0, 0) } else { p.value };
+          let placed = if p.offset == lo { masked } else { cir::op2!(f, cop::OP_SHL, cop::T_I64, masked, int_const(lx, (p.offset - lo) * 8), 0, 0) };
+          word = if word == none() { placed } else { cir::op2!(f, cop::OP_OR, cop::T_I64, word, placed, 0, 0) };
+        }
+      }
+      cir::store_mem!(f, slot, if word == none() { int_const(lx, 0) } else { word }, lo, 8);
+    } else if covered < 8 {
+      cir::store_mem!(f, slot, int_const(lx, 0), lo, 8);
+    }
+  }
+  // What no word was made of, where it is.
+  for p in parts {
+    var in_packed = false;
+    if word_part?(p.ty) { in_packed = packed[p.offset / 8]; }
+    if not in_packed { store_value(lx, slot, p.offset, p.value, p.ty); }
+  }
+}
+
+// Whether a value of type T is an integer one word holds (a bool, a
+// pointer), which can be shifted into a word with others.
+fn word_part?(t: Type) -> bool {
+  not aggregate?(t) and cir_type(t) == cop::T_I64 and size_of(t) > 0 and size_of(t) <= 8
+}
+
+fn zero_fill(f: cir::Func, slot: u32, bytes: i64) {
+  if bytes > 0 { cir::op1_inst!(f, cop::OP_MEMZERO, cop::T_VOID, slot, bytes, 0); }
+}
+
+fn copy_bytes(lx: Lx, dst: u32, src: u32, bytes: i64) {
+  if bytes > 0 { cir::op2!(lx.f, cop::OP_MEMCPY, cop::T_VOID, dst, src, bytes, 0); }
+}
+
+// The low BYTES bytes of a word, stored at P + OFFSET.
+fn store_bytes(lx: Lx, p: u32, offset: i64, word: u32, bytes: i64) {
+  var done = 0;
+  var w = word;
+  while done < bytes {
+    let n = if bytes - done >= 8 { 8 } else if bytes - done >= 4 { 4 } else if bytes - done >= 2 { 2 } else { 1 };
+    cir::store_mem!(lx.f, p, w, offset + done, n);
+    w = cir::op2!(lx.f, cop::OP_LSHR, cop::T_I64, w, cir::iconst!(lx.f, n * 8), 0, 0);
+    done += n;
+  }
+}
+
+// BYTES bytes at P + OFFSET as the low bytes of a word.
+fn load_bytes(lx: Lx, p: u32, offset: i64, bytes: i64) -> u32 {
+  if bytes == 8 or bytes == 4 or bytes == 2 or bytes == 1 {
+    return cir::load_mem!(lx.f, cop::T_I64, p, offset, bytes, false);
+  }
+  var acc = cir::iconst!(lx.f, 0);
+  var done = 0;
+  while done < bytes {
+    let n = if bytes - done >= 4 { 4 } else if bytes - done >= 2 { 2 } else { 1 };
+    let part = cir::load_mem!(lx.f, cop::T_I64, p, offset + done, n, false);
+    let shifted = cir::op2!(lx.f, cop::OP_SHL, cop::T_I64, part, cir::iconst!(lx.f, done * 8), 0, 0);
+    acc = cir::op2!(lx.f, cop::OP_OR, cop::T_I64, acc, shifted, 0, 0);
+    done += n;
+  }
+  acc
+}
+
+// What a read the program makes, (load P) or a field, gives: a (nonnull T)
+// it loads is never 0.
+fn read_value(lx: Lx, p: u32, offset: i64, t: Type) -> u32 {
+  let v = load_value(lx, p, offset, t);
+  if nonnull_pointer?(t) and v != none() { lx.nonnull.put(v as i64, true); }
+  v
+}
+
+fn load_value(lx: Lx, p: u32, offset: i64, t: Type) -> u32 {
+  if aggregate?(t) {
+    if offset == 0 { p } else { cir::op1_inst!(lx.f, cop::OP_ADDI, cop::T_I64, p, offset, 0) }
+  } else {
+    let signed = match t { TInt(bits, s) => s and bits < 64, _ => false };
+    cir::load_mem!(lx.f, cir_type(t), p, offset, size_of(t), signed)
+  }
+}
+
+fn store_value(lx: Lx, p: u32, offset: i64, v: u32, t: Type) {
+  if v == none() or p == none() { return; }
+  if aggregate?(t) {
+    let dst = if offset == 0 { p } else { cir::op1_inst!(lx.f, cop::OP_ADDI, cop::T_I64, p, offset, 0) };
+    copy_bytes(lx, dst, v, size_of(t));
+  } else if not is_void(t) and not is_never(t) {
+    cir::store_mem!(lx.f, p, v, offset, size_of(t));
+  }
+}
+
+// ---- expressions ---------------------------------------------------------------
+
+// Code after a jump is unreachable; it goes into a block nothing enters.
+// Whether no path reaches where code is being made: a block, other than
+// the entry, with no predecessor.
+fn unreachable?(lx: Lx) -> bool {
+  let b = cir::cur_block(lx.f);
+  b != 0 as u32 and cir::blk(lx.f, b).npred == 0 as u32
+}
+
+// Whether V, an operand of type T, gave no value: it never gives one, or
+// it diverged on the way (a call of the compiler's own operations that
+// refuses its operands has its operation's type, and does not return).
+fn diverged?(lx: Lx, v: u32, t: Type) -> bool { v == none() and (is_never(t) or unreachable?(lx)) }
+
+fn dead_block(lx: Lx) {
+  let b = cir::new_block!(lx.f);
+  cir::set_block!(lx.f, b);
+}
+
+fn int_const(lx: Lx, v: i64) -> u32 { cir::iconst!(lx.f, v) }
+
+// Keep V to the width of integer type T.
+fn canon(lx: Lx, v: u32, t: Type) -> u32 {
+  match t {
+    TInt(bits, signed) => if bits > 64 { wide::canon(lx.f, v, bits, signed) }
+    else if bits == 64 { v }
+    else if signed { cir::op1_inst!(lx.f, cop::OP_SEXT, cop::T_I64, v, bits, 0) }
+    else { cir::op1_inst!(lx.f, cop::OP_ZEXT, cop::T_I64, v, bits, 0) },
+    TBool => cir::op1_inst!(lx.f, cop::OP_ZEXT, cop::T_I64, v, 1, 0),
+    _ => v,
+  }
+}
+
+fn signed?(t: Type) -> bool { match t { TInt(_, s) => s, _ => false } }
+fn int_bits(t: Type) -> i64 { match t { TInt(b, _) => b, TBool => 1, _ => 64 } }
+
+// A variable for a value several paths produce: an aggregate's holds the
+// address of where it is.
+fn result_var(lx: Lx, t: Type) -> u32 {
+  if is_void(t) or is_never(t) { none() } else { cir::new_var!(lx.f, cir_type(t)) }
+}
+
+// Where a debugger is told FUNC is defined: its form, or for an impl's
+// method the impl's, as the reference's parser places a method at the impl
+// that declares it (parser.coil: parse-impl).
+fn defined_at(func: Func) -> Syntax {
+  match func.owner { Some(imp) => imp.form, None => func.form }
+}
+
+// In a build for a debugger, the code made for E says where in the source E
+// is; what its operands make says theirs. A body put in place of a call is
+// where the call is.
+fn lower(lx: Lx, e: Expr) -> u32 { lower_as(lx, e, true) }
+
+// E for what it does, its value unused (a form of a do before its last, a
+// loop's body): an if or a do of them makes no value, as the reference's
+// lowering makes none for a statement, where a value both branches give
+// would be carried to the join for nothing.
+fn lower_statement(lx: Lx, e: Expr) { let _ = lower_as(lx, e, false); }
+
+fn lower_as(lx: Lx, e: Expr, wanted: bool) -> u32 {
+  if not lx.u.debug { return lower_wanted(lx, e, wanted); }
+  // An inlined body's code keeps its call's place.
+  if lx.inline_depth == 0 { debug_place(lx, e.at); }
+  let outer = lx.never_at;
+  lx.never_at = if debug_rules::diverging_call?(e) { e.at } else { loom::null_syntax() };
+  let v = lower_wanted(lx, e, wanted);
+  lx.never_at = outer;
+  v
+}
+
+// The end of a call that never returns: no path goes on from it. In a build
+// for a debugger, said to come from the call (lower_as).
+fn never_returned(lx: Lx) {
+  if lx.u.debug and lx.inline_depth == 0 and not loom::null?(lx.never_at) and debug_rules::never_end_placed?(lx.c.opt_level) {
+    debug_place(lx, lx.never_at);
+  }
+  cir::unreachable!(lx.f);
+  dead_block(lx);
+}
+
+// The code made from here on said to come from AT, as the reference's
+// lowering says it (codegen_native.coil: dbg-at!), what a later form makes
+// staying there until another moves it (debuginfo.logic: place_moves).
+fn debug_place(lx: Lx, at: Syntax) {
+  if loom::null?(at) or at.source < 0 or at.lo < 0 { return; }
+  let same_source = at.source == lx.debug_source;
+  let same_line = same_source and match source_of(lx.u.sources, at.source) {
+    Some(src) => not text_has_newline?(src.text, if at.lo < lx.debug_lo { at.lo } else { lx.debug_lo },
+                                       if at.lo < lx.debug_lo { lx.debug_lo } else { at.lo }),
+    None => false,
+  };
+  let step = debug_rules::place_moves(same_source, same_line, at.lo, lx.debug_lo);
+  if step == "earlier" { lx.debug_lo = at.lo; }
+  else if step == "moves" {
+    lx.debug_source = at.source;
+    lx.debug_lo = at.lo;
+    match source_place(at) { Some(place) => cir::set_loc!(lx.f, place), None => {} }
+  }
+}
+
+// BODY, what the let E gives after its binding, placed as the reference
+// places a let's parts (debuginfo.logic: let_rest_placed?).
+fn lower_let_rest(lx: Lx, e: Expr, body: Expr) -> u32 {
+  let same_form = not loom::null?(e.at) and not loom::null?(body.at)
+    and body.at.source == e.at.source and body.at.lo == e.at.lo;
+  let rest_of_let = match body.kind { ELet(_, _, _) => true, EDo(_) => true, _ => false };
+  if debug_rules::let_rest_placed?(same_form, rest_of_let) { lower(lx, body) } else { lower_wanted(lx, body, true) }
+}
+
+// Whether TEXT has a newline from A to B (B past the text: none, as the
+// reference's no-newline? reads it).
+fn text_has_newline?(text: Text, a: i64, b: i64) -> bool {
+  if a >= b or b > len(text) { return false; }
+  for i in a..b { if text[i] == 10 { return true; } }
+  false
+}
+
+fn lower_wanted(lx: Lx, e: Expr, wanted: bool) -> u32 {
+  if wanted or unreachable?(lx) { return lower_kind(lx, e); }
+  match e.kind {
+    EIf(cond, yes, no) => lower_if(lx, e, cond, yes, no, false),
+    EDo(items) => { for item in items { lower_statement(lx, item); } none() }
+    _ => lower_kind(lx, e),
+  }
+}
+
+// A place in the source as CIR carries it: the source's number and the
+// offset there (debuginfo.loom: place_position).
+fn source_place(at: Syntax) -> Option[u64] {
+  if loom::null?(at) or at.source < 0 { return None; }
+  Some((((at.source + 1) << 32) | at.lo) as u64)
+}
+
+fn lower_kind(lx: Lx, e: Expr) -> u32 {
+  let f = lx.f;
+  // Code no path reaches (after a break, or an operand that never gives a
+  // value) is not made.
+  if unreachable?(lx) { return none(); }
+  match e.kind {
+    EInt(v) => if is_wide(e.ty) { wide::wide_const(f, v, if v < 0 { -1 } else { 0 }) } else { int_const(lx, v) },
+    EWide(low, high) => wide::wide_const(f, low, high),
+    EBig(bytes) => big::big_const(lx, e.ty, bytes),
+    EBool(b) => int_const(lx, if b { 1 } else { 0 }),
+    EFloat(bits) => match e.ty {
+      TFloat(32) => cir::const!(f, cop::T_F32, float32_bits(bits) as u64, 0 as u64),
+      _ => cir::const!(f, cop::T_F64, bits as u64, 0 as u64),
+    },
+    EStr(text) => {
+      let slot = new_slot(lx, e.ty);
+      cir::store_mem!(f, slot, cir::sym!(f, string_symbol(lx.u, text, false), 0), 0, 8);
+      cir::store_mem!(f, slot, int_const(lx, len(text)), 8, 8);
+      slot
+    }
+    ECStr(text) => cir::sym!(f, string_symbol(lx.u, text, true), 0),
+    EUnit => none(),
+    EUnreachable => { cir::unreachable!(f); dead_block(lx); none() }
+    ELocal(l) => read_local(lx, l),
+    EAddrOf(place) => lower_place(lx, place),
+    EAddr(l) => match lx.slots.find(l.id) {
+      Some(slot) => slot as u32,
+      None => fail "the address of {l.name}, which is not in memory",
+    },
+    ELet(l, value, body) => {
+      let v = lower(lx, value);
+      if lx.u.debug and lx.inline_depth == 0 and debug_rules::stored_at_let?(l.mutable) { debug_place(lx, e.at); }
+      if l.mutable and l.addressed and not lx.cells.has?(l.id) and storage::register_value?(l.ty) { decide_cells(lx, body); }
+      if shown?(lx, l) {
+        // From its store to the end of its body, the local holds its value:
+        // in memory; (a scalar) in its variable, with its copy there; or,
+        // when nothing assigns it and the backend says where it keeps it,
+        // its value itself (note_value).
+        let start = cir::value_count(f) as i64;
+        var k = 0;
+        if not in_memory?(lx, l) and not l.mutable and lx.u.debug_follows and v != none() {
+          hold_scalar(lx, l, v);
+          k = note_value(lx, l, v, start);
+        } else {
+          let slot = new_slot(lx, l.ty);
+          store_value(lx, slot, 0, v, l.ty);
+          if in_memory?(lx, l) { lx.slots.put(l.id, slot as i64); }
+          else {
+            lx.shadows.put(l.id, slot as i64);
+            hold_scalar(lx, l, v);
+          }
+          k = note_var(lx, l, l.ty, slot as i64, start, false);
+        }
+        let result = lower_let_rest(lx, e, body);
+        let noted = lx.debug_vars[k];
+        lx.debug_vars.set_at(k, DebugVar { name: noted.name, ty: noted.ty, slot: noted.slot, at: noted.at, start: noted.start,
+                                           end: cir::value_count(f) as i64, param: false, follow: noted.follow,
+                                           constant: noted.constant });
+        return result;
+      }
+      if in_memory?(lx, l) {
+        let slot = new_slot(lx, l.ty);
+        store_value(lx, slot, 0, v, l.ty);
+        lx.slots.put(l.id, slot as i64);
+      } else {
+        hold_scalar(lx, l, v);
+      }
+      lower_let_rest(lx, e, body)
+    }
+    ESet(l, value) => {
+      let v = lower(lx, value);
+      if cir::terminated?(f) { return none(); }
+      // An owner's old value is dropped once the new one is made.
+      if owner?(lx, l.ty) {
+        drop_local(lx, l);
+        write_local(lx, l, v);
+        set_flag(lx, l, 1);
+        for q in l.parts { set_flag(lx, q, 1); }
+      } else {
+        write_local(lx, l, v);
+      }
+      none()
+    }
+    EAssign(place, value) => {
+      let v = lower(lx, value);
+      if cir::terminated?(f) { return none(); }
+      let p = lower_place(lx, place);
+      // A place a raw pointer reaches holds what it holds, which may be no
+      // value at all (storage not yet written): a store through it drops
+      // nothing. A binding or a borrow's place holds a value, dropped as the
+      // new one replaces it.
+      let raw = match place.kind { ELoad(ptr) => match ptr.ty { TPtr(_, _) => true, _ => false }, _ => false };
+      // A place with parts moved out (ownership.logic: partly) drops what of
+      // the old value is still there; those parts are there again.
+      var given: Option[ownership::PartPlace] = None;
+      for pp in ownership::partly(place) { given = Some(pp); }
+      match given {
+        Some(pp) => {
+          if owner?(lx, value.ty) and not raw { drop_left(lx, p, value.ty, pp.whole, pp.path); }
+          for q in ownership::parts_within(pp.whole, pp.path) { set_flag(lx, q, 1); }
+        }
+        None => if owner?(lx, value.ty) and not raw { drop_at(lx, p, value.ty); },
+      }
+      if aggregate?(value.ty) and loaded?(value) { store_loaded(lx, p, v, value.ty); } else { store_value(lx, p, 0, v, value.ty); }
+      none()
+    }
+    EDo(items) => {
+      var last = none();
+      for i in 0..len(items) {
+        if i + 1 < len(items) { lower_statement(lx, items[i]); } else { last = lower(lx, items[i]); }
+      }
+      last
+    }
+    EIf(cond, yes, no) => lower_if(lx, e, cond, yes, no, true),
+    EAnd(left, right) => lower_logic(lx, left, right, true),
+    EOr(left, right) => lower_logic(lx, left, right, false),
+    ENot(inner) => {
+      let v = lower(lx, inner);
+      if v == none() { return none(); }
+      cir::op2!(f, cop::OP_XOR, cop::T_I64, v, int_const(lx, 1), 0, 0)
+    }
+    ECall(func, args) => {
+      match leaf_inlined(lx, func, args) { Some(v) => return v, None => {} }
+      let tail = lx.tails.has?(loom::handle(e));
+      let types = List[Type]();
+      for p in func.params { types.push(p.ty); }
+      for i in len(func.params)..len(args) { types.push(args[i].ty); }
+      // A Coil function cannot write a by-value parameter, so an aggregate
+      // is passed where it is; anything else gets a copy of its own.
+      let copying = not coil_callee?(func) or not is_none_convention(pinned_convention(lx.c, func.cc));
+      let result = match lower_args(lx, args, copying) {
+        Some(values) => match pinned_convention(lx.c, func.cc) {
+          Some(conv) => shim_call(lx, func, conv, values, types, e.ty),
+          None => {
+            // A call that returns twice keeps this frame for the later return.
+            if func.kind == "extern" and returns_twice?(func.symbol) { lx.f.returns_twice = true; }
+            lx.tail_now = tail and len(lx.cleanups) == 0;
+            emit_call(lx, symbol_id(lx.u, func.symbol), none(), values, types, len(func.params), e.ty, coil_callee?(func))
+          }
+        },
+        None => return none(),
+      };
+      // The places given to (out T) parameters hold values now.
+      if not cir::terminated?(f) {
+        for pp in ownership::written_by(func, args) {
+          for q in ownership::given_back(pp) { set_flag(lx, q, 1); }
+        }
+      }
+      result
+    }
+    ECallPtr(callee, args) => {
+      let tail = lx.tails.has?(loom::handle(e));
+      let target = lower(lx, callee);
+      let types = List[Type]();
+      var fixed = len(args);
+      match callee.ty {
+        TFn(_, params, _, _) => { for p in params { types.push(p); } fixed = len(params); }
+        _ => {}
+      }
+      for i in len(types)..len(args) { types.push(args[i].ty); }
+      match lower_args(lx, args, true) {
+        Some(values) => {
+          lx.tail_now = tail and len(lx.cleanups) == 0;
+          emit_call(lx, none(), target, values, types, fixed, e.ty, false)
+        }
+        None => none(),
+      }
+    }
+    EFnAddr(func) => cir::sym!(f, pointer_symbol(lx.u, func, e.ty), 0),
+    EPrim(op, args) => lower_prim(lx, e, op, args),
+    ELoop(t, body) => lower_loop(lx, e, t, body),
+    EBlock(t, body) => {
+      let exit = cir::new_block!(f);
+      let result = result_var(lx, t.ty);
+      lx.jumps.put(t.id, Jump { head: none(), exit: exit, result: result, has_result: result != none(), depth: len(lx.cleanups) });
+      let v = lower(lx, body);
+      if not cir::terminated?(f) {
+        if result != none() and v != none() { cir::def_var!(f, result, v); }
+        cir::br!(f, exit);
+      }
+      cir::set_block!(f, exit);
+      if result != none() { cir::use_var!(f, result) } else { none() }
+    }
+    EBreak(t, value) => {
+      let v = lower(lx, value);
+      match lx.jumps.find(t.id) {
+        Some(j) => {
+          if not cir::terminated?(f) {
+            if j.has_result and v != none() { cir::def_var!(f, j.result, kept_past(lx, v, value.ty, j.depth)); }
+            run_cleanups(lx, j.depth);
+            if not cir::terminated?(f) { cir::br!(f, j.exit); }
+          }
+          dead_block(lx);
+        }
+        None => fail "break to a target lowering does not know",
+      }
+      none()
+    }
+    EContinue(t) => {
+      match lx.jumps.find(t.id) {
+        Some(j) => {
+          run_cleanups(lx, j.depth);
+          if not cir::terminated?(f) { cir::br!(f, j.head); }
+          dead_block(lx);
+        }
+        None => fail "continue to a target lowering does not know",
+      }
+      none()
+    }
+    EDefer(cleanup, body) => {
+      lx.cleanups.push(cleanup);
+      guarded(lx, body)
+    }
+    EDeferMark(_) => fail "a defer reached lowering outside a body",
+    EOwned(l, holding, body) => {
+      own(lx, l, if holding { 1 } else { 0 });
+      guarded(lx, body)
+    }
+    // Its slot holds nothing until the temporary is made (ESet).
+    ETemporary(l, body) => {
+      lx.slots.put(l.id, new_slot(lx, l.ty) as i64);
+      own(lx, l, 0);
+      guarded(lx, body)
+    }
+    EMove(l) => {
+      let v = read_local(lx, l);
+      set_flag(lx, l, 0);
+      v
+    }
+    EMoveFrom(value, _) => lower(lx, value),
+    // The part is gone from here: its binding's drop skips it.
+    EMovePart(q, value) => {
+      let v = lower(lx, value);
+      set_flag(lx, q, 0);
+      v
+    }
+    EBoundCall(m, _) => fail "lowering a call of {m.name} through a bound: a generic body checked as itself is never lowered",
+    EMoveOut(l) => {
+      let slot = match lx.slots.find(l.id) { Some(s) => s as u32, None => fail "take! of {l.name}, which is not in memory" };
+      set_flag(lx, l, 0);
+      slot
+    }
+    EDrop(value) => {
+      match value.kind {
+        // A local's value, if it still holds one.
+        ELocal(l) => drop_local(lx, l),
+        _ => {
+          let v = lower(lx, value);
+          if not cir::terminated?(f) and v != none() { drop_at(lx, v, value.ty); }
+        }
+      }
+      none()
+    }
+    // An operand that gives no value (it never returns) ends the expression.
+    ELoad(pointer) => {
+      // A (mut x) local's cell read: the local (storage.logic: cell_use).
+      match storage::cell_use(e) { Some(l) => if storage::register_value?(l.ty) { return read_local(lx, l); }, None => {} }
+      let p = lower(lx, pointer);
+      if p == none() { return none(); }
+      read_value(lx, p, 0, e.ty)
+    }
+    EStore(pointer, value) => {
+      let p = lower(lx, pointer);
+      if p == none() { return none(); }
+      let v = lower(lx, value);
+      if v == none() and not is_void(value.ty) { return none(); }
+      store_value(lx, p, 0, v, value.ty);
+      none()
+    }
+    EOffset(pointer, offset) => {
+      let p = lower(lx, pointer);
+      if p == none() { return none(); }
+      cir::op1_inst!(f, cop::OP_ADDI, cop::T_I64, p, offset, 0)
+    }
+    EIndex(pointer, index, scale) => {
+      let p = lower(lx, pointer);
+      if p == none() { return none(); }
+      let i = lower(lx, index);
+      if i == none() { return none(); }
+      cir::op2!(f, cop::OP_PTRADD, cop::T_I64, p, i, scale, 0)
+    }
+    EStack(t) => new_slot(lx, t),
+    ERecord(fields) => {
+      let values = match lower_operands(lx, field_values(fields)) { Some(vs) => vs, None => return none() };
+      let slot = new_slot(lx, e.ty);
+      let parts = List[Piece]();
+      for i in 0..len(fields) { parts.push(Piece { offset: fields[i].offset, value: values[i], ty: fields[i].value.ty }); }
+      store_parts(lx, slot, parts, size_of(e.ty));
+      slot
+    }
+    EVariant(tag, fields) => {
+      let values = match lower_operands(lx, field_values(fields)) { Some(vs) => vs, None => return none() };
+      let slot = new_slot(lx, e.ty);
+      // The tag, a whole word; a sum with a niche has none, its empty
+      // variant all zero (store_parts zeroes what no part covers).
+      let parts = List[Piece]();
+      if tagged?(e.ty) { parts.push(Piece { offset: 0, value: int_const(lx, tag), ty: i64_type() }); }
+      for i in 0..len(fields) { parts.push(Piece { offset: fields[i].offset, value: values[i], ty: fields[i].value.ty }); }
+      store_parts(lx, slot, parts, size_of(e.ty));
+      slot
+    }
+    ELowered(v) => v as u32,
+    EMember(base, offset) => {
+      let b = lower(lx, base);
+      if b == none() { return none(); }
+      read_value(lx, b, offset, e.ty)
+    }
+    EMatch(subject, arms) => lower_match(lx, e, subject, arms),
+    ESyntax(node) => syntax_value(lx, node),
+    EInlineIr(body, args) => inline::lower_inline_ir(lx, e, body, args),
+    EBytesOf(value) => lower(lx, value),
+    EGlobal(g) => load_value(lx, cir::sym!(f, global_symbol(lx.u, g), 0), 0, g.ty),
+    EStatic(t, init, symbol) => {
+      let name = static_name(lx, symbol);
+      // A cell a JIT session's code already has: that cell.
+      if lx.u.outside.has?(name) { return cir::sym!(f, symbol_id(lx.u, name), 0); }
+      let id = symbol_id(lx.u, name);
+      lx.u.external.set_at(id as i64, false);
+      if symbol == "" { lx.u.cells.push(id as i64); }
+      if lx.instance and symbol == "" { lx.u.instance_statics.put(id as i64, true); }
+      let image = StaticImage { bytes: List[u8](), pointers: List[i64](), pointees: List[i64]() };
+      for _ in 0..round_up(size_of(t), 8) { image.bytes.push(0 as u8); }
+      match init {
+        Some(value) => {
+          if not constant_bytes(lx.u, value, image, 0) {
+            fail "a static's initializer is not a constant the compiler can lay out";
+          }
+        }
+        None => {}
+      }
+      let b = loom::text_builder();
+      for x in image.bytes { loom::add_byte(b, x); }
+      lx.u.data.push(Datum { symbol: id as i64, bytes: b.finish_text(), align: 16,
+                             writable: true, pointers: image.pointers, pointees: image.pointees, exported: symbol != "" });
+      cir::sym!(f, id, 0)
+    }
+    EMakeDyn(def, methods, pointer) => {
+      let slot = new_slot(lx, e.ty);
+      cir::store_mem!(f, slot, lower(lx, pointer), 0, 8);
+      cir::store_mem!(f, slot, cir::sym!(f, vtable_symbol(lx.u, def, methods), 0), 8, 8);
+      slot
+    }
+    EDynCall(target, index, args) => {
+      let object = lower(lx, target);
+      let payload = cir::load_mem!(f, cop::T_I64, object, 0, 8, false);
+      let table = cir::load_mem!(f, cop::T_I64, object, 8, 8, false);
+      let method = cir::load_mem!(f, cop::T_I64, table, index * 8, 8, false);
+      let values = List[u32]();
+      let types = List[Type]();
+      values.push(payload);
+      types.push(TPtr(TInt(8, false), false));
+      match lower_args(lx, args, false) {
+        Some(rest) => {
+          for i in 0..len(args) { values.push(rest[i]); types.push(args[i].ty); }
+          emit_call(lx, none(), method, values, types, len(values), e.ty, true)
+        }
+        None => none(),
+      }
+    }
+    _ => fail "lowering this expression is not implemented yet",
+  }
+}
+
+fn read_local(lx: Lx, l: Local) -> u32 {
+  match lx.slots.find(l.id) {
+    Some(slot) => load_value(lx, slot as u32, 0, l.ty),
+    None => match lx.vars.find(l.id) {
+      Some(slot) => cir::use_var!(lx.f, slot as u32),
+      None => match lx.values.find(l.id) {
+        Some(v) => v as u32,
+        None => fail "lowering a local {l.name} that has no storage",
+      },
+    },
+  }
+}
+
+fn write_local(lx: Lx, l: Local, v: u32) {
+  if v == none() { return; }
+  match lx.slots.find(l.id) {
+    Some(slot) => store_value(lx, slot as u32, 0, v, l.ty),
+    None => match lx.vars.find(l.id) {
+      Some(slot) => {
+        cir::def_var!(lx.f, slot as u32, v);
+        match lx.shadows.find(l.id) { Some(shadow) => store_value(lx, shadow as u32, 0, v, l.ty), None => {} }
+      }
+      None => fail "assigning a local {l.name} that has no storage",
+    },
+  }
+}
+
+// The address of a place: a local's slot, a member of a place, or what a
+// pointer points at.
+fn lower_place(lx: Lx, e: Expr) -> u32 {
+  match e.kind {
+    ELocal(l) => match lx.slots.find(l.id) {
+      Some(slot) => slot as u32,
+      None => fail "the local {l.name} is not in memory",
+    },
+    EMember(base, offset) => cir::op1_inst!(lx.f, cop::OP_ADDI, cop::T_I64, lower_place(lx, base), offset, 0),
+    ELoad(pointer) => lower(lx, pointer),
+    _ => if aggregate?(e.ty) { lower(lx, e) } else { fail "assigning to something that is not a place" },
+  }
+}
+
+// Arguments are evaluated in order; an aggregate argument is copied as it is
+// evaluated, so a later argument cannot change it.
+// The arguments' values, in order, each aggregate a copy the callee gets;
+// none when one of them never gives a value, and then the call is never made.
+// A call's arguments: an aggregate by its address, the storage it is in
+// unless COPYING, when the callee may write what it is given (C's
+// convention) and gets a copy.
+fn lower_args(lx: Lx, args: List[Expr], copying: bool) -> Option[List[u32]] {
+  match lower_operands(lx, args) {
+    Some(values) => {
+      let out = List[u32]();
+      for i in 0..len(args) {
+        if aggregate?(args[i].ty) and copying {
+          let copy = new_slot(lx, args[i].ty);
+          copy_bytes(lx, copy, values[i], size_of(args[i].ty));
+          out.push(copy);
+        } else {
+          out.push(values[i]);
+        }
+      }
+      Some(out)
+    }
+    None => None,
+  }
+}
+
+// The operands of a call or construction, in order. Until the operation
+// happens, an owner already made is pending: an operand that leaves (a
+// break) drops them on the way out, in the order they were made, and an
+// owner a local moves into an operand stays with the local. Once every
+// operand has its value, the moves happen and what was pending belongs to
+// the operation.
+fn lower_operands(lx: Lx, operands: List[Expr]) -> Option[List[u32]] {
+  let f = lx.f;
+  let depth = len(lx.cleanups);
+  let out = List[u32]();
+  let moved = List[Local]();
+  let pending = List[Expr]();
+  for a in operands {
+    let v = match a.kind {
+      EMove(l) => { moved.push(l); read_local(lx, l) }
+      _ => lower(lx, a),
+    };
+    if is_never(a.ty) or cir::terminated?(f) {
+      truncate_cleanups(lx, depth);
+      return None;
+    }
+    out.push(v);
+    match a.kind {
+      EMove(_) => {}
+      _ => if owner?(lx, a.ty) and v != none() {
+        pending.push(expr(EDrop(expr(ELowered(v as i64), a.ty, a.at)), TVoid, a.at));
+        truncate_cleanups(lx, depth);
+        lx.cleanups.push(expr(EDo(pending), TVoid, a.at));
+      },
+    }
+  }
+  for l in moved { set_flag(lx, l, 0); }
+  truncate_cleanups(lx, depth);
+  Some(out)
+}
+
+fn truncate_cleanups(lx: Lx, depth: i64) {
+  while len(lx.cleanups) > depth { loom::pop(lx.cleanups); }
+}
+
+// The CIR type of a register of a float aggregate: a float of BITS, or a
+// 16-byte vector's whole SIMD register.
+fn float_type(bits: i64) -> i64 { if bits == 32 { cop::T_F32 } else if bits == 128 { cop::T_V128 } else { cop::T_F64 } }
+
+// A call. COIL: the callee is a Coil function, which takes a struct, sum or
+// array by its address (abi.logic: coil_param); otherwise C's convention.
+fn emit_call(lx: Lx, target: u32, callee: u32, values: List[u32], types: List[Type],
+             fixed: i64, result: Type, coil: bool) -> u32 {
+  let f = lx.f;
+  let tail = lx.tail_now;
+  lx.tail_now = false;
+  // An argument that never produced a value left the call unreachable.
+  for i in 0..len(values) { if diverged?(lx, values[i], types[i]) { return none(); } }
+  let args = List[u32]();
+  let flags = List[u32]();
+  let returns = not is_void(result) and not is_never(result);
+  let rclass = if returns { classify(lx.u, result) } else { Empty };
+  var sret = none();
+  match rclass {
+    Indirect => { sret = new_slot(lx, result); args.push(sret); flags.push(cir::AF_SRET as u32); }
+    Memory => { sret = new_slot(lx, result); args.push(sret); flags.push(cir::AF_SRET as u32); }
+    _ => {}
+  }
+  let nonnull_args = List[i64]();
+  for i in 0..len(values) {
+    let t = types[i];
+    let variadic = i >= fixed;
+    let vf = if variadic { cir::AF_VARIADIC as u32 } else { 0 as u32 };
+    let v = values[i];
+    let class = if coil and not variadic { coil_class(lx.u, t) } else { classify(lx.u, t) };
+    match class {
+      ByAddress => { args.push(v); flags.push(cir::AF_ADDRESS as u32); }
+      Scalar => {
+        if not variadic and nonnull_pointer?(t) { nonnull_args.push(len(args)); }
+        args.push(v);
+        flags.push(vf | (if variadic { 0 as u32 } else { arg_flags(t) }));
+      }
+      Wide => { args.push(v); flags.push(vf); }
+      Reference => { args.push(v); flags.push(vf); }
+      Float => {
+        // C promotes a float passed through `...` to double.
+        if variadic and size_of(t) == 4 {
+          args.push(cir::op1_inst!(f, cop::OP_FPEXT, cop::T_F64, v, 0, 0));
+        } else {
+          args.push(v);
+        }
+        flags.push(vf);
+      }
+      Word => { args.push(load_bytes(lx, v, 0, size_of(t))); flags.push(vf); }
+      Pair => {
+        args.push(cir::load_mem!(f, cop::T_I64, v, 0, 8, false));
+        flags.push(vf);
+        args.push(load_bytes(lx, v, 8, size_of(t) - 8));
+        flags.push(vf);
+      }
+      Floats(count, bits) => {
+        for k in 0..count {
+          args.push(cir::load_mem!(f, float_type(bits), v, k * (bits / 8), bits / 8, false));
+          flags.push(vf | (if variadic { 0 as u32 } else { ((count - k - 1) << 16) as u32 }));
+        }
+      }
+      Indirect => { args.push(v); flags.push(vf | (cir::AF_ADDRESS as u32) | (cir::AF_INDIRECT as u32)); }
+      Eightbytes(lo, hi, bytes) => {
+        args.push(eb_load(lx, v, lo, 0, eb_lo_bytes(size_of(t))));
+        flags.push(vf | (if hi != 0 and not variadic { eb_pair_flags(lo, hi) } else { 0 as u32 }));
+        if hi != 0 { args.push(eb_load(lx, v, hi, 8, bytes)); flags.push(vf); }
+      }
+      // System V's MEMORY: the backend copies it onto the stack.
+      Memory => { args.push(v); flags.push(vf | cir::af_byval(size_of(t))); }
+      Empty => {}
+    }
+  }
+  let rtypes = List[u8]();
+  match rclass {
+    Scalar => rtypes.push(cop::T_I64 as u8),
+    Wide => rtypes.push(cop::T_I128 as u8),
+    Float => rtypes.push(cir_type(result) as u8),
+    Reference => rtypes.push(cop::T_REF as u8),
+    Word => rtypes.push(cop::T_I64 as u8),
+    Pair => { rtypes.push(cop::T_I64 as u8); rtypes.push(cop::T_I64 as u8); }
+    Floats(count, bits) => { for _ in 0..count { rtypes.push(float_type(bits) as u8); } }
+    Eightbytes(lo, hi, bytes) => {
+      rtypes.push(eb_type(lo, eb_lo_bytes(size_of(result))) as u8);
+      if hi != 0 { rtypes.push(eb_type(hi, bytes) as u8); }
+    }
+    _ => {}
+  }
+  let call = cir::call!(f, target, callee, args.items, flags.items, rtypes.items, tail);
+  if len(nonnull_args) > 0 { lx.nonnull_calls.put(call as i64, nonnull_args); }
+  // C's result as C has it (a narrow integer, an address); a Coil
+  // function's as LLVM has it (coil_result_flags).
+  let c_flags = if coil { coil_result_flags(result) } else { c_result_flags(lx.u, result) };
+  if c_flags != 0 { lx.c_results.put(call as i64, c_flags); }
+  // A tail call returns the callee's result as this function's own.
+  if tail { dead_block(lx); return none(); }
+  if is_never(result) { never_returned(lx); return none(); }
+  if not returns { return none(); }
+  match rclass {
+    Scalar => canon(lx, call, result),
+    Wide => call,
+    Float => call,
+    Reference => call,
+    Word => {
+      let slot = new_slot(lx, result);
+      store_bytes(lx, slot, 0, call, size_of(result));
+      slot
+    }
+    Pair => {
+      let slot = new_slot(lx, result);
+      cir::store_mem!(f, slot, call, 0, 8);
+      store_bytes(lx, slot, 8, cir::call_result(f, call, 1), size_of(result) - 8);
+      slot
+    }
+    Floats(count, bits) => {
+      let slot = new_slot(lx, result);
+      for k in 0..count { cir::store_mem!(f, slot, cir::call_result(f, call, k), k * (bits / 8), bits / 8); }
+      slot
+    }
+    Indirect => sret,
+    Memory => sret,
+    Eightbytes(lo, hi, bytes) => {
+      let slot = new_slot(lx, result);
+      eb_store(lx, slot, lo, 0, call, eb_lo_bytes(size_of(result)));
+      if hi != 0 { eb_store(lx, slot, hi, 8, cir::call_result(f, call, 1), bytes); }
+      slot
+    }
+    Empty => none(),
+  }
+}
+
+// WANTED: the if's value is used (lower_statement).
+fn lower_if(lx: Lx, e: Expr, cond: Expr, yes: Expr, no: Expr, wanted: bool) -> u32 {
+  let f = lx.f;
+  let then_block = cir::new_block!(f);
+  let else_block = cir::new_block!(f);
+  let join = cir::new_block!(f);
+  let result = if wanted { result_var(lx, e.ty) } else { none() };
+  lower_branch(lx, cond, then_block, else_block);
+  // A condition that never gives a value: neither branch runs (each is
+  // lowered as code no path reaches, which is not made).
+  cir::set_block!(f, then_block);
+  let a = lower_as(lx, yes, wanted);
+  join_from(lx, join, result, a);
+  cir::set_block!(f, else_block);
+  let b = lower_as(lx, no, wanted);
+  join_from(lx, join, result, b);
+  cir::set_block!(f, join);
+  if result != none() { cir::use_var!(f, result) } else { none() }
+}
+
+// The end of a branch, giving V, goes on to JOIN with V in RESULT; one no
+// path reaches (its condition, or code before, never gave a value) is
+// ended there, adding no way into JOIN.
+fn join_from(lx: Lx, join: u32, result: u32, v: u32) {
+  let f = lx.f;
+  if cir::terminated?(f) { return; }
+  if unreachable?(lx) { cir::unreachable!(f); return; }
+  if result != none() and v != none() { cir::def_var!(f, result, v); }
+  cir::br!(f, join);
+}
+
+// To YES when COND holds, else to NO, as the reference's lowering branches
+// on a condition: an and, an or or a not by where each part goes, never
+// making the truth value they would give; any other condition by its value.
+// A part that never gives a value goes to neither. Each and, or and not
+// says where it is before its parts do, as the reference's lowering of the
+// if it is read as does (codegen_native.coil: tl-expr).
+fn lower_branch(lx: Lx, cond: Expr, yes: u32, no: u32) {
+  let f = lx.f;
+  if lx.u.debug and lx.inline_depth == 0 { debug_place(lx, cond.at); }
+  match cond.kind {
+    EAnd(left, right) => {
+      let more = cir::new_block!(f);
+      lower_branch(lx, left, more, no);
+      cir::set_block!(f, more);
+      lower_branch(lx, right, yes, no);
+    }
+    EOr(left, right) => {
+      let more = cir::new_block!(f);
+      lower_branch(lx, left, yes, more);
+      cir::set_block!(f, more);
+      lower_branch(lx, right, yes, no);
+    }
+    ENot(inner) => lower_branch(lx, inner, no, yes),
+    _ => {
+      let c = lower(lx, cond);
+      if cir::terminated?(f) { return; }
+      // No path reaches here: the block ends, going nowhere.
+      if c == none() or unreachable?(lx) { cir::unreachable!(f); return; }
+      cir::condbr!(f, c, yes, no);
+    }
+  }
+}
+
+fn lower_logic(lx: Lx, left: Expr, right: Expr, conjunction: bool) -> u32 {
+  let f = lx.f;
+  let result = cir::new_var!(f, cop::T_I64);
+  let a = lower(lx, left);
+  if a == none() { return none(); }
+  cir::def_var!(f, result, a);
+  let more = cir::new_block!(f);
+  let join = cir::new_block!(f);
+  if conjunction { cir::condbr!(f, a, more, join); } else { cir::condbr!(f, a, join, more); }
+  cir::set_block!(f, more);
+  let b = lower(lx, right);
+  if not cir::terminated?(f) and b != none() {
+    cir::def_var!(f, result, b);
+    cir::br!(f, join);
+  }
+  cir::set_block!(f, join);
+  cir::use_var!(f, result)
+}
+
+fn lower_loop(lx: Lx, e: Expr, t: Target, body: Expr) -> u32 {
+  let f = lx.f;
+  let head = cir::new_block!(f);
+  let exit = cir::new_block!(f);
+  let result = result_var(lx, t.ty);
+  lx.jumps.put(t.id, Jump { head: head, exit: exit, result: result, has_result: result != none(), depth: len(lx.cleanups) });
+  cir::br!(f, head);
+  cir::set_block!(f, head);
+  lower_statement(lx, body);
+  if not cir::terminated?(f) { cir::br!(f, head); }
+  cir::set_block!(f, exit);
+  if result != none() { cir::use_var!(f, result) } else { none() }
+}
+
+// A match reads the subject's tag once and goes to the arm that takes it:
+// by one switch, or by testing each arm in order (matching.logic:
+// switched?); an arm binds its payload fields into its locals before its
+// body.
+fn lower_match(lx: Lx, e: Expr, subject: Expr, arms: List[Arm]) -> u32 {
+  let f = lx.f;
+  let s = lower(lx, subject);
+  if s == none() { return none(); }
+  let tag = variant_index(lx, s, subject.ty);
+  let join = cir::new_block!(f);
+  let result = result_var(lx, e.ty);
+  if matching::switched?(arms) { return lower_switched_match(lx, s, tag, join, result, arms); }
+  for arm in arms {
+    let body_block = cir::new_block!(f);
+    let next = cir::new_block!(f);
+    if arm.tag < 0 {
+      cir::br!(f, body_block);
+    } else {
+      // Its tag, then the tests its nested patterns add, outermost first; any
+      // that fails goes on to the next arm.
+      let test = cir::op2!(f, cop::OP_ICMP, cop::T_I64, tag, int_const(lx, arm.tag), cir::P_EQ, 0);
+      var pass = if len(arm.checks) == 0 { body_block } else { cir::new_block!(f) };
+      cir::condbr!(f, test, pass, next);
+      for k in 0..len(arm.checks) {
+        cir::set_block!(f, pass);
+        let check = arm.checks[k];
+        let held = cir::load_mem!(f, cop::T_I64, s, check.offset, check.size, false);
+        let wanted = if check.size >= 8 { check.value } else { check.value & ((1 << (check.size * 8)) - 1) };
+        let ok = cir::op2!(f, cop::OP_ICMP, cop::T_I64, held, int_const(lx, wanted), cir::P_EQ, 0);
+        pass = if k == len(arm.checks) - 1 { body_block } else { cir::new_block!(f) };
+        cir::condbr!(f, ok, pass, next);
+      }
+    }
+    cir::set_block!(f, body_block);
+    lower_arm_body(lx, s, arm, join, result);
+    cir::set_block!(f, next);
+  }
+  cir::unreachable!(f);
+  cir::set_block!(f, join);
+  if result != none() { cir::use_var!(f, result) } else { none() }
+}
+
+// Which variant the sum of type T (or that a borrow of or pointer to one
+// reaches) at S is, as its index: its tag, the 32-bit integer at its start,
+// whose word's rest is padding C and the reference compiler leave undefined;
+// or, for a sum with a niche, whether the word the empty variant holds 0 in
+// is 0 (layout.logic: sum_niche).
+fn variant_index(lx: Lx, s: u32, t: Type) -> u32 {
+  let f = lx.f;
+  let niche = match sum_reached(t) { Some(TSum(d, args)) => sum_niche(d, args), _ => None };
+  match niche {
+    Some(n) => {
+      let word = cir::load_mem!(f, cop::T_I64, s, n.offset, pointer_bytes(), false);
+      cir::op2!(f, cop::OP_ICMP, cop::T_I64, word, int_const(lx, 0), if n.empty == 1 { cir::P_EQ } else { cir::P_NE }, 0)
+    }
+    None => cir::load_mem!(f, cop::T_I64, s, 0, 4, false),
+  }
+}
+
+// Whether a value of the sum type T says its variant with a tag, as one
+// without a niche does.
+fn tagged?(t: Type) -> bool {
+  match t { TSum(d, args) => match sum_niche(d, args) { Some(_) => false, None => true }, _ => true }
+}
+
+// The match of arms on the subject S, its tag TAG, by one switch: each
+// variant to the first arm that takes it, anything else to the last arm when
+// it takes any value, else to a block no value reaches.
+fn lower_switched_match(lx: Lx, s: u32, tag: u32, join: u32, result: u32, arms: List[Arm]) -> u32 {
+  let f = lx.f;
+  let blocks = List[u32]();
+  for _ in arms { blocks.push(cir::new_block!(f)); }
+  let values = List[u64]();
+  let targets = List[u32]();
+  let taken = Map[i64, bool]();
+  var default = none();
+  for k in 0..len(arms) {
+    let arm = arms[k];
+    if arm.tag < 0 { default = blocks[k]; continue; }
+    if taken.has?(arm.tag) { continue; }
+    taken.put(arm.tag, true);
+    values.push(arm.tag as u64);
+    targets.push(blocks[k]);
+  }
+  let nowhere = default == none();
+  if nowhere { default = cir::new_block!(f); }
+  cir::switch!(f, tag, default, values.items, targets.items);
+  if nowhere {
+    cir::set_block!(f, default);
+    cir::unreachable!(f);
+  }
+  for k in 0..len(arms) {
+    cir::set_block!(f, blocks[k]);
+    lower_arm_body(lx, s, arms[k], join, result);
+  }
+  cir::set_block!(f, join);
+  if result != none() { cir::use_var!(f, result) } else { none() }
+}
+
+// An arm, its block current: its payload fields bound into its locals, then
+// its body, whose value goes on to JOIN in RESULT.
+fn lower_arm_body(lx: Lx, s: u32, arm: Arm, join: u32, result: u32) {
+  let f = lx.f;
+  for b in arm.binds {
+    let v = load_value(lx, s, b.offset, b.local.ty);
+    if in_memory?(lx, b.local) {
+      let slot = new_slot(lx, b.local.ty);
+      store_value(lx, slot, 0, v, b.local.ty);
+      lx.slots.put(b.local.id, slot as i64);
+    } else {
+      bind_scalar(lx, b.local, v, false);
+    }
+  }
+  let v = lower(lx, arm.body);
+  if not cir::terminated?(f) {
+    if result != none() and v != none() { cir::def_var!(f, result, v); }
+    cir::br!(f, join);
+  }
+}
+
+// ---- primitives ----------------------------------------------------------------
+
+// f32 constants are given as their 32-bit pattern, from the f64 the reader keeps.
+fn float32_bits(bits: i64) -> i64 { loom::f64_bits_to_f32_bits(bits) }
+
+fn lower_prim(lx: Lx, e: Expr, op: Text, args: List[Expr]) -> u32 {
+  let f = lx.f;
+  // A vector operation: its meaning in vectors.lanes, lane by lane.
+  if starts_with?(op, "vector-") { return lanes::lower_vector(lx, e, op, args); }
+  let rule = match table::primitive_rule(op) {
+    Some(r) => r,
+    None => fail "lowering the unknown primitive {op}",
+  };
+  let operand_type = if len(args) > 0 { args[0].ty } else { e.ty };
+  // (linker-address SYMBOL): the symbol's address, whatever defines it.
+  if op == "linker-address" {
+    return match args[0].kind {
+      EStr(name) => cir::sym!(f, symbol_id(lx.u, name), 0),
+      _ => fail "linker-address of a symbol that is not written",
+    };
+  }
+  if rule.strategy == "cast" { return lower_cast(lx, lower(lx, args[0]), args[0].ty, e.ty); }
+  // A (mut x) local's cell written by store!: the local given the value
+  // (storage.logic: cell_use).
+  match storage::cell_use(e) {
+    Some(l) => if storage::register_value?(l.ty) {
+      let v = lower(lx, args[1]);
+      if diverged?(lx, v, args[1].ty) { return none(); }
+      write_local(lx, l, v);
+      return int_const(lx, 0);
+    },
+    None => {}
+  }
+  if rule.strategy == "zeroed" {
+    let slot = new_slot(lx, e.ty);
+    zero_fill(f, slot, round_up(size_of(e.ty), 8));
+    return if aggregate?(e.ty) { slot } else { load_value(lx, slot, 0, e.ty) };
+  }
+  let values = List[u32]();
+  for a in args {
+    let v = lower(lx, a);
+    if diverged?(lx, v, a.ty) { return none(); }
+    values.push(v);
+  }
+  // An integer wider than 128 bits: LLVM's own (big.loom).
+  if computes?(rule.strategy) and (big::big?(operand_type) or big::big?(e.ty)) {
+    return big::big_prim(lx, op, args, values, e.ty);
+  }
+  if rule.strategy == "host" {
+    let types = List[Type]();
+    for a in args { types.push(a.ty); }
+    return emit_call(lx, host_symbol(lx, op), host_callee(lx, op), values, types, len(args), e.ty, false);
+  }
+  if rule.strategy == "host-into" {
+    let slot = new_slot(lx, e.ty);
+    let all = List[u32]();
+    let types = List[Type]();
+    all.push(slot);
+    types.push(TPtr(e.ty, false));
+    for i in 0..len(args) { all.push(values[i]); types.push(args[i].ty); }
+    emit_call(lx, host_symbol(lx, op), host_callee(lx, op), all, types, len(all), TVoid, false);
+    return slot;
+  }
+  // A division while compiling: by zero, it is the program's mistake, said
+  // where the divisor is.
+  if lx.u.compile_time and (op == "idiv" or op == "irem" or op == "udiv" or op == "urem") and len(values) == 2 and not is_wide(e.ty) and not is_float(e.ty) {
+    let zero = cir::op2!(f, cop::OP_ICMP, cop::T_I64, values[1], int_const(lx, 0), cir::P_EQ, 0);
+    let failing = cir::new_block!(f);
+    let going = cir::new_block!(f);
+    cir::condbr!(f, zero, failing, going);
+    cir::set_block!(f, failing);
+    let site = List[u32]();
+    site.push(syntax_value(lx, args[1].at));
+    let site_types = List[Type]();
+    site_types.push(TCode);
+    emit_call(lx, host_symbol(lx, "comptime-division-by-zero"), host_callee(lx, "comptime-division-by-zero"), site, site_types, 1, TVoid, false);
+    cir::unreachable!(f);
+    cir::set_block!(f, going);
+  }
+  let arg_types = List[Type]();
+  for a in args { arg_types.push(a.ty); }
+  // --sanitize=undefined: what the operation must not be given, checked
+  // before it runs.
+  if lx.u.sanitizer == "undefined" and len(values) == 2 and len(args) == 2 and is_int(args[0].ty) and not is_wide(args[0].ty) {
+    for check in sanitize::undefined_checks(op, signed?(args[0].ty)) { undefined_guard(lx, op, check, values, args[0].ty); }
+  }
+  // An aggregate loaded from memory and stored is moved (store_loaded).
+  if rule.strategy == "variant-index" { return variant_index(lx, values[0], args[0].ty); }
+  if rule.strategy == "store" and len(args) == 2 and aggregate?(args[1].ty) and loaded?(args[1]) {
+    store_loaded(lx, values[0], values[1], args[1].ty);
+    return int_const(lx, 0);
+  }
+  apply_prim(lx, rule, values, arg_types, e.ty)
+}
+
+// Whether E's value is what memory held: a load, whose aggregate is where it
+// was loaded from until it is stored.
+fn loaded?(e: Expr) -> bool {
+  match e.kind {
+    EPrim(op, _) => op == "load",
+    ELoad(_) => true,
+    _ => false,
+  }
+}
+
+// An aggregate loaded from SRC stored at DST: the value loaded is what SRC
+// held before the store, so the bytes are moved as memmove moves them,
+// whether the two overlap or are the same.
+fn store_loaded(lx: Lx, dst: u32, src: u32, t: Type) {
+  if dst == none() or src == none() { return; }
+  let bytes = size_of(t);
+  if bytes > 0 { cir::op3!(lx.f, cop::OP_MEMMOVEV, cop::T_VOID, dst, src, int_const(lx, bytes), 0, 0); }
+}
+
+// A branch to a report and an abort when VALUES, given to the primitive OP,
+// are what CHECK forbids.
+fn undefined_guard(lx: Lx, op: Text, check: Text, values: List[u32], t: Type) {
+  let f = lx.f;
+  let bits = int_bits(t);
+  let bad = match check {
+    "divisor-zero" => cir::op2!(f, cop::OP_ICMP, cop::T_I64, values[1], int_const(lx, 0), cir::P_EQ, 0),
+    "division-overflow" => {
+      let least = cir::op2!(f, cop::OP_ICMP, cop::T_I64, values[0], int_const(lx, 0 - (1 << (bits - 1))), cir::P_EQ, 0);
+      let minus_one = cir::op2!(f, cop::OP_ICMP, cop::T_I64, values[1], int_const(lx, -1), cir::P_EQ, 0);
+      cir::op2!(f, cop::OP_AND, cop::T_I64, least, minus_one, 0, 0)
+    }
+    "shift-range" => cir::op2!(f, cop::OP_ICMP, cop::T_I64, values[1], int_const(lx, bits), cir::P_UGE, 0),
+    "signed-overflow" => {
+      let overflow = match op {
+        "iadd" => cop::OP_ADDO,
+        "isub" => cop::OP_SUBO,
+        "imul" => cop::OP_MULO,
+        _ => fail "--sanitize=undefined: {op} has no overflow operation",
+      };
+      cir::op2!(f, overflow, cop::T_I64, values[0], values[1], bits, 1)
+    }
+    _ => fail "--sanitize=undefined: no check is named {check}",
+  };
+  let failing = cir::new_block!(f);
+  let going = cir::new_block!(f);
+  cir::condbr!(f, bad, failing, going);
+  cir::set_block!(f, failing);
+  let report = match sanitize::undefined_report(check) { Some(r) => r, None => fail "--sanitize=undefined: no report for {check}" };
+  let args = List[u32]();
+  args.push(int_const(lx, 2));
+  args.push(cir::sym!(f, string_symbol(lx.u, report, true), 0));
+  args.push(int_const(lx, len(report)));
+  let types = List[Type]();
+  types.push(TInt(32, true));
+  types.push(TPtr(TInt(8, true), false));
+  types.push(TInt(64, true));
+  emit_call(lx, symbol_id(lx.u, "write"), none(), args, types, 3, TInt(64, true), false);
+  emit_call(lx, symbol_id(lx.u, "abort"), none(), List[u32](), List[Type](), 0, TVoid, false);
+  cir::unreachable!(f);
+  cir::set_block!(f, going);
+}
+
+// A table primitive carried out on VALUES, of ARG_TYPES, giving RESULT: the
+// strategy its rule names. Vector lanes are carried out this way too.
+fn apply_prim(lx: Lx, table_rule: PrimRule, values: List[u32], arg_types: List[Type], result: Type) -> u32 {
+  let f = lx.f;
+  let operand_type = if len(arg_types) > 0 { arg_types[0] } else { result };
+  // On floats, the rule's lowering for them.
+  let rule = match table_rule.floats { Some(r) => if is_float(operand_type) { r } else { table_rule }, None => table_rule };
+  // An integer wider than a word is a 128-bit value; what CIR has no
+  // operation for is built from its halves (wide.loom).
+  let ct = cir_type(operand_type);
+  let wider = is_wide(operand_type);
+  match rule.strategy {
+    "arith" => canon(lx, wide_op2(lx, rule.op, ct, values[0], values[1]), result),
+    "signed" => {
+      let code = if signed?(operand_type) { rule.op } else { rule.alt };
+      canon(lx, wide_op2(lx, code, ct, values[0], values[1]), result)
+    }
+    "unsigned" => {
+      let bits = int_bits(operand_type);
+      var a = values[0];
+      var b = values[1];
+      if wider {
+        a = wide::canon(f, a, bits, false);
+        b = wide::canon(f, b, bits, false);
+      } else if bits < 64 {
+        a = cir::op1_inst!(f, cop::OP_ZEXT, cop::T_I64, a, bits, 0);
+        b = cir::op1_inst!(f, cop::OP_ZEXT, cop::T_I64, b, bits, 0);
+      }
+      canon(lx, wide_op2(lx, rule.op, ct, a, b), result)
+    }
+    "unary" => canon(lx, cir::op1_inst!(f, rule.op, ct, values[0], 0, 0), result),
+    "bits" => if wider { canon(lx, wide::bits(f, rule.op, values[0]), result) }
+    else { canon(lx, cir::op1_inst!(f, rule.op, cop::T_I64, values[0], int_bits(operand_type), 0), result) },
+    "rotate" => if wider { canon(lx, wide::rotate(f, values[0], values[1], rule.op == cop::OP_ROTL, int_bits(operand_type)), result) }
+    else { canon(lx, cir::op2!(f, rule.op, cop::T_I64, values[0], values[1], int_bits(operand_type), 0), result) },
+    "mulhi" => {
+      let bits = int_bits(operand_type);
+      if wider { canon(lx, wide::mulhi(f, values[0], values[1], signed?(operand_type)), result) }
+      else if bits >= 64 {
+        let code = if signed?(operand_type) { rule.op } else { rule.alt };
+        cir::op2!(f, code, cop::T_I64, values[0], values[1], 0, 0)
+      } else {
+        // The operands are extended to the word, where their product fits.
+        let product = cir::op2!(f, cop::OP_MUL, cop::T_I64, values[0], values[1], 0, 0);
+        let shift = if signed?(operand_type) { cop::OP_ASHR } else { cop::OP_LSHR };
+        canon(lx, cir::op2!(f, shift, cop::T_I64, product, int_const(lx, bits), 0, 0), result)
+      }
+    }
+    "overflow" => if wider { wide::overflows(f, rule.op, values[0], values[1], int_bits(operand_type), signed?(operand_type)) }
+    else { cir::op2!(f, rule.op, cop::T_I64, values[0], values[1], int_bits(operand_type),
+                     if signed?(operand_type) { 1 } else { 0 }) },
+    "libm" => {
+      let wide = match result { TFloat(32) => false, _ => true };
+      let symbol = if wide { rule.symbol } else { "{rule.symbol}f" };
+      let types = List[Type]();
+      for t in arg_types { types.push(t); }
+      emit_call(lx, symbol_id(lx.u, symbol), none(), values, types, len(values), result, false)
+    }
+    "volatile-load" => {
+      if aggregate?(result) { fail "volatile-load of {type_text(result)}: only a scalar is loaded as written"; }
+      let bytes = size_of(result);
+      let v = cir::op1_inst!(f, cop::OP_LOAD, cir_type(result), values[0], 0, bytes | (if signed?(result) { 256 } else { 0 }));
+      cir::mark_volatile!(f, v);
+      v
+    }
+    "volatile-store" => {
+      let t = arg_types[1];
+      if aggregate?(t) { fail "volatile-store! of {type_text(t)}: only a scalar is stored as written"; }
+      let v = cir::op2!(f, cop::OP_STORE, cop::T_VOID, values[0], values[1], 0, size_of(t));
+      cir::mark_volatile!(f, v);
+      int_const(lx, 0)
+    }
+    "load-as" => load_value(lx, values[0], 0, result),
+    "fence" => { cir::op0!(f, cop::OP_FENCE, cop::T_VOID, 0, 0); int_const(lx, 0) }
+    "stack-bytes" => cir::op1_inst!(f, cop::OP_DYNALLOCA, cop::T_I64, values[0], 16, 0),
+    "heap" => {
+      let sizes = List[u32]();
+      let one = match result { TPtr(t, _) => t, _ => fail "alloc-heap gives a pointer" };
+      sizes.push(int_const(lx, size_of(one)));
+      let types = List[Type]();
+      // malloc takes a size_t: the target's word.
+      types.push(TInt(pointer_bytes() * 8, false));
+      emit_call(lx, symbol_id(lx.u, "malloc"), none(), sizes, types, 1, result, false)
+    }
+    "free" => {
+      let types = List[Type]();
+      types.push(arg_types[0]);
+      emit_call(lx, symbol_id(lx.u, "free"), none(), values, types, 1, TVoid, false);
+      int_const(lx, 0)
+    }
+    "compare" => {
+      let predicate = if signed?(operand_type) { rule.op } else { rule.alt };
+      cir::op2!(f, cop::OP_ICMP, cop::T_I64, values[0], values[1], predicate, 0)
+    }
+    "float" => cir::op2!(f, rule.op, cir_type(result), values[0], values[1], 0, 0),
+    "fcompare" => cir::op2!(f, cop::OP_FCMP, cop::T_I64, values[0], values[1], rule.op, 0),
+    "load" => load_value(lx, values[0], 0, result),
+    "store" => { store_value(lx, values[0], 0, values[1], arg_types[1]); int_const(lx, 0) }
+    "index" => {
+      let scale = match operand_type {
+        TPtr(inner, _) => size_of(inner),
+        TRef(_, inner) => size_of(inner),
+        _ => fail "index of a non-pointer",
+      };
+      cir::op2!(f, cop::OP_PTRADD, cop::T_I64, values[0], values[1], scale, 0)
+    }
+    _ => fail "the lowering strategy {rule.strategy} is not implemented",
+  }
+}
+
+// A value of type FROM as type TO: integers extend or truncate, integers and
+// floats convert, pointers and integers keep their bits.
+fn lower_cast(lx: Lx, v: u32, from: Type, to: Type) -> u32 {
+  let f = lx.f;
+  if big::big?(from) or big::big?(to) {
+    if big::big?(from) and big::big?(to) and same_type(from, to) { return v; }
+    return big::big_cast(lx, v, from, to);
+  }
+  if is_wide(from) or is_wide(to) { return wide_cast(lx, v, from, to); }
+  if is_float(from) and is_float(to) {
+    if size_of(from) == size_of(to) { return v; }
+    if size_of(from) < size_of(to) { return cir::op1_inst!(f, cop::OP_FPEXT, cop::T_F64, v, 0, 0); }
+    return cir::op1_inst!(f, cop::OP_FPTRUNC, cop::T_F32, v, 0, 0);
+  }
+  if is_float(from) {
+    let bits = if int_bits(to) > 32 { 64 } else { 32 };
+    let op = if signed?(to) { cop::OP_FPTOSI } else { cop::OP_FPTOUI };
+    return canon(lx, cir::op1_inst!(f, op, cop::T_I64, v, bits, 0), to);
+  }
+  if is_float(to) {
+    let op = if signed?(from) { cop::OP_SITOFP } else { cop::OP_UITOFP };
+    return cir::op1_inst!(f, op, cir_type(to), v, 0, 0);
+  }
+  canon(lx, v, to)
+}
+
+fn zero_bytes(n: i64) -> Text {
+  let b = loom::text_builder();
+  for _ in 0..n { loom::add_byte(b, 0 as u8); }
+  b.finish_text()
+}
+
+// The vtable of a trait's methods for one type: their addresses, in the
+// trait's order, one per distinct list of methods.
+fn vtable_symbol(u: Unit, def: TraitDef, methods: List[Func]) -> u32 {
+  let key = loom::text_builder();
+  key.add_text("vtable:{def.module}.{def.name}");
+  for m in methods { key.add_text(":{m.symbol}"); }
+  let k = key.finish_text();
+  match u.strings.find(k) {
+    Some(id) => id as u32,
+    None => {
+      let id = symbol_id(u, "coil.vtable.{len(u.data)}");
+      u.external.set_at(id as i64, false);
+      let pointers = List[i64]();
+      let pointees = List[i64]();
+      for i in 0..len(methods) {
+        pointers.push(i * 8);
+        pointees.push(symbol_id(u, methods[i].symbol) as i64);
+      }
+      u.data.push(Datum { symbol: id as i64, bytes: zero_bytes(8 * len(methods)), align: 8, writable: false,
+                          pointers: pointers, pointees: pointees, exported: false });
+      u.strings.put(k, id as i64);
+      id
+    }
+  }
+}
+
+// ---- constant data --------------------------------------------------------------
+
+record StaticImage { bytes: List[u8], pointers: List[i64], pointees: List[i64] }
+
+fn put_word(image: StaticImage, at: i64, value: i64, bytes: i64) {
+  var v = value;
+  for k in 0..bytes {
+    image.bytes.set_at(at + k, (v & 255) as u8);
+    v = v >> 8;
+  }
+}
+
+fn put_pointer(image: StaticImage, at: i64, symbol: u32) {
+  image.pointers.push(at);
+  image.pointees.push(symbol as i64);
+}
+
+// Lay a constant expression's value out at AT: whether it could be.
+fn constant_bytes(u: Unit, e: Expr, image: StaticImage, at: i64) -> bool {
+  match e.kind {
+    EInt(v) => { put_word(image, at, v, size_of(e.ty)); true }
+    EWide(low, high) => { put_word(image, at, low, 8); put_word(image, at + 8, high, 8); true }
+    EBig(bytes) => { for k in 0..len(bytes) { image.bytes.set_at(at + k, bytes[k]); } true }
+    EBool(b) => { put_word(image, at, if b { 1 } else { 0 }, 1); true }
+    EFloat(bits) => {
+      if size_of(e.ty) == 4 { put_word(image, at, float32_bits(bits), 4); } else { put_word(image, at, bits, 8); }
+      true
+    }
+    EUnit => true,
+    EFnAddr(func) => { put_pointer(image, at, pointer_symbol(u, func, e.ty)); true }
+    EStatic(t, init, symbol) => {
+      let id = symbol_id(u, static_symbol(u, symbol));
+      u.external.set_at(id as i64, false);
+      let inner = StaticImage { bytes: List[u8](), pointers: List[i64](), pointees: List[i64]() };
+      for _ in 0..round_up(size_of(t), 8) { inner.bytes.push(0 as u8); }
+      match init {
+        Some(value) => if not constant_bytes(u, value, inner, 0) { return false; },
+        None => {}
+      }
+      let b = loom::text_builder();
+      for x in inner.bytes { loom::add_byte(b, x); }
+      u.data.push(Datum { symbol: id as i64, bytes: b.finish_text(), align: 16, writable: true,
+                          pointers: inner.pointers, pointees: inner.pointees, exported: symbol != "" });
+      put_pointer(image, at, id);
+      true
+    }
+    // An array's address in a constant: the array laid out as data of its own.
+    EBytesOf(value) => {
+      let id = symbol_id(u, "coil.static.{len(u.data)}");
+      u.external.set_at(id as i64, false);
+      let inner = StaticImage { bytes: List[u8](), pointers: List[i64](), pointees: List[i64]() };
+      for _ in 0..round_up(size_of(value.ty), 8) { inner.bytes.push(0 as u8); }
+      if not constant_bytes(u, value, inner, 0) { return false; }
+      let b = loom::text_builder();
+      for x in inner.bytes { loom::add_byte(b, x); }
+      u.data.push(Datum { symbol: id as i64, bytes: b.finish_text(), align: 16, writable: false,
+                          pointers: inner.pointers, pointees: inner.pointees, exported: false });
+      put_pointer(image, at, id);
+      true
+    }
+    ECStr(text) => { put_pointer(image, at, string_symbol(u, text, true)); true }
+    EStr(text) => {
+      put_pointer(image, at, string_symbol(u, text, false));
+      put_word(image, at + 8, len(text), 8);
+      true
+    }
+    ERecord(fields) => {
+      var ok = true;
+      for init in fields { if ok and not constant_bytes(u, init.value, image, at + init.offset) { ok = false; } }
+      ok
+    }
+    EVariant(tag, fields) => {
+      if tagged?(e.ty) { put_word(image, at, tag, 8); }
+      var ok = true;
+      for init in fields { if ok and not constant_bytes(u, init.value, image, at + init.offset) { ok = false; } }
+      ok
+    }
+    // A cast keeps a constant's bits: an integer as a pointer, a function's
+    // address as another pointer type. An integer cast to an integer or a
+    // pointer of another width is its value at that width: a word written
+    // as a 32-bit target's pointer, (cast (ptr i8) 1) on wasm32.
+    EPrim(op, args) => if op == "cast" and len(args) == 1 and size_of(args[0].ty) == size_of(e.ty)
+                          and not is_float(args[0].ty) and not is_float(e.ty) {
+      constant_bytes(u, args[0], image, at)
+    } else if op == "cast" and len(args) == 1 and integer_constant?(args[0]) and word_sized?(e.ty) {
+      match args[0].kind { EInt(v) => { put_word(image, at, v, size_of(e.ty)); true } _ => false }
+    } else if op == "zeroed" {
+      // The storage starts as zero bytes.
+      true
+    } else { false },
+    _ => false,
+  }
+}
+
+// An integer literal, as a constant is laid out.
+fn integer_constant?(e: Expr) -> bool { match e.kind { EInt(_) => true, _ => false } }
+
+// An integer or a pointer of at most a word: what an integer constant is
+// cast to and laid out as.
+fn word_sized?(t: Type) -> bool {
+  match t {
+    TInt(bits, _) => bits <= 64,
+    TPtr(_, _) => true,
+    TRef(_, _) => true,
+    TBool => true,
+    _ => false,
+  }
+}
+
+// A Coil function's parameter's class (abi.logic).
+// Whether a Coil function receives a value of T by its address, whatever
+// the machine (abi.logic: coil_param_by_address).
+fn coil_by_address?(t: Type) -> bool { loom::some?(abi::coil_param_by_address(t)) }
+
+fn coil_class(u: Unit, t: Type) -> AbiClass {
+  match abi::coil_param_by_address(t) {
+    Some(k) => k,
+    None => classify(u, t),
+  }
+}
+
+// A value's class at a call on the unit's machine (abi.logic): AAPCS64's,
+// or System V's on x86-64.
+fn classify(u: Unit, t: Type) -> AbiClass {
+  if u.arch == "x86_64" {
+    if not is_scalar(t) and abi::sysv_sseup?(t) {
+      fail "System V ABI: an aggregate holding a vector wider than one eightbyte needs SSEUP classification, which is not supported";
+    }
+    return match abi::sysv_class(t) {
+      Some(k) => k,
+      None => fail "System V ABI: {type_text(t)} holds data only in its second eightbyte, which is not supported",
+    };
+  }
+  match abi::abi_class(t) {
+    Some(k) => k,
+    None => fail "no ABI class for {type_text(t)}",
+  }
+}
+
+// System V's eightbyte J of an aggregate (CLS 1 INTEGER, 2 SSE), N bytes of
+// it used: its CIR type, and how it is read from and written to P at OFF. An
+// SSE eightbyte of other than 4 or 8 bytes moves through an integer of
+// exactly its bytes, so nothing past the value is read or written.
+fn eb_type(cls: i64, n: i64) -> i64 {
+  if cls == 2 { if n <= 4 { cop::T_F32 } else { cop::T_F64 } } else { cop::T_I64 }
+}
+
+fn eb_load(lx: Lx, p: u32, cls: i64, off: i64, n: i64) -> u32 {
+  let f = lx.f;
+  if cls != 2 { return load_bytes(lx, p, off, n); }
+  let ft = eb_type(cls, n);
+  if n == 4 or n == 8 { cir::load_mem!(f, ft, p, off, n, false) }
+  else { cir::op1_inst!(f, cop::OP_BITCAST, ft, load_bytes(lx, p, off, n), 0, 0) }
+}
+
+fn eb_store(lx: Lx, p: u32, cls: i64, off: i64, v: u32, n: i64) {
+  let f = lx.f;
+  if cls != 2 { store_bytes(lx, p, off, v, n); return; }
+  if n == 4 or n == 8 { cir::store_mem!(f, p, v, off, n); }
+  else { store_bytes(lx, p, off, cir::op1_inst!(f, cop::OP_BITCAST, cop::T_I64, v, 0, 0), n); }
+}
+
+// The first part's flags of a System V pair: a group of two, mixed when its
+// eightbytes are in different banks of registers.
+fn eb_pair_flags(lo: i64, hi: i64) -> u32 {
+  ((1 << 16) | (if lo != hi { cir::AF_MIXED as i64 } else { 0 })) as u32
+}
+
+// How many bytes of a System V aggregate's first eightbyte hold it.
+fn eb_lo_bytes(size: i64) -> i64 { if size > 8 { 8 } else { size } }
+
+// A def's storage, laid out once per unit.
+fn global_symbol(u: Unit, g: Global) -> u32 {
+  // Storage a prebuilt unit holds is the unit's: named, never laid out here;
+  // so is storage a JIT session's code already holds.
+  if g.declared or u.outside.has?(g.symbol) { return symbol_id(u, g.symbol); }
+  match u.ids.find(g.symbol) {
+    Some(id) => if not u.external[id] { return id as u32; },
+    None => {}
+  }
+  let id = symbol_id(u, g.symbol);
+  u.external.set_at(id as i64, false);
+  let image = StaticImage { bytes: List[u8](), pointers: List[i64](), pointees: List[i64]() };
+  for _ in 0..round_up(size_of(g.ty), 8) { image.bytes.push(0 as u8); }
+  if not constant_bytes(u, g.init, image, 0) {
+    fail "the value of {g.name} is not a constant the compiler can lay out";
+  }
+  let b = loom::text_builder();
+  for x in image.bytes { loom::add_byte(b, x); }
+  u.data.push(Datum { symbol: id as i64, bytes: b.finish_text(), align: 16, writable: false,
+                      pointers: image.pointers, pointees: image.pointees, exported: false });
+  u.defs.push(id as i64);
+  id
+}
+
+// BODY, under the innermost cleanup, which runs as control leaves it; the
+// body's value is computed before the cleanup runs.
+fn guarded(lx: Lx, body: Expr) -> u32 {
+  let v = kept_past(lx, lower(lx, body), body.ty, len(lx.cleanups) - 1);
+  if not cir::terminated?(lx.f) { run_cleanup(lx, len(lx.cleanups) - 1); }
+  loom::pop(lx.cleanups);
+  v
+}
+
+// V, a value of type T, as it is before the cleanups from DEPTH run: an
+// aggregate's value is where its bytes are, which a cleanup may change or
+// drop (a temporary's field, a local a defer assigns), so they are copied
+// out first.
+fn kept_past(lx: Lx, v: u32, t: Type, depth: i64) -> u32 {
+  if v == none() or depth >= len(lx.cleanups) or not aggregate?(t) or cir::terminated?(lx.f) { return v; }
+  let slot = new_slot(lx, t);
+  copy_bytes(lx, slot, v, size_of(t));
+  slot
+}
+
+// The cleanups begun since DEPTH, innermost first, as control leaves them.
+fn run_cleanups(lx: Lx, depth: i64) {
+  var k = len(lx.cleanups) - 1;
+  while k >= depth and not cir::terminated?(lx.f) {
+    run_cleanup(lx, k);
+    k -= 1;
+  }
+}
+
+// Cleanup K, lowered where control leaves it: only the cleanups outside it
+// are running while it does.
+fn run_cleanup(lx: Lx, k: i64) {
+  let cleanup = if k < len(lx.cleanups) { lx.cleanups[k] } else { fail "no cleanup {k}" };
+  let saved = lx.cleanups;
+  let outer = List[Expr]();
+  for i in 0..k { outer.push(saved[i]); }
+  lx.cleanups = outer;
+  lower(lx, cleanup);
+  lx.cleanups = saved;
+}
+
+// ---- owners -----------------------------------------------------------------------------
+
+fn owner?(lx: Lx, t: Type) -> bool {
+  if plain_value?(t) { return false; }
+  match ownership::needs_drop(lx.c, t) { Some(_) => true, None => false }
+}
+
+// L is an owner from here: its flag is HELD (1 while it holds a value), and
+// leaving drops it if it holds one.
+fn own(lx: Lx, l: Local, held: i64) {
+  let flag = match lx.flags.find(l.id) {
+    Some(v) => v as u32,
+    None => {
+      let v = cir::new_var!(lx.f, cop::T_I64);
+      lx.flags.put(l.id, v as i64);
+      v
+    }
+  };
+  cir::def_var!(lx.f, flag, int_const(lx, held));
+  hold_parts(lx, l);
+  lx.cleanups.push(expr(EDrop(expr(ELocal(l), l.ty, l.at)), TVoid, l.at));
+}
+
+// Each part of L moved out on its own somewhere (ownership.logic) has a flag
+// of its own: 1 while the part is there, cleared as it moves out, set as it is
+// given a value again. Every part is there as L is given its value, or, for a
+// (mut T) parameter, as the function begins.
+fn hold_parts(lx: Lx, l: Local) {
+  for q in l.parts {
+    let flag = match lx.flags.find(q.id) {
+      Some(v) => v as u32,
+      None => {
+        let v = cir::new_var!(lx.f, cop::T_I64);
+        lx.flags.put(q.id, v as i64);
+        v
+      }
+    };
+    cir::def_var!(lx.f, flag, int_const(lx, 1));
+  }
+}
+
+fn set_flag(lx: Lx, l: Local, on: i64) {
+  match lx.flags.find(l.id) {
+    Some(v) => cir::def_var!(lx.f, v as u32, int_const(lx, on)),
+    None => {}
+  }
+}
+
+// L's value dropped, if its flag says it still holds one.
+fn drop_local(lx: Lx, l: Local) {
+  let f = lx.f;
+  let address = match lx.slots.find(l.id) {
+    Some(s) => s as u32,
+    None => fail "dropping {l.name}, which is not in memory",
+  };
+  match lx.flags.find(l.id) {
+    Some(flag) => {
+      let held = cir::use_var!(f, flag as u32);
+      let yes = cir::new_block!(f);
+      let join = cir::new_block!(f);
+      let test = cir::op2!(f, cop::OP_ICMP, cop::T_I64, held, int_const(lx, 0), cir::P_NE, 0);
+      cir::condbr!(f, test, yes, join);
+      cir::set_block!(f, yes);
+      drop_left(lx, address, l.ty, l, "");
+      cir::def_var!(f, flag as u32, int_const(lx, 0));
+      if not cir::terminated?(f) { cir::br!(f, join); }
+      cir::set_block!(f, join);
+    }
+    None => drop_left(lx, address, l.ty, l, ""),
+  }
+}
+
+// What is left of the part of WHOLE at PATH, of type T at P, dropped: all of
+// it when no part of it moved out on its own; else nothing if it moved out
+// itself (its flag is clear), and otherwise its fields one by one, each the
+// same way (ownership.logic: part_fields).
+fn drop_left(lx: Lx, p: u32, t: Type, whole: Local, path: Text) {
+  match ownership::part_at(whole, path) {
+    Some(q) => {
+      let f = lx.f;
+      let flag = match lx.flags.find(q.id) { Some(v) => v as u32, None => fail "the part {q.name} has no flag" };
+      let yes = cir::new_block!(f);
+      let join = cir::new_block!(f);
+      let test = cir::op2!(f, cop::OP_ICMP, cop::T_I64, cir::use_var!(f, flag), int_const(lx, 0), cir::P_NE, 0);
+      cir::condbr!(f, test, yes, join);
+      cir::set_block!(f, yes);
+      drop_fields_left(lx, p, t, whole, path);
+      if not cir::terminated?(f) { cir::br!(f, join); }
+      cir::set_block!(f, join);
+    }
+    None => drop_fields_left(lx, p, t, whole, path),
+  }
+}
+
+fn drop_fields_left(lx: Lx, p: u32, t: Type, whole: Local, path: Text) {
+  if not ownership::holds_parts?(whole, path) { drop_at(lx, p, t); return; }
+  for field in ownership::part_fields(lx.c, t, path) {
+    if cir::terminated?(lx.f) { return; }
+    drop_left(lx, offset_address(lx, p, field.offset), field.ty, whole, field.path);
+  }
+}
+
+// The value of type T at P dropped: ownership.logic's steps.
+fn drop_at(lx: Lx, p: u32, t: Type) {
+  let f = lx.f;
+  for step in ownership::drop_steps(lx.c, t) {
+    if cir::terminated?(f) { return; }
+    match step {
+      RunDrop(m) => {
+        let values = List[u32]();
+        values.push(p);
+        let types = List[Type]();
+        types.push(TRef(true, t));
+        emit_call(lx, symbol_id(lx.u, m.symbol), none(), values, types, 1, TVoid, true);
+      }
+      DropAt(offset, ft) => drop_at(lx, offset_address(lx, p, offset), ft),
+      DropIfVariant(tag, offset, ft) => {
+        let current = variant_index(lx, p, t);
+        let yes = cir::new_block!(f);
+        let join = cir::new_block!(f);
+        let test = cir::op2!(f, cop::OP_ICMP, cop::T_I64, current, int_const(lx, tag), cir::P_EQ, 0);
+        cir::condbr!(f, test, yes, join);
+        cir::set_block!(f, yes);
+        drop_at(lx, offset_address(lx, p, offset), ft);
+        if not cir::terminated?(f) { cir::br!(f, join); }
+        cir::set_block!(f, join);
+      }
+      DropElements(et, count) => {
+        var k = count - 1;
+        while k >= 0 {
+          drop_at(lx, offset_address(lx, p, k * size_of(et)), et);
+          k -= 1;
+        }
+      }
+    }
+  }
+}
+
+fn offset_address(lx: Lx, p: u32, offset: i64) -> u32 {
+  if offset == 0 { p } else { cir::op1_inst!(lx.f, cop::OP_ADDI, cop::T_I64, p, offset, 0) }
+}
+
+fn field_values(fields: List[FieldInit]) -> List[Expr] {
+  let out = List[Expr]();
+  for f in fields { out.push(f.value); }
+  out
+}
+
+// ---- by-value entries -------------------------------------------------------------------
+
+// An entry to a Coil function under NAME, receiving its parameters as a C
+// function pointer of parameter types PARAMS passes them: what the pointer
+// passes by value and the function takes by address (abi.logic:
+// entry_lifts?) is received so and given to the function by its address.
+record Entry { func: Func, name: Text, params: List[Type] }
+
+// What a function's address is, as a C function pointer of its own
+// parameter types holds it: the function itself, or for a Coil function
+// that takes a struct, sum or array by reference, an entry that receives it
+// by value as C passes it.
+fn address_symbol(u: Unit, func: Func) -> u32 { entry_for(u, func, own_param_types(func)) }
+
+// What a function pointer of type T to FUNC is: the function itself when T
+// passes each value as FUNC receives it, a (ref T) for what it takes by
+// reference; else an entry that receives what T passes by value.
+fn pointer_symbol(u: Unit, func: Func, t: Type) -> u32 {
+  match t {
+    TFn(_, ps, _, _) => entry_for(u, func, ps),
+    _ => address_symbol(u, func),
+  }
+}
+
+fn entry_for(u: Unit, func: Func, ps: List[Type]) -> u32 {
+  if not coil_callee?(func) { return symbol_id(u, func.symbol); }
+  let lifts = lifted_params(func, ps);
+  var any = false;
+  for l in lifts { if l { any = true; } }
+  if not any { return symbol_id(u, func.symbol); }
+  let name = entry_name(func, lifts);
+  if not u.entry_symbols.has?(name) {
+    u.entry_symbols.put(name, true);
+    u.entries.push(Entry { func: func, name: name, params: ps });
+  }
+  symbol_id(u, name)
+}
+
+fn own_param_types(func: Func) -> List[Type] {
+  let out = List[Type]();
+  for p in func.params { out.push(p.ty); }
+  out
+}
+
+// Which of FUNC's parameters an entry for a pointer passing PS receives by
+// value and gives by address.
+fn lifted_params(func: Func, ps: List[Type]) -> List[bool] {
+  let out = List[bool]();
+  for i in 0..len(func.params) { out.push(i < len(ps) and abi::entry_lifts?(func.params[i].ty, ps[i])); }
+  out
+}
+
+// SYMBOL$byvalue for the entry receiving by value each aggregate the
+// function takes by address, as C passes the function's own parameters;
+// another is marked with which it receives so: SYMBOL$byvalue$01.
+fn entry_name(func: Func, lifts: List[bool]) -> Text {
+  var own = true;
+  for i in 0..len(func.params) { if lifts[i] != coil_by_address?(func.params[i].ty) { own = false; } }
+  if own { return entry_symbol(func); }
+  var mask = "";
+  for l in lifts { mask = "{mask}{if l { "1" } else { "0" }}"; }
+  "{entry_symbol(func)}${mask}"
+}
+
+fn entry_symbol(func: Func) -> Text { "{func.symbol}$byvalue" }
+
+// The entries the unit's code took addresses of, each receiving its
+// parameters as C passes them and calling the function with their addresses.
+fn lower_entries(u: Unit, c: Compiler) {
+  var i = 0;
+  while i < len(u.entries) {
+    let e = u.entries[i];
+    lower_entry_shaped(u, c, e.func, e.name, false, e.params);
+    i += 1;
+  }
+}
+
+// FUNC under the symbol NAME: an entry that receives its values as C passes
+// them (export-c), or as Coil does (COIL: a prebuilt unit's forwarder).
+fn lower_entry_as(u: Unit, c: Compiler, func: Func, name: Text, coil: bool) {
+  lower_entry_shaped(u, c, func, name, coil, own_param_types(func));
+}
+
+// FUNC under the symbol NAME, an entry receiving parameters of types PS:
+// as C passes them, or as Coil does (COIL).
+fn lower_entry_shaped(u: Unit, c: Compiler, func: Func, name: Text, coil: bool, ps: List[Type]) {
+  // A C entry of a function C passes its values to as Coil does is the
+  // function's own body under that name, not a call of it.
+  if not coil and same_types(ps, own_param_types(func)) and c_shaped?(c, func) { lower_function_as(u, c, func, name, true); return; }
+  let id = symbol_id(u, name);
+  u.external.set_at(id as i64, false);
+  let f = loom::raw(`cir/Func::new`());
+  let lx = Lx { u: u, c: c, f: f, vars: Map[i64, i64](), slots: Map[i64, i64](), shadows: Map[i64, i64](), cells: Map[i64, bool](), values: Map[i64, i64](), follow: List[i64](), c_results: Map[i64, i64](), nonnull: Map[i64, bool](), nonnull_calls: Map[i64, List[i64]](),
+                jumps: Map[i64, Jump](), cleanups: List[Expr](), flags: Map[i64, i64](),
+                sret: none(), result: func.result, tails: Map[i64, bool](), tail_now: false,
+                inline_depth: 0, inline_budget: inlining::leaf_function_budget(), inline_active: List[Text](),
+                debug_vars: List[DebugVar](), debug_source: -1, debug_lo: -1, never_at: loom::null_syntax(), symbol: f.name, statics: 0, instance: false };
+  let entry = cir::new_block!(f);
+  cir::set_block!(f, entry);
+  let rclass = if is_void(func.result) or is_never(func.result) { Empty } else { classify(u, func.result) };
+  match rclass {
+    Indirect => { lx.sret = cir::arg_flagged!(f, cop::T_I64, true, cir::AF_ADDRESS as u32); }
+    Memory => { lx.sret = cir::arg_flagged!(f, cop::T_I64, true, cir::AF_ADDRESS as u32); }
+    _ => {}
+  }
+  let values = List[u32]();
+  let types = List[Type]();
+  for i in 0..len(func.params) {
+    let p = func.params[i];
+    // Received as the entry's type: an aggregate in its storage, which the
+    // function is given the address of; a reference, which is that address.
+    let r = if i < len(ps) and not same_type(ps[i], p.ty) { received_as(p, ps[i]) } else { p };
+    receive_param(lx, r, coil);
+    types.push(p.ty);
+    values.push(if coil_by_address?(r.ty) {
+      match lx.slots.find(r.id) { Some(s) => s as u32, None => fail "an entry's parameter without storage" }
+    } else { read_local(lx, r) });
+  }
+  let v = emit_call(lx, symbol_id(u, func.symbol), none(), values, types, len(values), func.result, true);
+  if not cir::terminated?(f) { return_value(lx, v); }
+  cir::finish!(f);
+  u.funcs.push(Lowered { symbol: id as i64, body: f, name: name, results: result_cir_types(u, func.result),
+                         machine: "", returns: true, trampoline: None, inline: "", section: "", at: defined_at(func), vars: List[DebugVar](),
+                         result_flags: if coil { coil_result_flags(func.result) } else { c_result_flags(u, func.result) }, c_results: lx.c_results,
+                         nonnull: lx.nonnull, nonnull_calls: lx.nonnull_calls,
+                         follow: lx.follow });
+}
+
+// The parameter P as an entry receives it, a value of type T.
+fn received_as(p: Local, t: Type) -> Local {
+  Local { id: p.id, name: p.name, mark: p.mark, ty: t, mutable: false, addressed: false, positional: p.positional, pattern: false,
+          fills: false, init: None, binder: p.binder, at: p.at, parts: List[Local](), whole: None, path: "" }
+}
+
+// Whether C passes FUNC's values, and takes its result, as Coil does: each
+// a scalar or a pointer, none an aggregate, under no pinned convention, and
+// not variadic or machine code.
+fn c_shaped?(c: Compiler, func: Func) -> bool {
+  if func.kind != "defn" or func.variadic or is_some_conv(pinned_convention(c, func.cc)) { return false; }
+  match func.machine { Some(_) => return false, None => {} }
+  if aggregate?(func.result) { return false; }
+  for p in func.params { if aggregate?(p.ty) { return false; } }
+  true
+}
+
+// ---- machine code and pinned conventions ----------------------------------------
+
+// A function Coil's own convention reaches: one with a Coil body. Externs
+// and machine code take what C passes.
+fn coil_callee?(func: Func) -> bool {
+  if func.kind != "defn" { return false; }
+  match func.machine { Some(_) => false, None => true }
+}
+
+fn returns_twice?(symbol: Text) -> bool {
+  match machine::returns_twice(symbol) { Some(_) => true, None => false }
+}
+
+fn bytes_text(bytes: List[i64]) -> Text {
+  let b = loom::text_builder();
+  for x in bytes { loom::add_byte(b, x as u8); }
+  b.finish_text()
+}
+
+fn register_of(lx: Lx, name: Text) -> i64 {
+  match machine::register_number(lx.c.target_arch, name) {
+    Some(n) => n,
+    None => fail "lowering: {name} is not a register of {lx.c.target_arch} (the convention was checked)",
+  }
+}
+
+// A call under a defcc convention: each argument in the register it pins,
+// the result from its :ret register, and its :clobber changed. A machine-code
+// callee its callers inline is its bytes in place of the call.
+fn shim_call(lx: Lx, func: Func, conv: Convention, values: List[u32], types: List[Type], result: Type) -> u32 {
+  let f = lx.f;
+  for i in 0..len(values) { if diverged?(lx, values[i], types[i]) { return none(); } }
+  let regs = List[u32]();
+  for i in 0..len(values) { regs.push(register_of(lx, conv.params[i]) as u32); }
+  let returns = not is_void(result) and not is_never(result);
+  let ret = if returns { register_of(lx, conv.ret) } else { 255 };
+  // The result register is changed whether or not the call gives a value:
+  // the callee still runs code that may write it.
+  let named = match machine::clobber_mask(conv, lx.c.target_arch) { Some(m) => m, None => 0 };
+  let mask = if conv.ret != "" { named | (1 << register_of(lx, conv.ret)) } else { named };
+  let inlined = match func.machine { Some(code) => if func.inline == "Always" { Some(code) } else { None }, None => None };
+  let call = match inlined {
+    Some(code) => cir::shimcall!(f, none(), values.items, regs.items, ret as u32, mask as u64, bytes_text(code.bytes),
+                                 if returns { cop::T_I64 } else { cop::T_VOID }),
+    None => cir::shimcall!(f, symbol_id(lx.u, func.symbol), values.items, regs.items, ret as u32, mask as u64, "",
+                           if returns { cop::T_I64 } else { cop::T_VOID }),
+  };
+  if is_never(result) { never_returned(lx); return none(); }
+  if not returns { return none(); }
+  canon(lx, call, result)
+}
+
+// ---- integers wider than a word -------------------------------------------------
+
+fn is_wide(t: Type) -> bool { match t { TInt(bits, _) => bits > 64, _ => false } }
+
+// A two-operand operation in CIR type CT. 128-bit division is a call of the
+// runtime's routine.
+fn wide_op2(lx: Lx, op: i64, ct: i64, a: u32, b: u32) -> u32 {
+  if ct == cop::T_I128 and (op == cop::OP_SDIV or op == cop::OP_UDIV or op == cop::OP_SREM or op == cop::OP_UREM) {
+    lx.f.has_calls = true;
+  }
+  cir::op2!(lx.f, op, ct, a, b, 0, 0)
+}
+
+// A conversion to or from an integer wider than a word: integers extend or
+// keep the low half; floats convert through the runtime's routines.
+fn wide_cast(lx: Lx, v: u32, from: Type, to: Type) -> u32 {
+  let f = lx.f;
+  if is_float(from) {
+    let routine = "__fix{if signed?(to) { "" } else { "uns" }}{if size_of(from) == 4 { "sf" } else { "df" }}ti";
+    return canon(lx, runtime_call1(lx, routine, v, from, to), to);
+  }
+  if is_float(to) {
+    let routine = "__float{if signed?(from) { "" } else { "un" }}ti{if size_of(to) == 4 { "sf" } else { "df" }}";
+    return runtime_call1(lx, routine, v, from, to);
+  }
+  match to {
+    TBool => return cir::op2!(f, cop::OP_ICMP, cop::T_I64, v, wide::wide_const(f, 0, 0), cir::P_NE, 0),
+    _ => {}
+  }
+  if is_wide(from) and is_wide(to) { return canon(lx, v, to); }
+  if is_wide(to) { return canon(lx, wide::extended(f, v, signed?(from)), to); }
+  canon(lx, wide::narrowed(f, v), to)
+}
+
+fn runtime_call1(lx: Lx, symbol: Text, v: u32, from: Type, to: Type) -> u32 {
+  let values = List[u32]();
+  values.push(v);
+  let types = List[Type]();
+  types.push(from);
+  emit_call(lx, symbol_id(lx.u, symbol), none(), values, types, 1, to, false)
+}
+
+fn is_some_conv(c: Option[Convention]) -> bool { match c { Some(_) => true, None => false } }
+
+// The symbol of a static's storage: the C symbol (alloc-static ... :as)
+// names, or one of its own.
+fn static_symbol(u: Unit, named: Text) -> Text {
+  if named != "" { named } else { "coil.static.{len(u.data)}" }
+}
+
+// The name a function's static cells are named by: its symbol as it would
+// be had a JIT session not taken it (SYMBOL defined again keeps its cells),
+// with OWN's suffix (a pinned body's).
+fn static_base(c: Compiler, symbol: Text, own: Text) -> Text {
+  match c.versioned_from.find(symbol) {
+    Some(base) => "{base}{loom::slice_text(own, len(symbol), len(own))}",
+    None => own,
+  }
+}
+
+// A static in a function's body: its own name, or the function's Kth. So
+// an instance's statics are named alike wherever it is compiled, and a unit
+// and its consumer share them (units.logic: binding).
+fn static_name(lx: Lx, named: Text) -> Text {
+  if named != "" { return named; }
+  let k = lx.statics;
+  lx.statics += 1;
+  "{lx.symbol}.static.{k}"
+}
+
+fn is_none_convention(c: Option[Convention]) -> bool { match c { Some(_) => false, None => true } }
+
+// ---- leaf inlining ------------------------------------------------------------------
+
+// A call of FUNC lowered as its body, when inlining.logic says it is and
+// what it takes and gives are scalars: its arguments evaluated in order,
+// its parameters bound to them, its body lowered in place. None: a call.
+fn leaf_inlined(lx: Lx, func: Func, args: List[Expr]) -> Option[u32] {
+  if not lx.u.leaf_inlining { return None; }
+  // Machine code is its bytes, and a pinned convention its registers: they
+  // are lowered as themselves.
+  match func.machine { Some(_) => return None, None => {} }
+  if not is_none_convention(pinned_convention(lx.c, func.cc)) { return None; }
+  let body = match func.checked { Some(b) => b, None => return None };
+  var active = false;
+  for name in lx.inline_active { if name == func.symbol { active = true; } }
+  if not inlining::inlines?(func, body, lx.inline_depth, lx.inline_budget, active) { return None; }
+  if len(args) != len(func.params) { return None; }
+  // A Coil function takes an aggregate where it lies (it cannot write a
+  // by-value parameter), so in its body put in place the parameter is the
+  // argument's storage, as in a call of it.
+  let coil = coil_callee?(func);
+  for p in func.params { if not (inline_scalar?(p.ty) or (coil and inline_by_address?(p.ty))) { return None; } }
+  if not (inline_scalar?(func.result) or is_void(func.result)) { return None; }
+  let values = match lower_args(lx, args, not coil) { Some(vs) => vs, None => return Some(none()) };
+  // The body is put in place from here: its parameters too.
+  lx.inline_depth += 1;
+  for i in 0..len(func.params) {
+    let p = func.params[i];
+    if inline_scalar?(p.ty) { bind_scalar(lx, p, values[i], false); } else { lx.slots.put(p.id, values[i] as i64); }
+  }
+  lx.inline_budget -= inlining::body_size(body);
+  lx.inline_active.push(func.symbol);
+  let saved_tail = lx.tail_now;
+  lx.tail_now = false;
+  let v = lower(lx, body);
+  lx.tail_now = saved_tail;
+  lx.inline_depth -= 1;
+  lx.inline_active.truncate(len(lx.inline_active) - 1);
+  Some(v)
+}
+
+// A value one CIR value holds: an integer (a 128-bit one too), a float, a
+// bool, a pointer, or a reference, which is the address of what it lends
+// (as coil.core's != and the comparison operators take their operands).
+fn inline_scalar?(t: Type) -> bool {
+  match t {
+    TInt(bits, _) => bits <= 128,
+    TFloat(_) => true,
+    TBool => true,
+    TPtr(_, _) => true,
+    TRef(_, _) => true,
+    _ => false,
+  }
+}
+
+// A value a Coil function takes by its address (abi.logic:
+// coil_param_by_address): a struct, sum, array or vector.
+fn inline_by_address?(t: Type) -> bool {
+  match abi::coil_param_by_address(t) { Some(ByAddress) => true, _ => false }
+}
+
+// ---- tail calls ---------------------------------------------------------------------
+
+// The calls in tail position of FUNC's BODY: what the body gives, through
+// a do's last form, an if's branches and a let's body. A call there whose
+// result is the function's own, under its convention, has nothing after it.
+fn mark_tails(lx: Lx, func: Func, e: Expr) {
+  match e.kind {
+    EDo(items) => if len(items) > 0 { mark_tails(lx, func, items[len(items) - 1]); },
+    EIf(_, yes, no) => { mark_tails(lx, func, yes); mark_tails(lx, func, no); }
+    ELet(_, _, body) => mark_tails(lx, func, body),
+    ECall(callee, _) => if machine::tail_call?(e.ty, func.result, callee.cc == func.cc and coil_callee?(callee) == coil_callee?(func),
+                                               callee.variadic)
+                           and is_none_convention(pinned_convention(lx.c, callee.cc)) {
+      lx.tails.put(loom::handle(e), true);
+    },
+    ECallPtr(callee, _) => match callee.ty {
+      TFn(cc, _, _, variadic) => if machine::tail_call?(e.ty, func.result, cc == func.cc and not coil_callee?(func), variadic) {
+        lx.tails.put(loom::handle(e), true);
+      },
+      _ => {}
+    },
+    _ => {}
+  }
+}
+
+// The CIR a unit was lowered into, given back once its code is made (linked
+// into this process, or written as an object): nothing reads it again.
+fn release_unit(u: Unit) {
+  for l in u.funcs { cir::func_free!(l.body); loom::unbox!(l.body); }
+  u.funcs.truncate(0);
+  cir::func_free!(u.scratch);
+  loom::unbox!(u.scratch);
+}
+
+// A finished function's copy at its size, the scratch it was lowered in free
+// for the next.
+fn kept_copy(f: cir::Func) -> cir::Func {
+  let kept = loom::zeroed_raw[val cir::Func]();
+  cir::copy_finished!(kept, f);
+  kept
+}
+
+// ---- the compiler's host operations, as compile-time code calls them ------------------
+
+// The symbol a call of the host operation OP calls: coil.host.OP, which the
+// compiler binds as it loads the code; none in a provider image, which calls
+// through the operation's slot (host_callee).
+fn host_symbol(lx: Lx, op: Text) -> u32 {
+  if lx.u.host_slots { none() } else { symbol_id(lx.u, "coil.host.{op}") }
+}
+
+// In a provider image, the address the call of OP goes to: what its slot,
+// an exported word the loader fills, holds. The slot is laid out the first
+// time a call needs it.
+fn host_callee(lx: Lx, op: Text) -> u32 {
+  if not lx.u.host_slots { return none(); }
+  let id = match lx.u.slots.find(op) {
+    Some(s) => s as u32,
+    None => {
+      let s = symbol_id(lx.u, "coil.host-slot.{op}");
+      lx.u.external.set_at(s as i64, false);
+      let b = loom::text_builder();
+      for _ in 0..8 { loom::add_byte(b, 0 as u8); }
+      lx.u.data.push(Datum { symbol: s as i64, bytes: b.finish_text(), align: 8, writable: true,
+                             pointers: List[i64](), pointees: List[i64](), exported: true });
+      lx.u.slots.put(op, s as i64);
+      s
+    }
+  };
+  cir::load_mem!(lx.f, cop::T_I64, cir::sym!(lx.f, id, 0), 0, 8, false)
+}
+
+// The syntax NODE as compile-time code holds it: where it is, in code
+// mapped into this process; in a library, from its slot.
+fn syntax_value(lx: Lx, node: Syntax) -> u32 {
+  if lx.u.host_slots { syntax_slot(lx, node) } else { int_const(lx, node as i64) }
+}
+
+// In a provider image, the syntax NODE as its slot holds it once loaded.
+fn syntax_slot(lx: Lx, node: Syntax) -> u32 {
+  let k = len(lx.u.syntax_nodes);
+  lx.u.syntax_nodes.push(node);
+  let s = symbol_id(lx.u, "coil.syntax-slot.{k}");
+  lx.u.external.set_at(s as i64, false);
+  let b = loom::text_builder();
+  for _ in 0..8 { loom::add_byte(b, 0 as u8); }
+  lx.u.data.push(Datum { symbol: s as i64, bytes: b.finish_text(), align: 8, writable: true,
+                         pointers: List[i64](), pointees: List[i64](), exported: true });
+  cir::load_mem!(lx.f, cop::T_I64, cir::sym!(lx.f, s, 0), 0, 8, false)
+}

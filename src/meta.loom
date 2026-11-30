@@ -1,0 +1,3265 @@
+// What a metaprogram's Code operations do. A metaprogram runs as native code
+// in the compiler's process; its Code values are the compiler's own syntax
+// nodes, and each code-* primitive is a call to one of the functions here
+// (coil.host.NAME, see primitives.prims).
+//
+// Hygiene: a template copied out by an expansion marks the identifiers it
+// introduces with that expansion's mark and the module the template is in.
+// A name the caller wrote has mark 0. Locals are matched by name and mark;
+// a marked name not bound in the template resolves in the template's module.
+use rewrite.dependencies as dependency_rules;
+use rewrite.program as program_rules;
+use rewrite.units as units;
+use rewrite.naming (versioned_name);
+use rewrite.diagnostics as diagnostics;
+use rewrite.load (DepRecord, LetBinder, Module);
+use rewrite.facts as facts;
+use rewrite.model *;
+
+extern fn malloc(n: i64) -> Ptr[i8];
+extern fn realloc(p: Ptr[i8], n: i64) -> Ptr[i8];
+extern fn free(p: Ptr[i8]);
+extern fn posix_memalign(out: Ptr[Ptr[i8]], align: i64, n: i64) -> i32 as "posix_memalign";
+use rewrite.reflect as reflect;
+use rewrite.diag *;
+use coil.reader as rd;
+use coil.str as str;
+use rewrite.load as load;
+use rewrite.names as name_rules;
+use rewrite.dispatch as dispatch;
+use rewrite.generated as generated;
+use rewrite.types as types;
+use rewrite.check as check;
+use rewrite.drops as drops;
+use rewrite.ownership as ownership;
+use rewrite.engine as engine;
+use rewrite.target as targets;
+use rewrite.codeops as codeops;
+use rewrite.declarations as declaration_rules;
+use rewrite.transform-rules as transform_rules;
+use rewrite.host (starts_with?, read_file, running_program, contains_text?);
+
+// The state of expansion that host functions read: the current expansion's
+// mark, the call being expanded, and the module of each source.
+record MetaState {
+  compiler: load::Compiler,
+  // The scratch a metaprogram allocates (expansion-allocator): chunks, each
+  // [start, end), handed out by bumping CURSOR toward LIMIT in the newest.
+  // An expansion's chunks are freed as it returns (scratch_end).
+  chunk_starts: List[i64],
+  chunk_ends: List[i64],
+  cursor: i64,
+  limit: i64,
+  frames: List[ScratchFrame],
+  // The macro expansions under way, each inside the one before: a chain
+  // that would outgrow the compiler's stack stops as an error instead.
+  expanding: i64,
+  // The macros running, each called as an expansion (engine.loom: expand):
+  // what they ask of the checked program finds none (codeops.logic:
+  // unchecked_answer).
+  macros: i64,
+  // The macro running, for reports.
+  running: Text,
+  // The module the expansion happens in.
+  module: Text,
+  mark: i64,
+  next_mark: i64,
+  // The expansions whose results are being checked or indexed, innermost
+  // last: a macro called in one is that expansion's child.
+  within: List[i64],
+  // The mark of the expansion that returned last.
+  last_mark: i64,
+  site: Syntax,
+  sources: Sources,
+  modules: Map[i64, Text],
+  failed: Option[Diag],
+  // The checking a macro call is expanded within: its scope and generics.
+  caller: Option[check::Fx],
+  // What code-hoist has added, by module and key.
+  hoisted: Map[Text, Syntax],
+  // The nodes code-opaque has handed out handles for.
+  opaque: Map[i64, bool],
+  // A reader at work: "reading 'PATH' with reader 'READER': ", what an
+  // error it raises begins with; its spans are the reader's, not the file's.
+  reading: Text,
+  // The file a reader is reading, while it runs: what code-read reads is
+  // located in it (pipeline.coil: ActiveReading).
+  read_from: Option[Reading],
+  // The program's declarations by their last name part, for code-decl's
+  // search by name (decl_step), made once for the expansion running and
+  // the program as it then is.
+  decl_index: Option[DeclIndex],
+}
+
+// The file at PATH, its text TEXT, source SOURCE of the program, as a
+// reader reads it.
+record Reading { path: Text, text: Text, source: i64 }
+
+// The declarations each name might be, in the order the search walks the
+// program (each module in its order, each declaration in its module's),
+// as MODULE.NAME with the declaration; made for the run MARK of COMPILER,
+// with MODULES modules holding DECLS declarations.
+record DeclIndex { compiler: load::Compiler, mark: i64, modules: i64, decls: i64, by_name: Map[Text, List[DeclCandidate]] }
+record DeclCandidate { qualified: Text, decl: Decl }
+
+fn meta_state() -> MetaState { loom::global() as MetaState }
+
+fn install_meta_state(s: MetaState) { loom::set_global(s as i64); }
+
+// What follows is the result of the expansion that returned last, being
+// checked or indexed; within_end, when that is done.
+fn within_begin() { let s = meta_state(); s.within.push(s.last_mark); }
+
+// A module's loading is a context of its own: its top-level macros are said
+// at their own forms, not within the expansion whose name brought the
+// module in. LOADING_BEGIN gives back what to restore.
+fn loading_begin() -> List[i64] {
+  let s = meta_state();
+  let kept = s.within;
+  s.within = List[i64]();
+  kept
+}
+
+fn loading_end(kept: List[i64]) { meta_state().within = kept; }
+fn within_end() { let s = meta_state(); s.within.truncate(len(s.within) - 1); }
+
+fn fresh_mark() -> i64 {
+  let s = meta_state();
+  s.next_mark += 1;
+  s.next_mark
+}
+
+// ---- reading -------------------------------------------------------------------
+
+// What an operation refuses of the Code it is given (codeops.logic): OP's
+// operand I, of a shape OP does not read; and INDEX, its operand I, past
+// what it indexes.
+fn misshapen(op: Text, i: i64) -> never {
+  match codeops::misshapen(op, i) {
+    Some(m) => host_fail(m),
+    None => fail "codeops.logic does not say what {op} says of its operand {i}",
+  }
+}
+
+fn out_of_range(op: Text, i: i64, index: i64) -> never {
+  match codeops::out_of_range(op, i, index) {
+    Some(m) => host_fail(m),
+    None => fail "codeops.logic does not say what {op} says of its operand {i} out of range",
+  }
+}
+
+fn sequence?(c: Syntax) -> bool { loom::syntax_list?(c) or loom::syntax_vector?(c) }
+
+// The items of C, a list or vector; none of any other node.
+fn count_of(c: Syntax) -> i64 { if sequence?(c) { loom::syntax_count(c) } else { 0 } }
+
+fn host_code_count(c: Syntax) -> i64 {
+  if not sequence?(c) { misshapen("code-count", 0); }
+  loom::syntax_count(c)
+}
+
+fn host_code_nth(c: Syntax, i: i64) -> Syntax {
+  if not sequence?(c) { misshapen("code-nth", 0); }
+  if i < 0 or i >= loom::syntax_count(c) { out_of_range("code-nth", 1, i); }
+  loom::syntax_nth(c, i)
+}
+
+fn host_code_rest(c: Syntax) -> Syntax {
+  if not sequence?(c) { misshapen("code-rest", 0); }
+  let on = syntax_begin();
+  let out = host_code_rest_built(c);
+  syntax_end(on);
+  out
+}
+
+fn host_code_rest_built(c: Syntax) -> Syntax {
+  let n = count_of(c);
+  host_code_slice(c, if n > 0 { 1 } else { 0 }, n)
+}
+
+fn host_code_slice(c: Syntax, lo: i64, hi: i64) -> Syntax {
+  if not sequence?(c) { misshapen("code-slice", 0); }
+  let on = syntax_begin();
+  let out = host_code_slice_built(c, lo, hi);
+  syntax_end(on);
+  out
+}
+
+fn host_code_slice_built(c: Syntax, lo: i64, hi: i64) -> Syntax {
+  let n = count_of(c);
+  if lo < 0 or hi > n or lo > hi { out_of_range("code-slice", 1, lo); }
+  let items = List[Syntax]();
+  for i in lo..hi { items.push(loom::syntax_nth(c, i)); }
+  loom::make_sequence(items, loom::syntax_vector?(c), c)
+}
+
+// Structural equality: atoms by spelling and value, lists item by item.
+fn host_code_eq(a: Syntax, b: Syntax) -> bool { same_syntax(a, b) }
+
+fn same_syntax(a: Syntax, b: Syntax) -> bool {
+  if loom::syntax_symbol?(a) { return loom::syntax_symbol?(b) and loom::syntax_name(a) == loom::syntax_name(b); }
+  if loom::syntax_keyword?(a) { return loom::syntax_keyword?(b) and loom::syntax_keyword_name(a) == loom::syntax_keyword_name(b); }
+  if loom::syntax_int?(a) { return loom::syntax_int?(b) and loom::syntax_int(a) == loom::syntax_int(b); }
+  if loom::syntax_string?(a) { return loom::syntax_string?(b) and loom::syntax_string(a) == loom::syntax_string(b); }
+  if loom::syntax_list?(a) or loom::syntax_vector?(a) {
+    if loom::syntax_list?(a) != loom::syntax_list?(b) or loom::syntax_vector?(a) != loom::syntax_vector?(b) { return false; }
+    if loom::syntax_count(a) != loom::syntax_count(b) { return false; }
+    for i in 0..loom::syntax_count(a) {
+      if not same_syntax(loom::syntax_nth(a, i), loom::syntax_nth(b, i)) { return false; }
+    }
+    return true;
+  }
+  loom::syntax_text(a) == loom::syntax_text(b)
+}
+
+// A list or a vector: either holds forms, as the reference answers.
+fn host_code_list?(c: Syntax) -> bool { loom::syntax_list?(c) or loom::syntax_vector?(c) }
+fn host_code_vector?(c: Syntax) -> bool { loom::syntax_vector?(c) }
+fn host_code_sym?(c: Syntax) -> bool { loom::syntax_symbol?(c) }
+fn host_code_int?(c: Syntax) -> bool { loom::syntax_int?(c) }
+fn host_code_float?(c: Syntax) -> bool { loom::syntax_float?(c) }
+fn host_code_keyword?(c: Syntax) -> bool { loom::syntax_keyword?(c) }
+fn host_code_string?(c: Syntax) -> bool { loom::syntax_string?(c) }
+
+fn host_code_int(c: Syntax) -> i64 {
+  if not loom::syntax_int?(c) { misshapen("code-int", 0); }
+  loom::syntax_int(c)
+}
+
+fn host_code_float_bits(c: Syntax) -> i64 {
+  if not loom::syntax_float?(c) { misshapen("code-float-bits", 0); }
+  loom::syntax_float_bits(c)
+}
+
+fn host_code_keyword_name(c: Syntax) -> Text {
+  if not loom::syntax_keyword?(c) { misshapen("code-keyword-name", 0); }
+  loom::syntax_keyword_name(c)
+}
+
+// ---- building ------------------------------------------------------------------
+
+// A CodeBuilder is a list being built.
+fn host_code_list_new() -> Ptr[val loom::List[Syntax]] {
+  let on = syntax_begin();
+  let out = loom::box_in_syntax_heap(loom::new_syntax_list());
+  syntax_end(on);
+  out
+}
+
+fn host_code_list_push!(b: Ptr[val loom::List[Syntax]], c: Syntax) -> Ptr[val loom::List[Syntax]] {
+  loom::deref(b).push(c);
+  b
+}
+
+fn host_meta_splice!(b: Ptr[val loom::List[Syntax]], items: Syntax) -> Ptr[val loom::List[Syntax]] {
+  match codeops::splice_mistake(loom::null?(items) or loom::syntax_list?(items) or loom::syntax_vector?(items)) {
+    Some(m) => host_fail(m),
+    None => {}
+  }
+  for i in 0..count_of(items) { loom::deref(b).push(loom::syntax_nth(items, i)); }
+  b
+}
+
+fn host_code_list_done(b: Ptr[val loom::List[Syntax]]) -> Syntax {
+  let on = syntax_begin();
+  let out = host_code_list_done_built(b);
+  syntax_end(on);
+  out
+}
+
+fn host_code_list_done_built(b: Ptr[val loom::List[Syntax]]) -> Syntax {
+  loom::make_sequence(loom::deref(b), false, loom::null_syntax())
+}
+
+fn host_code_list_like(proto: Syntax, items: Syntax) -> Syntax {
+  if not sequence?(proto) or not sequence?(items) { misshapen("code-list-like", 0); }
+  let on = syntax_begin();
+  let out = host_code_list_like_built(proto, items);
+  syntax_end(on);
+  out
+}
+
+fn host_code_list_like_built(proto: Syntax, items: Syntax) -> Syntax {
+  // The same elements, placed as PROTO is: their storage shared, not copied.
+  match loom::share_sequence(items, loom::syntax_vector?(proto), proto) {
+    Some(shared) => return shared,
+    None => {}
+  }
+  let out = List[Syntax]();
+  for i in 0..count_of(items) { out.push(loom::syntax_nth(items, i)); }
+  loom::make_sequence(out, loom::syntax_vector?(proto), proto)
+}
+
+fn host_code_copy(c: Syntax) -> Syntax {
+  let on = syntax_begin();
+  let out = host_code_copy_built(c);
+  syntax_end(on);
+  out
+}
+
+fn host_code_copy_built(c: Syntax) -> Syntax { copy_syntax(c, -1, "", false) }
+
+fn host_code_concat(a: Syntax, b: Syntax) -> Syntax {
+  if not sequence?(a) or not sequence?(b) { misshapen("code-concat", 0); }
+  let on = syntax_begin();
+  let out = host_code_concat_built(a, b);
+  syntax_end(on);
+  out
+}
+
+fn host_code_concat_built(a: Syntax, b: Syntax) -> Syntax {
+  let out = List[Syntax]();
+  for i in 0..count_of(a) { out.push(loom::syntax_nth(a, i)); }
+  for i in 0..count_of(b) { out.push(loom::syntax_nth(b, i)); }
+  loom::make_sequence(out, loom::syntax_vector?(a), a)
+}
+
+// A copy of a syntax tree. With a mark of -1 hygiene is kept; otherwise each
+// identifier is marked as introduced by the expansion MARK from MODULE, and
+// each list is made in it (unless QUOTED): what is said of one is the
+// expansion's (loom::set_made_in!; a list's mark is no name's hygiene). A
+// quoted form's lists are the metaprogram's own, where it wrote them, as the
+// reference keeps a quoted form whole (metalower.coil: ml-quoted), where a
+// template's lists are built anew (engine.loom: place_at_call).
+fn copy_syntax(c: Syntax, mark: i64, module: Text, quoted: bool) -> Syntax {
+  if loom::syntax_list?(c) or loom::syntax_vector?(c) {
+    let items = List[Syntax]();
+    for i in 0..loom::syntax_count(c) { items.push(copy_syntax(loom::syntax_nth(c, i), mark, module, quoted)); }
+    let out = loom::make_sequence(items, loom::syntax_vector?(c), c);
+    if mark >= 0 and not quoted { loom::set_made_in!(out, mark); }
+    return out;
+  }
+  let node = loom::box_in_syntax_heap(loom::deref(c));
+  if mark >= 0 and loom::syntax_symbol?(c) {
+    node.hyg = mark;
+    node.hmod = rd::hmod_intern(module);
+    // A symbol a template introduced.
+    node.horigin = 1;
+  }
+  node
+}
+
+// A template's syntax, copied out with the current expansion's marks.
+fn host_meta_template(node: Syntax) -> Syntax {
+  let on = syntax_begin();
+  let out = host_meta_template_built(node);
+  syntax_end(on);
+  out
+}
+
+fn host_meta_template_built(node: Syntax) -> Syntax {
+  let s = meta_state();
+  let module = match s.modules.find(node.source) { Some(m) => m, None => "" };
+  copy_syntax(node, s.mark, module, false)
+}
+
+// A mark for one evaluation of a template: what it introduces is its own,
+// and is reported as the running expansion's.
+fn host_meta_template_mark() -> i64 {
+  let s = meta_state();
+  let c = s.compiler;
+  let mark = fresh_mark();
+  // Its site, macro, definition and parent are the expansion's
+  // (load.loom: expansion_mark).
+  load::note_template_mark(c, mark, load::expansion_mark(c, s.mark));
+  mark
+}
+
+// A piece of the template evaluation MARK: its syntax, copied out.
+fn host_meta_template_in(node: Syntax, mark: i64) -> Syntax {
+  let on = syntax_begin();
+  let s = meta_state();
+  let module = match s.modules.find(node.source) { Some(m) => m, None => "" };
+  let out = copy_syntax(node, mark, module, false);
+  syntax_end(on);
+  out
+}
+
+// A quoted form, of the evaluation MARK: copied out with its names marked,
+// its lists where the metaprogram wrote them.
+fn host_meta_quote_in(node: Syntax, mark: i64) -> Syntax {
+  let on = syntax_begin();
+  let s = meta_state();
+  let module = match s.modules.find(node.source) { Some(m) => m, None => "" };
+  let out = copy_syntax(node, mark, module, true);
+  syntax_end(on);
+  out
+}
+
+// The template evaluation MARK's list PROTO, built of ITEMS: placed as
+// PROTO is, and made in MARK, as the template's own lists are.
+fn host_meta_template_like(proto: Syntax, items: Syntax, mark: i64) -> Syntax {
+  let on = syntax_begin();
+  let out = host_code_list_like_built(proto, items);
+  loom::set_made_in!(out, mark);
+  syntax_end(on);
+  out
+}
+
+fn host_meta_int(v: i64) -> Syntax {
+  let on = syntax_begin();
+  let out = host_meta_int_built(v);
+  syntax_end(on);
+  out
+}
+
+fn host_meta_int_built(v: i64) -> Syntax { loom::make_int(v, meta_state().site) }
+
+fn host_meta_bool(v: bool) -> Syntax {
+  let on = syntax_begin();
+  let out = host_meta_bool_built(v);
+  syntax_end(on);
+  out
+}
+
+fn host_meta_bool_built(v: bool) -> Syntax { loom::make_symbol(if v { "true" } else { "false" }, meta_state().site) }
+
+fn host_meta_text(t: Text) -> Syntax {
+  let on = syntax_begin();
+  let out = host_meta_text_built(t);
+  syntax_end(on);
+  out
+}
+
+fn host_meta_text_built(t: Text) -> Syntax { loom::make_string(t, meta_state().site) }
+
+// ---- names ---------------------------------------------------------------------
+
+fn host_fresh_identifier(name: Syntax) -> Syntax {
+  let on = syntax_begin();
+  let out = host_fresh_identifier_built(name);
+  syntax_end(on);
+  out
+}
+
+// FRESH_ORIGIN: a symbol fresh-identifier made, which printed source gives
+// a spelling of its own.
+const FRESH_ORIGIN: i64 = 2;
+// DATUM_ORIGIN: a symbol code-symbol made, data with no lexical context
+// (names.logic: unscoped?). REMOVED_ORIGIN: one syntax->datum stripped of
+// its context, as the reference marks them (codeop_host.coil:
+// cop-concat-finish; expander.coil: stage-datum-sexp).
+const DATUM_ORIGIN: i64 = 3;
+const REMOVED_ORIGIN: i64 = 5;
+
+// The name an identifier operation OP is given as its operand I: a
+// symbol's or a string's.
+fn identifier_name(op: Text, i: i64, c: Syntax) -> Text {
+  if loom::syntax_symbol?(c) { return loom::syntax_name(c); }
+  if loom::syntax_string?(c) { return loom::syntax_string(c); }
+  misshapen(op, i)
+}
+
+fn host_fresh_identifier_built(name: Syntax) -> Syntax {
+  let node = loom::make_symbol(identifier_name("fresh-identifier", 0, name), meta_state().site);
+  node.hyg = fresh_mark();
+  node.horigin = FRESH_ORIGIN;
+  node
+}
+
+fn host_gensym() -> Syntax {
+  let on = syntax_begin();
+  let mark = fresh_mark();
+  let node = loom::make_symbol("$g{mark}", meta_state().site);
+  node.hyg = mark;
+  syntax_end(on);
+  node
+}
+
+fn host_syntax_to_datum(c: Syntax) -> Syntax {
+  let on = syntax_begin();
+  let out = host_syntax_to_datum_built(c);
+  syntax_end(on);
+  out
+}
+
+fn host_syntax_to_datum_built(c: Syntax) -> Syntax {
+  if not loom::syntax_symbol?(c) { misshapen("syntax->datum", 0); }
+  let node = loom::raw(loom::deref(c));
+  node.hyg = 0;
+  node.hmod = rd::no_hmod();
+  node.horigin = REMOVED_ORIGIN;
+  node
+}
+
+fn host_datum_to_syntax(context: Syntax, c: Syntax) -> Syntax {
+  let on = syntax_begin();
+  let out = host_datum_to_syntax_built(context, c);
+  syntax_end(on);
+  out
+}
+
+// The prototype CONTEXT's identifier, named as C names it.
+fn host_datum_to_syntax_built(context: Syntax, c: Syntax) -> Syntax {
+  let node = loom::make_symbol(identifier_name("datum->syntax", 1, c), context);
+  node.hyg = context.hyg;
+  node.hmod = context.hmod;
+  node.horigin = context.horigin;
+  node
+}
+
+fn host_bound_identifier_eq(a: Syntax, b: Syntax) -> bool {
+  if not loom::syntax_symbol?(a) or not loom::syntax_symbol?(b) { misshapen("bound-identifier=?", 0); }
+  codeops::same_identifier?(a, b, false)
+}
+
+fn host_free_identifier_eq(a: Syntax, b: Syntax) -> bool {
+  if not loom::syntax_symbol?(a) or not loom::syntax_symbol?(b) { misshapen("free-identifier=?", 0); }
+  codeops::same_identifier?(a, b, true)
+}
+
+// The text a name's part gives (codeops.logic: part_text).
+fn part_text(c: Syntax) -> Text {
+  match codeops::part_text(c) {
+    Some(t) => t,
+    None => match codeops::unnamed_part(c) {
+      Some(m) => host_fail(m),
+      None => fail "codeops.logic says neither what the part {loom::syntax_text(c)} names nor why it names nothing",
+    },
+  }
+}
+
+fn host_code_str(parts: Syntax) -> Text { joined_parts(parts, loom::text_builder()) }
+
+// The parts' text, in B.
+fn joined_parts(parts: Syntax, b: Ptr[val str::StrBuf]) -> Text {
+  for i in 0..count_of(parts) { b.add_text(part_text(loom::syntax_nth(parts, i))); }
+  b.finish_text()
+}
+
+// The parts' text joined, as a symbol; text that starts with a colon is a
+// keyword: (code-symbol ":" name).
+fn host_code_symbol(parts: Syntax) -> Syntax {
+  let on = syntax_begin();
+  let out = host_code_symbol_built(parts);
+  syntax_end(on);
+  out
+}
+
+fn host_code_symbol_built(parts: Syntax) -> Syntax {
+  // Made with no place of its own, as the reference's datum (codeop_host.coil:
+  // cop-concat-finish): what the macro gives back with it stands at the call.
+  let text = joined_parts(parts, loom::syntax_text_builder());
+  let first = loom::null_syntax();
+  if len(text) > 0 and text[0] == ':' {
+    loom::make_keyword(loom::slice_text(text, 1, len(text)), first)
+  } else {
+    // Built data, whatever its parts were: no lexical context, so it names
+    // nothing and nothing names what it declares (names.logic: unscoped?);
+    // its mark of its own keeps a declaration of it apart from any other.
+    let node = loom::make_symbol(text, first);
+    node.hyg = fresh_mark();
+    node.hmod = rd::no_hmod();
+    node.horigin = DATUM_ORIGIN;
+    node
+  }
+}
+
+fn host_str_bytes(part: Syntax) -> Syntax {
+  let on = syntax_begin();
+  let out = host_str_bytes_built(part);
+  syntax_end(on);
+  out
+}
+
+// A string's bytes.
+fn host_str_bytes_built(part: Syntax) -> Syntax {
+  if not loom::syntax_string?(part) { misshapen("str-bytes", 0); }
+  let items = List[Syntax]();
+  for b in loom::syntax_string(part) { items.push(loom::make_int(b as i64, meta_state().site)); }
+  loom::make_sequence(items, false, meta_state().site)
+}
+
+// A list of byte values as the string they spell.
+// A division by zero in code run while compiling, at the division.
+fn host_comptime_division_by_zero(at: Syntax) {
+  let s = meta_state();
+  loom::print_error(render(s.sources, loom::diag(at, "division by zero at compile time")));
+  loom::exit(1)
+}
+
+fn host_int_to_str(n: Syntax) -> Text {
+  if loom::syntax_int?(n) { return loom::int_text(loom::syntax_int(n)); }
+  host_fail("compile-time: int->str expects an integer")
+}
+
+fn host_bytes_to_str(c: Syntax) -> Syntax {
+  let on = syntax_begin();
+  let out = host_bytes_to_str_built(c);
+  syntax_end(on);
+  out
+}
+
+fn host_bytes_to_str_built(c: Syntax) -> Syntax {
+  if not sequence?(c) { misshapen("bytes->str", 0); }
+  let b = loom::text_builder();
+  for i in 0..loom::syntax_count(c) {
+    let byte = loom::syntax_nth(c, i);
+    if not loom::syntax_int?(byte) { misshapen("bytes->str", 1); }
+    loom::add_byte(b, loom::syntax_int(byte) as u8);
+  }
+  loom::make_string(b.finish_text(), c)
+}
+
+// ---- the program -----------------------------------------------------------------
+
+// The module the call being expanded is in.
+fn site_module() -> Module {
+  let s = meta_state();
+  match s.compiler.modules.find(s.module) { Some(m) => m, None => host_fail("the module {s.module} is not loaded") }
+}
+
+// What deriving says of NAME (codeops.logic: derive_mistake).
+fn derive_fail(what: Text, name: Text) -> never {
+  match codeops::derive_mistake(what, name) {
+    Some(m) => host_fail(m),
+    None => fail "codeops.logic does not say what deriving says of {what}",
+  }
+}
+
+// The deriver registered for TRAIT, for the shape of TYPE: its macro's
+// name. The trait is read first, and whether any deriver is registered for
+// it; then the type.
+fn host_code_deriver(trait: Syntax, ty: Syntax) -> Syntax {
+  // What the compiler works with is never the expansion's scratch.
+  let trait = kept(trait);
+  let ty = kept(ty);
+  let c = meta_state().compiler;
+  let m = site_module();
+  if not loom::syntax_symbol?(trait) { misshapen("code-deriver", 0); }
+  let tkey = match load::lookup_trait(c, m, loom::syntax_name(trait), trait) {
+    Ok(Some(DTrait(def))) => "{def.module}.{def.name}",
+    Err(d) => host_fail(d.msg),
+    _ => derive_fail("trait", loom::syntax_name(trait)),
+  };
+  if not c.derivers.has?("{tkey}:struct") and not c.derivers.has?("{tkey}:sum") { derive_fail("registered", tkey); }
+  // An applied type, (Box T), is its head's.
+  let head = match reflected_head(ty) { Some(h) => h, None => misshapen("code-deriver", 1) };
+  var kind = "struct";
+  var name = "";
+  var generic = false;
+  match reflected_decl(c, m, head) {
+    DStruct(def) => { name = "{def.module}.{def.name}"; generic = declaration_rules::struct_type_parameter_count(def) > 0; }
+    DSum(def) => { kind = "sum"; name = "{def.module}.{def.name}"; generic = declaration_rules::sum_type_parameter_count(def) > 0; }
+    _ => derive_fail("shape", loom::syntax_name(head)),
+  }
+  if generic and loom::syntax_symbol?(ty) { derive_fail("generic", name); }
+  match c.derivers.find("{tkey}:{kind}") {
+    Some(deriver) => deriver,
+    None => derive_fail(kind, tkey),
+  }
+}
+
+// The target code is compiled for: in the host phase of a cross build (a
+// host copy being checked), the machine the compiler runs on.
+fn host_target_arch() -> Syntax {
+  let c = meta_state().compiler;
+  loom::make_symbol(if c.host_phase > 0 { host_machine_arch() } else { c.target_arch }, meta_state().site)
+}
+fn host_debug_checks() -> bool { meta_state().compiler.debug_checks }
+
+// The sanitizer the program is built with: none, address, thread, memory or
+// undefined.
+fn host_sanitizer() -> Syntax { loom::make_symbol(meta_state().compiler.sanitizer, meta_state().site) }
+
+// The coil.jit the program has: llvm or native.
+fn host_jit_implementation() -> Syntax { loom::make_symbol(meta_state().compiler.jit, meta_state().site) }
+
+fn host_target_os() -> Syntax {
+  let c = meta_state().compiler;
+  loom::make_symbol(if c.host_phase > 0 { host_machine_os() } else { c.target_os }, meta_state().site)
+}
+
+fn host_machine_arch() -> Text { match targets::target_arch(targets::host_triple()) { Some(a) => a, None => "aarch64" } }
+fn host_machine_os() -> Text { match targets::target_os(targets::host_triple(), "macosx") { Some(o) => o, None => "darwin" } }
+
+// ---- reflection ----------------------------------------------------------------
+
+// The struct or sum a reflection names: a type's name, or an application
+// (Name Args...) whose arguments take the place of its parameters.
+record Reflected { fields: List[Field], variants: List[Variant], tparams: List[Text], args: List[Type], is_sum: bool }
+
+// Whether the symbol S names no type in M: not a bool, a scalar, nor a type
+// declaration M sees.
+fn unknown_type_name?(c: load::Compiler, m: Module, s: Syntax) -> bool {
+  if loom::syntax_symbol_is?(s, "true") or loom::syntax_symbol_is?(s, "false") { return false; }
+  let name = loom::syntax_name(s);
+  if loom::some?(types::scalar_named(name)) { return false; }
+  match load::lookup_type(c, m, name, s) { Ok(None) => true, _ => false }
+}
+
+// The name of the type TY names: TY, a symbol, or the head of TY, an
+// instantiation (Gen A ...) written as a list or a vector.
+fn reflected_head(ty: Syntax) -> Option[Syntax] {
+  if loom::syntax_symbol?(ty) { return Some(ty); }
+  if sequence?(ty) and loom::syntax_count(ty) >= 1 and loom::syntax_symbol?(loom::syntax_nth(ty, 0)) {
+    return Some(loom::syntax_nth(ty, 0));
+  }
+  None
+}
+
+// The struct or sum HEAD names in M: else what is said of a name that
+// names none there, and where a loaded module declares one of the name.
+fn reflected_decl(c: load::Compiler, m: Module, head: Syntax) -> Decl {
+  match load::lookup_type(c, m, loom::syntax_name(head), head) {
+    Ok(Some(DStruct(def))) => return DStruct(def),
+    Ok(Some(DSum(def))) => return DSum(def),
+    _ => {}
+  }
+  let name = loom::syntax_name(head);
+  var elsewhere = "";
+  for other in c.module_order {
+    if elsewhere == "" and other != m.name {
+      match c.modules.find(other) {
+        Some(om) => match om.decls.find("type:{name}") {
+          Some(DStruct(_)) => { elsewhere = "; {other}.{name} is not imported there"; }
+          Some(DSum(_)) => { elsewhere = "; {other}.{name} is not imported there"; }
+          _ => {}
+        },
+        None => {}
+      }
+    }
+  }
+  match codeops::names_none(name, "struct or sum", m.name) {
+    Some(said) => host_fail("{said}{elsewhere}"),
+    None => fail "codeops.logic does not say what a reflection says of a name that names no type",
+  }
+}
+
+// The struct (for a code-field-* OP) or sum (for a code-variant-* one) TY
+// names, with any instantiation's arguments.
+fn reflect(op: Text, ty: Syntax) -> Reflected {
+  // What the compiler works with is never the expansion's scratch.
+  let ty = kept(ty);
+  let c = meta_state().compiler;
+  let m = site_module();
+  let head = match reflected_head(ty) {
+    Some(h) => h,
+    None => if codeops::starts_code_field?(op) { host_fail(codeops::unreflected(loom::syntax_text(ty))) } else { misshapen(op, 0) },
+  };
+  let args = List[Type]();
+  if sequence?(ty) {
+    for i in 1..loom::syntax_count(ty) {
+      let a = loom::syntax_nth(ty, i);
+      // A name no type has is a generic parameter of what is derived: told
+      // so before resolving it, whose refusal says where else the name is
+      // defined by reading every module of the library that might.
+      if loom::syntax_symbol?(a) and unknown_type_name?(c, m, a) {
+        args.push(TParam(loom::syntax_name(a)));
+        continue;
+      }
+      match types::resolve_type(c, m, List[Text](), a) {
+        Ok(t) => args.push(t),
+        // A name no type has is a generic parameter of what is derived.
+        Err(d) => if loom::syntax_symbol?(a) { args.push(TParam(loom::syntax_name(a))); } else { host_fail(d.msg); },
+      }
+    }
+  }
+  match reflected_decl(c, m, head) {
+    DStruct(def) => {
+      if not codeops::starts_code_field?(op) { not_reflected(op, "{def.module}.{def.name}"); }
+      match types::ensure_struct(c, def) { Ok(_) => {}, Err(d) => host_fail(d.msg) }
+      Reflected { fields: def.fields, variants: List[Variant](), tparams: def.tparams, args: args, is_sum: false }
+    }
+    DSum(def) => {
+      if not codeops::starts_code_variant?(op) { not_reflected(op, "{def.module}.{def.name}"); }
+      match types::ensure_sum(c, def) { Ok(_) => {}, Err(d) => host_fail(d.msg) }
+      Reflected { fields: List[Field](), variants: def.variants, tparams: def.tparams, args: args, is_sum: true }
+    }
+    _ => fail "reflected_decl gave neither a struct nor a sum",
+  }
+}
+
+// OP reflects no declaration of NAME's kind (codeops.logic: not_reflected).
+fn not_reflected(op: Text, name: Text) -> never {
+  match codeops::not_reflected(op, name) {
+    Some(m) => host_fail(m),
+    None => fail "codeops.logic does not say what {op} says of {name}",
+  }
+}
+fn field_type(r: Reflected, f: Field) -> Type {
+  if len(r.args) == len(r.tparams) { types::subst(f.ty, r.tparams, r.args) } else { f.ty }
+}
+
+// A type as syntax, its names qualified so it reads the same anywhere, as
+// reflection answers it: a trait object is its struct, TRAIT-dyn.
+fn type_syntax(t: Type) -> Syntax {
+  match loom::read_forms(types::reflected_type_text(t), -1) {
+    Ok(forms) => if len(forms) == 1 { forms[0] } else { host_fail("a type printed as more than one form") },
+    Err(d) => host_fail("a type's printed form did not read: {d.msg}"),
+  }
+}
+
+// 0 int, 1 float, 2 bool, 3 struct, 4 sum, 5 pointer, 6 array, 7 slice, 8 other
+fn kind_tag(t: Type) -> i64 {
+  match reflect::type_kind(t) { Some(k) => k, None => 8 }
+}
+
+fn nth_field(op: Text, r: Reflected, i: i64) -> Field {
+  if i < 0 or i >= len(r.fields) { out_of_range(op, 1, i); }
+  r.fields[i]
+}
+
+fn nth_variant(op: Text, r: Reflected, i: i64) -> Variant {
+  if i < 0 or i >= len(r.variants) { out_of_range(op, 1, i); }
+  r.variants[i]
+}
+
+fn nth_variant_field(op: Text, v: Variant, k: i64) -> Field {
+  if k < 0 or k >= len(v.fields) { out_of_range(op, 2, k); }
+  v.fields[k]
+}
+
+fn host_code_field_count(ty: Syntax) -> i64 { len(reflect("code-field-count", ty).fields) }
+fn host_code_field_name(ty: Syntax, i: i64) -> Syntax {
+  loom::make_symbol(nth_field("code-field-name", reflect("code-field-name", ty), i).name, ty)
+}
+fn host_code_field_kind(ty: Syntax, i: i64) -> i64 {
+  let r = reflect("code-field-kind", ty);
+  kind_tag(field_type(r, nth_field("code-field-kind", r, i)))
+}
+fn host_code_field_type(ty: Syntax, i: i64) -> Syntax {
+  let r = reflect("code-field-type", ty);
+  type_syntax(field_type(r, nth_field("code-field-type", r, i)))
+}
+fn host_code_variant_count(ty: Syntax) -> i64 { len(reflect("code-variant-count", ty).variants) }
+fn host_code_variant_name(ty: Syntax, i: i64) -> Syntax {
+  loom::make_symbol(nth_variant("code-variant-name", reflect("code-variant-name", ty), i).name, ty)
+}
+fn host_code_variant_qname(ty: Syntax, i: i64) -> Syntax {
+  let v = nth_variant("code-variant-qname", reflect("code-variant-qname", ty), i);
+  loom::make_symbol("{v.sum.module}.{v.name}", ty)
+}
+fn host_code_variant_fields(ty: Syntax, i: i64) -> i64 {
+  len(nth_variant("code-variant-fields", reflect("code-variant-fields", ty), i).fields)
+}
+fn host_code_variant_field_name(ty: Syntax, i: i64, k: i64) -> Syntax {
+  let op = "code-variant-field-name";
+  loom::make_symbol(nth_variant_field(op, nth_variant(op, reflect(op, ty), i), k).name, ty)
+}
+fn host_code_variant_field_type(ty: Syntax, i: i64, k: i64) -> Syntax {
+  let op = "code-variant-field-type";
+  let r = reflect(op, ty);
+  type_syntax(field_type(r, nth_variant_field(op, nth_variant(op, r, i), k)))
+}
+
+// ---- traits --------------------------------------------------------------------
+
+// The trait the symbol NAME names where the expansion is, its methods'
+// signatures read; OP is the reflection asking.
+fn reflected_trait(op: Text, name: Syntax) -> TraitDef {
+  let name = kept(name);
+  let c = meta_state().compiler;
+  if not loom::syntax_symbol?(name) { misshapen(op, 0); }
+  let m = site_module();
+  match load::lookup_trait(c, m, loom::syntax_name(name), name) {
+    Ok(Some(DTrait(def))) => {
+      for tm in def.methods { match dispatch::ensure_method_signature(c, tm) { Ok(_) => {}, Err(d) => host_fail(d.msg) } }
+      def
+    }
+    Ok(_) => match codeops::names_none(loom::syntax_name(name), "trait", m.name) {
+      Some(said) => host_fail(said),
+      None => fail "codeops.logic does not say what a reflection says of a name that names no trait",
+    },
+    Err(d) => host_fail(d.msg),
+  }
+}
+
+fn nth_method(op: Text, def: TraitDef, i: i64) -> TraitMethod {
+  if i < 0 or i >= len(def.methods) { out_of_range(op, 1, i); }
+  def.methods[i]
+}
+
+// A method's parameters as its deftrait writes them, (name type) each.
+fn method_param_forms(tm: TraitMethod) -> List[Syntax] {
+  let out = List[Syntax]();
+  for item in loom::syntax_items_from(tm.form, 1) {
+    if loom::syntax_vector?(item) {
+      for p in loom::syntax_items_from(item, 0) { if loom::syntax_list?(p) and loom::syntax_count(p) == 2 { out.push(p); } }
+      return out;
+    }
+  }
+  out
+}
+
+fn nth_method_param(op: Text, tm: TraitMethod, k: i64) -> Syntax {
+  let ps = method_param_forms(tm);
+  if k < 0 or k >= len(ps) { out_of_range(op, 2, k); }
+  ps[k]
+}
+
+fn host_code_trait_method_count(tr: Syntax) -> i64 { len(reflected_trait("code-trait-method-count", tr).methods) }
+fn host_code_trait_method_name(tr: Syntax, i: i64) -> Syntax {
+  let op = "code-trait-method-name";
+  loom::make_symbol(nth_method(op, reflected_trait(op, tr), i).name, tr)
+}
+fn host_code_trait_arity(tr: Syntax, i: i64) -> i64 {
+  let op = "code-trait-arity";
+  len(nth_method(op, reflected_trait(op, tr), i).params)
+}
+fn host_code_trait_ret_type(tr: Syntax, i: i64) -> Syntax {
+  let op = "code-trait-ret-type";
+  type_syntax(nth_method(op, reflected_trait(op, tr), i).result)
+}
+fn host_code_trait_param_name(tr: Syntax, i: i64, k: i64) -> Syntax {
+  let op = "code-trait-param-name";
+  loom::make_symbol(loom::syntax_name(loom::syntax_nth(nth_method_param(op, nth_method(op, reflected_trait(op, tr), i), k), 0)), tr)
+}
+fn host_code_trait_param_type(tr: Syntax, i: i64, k: i64) -> Syntax {
+  let op = "code-trait-param-type";
+  let tm = nth_method(op, reflected_trait(op, tr), i);
+  if k < 0 or k >= len(tm.params) { out_of_range(op, 2, k); }
+  type_syntax(tm.params[k])
+}
+
+// ---- failure -------------------------------------------------------------------
+
+// A metaprogram's error stops the expansion: it is reported at the call
+// being expanded, and the compile ends.
+fn host_error(message: Text) -> never { host_fail(message) }
+
+// A compile that must not end the process when compile-time code fails (a
+// JIT session's submission, on a thread of its own: session.loom) leaves an
+// Escape in process-wide word 7. The failure is said in it, as the command
+// line would print it, and the thread ends; whoever started the thread reads
+// it, and settle_escape puts the expansion machinery back as it was.
+const escape_word: i64 = 7;
+
+record Escape { escaped: bool, text: Text, diag: Diag }
+
+extern fn pthread_exit(value: Ptr[i8]) as "pthread_exit";
+
+fn escape_new() -> Escape { Escape { escaped: false, text: "", diag: error_in(-1, -1, -1, "") } }
+
+// TEXT, saying D, ends the compile.
+fn compile_ends(text: Text, d: Diag) -> never {
+  let w = loom::word(escape_word);
+  if w != 0 {
+    let e = w as Escape;
+    e.escaped = true;
+    e.text = text;
+    e.diag = d;
+    // The thread ends inside the regions it began: they end first, what
+    // was just said copied out of them.
+    loom::regions_unwind!();
+    pthread_exit(0 as Ptr[i8]);
+  }
+  // A checker that fails after saying something has it said first, as
+  // the reference prints what its checkers said.
+  let c = meta_state().compiler;
+  if c.checkers_running { facts::say_warnings(c); }
+  loom::print_error(text);
+  loom::exit(1)
+}
+
+// After a compile escaped: the expansions it was in are over, their scratch
+// freed, and no syntax is being built or generic body checked.
+fn settle_escape() {
+  let s = meta_state();
+  while len(s.frames) > 0 {
+    let frame = loom::pop(s.frames);
+    if frame.freed {
+      for i in frame.mark..len(s.chunk_starts) { free(s.chunk_starts[i] as Ptr[i8]); }
+      s.chunk_starts.truncate(frame.mark);
+      s.chunk_ends.truncate(frame.mark);
+    }
+    s.cursor = frame.cursor;
+    s.limit = frame.limit;
+  }
+  s.expanding = 0;
+  s.macros = 0;
+  s.running = "";
+  s.within = List[i64]();
+  s.caller = None;
+  s.reading = "";
+  loom::set_word(3, 0);
+  types::settle_provisional();
+}
+
+fn host_fail(message: Text) -> never {
+  let s = meta_state();
+  if s.reading != "" {
+    // A transform's failure: said as the mistakes of the program it was
+    // handed when they are several (transforms.logic: failure_said_as_mistakes?).
+    let c = s.compiler;
+    if transform_rules::failure_said_as_mistakes?(len(c.handed_mistakes)) {
+      compile_ends(check::mistakes_text(c, c.handed_mistakes), c.handed_mistakes[0]);
+    }
+    compile_ends("error: {s.reading}{message}", error_in(-1, -1, -1, "{s.reading}{message}"));
+  }
+  // Said at the failing call where the program's author wrote it: a call a
+  // macro's template made stands for the call of that macro, with a note
+  // for the macro; one the author wrote, though a macro passed it on, is
+  // said where it is.
+  let c = s.compiler;
+  var node = s.site;
+  let notes = List[Text]();
+  for _ in 0..64 {
+    // What runs from no place in the program (a checker) is said at none.
+    if loom::null?(node) { break; }
+    let made = load::expansion_mark(c, loom::made_in(node));
+    if made == 0 { break; }
+    let site = match c.mark_sites.find(made) { Some(x) => x, None => break };
+    let def = match c.mark_defs.find(made) { Some(f) => f, None => site };
+    let name = match c.mark_macros.find(made) { Some(n) => n, None => "?" };
+    notes.push(note_at(s.sources, "note: in expansion of macro `{name}`", def));
+    node = site;
+  }
+  // A module brought into a cross build's program fails as it loads: say
+  // why it is in the program.
+  let said = if len(c.loading) == 0 { message } else {
+    let module = c.loading[len(c.loading) - 1];
+    match c.load_reasons.find(module) {
+      Some(why) => if why != "" { "{message}; `{module}` is in the program because {why}" } else { message },
+      None => message,
+    }
+  };
+  let d = loom::diag(node, said);
+  let b = loom::text_builder();
+  b.add_text(render(s.sources, d));
+  for n in notes { b.add_text("\n{n}"); }
+  compile_ends(b.finish_text(), d)
+}
+
+// ---- the table the JIT links metaprograms against -------------------------------
+
+fn address(p: Ptr[i8]) -> i64 { p as i64 }
+
+// Where the host function a metaprogram names as coil.host.NAME is.
+fn host_address(name: Text) -> i64 {
+  match name {
+    "code-count" => address(`fnptr-of`(host_code_count) as Ptr[i8]),
+    "code-nth" => address(`fnptr-of`(host_code_nth) as Ptr[i8]),
+    "code-rest" => address(`fnptr-of`(host_code_rest) as Ptr[i8]),
+    "code-slice" => address(`fnptr-of`(host_code_slice) as Ptr[i8]),
+    "code-eq" => address(`fnptr-of`(host_code_eq) as Ptr[i8]),
+    "code-list?" => address(`fnptr-of`(host_code_list?) as Ptr[i8]),
+    "code-vector?" => address(`fnptr-of`(host_code_vector?) as Ptr[i8]),
+    "code-sym?" => address(`fnptr-of`(host_code_sym?) as Ptr[i8]),
+    "code-int?" => address(`fnptr-of`(host_code_int?) as Ptr[i8]),
+    "code-float?" => address(`fnptr-of`(host_code_float?) as Ptr[i8]),
+    "code-keyword?" => address(`fnptr-of`(host_code_keyword?) as Ptr[i8]),
+    "code-string?" => address(`fnptr-of`(host_code_string?) as Ptr[i8]),
+    "code-int" => address(`fnptr-of`(host_code_int) as Ptr[i8]),
+    "code-float-bits" => address(`fnptr-of`(host_code_float_bits) as Ptr[i8]),
+    "code-variant-sum" => address(`fnptr-of`(host_code_variant_sum) as Ptr[i8]),
+    "code-macro-call?" => address(`fnptr-of`(host_code_macro_call?) as Ptr[i8]),
+    "code-exported?" => address(`fnptr-of`(host_code_exported?) as Ptr[i8]),
+    "code-keyword-name" => address(`fnptr-of`(host_code_keyword_name) as Ptr[i8]),
+    "code-list-new" => address(`fnptr-of`(host_code_list_new) as Ptr[i8]),
+    "code-list-push!" => address(`fnptr-of`(host_code_list_push!) as Ptr[i8]),
+    "code-list-done" => address(`fnptr-of`(host_code_list_done) as Ptr[i8]),
+    "code-list-like" => address(`fnptr-of`(host_code_list_like) as Ptr[i8]),
+    "code-copy" => address(`fnptr-of`(host_code_copy) as Ptr[i8]),
+    "code-concat" => address(`fnptr-of`(host_code_concat) as Ptr[i8]),
+    "fresh-identifier" => address(`fnptr-of`(host_fresh_identifier) as Ptr[i8]),
+    "gensym" => address(`fnptr-of`(host_gensym) as Ptr[i8]),
+    "syntax->datum" => address(`fnptr-of`(host_syntax_to_datum) as Ptr[i8]),
+    "datum->syntax" => address(`fnptr-of`(host_datum_to_syntax) as Ptr[i8]),
+    "bound-identifier=?" => address(`fnptr-of`(host_bound_identifier_eq) as Ptr[i8]),
+    "free-identifier=?" => address(`fnptr-of`(host_free_identifier_eq) as Ptr[i8]),
+    "error" => address(`fnptr-of`(host_error) as Ptr[i8]),
+    "str-bytes" => address(`fnptr-of`(host_str_bytes) as Ptr[i8]),
+    "bytes->str" => address(`fnptr-of`(host_bytes_to_str) as Ptr[i8]),
+    "int->str" => address(`fnptr-of`(host_int_to_str) as Ptr[i8]),
+    "comptime-division-by-zero" => address(`fnptr-of`(host_comptime_division_by_zero) as Ptr[i8]),
+    "code-symbol" => address(`fnptr-of`(host_code_symbol) as Ptr[i8]),
+    "code-str" => address(`fnptr-of`(host_code_str) as Ptr[i8]),
+    "meta-template" => address(`fnptr-of`(host_meta_template) as Ptr[i8]),
+    "meta-template-mark" => address(`fnptr-of`(host_meta_template_mark) as Ptr[i8]),
+    "meta-template-in" => address(`fnptr-of`(host_meta_template_in) as Ptr[i8]),
+    "meta-quote-in" => address(`fnptr-of`(host_meta_quote_in) as Ptr[i8]),
+    "meta-template-like" => address(`fnptr-of`(host_meta_template_like) as Ptr[i8]),
+    "meta-splice!" => address(`fnptr-of`(host_meta_splice!) as Ptr[i8]),
+    "meta-int" => address(`fnptr-of`(host_meta_int) as Ptr[i8]),
+    "meta-bool" => address(`fnptr-of`(host_meta_bool) as Ptr[i8]),
+    "meta-text" => address(`fnptr-of`(host_meta_text) as Ptr[i8]),
+    "target-arch" => address(`fnptr-of`(host_target_arch) as Ptr[i8]),
+    "target-os" => address(`fnptr-of`(host_target_os) as Ptr[i8]),
+    "debug-checks?" => address(`fnptr-of`(host_debug_checks) as Ptr[i8]),
+    "sanitizer" => address(`fnptr-of`(host_sanitizer) as Ptr[i8]),
+    "jit-implementation" => address(`fnptr-of`(host_jit_implementation) as Ptr[i8]),
+    "code-file" => address(`fnptr-of`(host_code_file) as Ptr[i8]),
+    "code-line" => address(`fnptr-of`(host_code_line) as Ptr[i8]),
+    "code-col" => address(`fnptr-of`(host_code_col) as Ptr[i8]),
+    "code-src" => address(`fnptr-of`(host_code_src) as Ptr[i8]),
+    "code-sym" => address(`fnptr-of`(host_code_sym) as Ptr[i8]),
+    "code-call-site" => address(`fnptr-of`(host_code_call_site) as Ptr[i8]),
+    "code-read" => address(`fnptr-of`(host_code_read) as Ptr[i8]),
+    "code-source" => address(`fnptr-of`(host_code_source) as Ptr[i8]),
+    "code-opaque" => address(`fnptr-of`(host_code_opaque) as Ptr[i8]),
+    "code-from-user?" => address(`fnptr-of`(host_code_from_user?) as Ptr[i8]),
+    "type-of" => address(`fnptr-of`(host_type_of) as Ptr[i8]),
+    "code-decl" => address(`fnptr-of`(host_code_decl) as Ptr[i8]),
+    "binding-of" => address(`fnptr-of`(host_binding_of) as Ptr[i8]),
+    "model-status" => address(`fnptr-of`(host_model_status) as Ptr[i8]),
+    "code-source-modules" => address(`fnptr-of`(facts::host_code_source_modules) as Ptr[i8]),
+    "code-source-references" => address(`fnptr-of`(facts::host_code_source_references) as Ptr[i8]),
+    "code-source-imports" => address(`fnptr-of`(facts::host_code_source_imports) as Ptr[i8]),
+    "code-module-references" => address(`fnptr-of`(facts::host_code_module_references) as Ptr[i8]),
+    "code-import-references" => address(`fnptr-of`(facts::host_code_import_references) as Ptr[i8]),
+    "code-references-to" => address(`fnptr-of`(facts::host_code_references_to) as Ptr[i8]),
+    "code-module-imports" => address(`fnptr-of`(facts::host_code_module_imports) as Ptr[i8]),
+    "code-module-forms" => address(`fnptr-of`(facts::host_code_module_forms) as Ptr[i8]),
+    "code-reference-form" => address(`fnptr-of`(facts::host_code_reference_form) as Ptr[i8]),
+    "code-path" => address(`fnptr-of`(facts::host_code_path) as Ptr[i8]),
+    "code-source-binding" => address(`fnptr-of`(facts::host_code_source_binding) as Ptr[i8]),
+    "warn" => address(`fnptr-of`(facts::host_warn) as Ptr[i8]),
+    "code-qualify-import" => address(`fnptr-of`(facts::host_code_qualify_import) as Ptr[i8]),
+    "code-suggest-edits" => address(`fnptr-of`(facts::host_code_suggest_edits) as Ptr[i8]),
+    "definitions-of-kind" => address(`fnptr-of`(host_definitions_of_kind) as Ptr[i8]),
+    "code-field-qtype" => address(`fnptr-of`(host_code_field_type) as Ptr[i8]),
+    "code-macro?" => address(`fnptr-of`(facts::host_code_macro?) as Ptr[i8]),
+    "code-deftrait-dyn?" => address(`fnptr-of`(host_code_deftrait_dyn?) as Ptr[i8]),
+    "code-session-active?" => address(`fnptr-of`(host_code_session_active?) as Ptr[i8]),
+    "program-asked?" => address(`fnptr-of`(host_program_asked?) as Ptr[i8]),
+    "code-session-state" => address(`fnptr-of`(host_code_session_state) as Ptr[i8]),
+    "code-session-stage!" => address(`fnptr-of`(host_code_session_stage!) as Ptr[i8]),
+    "code-session-submission" => address(`fnptr-of`(host_code_session_submission) as Ptr[i8]),
+    "code-session-staged-state" => address(`fnptr-of`(host_code_session_staged_state) as Ptr[i8]),
+    "code-session-rejected-state" => address(`fnptr-of`(host_code_session_rejected_state) as Ptr[i8]),
+    "code-session-condition!" => address(`fnptr-of`(host_code_session_condition!) as Ptr[i8]),
+    "code-session-monomorphs" => address(`fnptr-of`(host_code_session_monomorphs) as Ptr[i8]),
+    "code-doc" => address(`fnptr-of`(facts::host_code_doc) as Ptr[i8]),
+    "suggest" => address(`fnptr-of`(facts::host_suggest) as Ptr[i8]),
+    "delete" => address(`fnptr-of`(facts::host_delete) as Ptr[i8]),
+    "suggest-transaction" => address(`fnptr-of`(facts::host_suggest_transaction) as Ptr[i8]),
+    "lint-param" => address(`fnptr-of`(facts::host_lint_param) as Ptr[i8]),
+    "check-error" => address(`fnptr-of`(host_check_error) as Ptr[i8]),
+    "code-drops-in" => address(`fnptr-of`(host_code_drops_in) as Ptr[i8]),
+    "report" => address(`fnptr-of`(host_report) as Ptr[i8]),
+    "code-alias-of" => address(`fnptr-of`(host_code_alias_of) as Ptr[i8]),
+    "code-macro-of" => address(`fnptr-of`(host_code_macro_of) as Ptr[i8]),
+    "resolve-at" => address(`fnptr-of`(host_resolve_at) as Ptr[i8]),
+    "code-type-ref" => address(`fnptr-of`(host_code_type_ref) as Ptr[i8]),
+    "code-dyn-trait" => address(`fnptr-of`(host_code_dyn_trait) as Ptr[i8]),
+    "code-type-traits" => address(`fnptr-of`(host_code_type_traits) as Ptr[i8]),
+    "module-definitions" => address(`fnptr-of`(host_module_definitions) as Ptr[i8]),
+    "code-dependencies" => address(`fnptr-of`(host_code_dependencies) as Ptr[i8]),
+    "program-modules" => address(`fnptr-of`(host_program_modules) as Ptr[i8]),
+    "module-header" => address(`fnptr-of`(host_module_header) as Ptr[i8]),
+    "module-impls" => address(`fnptr-of`(host_module_impls) as Ptr[i8]),
+    "definition-declaration" => address(`fnptr-of`(host_definition_declaration) as Ptr[i8]),
+    "definition-annotations" => address(`fnptr-of`(host_definition_annotations) as Ptr[i8]),
+    "program-toolchain" => address(`fnptr-of`(host_program_toolchain) as Ptr[i8]),
+    "code-definition-form" => address(`fnptr-of`(host_code_definition_form) as Ptr[i8]),
+    "code-resolved-uses" => address(`fnptr-of`(host_code_resolved_uses) as Ptr[i8]),
+    "code-field-uses" => address(`fnptr-of`(host_code_field_uses) as Ptr[i8]),
+    "code-cast-structs" => address(`fnptr-of`(host_code_cast_structs) as Ptr[i8]),
+    "code-module-binders" => address(`fnptr-of`(host_code_module_binders) as Ptr[i8]),
+    "code-dependents" => address(`fnptr-of`(host_code_dependents) as Ptr[i8]),
+    "definition-kind" => address(`fnptr-of`(host_definition_kind) as Ptr[i8]),
+    "definition-source" => address(`fnptr-of`(host_definition_source) as Ptr[i8]),
+    "code-from-opaque" => address(`fnptr-of`(host_code_from_opaque) as Ptr[i8]),
+    "code-call-scope" => address(`fnptr-of`(host_code_call_scope) as Ptr[i8]),
+    "code-hoist" => address(`fnptr-of`(host_code_hoist) as Ptr[i8]),
+    "code-lift-at" => address(`fnptr-of`(host_code_lift_at) as Ptr[i8]),
+    "code-variant-ref" => address(`fnptr-of`(host_code_variant_ref) as Ptr[i8]),
+    "code-type-shape" => address(`fnptr-of`(host_code_type_shape) as Ptr[i8]),
+    "code-deriver" => address(`fnptr-of`(host_code_deriver) as Ptr[i8]),
+    "code-field-count" => address(`fnptr-of`(host_code_field_count) as Ptr[i8]),
+    "code-field-name" => address(`fnptr-of`(host_code_field_name) as Ptr[i8]),
+    "code-field-kind" => address(`fnptr-of`(host_code_field_kind) as Ptr[i8]),
+    "code-field-type" => address(`fnptr-of`(host_code_field_type) as Ptr[i8]),
+    "code-variant-count" => address(`fnptr-of`(host_code_variant_count) as Ptr[i8]),
+    "code-variant-name" => address(`fnptr-of`(host_code_variant_name) as Ptr[i8]),
+    "code-variant-qname" => address(`fnptr-of`(host_code_variant_qname) as Ptr[i8]),
+    "code-variant-fields" => address(`fnptr-of`(host_code_variant_fields) as Ptr[i8]),
+    "code-variant-field-name" => address(`fnptr-of`(host_code_variant_field_name) as Ptr[i8]),
+    "code-variant-field-type" => address(`fnptr-of`(host_code_variant_field_type) as Ptr[i8]),
+    "code-trait-method-count" => address(`fnptr-of`(host_code_trait_method_count) as Ptr[i8]),
+    "code-trait-method-name" => address(`fnptr-of`(host_code_trait_method_name) as Ptr[i8]),
+    "code-trait-arity" => address(`fnptr-of`(host_code_trait_arity) as Ptr[i8]),
+    "code-trait-ret-type" => address(`fnptr-of`(host_code_trait_ret_type) as Ptr[i8]),
+    "code-trait-param-name" => address(`fnptr-of`(host_code_trait_param_name) as Ptr[i8]),
+    "code-trait-param-type" => address(`fnptr-of`(host_code_trait_param_type) as Ptr[i8]),
+    _ => 0,
+  }
+}
+
+// ---- where a node was written ---------------------------------------------------------
+
+fn node_source(node: Syntax) -> Option[Source] {
+  if loom::null?(node) { return None; }
+  source_of(meta_state().sources, node.source)
+}
+
+// Where a node was written, as diagnostics say it: in the file a line
+// directive or a client's origin names, else the one it was read from, a
+// file of the bundled library as `<bundled NAME>`, which is all of it the
+// compiler has (metastate.coil: code-file-of; codeop_host.coil:
+// code-line-of, code-col-of).
+fn node_place(node: Syntax) -> Option[SourcePlace] {
+  match node_source(node) {
+    Some(src) => Some(place_in_source(meta_state().compiler.sources, src, node.lo, source_position(src, node.lo))),
+    None => None,
+  }
+}
+
+fn host_code_file(node: Syntax) -> Text {
+  match node_place(node) { Some(p) => p.file, None => "" }
+}
+
+fn host_code_line(node: Syntax) -> i64 {
+  match node_place(node) { Some(p) => p.line, None => 0 }
+}
+
+fn host_code_col(node: Syntax) -> i64 {
+  match node_place(node) { Some(p) => p.column, None => 0 }
+}
+
+fn host_code_src(node: Syntax) -> Text {
+  match node_source(node) {
+    Some(src) => if node.lo < 0 or node.hi > len(src.text) or node.lo > node.hi { "" } else { loom::slice_text(src.text, node.lo, node.hi) },
+    None => "",
+  }
+}
+
+fn host_code_sym(node: Syntax) -> Text {
+  if not loom::syntax_symbol?(node) { misshapen("code-sym", 0); }
+  loom::syntax_name(node)
+}
+
+fn host_code_call_site() -> Syntax { meta_state().site }
+
+// (code-read SOURCE CONFIG): SOURCE's forms, read with the unquote and
+// unquote-splicing characters CONFIG, a list, names, as (do FORM ...).
+fn host_code_read(source: Syntax, config: Syntax) -> Syntax {
+  if not loom::syntax_string?(source) or not loom::syntax_list?(config) { misshapen("code-read", 0); }
+  let text = loom::syntax_string(source);
+  var unquote = -1;
+  var splice = -1;
+  if loom::syntax_count(config) == 5 {
+    unquote = config_char(loom::syntax_nth(config, 2));
+    splice = config_char(loom::syntax_nth(config, 4));
+  }
+  match code_read_forms(text, unquote, splice) {
+    Ok(forms) => {
+      let items = List[Syntax]();
+      items.push(loom::make_symbol("do", meta_state().site));
+      for f in forms { items.push(f); }
+      loom::make_sequence(items, false, meta_state().site)
+    }
+    Err(d) => host_fail("code-read: {d.msg}"),
+  }
+}
+
+// TEXT's forms, read with UNQUOTE and SPLICE. While a reader reads a file
+// they are located: in the file itself when TEXT is its text, else in TEXT,
+// a source of the program of its own under the file's name, or where the
+// line directives TEXT holds say (metastate.coil: code-read-forms). Read at
+// any other time, they have no place.
+fn code_read_forms(text: Text, unquote: i64, splice: i64) -> Result[List[Syntax]] {
+  let state = meta_state();
+  match state.read_from {
+    Some(r) => if text == r.text {
+      loom::read_forms_located_with(r.text, r.source, unquote, splice, List[rd::LineDirective]())
+    } else {
+      // Its text lasts as long as the program's sources do, past the
+      // reader's scratch.
+      let id = add_source(state.sources, r.path, loom::heap_text(text));
+      let c = state.compiler;
+      match c.read_into.find(r.source) {
+        Some(made) => made.push(id),
+        None => { let made = List[i64](); made.push(id); c.read_into.put(r.source, made); }
+      }
+      let src = match source_of(state.sources, id) { Some(s) => s, None => fail "a source just registered is not there" };
+      let dirs = List[rd::LineDirective]();
+      let forms = try loom::read_forms_located_with(src.text, id, unquote, splice, dirs);
+      locate(src, dirs);
+      Ok(forms)
+    },
+    None => loom::read_forms_with(text, unquote, splice),
+  }
+}
+
+// (code-opaque c): a handle naming the node, for the compilation; and
+// (code-from-opaque h): the node a handle the compiler gave names.
+fn host_code_opaque(c: Syntax) -> i64 {
+  // A handle may be used after this expansion: to syntax out of its scratch.
+  let h = kept(c) as i64;
+  meta_state().opaque.put(h, true);
+  h
+}
+
+fn host_code_from_opaque(h: i64) -> Syntax {
+  if not meta_state().opaque.has?(h) { out_of_range("code-from-opaque", 0, h); }
+  h as Syntax
+}
+
+fn host_code_source(c: Syntax) -> Text { loom::syntax_source(c) }
+
+// A character a reader configuration names: #\, or its code.
+fn config_char(c: Syntax) -> i64 {
+  if loom::syntax_int?(c) { return loom::syntax_int(c); }
+  if loom::syntax_symbol?(c) {
+    let name = loom::syntax_name(c);
+    if len(name) == 3 and name[0] == '#' and name[1] == '\\' { return name[2] as i64; }
+  }
+  host_fail("reader-config names characters, such as #\\,")
+}
+
+// ---- what a name means where it was written -----------------------------------------
+
+// The module a node's names resolve in: a template's, for a name it
+// introduced; else the module being expanded.
+fn naming_module(node: Syntax) -> Text {
+  // A template's name carries its module (copy_syntax); one the program
+  // wrote is the expanded module's. (Its mark is no source: the sources'
+  // modules are keyed by source.)
+  let home = rd::hmod_name(node.hmod);
+  if node.hyg != 0 and home != "" { home } else { meta_state().module }
+}
+
+// coil.primitive's answers, written into the storage the metaprogram gives
+// (host-into): a sum is its tag, a 32-bit integer in its first word, and then
+// its payload's words. The tags are the variants' places in coil.primitive.
+
+// VariantRef: (NamesVariant name) 0, (NamesNoVariant) 1.
+fn host_code_variant_ref(out: Ptr[i64], node: Syntax) {
+  // What the compiler works with is never the expansion's scratch.
+  let node = kept(node);
+  if not loom::syntax_symbol?(node) { misshapen("code-variant-ref", 0); }
+  loom::put_word!(out, 0, 1);
+  loom::put_word!(out, 1, 0);
+  let c = meta_state().compiler;
+  match c.modules.find(naming_module(node)) {
+    Some(m) => match load::lookup(c, m, loom::syntax_name(node), node) {
+      Ok(Some(DVariant(v))) => {
+        loom::put_word!(out, 0, 0);
+        loom::put_word!(out, 1, loom::make_symbol("{v.sum.module}.{v.name}", node) as i64);
+      }
+      _ => {}
+    },
+    None => {}
+  }
+}
+
+// The sum the constructor NODE names a variant of where it was written, by
+// its qualified name.
+fn host_code_variant_sum(node: Syntax) -> Syntax {
+  // What the compiler works with is never the expansion's scratch.
+  let node = kept(node);
+  if not loom::syntax_symbol?(node) { misshapen("code-variant-sum", 0); }
+  let c = meta_state().compiler;
+  let module = naming_module(node);
+  match c.modules.find(module) {
+    Some(m) => match load::lookup(c, m, loom::syntax_name(node), node) {
+      Ok(Some(DVariant(v))) => return loom::make_symbol("{v.sum.module}.{v.sum.name}", node),
+      _ => {}
+    },
+    None => {}
+  }
+  match codeops::names_none(loom::syntax_name(node), "variant", module) {
+    Some(said) => host_fail(said),
+    None => fail "codeops.logic does not say what a reflection says of a name that names no variant",
+  }
+}
+
+// Whether NODE is a call of a macro as the program wrote it: a list in one
+// of the program's own modules whose head names a macro there. The calls
+// are indexed as the program's checkers run, as the reference indexes them
+// (expander.coil: run-project-registered-checkers-with-syntax); in any
+// other compile-time code, no node is one.
+fn host_code_macro_call?(node: Syntax) -> bool {
+  if not meta_state().compiler.checkers_running { return false; }
+  // What the compiler works with is never the expansion's scratch.
+  let node = kept(node);
+  if not host_code_from_user?(node) or not loom::syntax_list?(node) or loom::syntax_count(node) == 0 { return false; }
+  let head = loom::syntax_nth(node, 0);
+  if not loom::syntax_symbol?(head) { return false; }
+  let name = loom::syntax_name(head);
+  if name == "quote" or name == "quasiquote" { return false; }
+  let c = meta_state().compiler;
+  match c.modules.find(naming_module(head)) {
+    Some(m) => match load::lookup(c, m, name, head) {
+      Ok(Some(DFunc(f))) => match engine::macro?(c, f) { Ok(b) => b, Err(_) => false },
+      _ => false,
+    },
+    None => false,
+  }
+}
+
+// Whether the export list of the module MODULE names NAME.
+fn host_code_exported?(name: Syntax, module: Syntax) -> bool {
+  // What the compiler works with is never the expansion's scratch.
+  let name = kept(name);
+  let module = kept(module);
+  if not loom::syntax_symbol?(name) or not loom::syntax_symbol?(module) { misshapen("code-exported?", 0); }
+  let c = meta_state().compiler;
+  match c.modules.find(loom::syntax_name(module)) {
+    Some(m) => match m.exports {
+      Some(names) => { for n in names { if n == loom::syntax_name(name) { return true; } } false }
+      None => false,
+    },
+    None => false,
+  }
+}
+
+// TypeShape: (StructShape) 0, (SumShape) 1, (UnknownShape) 2.
+fn host_code_type_shape(out: Ptr[i64], ty: Syntax) {
+  // What the compiler works with is never the expansion's scratch.
+  let ty = kept(ty);
+  let c = meta_state().compiler;
+  let head = match reflected_head(ty) { Some(h) => h, None => misshapen("code-type-shape", 0) };
+  var shape = 2;
+  match c.modules.find(naming_module(head)) {
+    Some(m) => match load::lookup_type(c, m, loom::syntax_name(head), head) {
+      Ok(Some(DStruct(_))) => { shape = 0; }
+      Ok(Some(DSum(_))) => { shape = 1; }
+      _ => {}
+    },
+    None => {}
+  }
+  loom::put_word!(out, 0, shape);
+}
+
+// ---- comptime -------------------------------------------------------------------------
+
+// (code-call-scope): what is bound around the macro call being expanded,
+// outermost first: (generic NAME PARAM), then (let NAME BINDER VALUE) for a
+// plain let and (local NAME) for any other local.
+fn host_code_call_scope() -> Syntax {
+  let state = meta_state();
+  let entries = List[Syntax]();
+  match state.caller {
+    Some(fx) => {
+      for name in fx.tparams {
+        let n = loom::make_symbol(name, loom::null_syntax());
+        let items = List[Syntax]();
+        items.push(loom::make_symbol("generic", loom::null_syntax()));
+        items.push(n);
+        items.push(n);
+        entries.push(loom::make_sequence(items, false, state.site));
+      }
+      let chain = List[Scope]();
+      var at: Option[Scope] = Some(fx.scope);
+      var going = true;
+      while going {
+        match at {
+          Some(s) => { chain.push(s); at = s.parent; }
+          None => { going = false; }
+        }
+      }
+      var k = len(chain) - 1;
+      while k >= 0 {
+        for l in chain[k].order {
+          match l.init {
+            Some(value) => {
+              let items = List[Syntax]();
+              items.push(loom::make_symbol("let", loom::null_syntax()));
+              items.push(l.at);
+              items.push(l.binder);
+              items.push(value);
+              entries.push(loom::make_sequence(items, false, state.site));
+            }
+            None => {
+              let items = List[Syntax]();
+              items.push(loom::make_symbol("local", loom::null_syntax()));
+              items.push(l.at);
+              entries.push(loom::make_sequence(items, false, state.site));
+            }
+          }
+        }
+        k -= 1;
+      }
+    }
+    None => {}
+  }
+  loom::make_sequence(entries, false, state.site)
+}
+
+// (code-hoist KEY FORM): FORM, with the name written `_` replaced by a name
+// of its own, defined in the module being expanded; the same KEY there
+// answers that name again.
+fn host_code_hoist(key: Syntax, form: Syntax) -> Syntax {
+  let state = meta_state();
+  let k = "{state.module}|{loom::syntax_text(key)}";
+  if let Some(name) = state.hoisted.find(k) { return name; }
+  if not loom::syntax_list?(form) or loom::syntax_count(form) < 2 { misshapen("code-hoist", 1); }
+  let name = loom::make_symbol("__hoisted_{len(state.hoisted)}", loom::null_syntax());
+  let items = loom::syntax_items_from(form, 0);
+  items.set_at(1, name);
+  // The definition outlives the expansion: out of its scratch.
+  let defined = kept(loom::make_sequence(items, false, form));
+  let c = state.compiler;
+  match c.modules.find(state.module) {
+    Some(m) => {
+      // What is wrong with the definition is said where it was written.
+      match load::index_form(c, m, defined) {
+        Ok(_) => {}
+        Err(d) => if d.source >= 0 { compile_ends(render(state.sources, d), d) } else { host_fail(d.msg) },
+      }
+      // What a transform is given of the module, and what indexing it
+      // again from what one gives back defines.
+      m.hoisted.push(defined);
+    }
+    None => host_fail("code-hoist: no module is being expanded"),
+  }
+  state.hoisted.put(k, name);
+  name
+}
+
+// (code-lift-at ADDRESS TYPE): syntax rebuilding the value of TYPE at ADDRESS.
+// TY: the cell check.loom's type_handle gave the type in.
+fn host_code_lift_at(address: i64, ty: i64) -> Syntax { lift_at(address, loom::held[Type](ty), meta_state().site) }
+
+fn lift_at(address: i64, t: Type, at: Syntax) -> Syntax {
+  match t {
+    // Wider than a word: its decimal, which the reader keeps as a symbol as
+    // it does any literal a word cannot hold, typed.
+    TInt(bits, signed) => if bits > 64 {
+      let items = List[Syntax]();
+      items.push(loom::make_keyword("", at));
+      items.push(loom::make_symbol(wide_decimal(loom::peek(address, 0, 8, false), loom::peek(address, 8, 8, false), signed), at));
+      items.push(type_syntax(t));
+      lifted_sequence(items, false, at)
+    } else {
+      let v = loom::peek(address, 0, types::size_of(t), signed and bits < 64);
+      if bits == 64 and signed { return loom::make_int(v, at); }
+      let items = List[Syntax]();
+      items.push(loom::make_keyword("", at));
+      items.push(loom::make_int(v, at));
+      items.push(type_syntax(t));
+      lifted_sequence(items, false, at)
+    },
+    TBool => loom::make_symbol(if loom::peek(address, 0, 1, false) != 0 { "true" } else { "false" }, at),
+    TFloat(bits) => {
+      if bits == 64 { return loom::make_float(loom::peek(address, 0, 8, false), at); }
+      let items = List[Syntax]();
+      items.push(loom::make_keyword("", at));
+      items.push(loom::make_float(loom::f32_bits_to_f64_bits(loom::peek(address, 0, 4, false)), at));
+      items.push(type_syntax(t));
+      lifted_sequence(items, false, at)
+    }
+    TVoid => lifted_sequence(List[Syntax](), false, at),
+    // Code is itself, and a builder the list it holds.
+    TCode => loom::peek(address, 0, 8, false) as Syntax,
+    TCodeBuilder => host_code_list_done_built(loom::peek(address, 0, 8, false) as Ptr[val loom::List[Syntax]]),
+    TArray(elem, _) => {
+      let items = List[Syntax]();
+      let size = types::size_of(elem);
+      for k in 0..types::array_count(t) { items.push(lift_at(address + k * size, elem, at)); }
+      lifted_sequence(items, true, at)
+    }
+    TStruct(d, args) => {
+      let items = List[Syntax]();
+      items.push(loom::make_symbol("{d.module}.{d.name}", at));
+      if len(args) > 0 { items.push(type_args_syntax(args, at)); }
+      let layout = types::struct_layout(d, args);
+      for i in 0..len(d.fields) {
+        items.push(loom::make_keyword(d.fields[i].name, at));
+        items.push(lift_at(address + layout.offsets[i], types::subst(d.fields[i].ty, d.tparams, args), at));
+      }
+      lifted_sequence(items, false, at)
+    }
+    TSum(d, args) => {
+      // Its tag, or for a sum with a niche whether the empty variant's word
+      // is 0 (layout.logic: sum_niche); compile-time code is the host's.
+      let tag = match types::sum_niche(d, args) {
+        Some(n) => if loom::peek(address, n.offset, 8, false) == 0 { n.empty } else { n.dataful },
+        None => loom::peek(address, 0, 4, false),
+      };
+      let v = d.variants[tag];
+      let items = List[Syntax]();
+      items.push(loom::make_symbol("{d.module}.{v.name}", at));
+      if len(args) > 0 { items.push(type_args_syntax(args, at)); }
+      let offsets = types::payload_offsets(d, v, args);
+      for i in 0..len(v.fields) {
+        items.push(lift_at(address + offsets[i], types::subst(v.fields[i].ty, d.tparams, args), at));
+      }
+      lifted_sequence(items, false, at)
+    }
+    _ => if types::same_type(t, types::text_type()) {
+      let start = loom::peek(address, 0, 8, false);
+      let n = loom::peek(address, 8, 8, false);
+      let b = loom::text_builder();
+      for i in 0..n { loom::add_byte(b, loom::peek(start, i, 1, false) as u8); }
+      loom::make_string(b.finish_text(), at)
+    } else {
+      host_fail("code-lift: a value of type {types::type_text(t)} has no syntax")
+    },
+  }
+}
+
+// A list of the syntax that rebuilds a value, made in the running
+// expansion, as a template's own lists are: what is said of it is noted as
+// the expansion's.
+fn lifted_sequence(items: List[Syntax], vector: bool, at: Syntax) -> Syntax {
+  let out = loom::make_sequence(items, vector, at);
+  let mark = meta_state().mark;
+  if mark >= 0 { loom::set_made_in!(out, mark); }
+  out
+}
+
+fn type_args_syntax(args: List[Type], at: Syntax) -> Syntax {
+  let items = List[Syntax]();
+  for a in args { items.push(type_syntax(a)); }
+  loom::make_sequence(items, true, at)
+}
+
+// A 128-bit integer, its low and high words, in decimal.
+fn wide_decimal(low: i64, high: i64, signed: bool) -> Text {
+  var lo = low as u64;
+  var hi = high as u64;
+  let negative = signed and high < 0;
+  if negative {
+    // Its magnitude, by two's complement over the two words.
+    let borrow = if lo != (0 as u64) { 1 as u64 } else { 0 as u64 };
+    lo = (0 as u64) - lo;
+    hi = (0 as u64) - hi - borrow;
+  }
+  // Divided by ten until nothing is left, in 32-bit limbs, high first.
+  let limbs = List[u64]();
+  limbs.push(hi >> (32 as u64)); limbs.push(hi & (0xFFFFFFFF as u64));
+  limbs.push(lo >> (32 as u64)); limbs.push(lo & (0xFFFFFFFF as u64));
+  let digits = List[u8]();
+  var more = true;
+  while more {
+    var rem = 0 as u64;
+    var any = false;
+    for k in 0..4 {
+      let x = (rem << (32 as u64)) | limbs[k];
+      limbs.set_at(k, x / (10 as u64));
+      rem = x % (10 as u64);
+      if limbs[k] != (0 as u64) { any = true; }
+    }
+    digits.push('0' + (rem as u8));
+    more = any;
+  }
+  let b = loom::text_builder();
+  if negative { b.add_text("-"); }
+  var i = len(digits) - 1;
+  while i >= 0 { loom::add_byte(b, digits[i]); i -= 1; }
+  b.finish_text()
+}
+
+// ---- what checking decided, for checkers -----------------------------------------
+// Each answer is a sum of coil.primitive, written into OUT word by word: its
+// tag, then its fields.
+
+// The tag of coil.primitive's variant VARIANT of SUM.
+fn answer_tag(sum: Text, variant: Text) -> i64 {
+  let c = meta_state().compiler;
+  match c.modules.find("coil.primitive") {
+    Some(m) => match m.decls.find("type:{sum}") {
+      Some(DSum(d)) => { for v in d.variants { if v.name == variant { return v.index; } } }
+      _ => {}
+    },
+    None => {}
+  }
+  host_fail("coil.primitive has no {sum} variant {variant}")
+}
+
+fn answer(out: Ptr[i64], sum: Text, variant: Text) { loom::put_word!(out, 0, answer_tag(sum, variant)); }
+
+// Whether the checked program can be asked here (codeops.logic:
+// unchecked_answer): what a call the check refuses of its operands asks
+// before it refuses them.
+fn host_program_asked?() -> bool {
+  codeops::program_asked?(meta_state().macros, meta_state().compiler.program_held)
+}
+
+fn answer1(out: Ptr[i64], sum: Text, variant: Text, value: Syntax) {
+  loom::put_word!(out, 0, answer_tag(sum, variant));
+  loom::put_word!(out, 1, value as i64);
+}
+
+fn qualified(name: Text, at: Syntax) -> Syntax { loom::make_symbol(name, at) }
+
+fn host_code_from_user?(form: Syntax) -> bool {
+  // What the compiler works with is never the expansion's scratch.
+  let form = kept(form);
+  if loom::null?(form) { return false; }
+  let c = meta_state().compiler;
+  if generated_node?(c, form) { return false; }
+  match c.source_modules.find(form.source) {
+    Some(name) => match c.modules.find(name) { Some(m) => engine::user_module?(c, m), None => false },
+    None => false,
+  }
+}
+
+// Whether NODE is what a transform or checker built, wherever it stands: a
+// list made by a metaprogram run from no place in the program, or by a
+// macro whose call one of those built, by the expansion each was made in
+// (codeop_host.coil: expanded-from-generated?). A macro's expansion of a
+// call the author wrote is the author's, and an atom is where its text is.
+fn generated_node?(c: load::Compiler, node: Syntax) -> bool {
+  var at = node;
+  for _ in 0..64 {
+    if loom::null?(at) { return false; }
+    if at.ctxt == engine::GENERATED { return true; }
+    if at.ctxt == 0 { return false; }
+    let made = load::expansion_mark(c, at.ctxt);
+    if not c.mark_macros.has?(made) { return false; }
+    match c.mark_sites.find(made) {
+      Some(site) => { at = site; }
+      None => return true,
+    }
+  }
+  false
+}
+
+fn host_type_of(out: Ptr[i64], node: Syntax) {
+  // What the compiler works with is never the expansion's scratch.
+  let node = kept(node);
+  let c = meta_state().compiler;
+  if c.model_hidden or c.unrecorded.has?(loom::syntax_id(node)) { return answer(out, "TypeAnswer", "TypeUnknown"); }
+  match c.node_types.find(loom::syntax_id(node)) {
+    Some(t) => answer1(out, "TypeAnswer", "TypeIs", checked_type_syntax(t, node)),
+    None => answer(out, "TypeAnswer", "TypeUnknown"),
+  }
+}
+
+// A type as the checked program spells it, as the reference's ty->sexp
+// does: a function pointer's convention a bare name, (fnptr coil.cc.C
+// [i64] i64), where reflection's field types write (coil.cc.C).
+fn checked_type_syntax(t: Type, at: Syntax) -> Syntax {
+  match t {
+    TFn(cc, ps, r, _) => {
+      let params = List[Syntax]();
+      for p in ps { params.push(checked_type_syntax(p, at)); }
+      let items = List[Syntax]();
+      items.push(qualified("fnptr", at));
+      items.push(qualified("coil.cc.{cc}", at));
+      items.push(loom::make_sequence(params, true, at));
+      items.push(checked_type_syntax(r, at));
+      loom::make_sequence(items, false, at)
+    }
+    TPtr(x, nonnull) => checked_applied(if nonnull { "nonnull" } else { "ptr" }, check::one_type(x), at),
+    TRef(m, x) => checked_applied(if m { "mut" } else { "ref" }, check::one_type(x), at),
+    TSlice(x) => checked_applied("slice", check::one_type(x), at),
+    TStruct(d, args) => if len(args) == 0 { type_syntax(t) } else { checked_applied(versioned_name(d.module, d.name, d.version, false), args, at) },
+    TSum(d, args) => if len(args) == 0 { type_syntax(t) } else { checked_applied(versioned_name(d.module, d.name, d.version, false), args, at) },
+    TArray(x, n) => {
+      let items = List[Syntax]();
+      items.push(qualified("array", at));
+      items.push(checked_type_syntax(x, at));
+      // Its extent: a number, or the parameter that gives it.
+      items.push(match n { TConst(CInt(k)) => loom::make_int(k, at), TParam(p) => qualified(p, at), _ => type_syntax(n) });
+      loom::make_sequence(items, false, at)
+    }
+    _ => type_syntax(t),
+  }
+}
+
+fn checked_applied(head: Text, args: List[Type], at: Syntax) -> Syntax {
+  let items = List[Syntax]();
+  items.push(qualified(head, at));
+  for a in args { items.push(checked_type_syntax(a, at)); }
+  loom::make_sequence(items, false, at)
+}
+
+// The signature R says D has (codeops.logic: Signature), as the reference
+// writes it: a function's ([PARAM-TYPE…] RET), its parameters as the
+// checked program holds them; a method's ([PARAM-TYPE…] RET OWNER [TRAIT]).
+fn signature_syntax(d: Decl, r: codeops::DeclRecord, at: Syntax) -> Syntax {
+  let params = List[Syntax]();
+  let items = List[Syntax]();
+  match r.signature {
+    codeops::NoSignature => {}
+    codeops::FunctionSignature => match d {
+      DFunc(f) => {
+        for p in f.params { params.push(checked_type_syntax(codeops::declared_parameter(p.ty), at)); }
+        items.push(loom::make_sequence(params, true, at));
+        items.push(checked_type_syntax(f.result, at));
+      }
+      _ => fail "code-decl: a function's signature of no function",
+    },
+    codeops::MethodSignature => match d {
+      DFunc(f) => match f.owner {
+        Some(imp) => {
+          for p in f.params { params.push(checked_type_syntax(p.ty, at)); }
+          items.push(loom::make_sequence(params, true, at));
+          items.push(checked_type_syntax(f.result, at));
+          items.push(checked_type_syntax(imp.target, at));
+          match imp.trait { Some(t) => items.push(qualified("{t.module}.{t.name}", at)), None => {} }
+        }
+        None => fail "code-decl: a method's signature of no impl's method",
+      },
+      _ => fail "code-decl: a method's signature of no method",
+    },
+    codeops::BoundSignature => match d {
+      DTraitMethod(tm) => {
+        for p in tm.params { params.push(checked_type_syntax(p, at)); }
+        items.push(loom::make_sequence(params, true, at));
+        items.push(checked_type_syntax(tm.result, at));
+        // The trait's Self where the type would be.
+        items.push(qualified(tm.trait.params[0], at));
+        items.push(qualified("{tm.trait.module}.{tm.trait.name}", at));
+      }
+      _ => fail "code-decl: a bound call's signature of no trait method",
+    },
+  }
+  loom::make_sequence(items, false, at)
+}
+
+// What a step of code-decl's search finds (codeops.logic: decl_steps).
+data DeclFound {
+  DeclIs(decl: Decl),
+  // A local's reference: no declaration.
+  DeclNone,
+  DeclMany,
+  DeclNotHere,
+}
+
+fn host_code_decl(out: Ptr[i64], node: Syntax) {
+  // What the compiler works with is never the expansion's scratch.
+  let node = kept(node);
+  let c = meta_state().compiler;
+  if c.model_hidden { return answer(out, "DeclAnswer", "DeclUnresolved"); }
+  // A symbol is asked by its name, a list by its head's.
+  let shape = if loom::syntax_symbol?(node) { "symbol" } else if loom::syntax_list?(node) { "list" } else { "other" };
+  let name = if shape == "symbol" { loom::syntax_name(node) }
+    else if shape == "list" and loom::syntax_count(node) > 0 and loom::syntax_symbol?(loom::syntax_nth(node, 0)) { loom::syntax_name(loom::syntax_nth(node, 0)) }
+    else { "" };
+  // The module whose source the node is in.
+  let module = match c.source_modules.find(node.source) { Some(m) => m, None => "" };
+  let role = if shape == "symbol" { match c.name_roles.find(loom::syntax_id(node)) { Some(r) => r, None => "" } } else { "" };
+  for step in codeops::decl_steps(shape, name != "", role) {
+    match decl_step(c, step, node, name, module) {
+      DeclIs(d) => {
+        let r = match codeops::declared(d, load::last_name_part(name)) {
+          Some(r) => r,
+          None => fail "code-decl: no record of what '{name}' declares",
+        };
+        loom::put_word!(out, 0, answer_tag("DeclAnswer", "Declared"));
+        loom::put_word!(out, 1, qualified(r.module, node) as i64);
+        loom::put_word!(out, 2, answer_tag("DeclKind", r.kind));
+        loom::put_word!(out, 3, qualified(r.name, node) as i64);
+        loom::put_word!(out, 4, signature_syntax(d, r, node) as i64);
+        return;
+      }
+      DeclNone => return answer(out, "DeclAnswer", "DeclUnresolved"),
+      DeclMany => return answer(out, "DeclAnswer", "DeclAmbiguous"),
+      DeclNotHere => {}
+    }
+  }
+  answer(out, "DeclAnswer", "DeclUnresolved")
+}
+
+fn decl_step(c: load::Compiler, step: Text, node: Syntax, name: Text, module: Text) -> DeclFound {
+  let id = loom::syntax_id(node);
+  if step == "checked" {
+    // A local's reference resolved to no declaration.
+    if c.node_bindings.has?(id) { return DeclNone; }
+    return match c.node_decls.find(id) { Some(d) => DeclIs(d), None => DeclNotHere };
+  }
+  if step == "value" { return match c.value_refs.find("{module} {name}") { Some(d) => DeclIs(d), None => DeclNotHere }; }
+  if step == "own" {
+    match decl_index(c).by_name.find(codeops::simple_name(name)) {
+      Some(candidates) => for cand in candidates { if cand.qualified == "{module}.{name}" { return DeclIs(cand.decl); } },
+      None => {}
+    }
+    return DeclNotHere;
+  }
+  if step == "type" { return match c.type_refs.find("{module} {name}") { Some(d) => DeclIs(d), None => DeclNotHere }; }
+  if step == "trait" {
+    return match c.modules.find(module) {
+      Some(m) => match load::lookup_trait(c, m, name, node) {
+        Ok(Some(DTrait(def))) => DeclIs(DTrait(def)),
+        _ => DeclNotHere,
+      },
+      None => DeclNotHere,
+    };
+  }
+  if step == "function" or step == "kind" {
+    let simple = codeops::simple_name(name);
+    let wanted = codeops::wanted_module(name);
+    var count = 0;
+    var first: Option[Decl] = None;
+    match decl_index(c).by_name.find(simple) {
+      Some(candidates) => for cand in candidates {
+        if not codeops::decl_searched?(step, cand.decl) { continue; }
+        if not codeops::name_matches?(cand.qualified, simple, wanted) { continue; }
+        if count == 0 { first = Some(cand.decl); }
+        count += 1;
+      },
+      None => {}
+    }
+    if count > 1 { return DeclMany; }
+    return match first { Some(d) => DeclIs(d), None => DeclNotHere };
+  }
+  fail "code-decl: no step '{step}'"
+}
+
+// The program's declarations by name (MetaState.decl_index), made again when
+// another expansion runs, the compiler is another, or a module or a
+// declaration has come since: each candidate a declaration a search by name
+// may find (codeops.logic: name_matches?, by the last part of MODULE.NAME).
+fn decl_index(c: load::Compiler) -> DeclIndex {
+  let s = meta_state();
+  var modules = 0;
+  var decls = 0;
+  for mn in c.module_order {
+    match c.modules.find(mn) { Some(m) => { modules += 1; decls += len(m.order); }, None => {} }
+  }
+  match s.decl_index {
+    Some(ix) => if loom::same?(ix.compiler, c) and ix.mark == s.mark and ix.modules == modules and ix.decls == decls { return ix; },
+    None => {}
+  }
+  let by_name = Map[Text, List[DeclCandidate]]();
+  for mn in c.module_order {
+    let m = match c.modules.find(mn) { Some(m) => m, None => continue };
+    for key in m.order {
+      let d = match m.decls.find(key) { Some(d) => d, None => continue };
+      let qualified = "{m.name}.{name_rules::declared_name(key)}";
+      let last = codeops::after_dot(qualified);
+      let list = match by_name.find(last) { Some(l) => l, None => { let l = List[DeclCandidate](); by_name.put(last, l); l } };
+      list.push(DeclCandidate { qualified: qualified, decl: d });
+    }
+  }
+  let ix = DeclIndex { compiler: c, mark: s.mark, modules: modules, decls: decls, by_name: by_name };
+  s.decl_index = Some(ix);
+  ix
+}
+
+fn host_binding_of(node: Syntax) -> i64 {
+  let node = kept(node);
+  if meta_state().compiler.model_hidden or meta_state().compiler.unrecorded.has?(loom::syntax_id(node)) { return 0; }
+  match meta_state().compiler.node_bindings.find(loom::syntax_id(node)) { Some(b) => b, None => 0 }
+}
+
+// Whether OP, asked by a macro running, has no checked program to ask: then
+// its answer, a variant of SUM, is said in OUT (codeops.logic:
+// unchecked_answer).
+fn unchecked(out: Ptr[i64], sum: Text, op: Text) -> bool {
+  let c = meta_state().compiler;
+  match codeops::unchecked_answer(op, meta_state().macros, c.program_held, c.source_held) {
+    Some(variant) => { answer(out, sum, variant); true }
+    None => false,
+  }
+}
+
+fn host_model_status(out: Ptr[i64]) {
+  if unchecked(out, "ModelStatus", "model-status") { return; }
+  answer(out, "ModelStatus", meta_state().compiler.model_status);
+}
+
+fn host_check_error(out: Ptr[i64], node: Syntax) {
+  let node = kept(node);
+  if meta_state().compiler.model_hidden { return answer(out, "CheckOutcome", "ChecksClean"); }
+  match meta_state().compiler.check_errors.find("{node.source}:{node.lo}:{node.hi}") {
+    Some(message) => {
+      loom::put_word!(out, 0, answer_tag("CheckOutcome", "FailsAt"));
+      loom::put_word!(out, 1, loom::make_string(message, node) as i64);
+    }
+    None => answer(out, "CheckOutcome", "ChecksClean"),
+  }
+}
+
+// What ownership elaboration drops implicitly in the function DEF names, or
+// in those DEF, a form, defines, together (drops.loom): (DropsAre ((TYPE AT
+// (MOVED ...) GIVEN) ...)), TYPE as type-of says it, AT located where the
+// value is dropped, MOVED the paths of its parts moved out before, and GIVEN
+// `given` or `held`; or (DropsUnknown WHY).
+fn host_code_drops_in(out: Ptr[i64], def: Syntax) {
+  let def = kept(def);
+  let c = meta_state().compiler;
+  let named = loom::syntax_symbol?(def);
+  let found = if codeops::program_asked?(meta_state().macros, c.program_held) { drops_queried(c, def) } else { List[Func]() };
+  if len(found) == 0 {
+    let why = if named { "the program has no function '{loom::syntax_name(def)}'" } else { "no function of the program is defined by this form" };
+    return answer1(out, "DropsAnswer", "DropsUnknown", loom::make_string(why, def));
+  }
+  let items = List[Syntax]();
+  for f in found {
+    match drops::function_drops(c, f, program_name(c, f)) {
+      DropsAre(facts) => for d in facts { items.push(drop_syntax(d, def)); },
+      DropsUnknown(why) => return answer1(out, "DropsAnswer", "DropsUnknown", loom::make_string(why, def)),
+    }
+  }
+  answer1(out, "DropsAnswer", "DropsAre", loom::make_sequence(items, false, def))
+}
+
+// The functions of the program DEF names, or that the form DEF defines:
+// each whose definition is where DEF is.
+fn drops_queried(c: load::Compiler, def: Syntax) -> List[Func] {
+  let out = List[Func]();
+  if loom::syntax_symbol?(def) {
+    match definition(def) { Some(DFunc(f)) => if f.kind == "defn" { out.push(f); }, _ => {} }
+    return out;
+  }
+  if not loom::syntax_list?(def) or loom::null?(def) { return out; }
+  let at = def;
+  for name in c.module_order {
+    let m = match c.modules.find(name) { Some(m) => m, None => continue };
+    for key in m.order {
+      match m.decls.find(key) {
+        Some(DFunc(f)) => if f.kind == "defn" and defined_at?(ownership::function_site(f), at) { out.push(f); },
+        _ => {}
+      }
+    }
+  }
+  for imp in c.impls {
+    if imp.state != 2 { continue; }
+    for f in imp.methods { if defined_at?(ownership::function_site(f), at) { out.push(f); } }
+  }
+  out
+}
+
+// Whether the definition FORM is located where AT is.
+fn defined_at?(form: Syntax, at: Syntax) -> bool {
+  not loom::null?(form) and form.source == at.source and form.lo == at.lo and form.hi == at.hi
+}
+
+// A drop as code-drops-in answers it: (TYPE AT (MOVED ...) GIVEN), placed
+// where the value is dropped, or, for a value the compiler made, at the
+// question.
+fn drop_syntax(d: drops::DropFact, question: Syntax) -> Syntax {
+  let at = if loom::null?(d.at) { question } else { d.at };
+  let moved = List[Syntax]();
+  for p in d.moved { moved.push(qualified(p, at)); }
+  let parts = List[Syntax]();
+  parts.push(checked_type_syntax(d.ty, at));
+  parts.push(qualified("drop", at));
+  parts.push(loom::make_sequence(moved, false, at));
+  parts.push(qualified(if d.given { "given" } else { "held" }, at));
+  loom::make_sequence(parts, false, at)
+}
+
+fn host_report(node: Syntax, message: Text) -> Syntax {
+  let node = kept(node);
+  let c = meta_state().compiler;
+  // Said among the warnings, in the order said, as the reference keeps
+  // them: a build prints them once the checkers are done, a JIT session's
+  // submission says them as its diagnostics.
+  c.warnings.push(facts::said_at(node, message, "", true));
+  c.reported += 1;
+  node
+}
+
+// A call answers for its head.
+fn reference_head(node: Syntax) -> Syntax {
+  if loom::syntax_list?(node) and loom::syntax_count(node) > 0 { loom::syntax_nth(node, 0) } else { node }
+}
+
+fn host_code_alias_of(out: Ptr[i64], node: Syntax) {
+  // What the compiler works with is never the expansion's scratch.
+  let node = kept(node);
+  let c = meta_state().compiler;
+  let head = reference_head(node);
+  // A name, or a call of one.
+  if not loom::syntax_symbol?(head) { misshapen("code-alias-of", 0); }
+  match c.node_aliases.find(loom::syntax_id(head)) {
+    Some(alias) => return answer1(out, "AliasUse", "ThroughAlias", qualified(alias, node)),
+    None => {}
+  }
+  let resolved = c.node_decls.has?(loom::syntax_id(node)) or c.node_types.has?(loom::syntax_id(node))
+    or c.node_types.has?(loom::syntax_id(head));
+  answer(out, "AliasUse", if resolved { "NoAlias" } else { "AliasUnknown" });
+}
+
+fn host_code_macro_of(out: Ptr[i64], node: Syntax) {
+  // What the compiler works with is never the expansion's scratch.
+  let node = kept(node);
+  let c = meta_state().compiler;
+  let made = if node.ctxt > 0 { load::expansion_mark(c, node.ctxt) } else { node.ctxt };
+  let called = made > 0 and c.mark_sites.has?(made);
+  match codeops::provenance(node.ctxt, called) {
+    Some(variant) => if variant == "ExpandedBy" {
+      match c.mark_macros.find(made) {
+        Some(m) => answer1(out, "Provenance", variant, qualified(m, node)),
+        None => fail "code-macro-of: the expansion {made} a node was made in names no macro",
+      }
+    } else { answer(out, "Provenance", variant) },
+    None => fail "code-macro-of: no provenance for a node made in {node.ctxt}",
+  }
+}
+
+// What NAME would denote written as a call head where NODE was checked.
+fn host_resolve_at(out: Ptr[i64], node: Syntax, name: Syntax) {
+  // What the compiler works with is never the expansion's scratch.
+  let node = kept(node);
+  let name = kept(name);
+  if not loom::syntax_symbol?(name) { misshapen("resolve-at", 1); }
+  let c = meta_state().compiler;
+  let at = match c.node_scopes.find(loom::syntax_id(node)) {
+    Some(s) => s,
+    None => return answer(out, "Resolution", "ResolutionUnknown"),
+  };
+  let text = loom::syntax_name(name);
+  // A local of that name, written plainly there.
+  var scope = Some(at.scope);
+  var going = true;
+  while going {
+    match scope {
+      Some(s) => {
+        if s.names.has?(check::local_key(text, 0)) { return answer(out, "Resolution", "ResolvesLocal"); }
+        scope = s.parent;
+      }
+      None => { going = false; }
+    }
+  }
+  let m = match c.modules.find(at.module) { Some(m) => m, None => return answer(out, "Resolution", "ResolutionUnknown") };
+  let plain = loom::make_symbol(text, loom::null_syntax());
+  let target = match load::lookup(c, m, text, plain) {
+    Ok(Some(DFunc(f))) => Some("{f.module}.{f.name}"),
+    Ok(Some(DTraitMethod(tm))) => Some("{tm.trait.module}.{tm.name}"),
+    Ok(Some(DTraitMethods(ms))) => if len(ms) > 0 { Some("{ms[0].trait.module}.{ms[0].name}") } else { None },
+    Ok(Some(DVariant(v))) => Some("{v.sum.module}.{v.name}"),
+    Ok(Some(DConst(_, module))) => Some("{module}.{text}"),
+    Ok(Some(DStatic(_, module))) => Some("{module}.{text}"),
+    Ok(Some(DStruct(d))) => Some("{d.module}.{d.name}"),
+    Ok(Some(DSum(d))) => Some("{d.module}.{d.name}"),
+    _ => None,
+  };
+  match target {
+    Some(q) => answer1(out, "Resolution", "ResolvesTo", qualified(q, node)),
+    None => answer(out, "Resolution", "ResolvesNothing"),
+  }
+}
+
+fn host_code_type_ref(out: Ptr[i64], ty: Syntax) {
+  // What the compiler works with is never the expansion's scratch.
+  let ty = kept(ty);
+  let c = meta_state().compiler;
+  if not loom::syntax_symbol?(ty) { misshapen("code-type-ref", 0); }
+  match c.modules.find(naming_module(ty)) {
+    Some(m) => match load::lookup_type(c, m, loom::syntax_name(ty), ty) {
+      Ok(Some(DStruct(d))) => return answer1(out, "TypeRef", "NamesType", qualified("{d.module}.{d.name}", ty)),
+      Ok(Some(DSum(d))) => return answer1(out, "TypeRef", "NamesType", qualified("{d.module}.{d.name}", ty)),
+      _ => {}
+    },
+    None => {}
+  }
+  answer(out, "TypeRef", "NamesNoType");
+}
+
+// Every trait of the program the type implements, as the checker would
+// accept a use of it there.
+fn host_code_type_traits(out: Ptr[i64], ty: Syntax) {
+  if unchecked(out, "Traits", "code-type-traits") { return; }
+  // What the compiler works with is never the expansion's scratch.
+  let ty = kept(ty);
+  let c = meta_state().compiler;
+  let m = match c.modules.find(naming_module(ty)) { Some(m) => m, None => return answer(out, "Traits", "TraitsUnknown") };
+  let t = match types::resolve_type(c, m, List[Text](), ty) { Ok(t) => t, Err(_) => return answer(out, "Traits", "TraitsUnknown") };
+  let names = List[Syntax]();
+  for name in c.module_order {
+    match c.modules.find(name) {
+      Some(mod) => for key in mod.order {
+        match mod.decls.find(key) {
+          Some(DTrait(def)) => match check::implements?(c, def, t) {
+            Ok(true) => names.push(qualified("{def.module}.{def.name}", ty)),
+            _ => {}
+          },
+          _ => {}
+        }
+      },
+      None => {}
+    }
+  }
+  answer1(out, "Traits", "TraitsAre", loom::make_sequence(names, false, ty));
+}
+
+// The trait TYPE is the trait object of (reflect.logic: dyn_trait_written),
+// or ().
+fn host_code_dyn_trait(ty: Syntax) -> Syntax {
+  if codeops::unchecked_dyn_trait?("code-dyn-trait", meta_state().macros) {
+    return loom::make_sequence(List[Syntax](), false, loom::null_syntax());
+  }
+  match reflect::dyn_trait_written(meta_state().compiler, kept(ty)) {
+    Some(def) => qualified("{def.module}.{def.name}", loom::null_syntax()),
+    None => loom::make_sequence(List[Syntax](), false, loom::null_syntax()),
+  }
+}
+
+// A definition by its qualified name: its module and declaration.
+fn definition(name: Syntax) -> Option[Decl] {
+  if not loom::syntax_symbol?(name) { return None; }
+  let c = meta_state().compiler;
+  let text = loom::syntax_name(name);
+  // An impl's method, named by its symbol: the reference's program holds
+  // the impls' methods among its functions.
+  match impl_method_named(c, text) { Some(f) => return Some(DFunc(f)), None => {} }
+  var dot = -1;
+  for i in 0..len(text) { if text[i] == '.' { dot = i; } }
+  // The program's entry is main by itself (naming.logic: program_name).
+  if dot < 0 {
+    return match c.modules.find(c.entry) {
+      Some(m) => match m.decls.find(text) {
+        Some(DFunc(f)) => if program_name(c, f) == text { Some(DFunc(f)) } else { None },
+        _ => None,
+      },
+      None => None,
+    };
+  }
+  match c.modules.find(loom::slice_text(text, 0, dot)) {
+    Some(m) => {
+      let short = loom::slice_text(text, dot + 1, len(text));
+      match m.decls.find(short) {
+        Some(DFunc(f)) => if program_name(c, f) == text { Some(DFunc(f)) } else { None },
+        Some(d) => Some(d),
+        None => match m.decls.find("type:{short}") {
+          Some(d) => Some(d),
+          None => m.decls.find("trait:{short}"),
+        },
+      }
+    }
+    None => None,
+  }
+}
+
+// The name the program's questions know the function F by.
+fn program_name(c: load::Compiler, f: Func) -> Text { check::program_owner(c, f) }
+
+// The method of an impl set up so far whose symbol is TEXT, Trait$T$m or
+// inherent$T$m (check.loom: dependency_owner).
+fn impl_method_named(c: load::Compiler, text: Text) -> Option[Func] {
+  if not contains_text?(text, "$") { return None; }
+  for imp in c.impls {
+    if imp.state != 2 { continue; }
+    for f in imp.methods { if check::dependency_owner(f) == text { return Some(f); } }
+  }
+  None
+}
+
+fn host_module_definitions(out: Ptr[i64], module: Syntax) {
+  if unchecked(out, "ProgramAnswer", "module-definitions") { return; }
+  // What the compiler works with is never the expansion's scratch.
+  let module = kept(module);
+  let c = meta_state().compiler;
+  if not loom::syntax_symbol?(module) { return answer(out, "ProgramAnswer", "NotInProgram"); }
+  let m = match c.modules.find(loom::syntax_name(module)) { Some(m) => m, None => return answer(out, "ProgramAnswer", "NotInProgram") };
+  // Its definitions, what has a kind of its own (a variant is its sum's, a
+  // trait's method its trait's), list by list (program.logic:
+  // definition_list), each in the order the module declares them; not the
+  // program's entry, which is no definition of its module.
+  let lists = List[List[Text]]();
+  for _ in 0..5 { lists.push(List[Text]()); }
+  for slot in reading_of(c, match engine::module_parts(c, m.name, false) { Ok(p) => p, Err(d) => host_fail(d.msg) }).slots {
+    for e in slot {
+      if e.module.name != m.name { continue; }
+      let list = program_rules::definition_list(kind_of(e.decl));
+      if list < 0 { continue; }
+      // The program's entry is no definition of its module.
+      match e.decl { DFunc(f) => if program_name(c, f) != "{m.name}.{name_rules::declared_name(e.key)}" { continue; }, _ => {} }
+      lists[list].push(name_rules::declared_name(e.key));
+    }
+  }
+  let names = List[Syntax]();
+  let seen = Map[Text, bool]();
+  for list in lists {
+    for name in list {
+      if seen.has?(name) { continue; }
+      seen.put(name, true);
+      names.push(qualified("{m.name}.{name}", module));
+    }
+  }
+  answer1(out, "ProgramAnswer", "Answer", loom::make_sequence(names, false, module));
+}
+
+// The program's declarations where the reference's loader reads them, each
+// at the joined form that declares it (engine.loom: program_parts, as read:
+// expanding every body to place what the top level declares would cost the
+// whole program again), in the
+// order its module declares them; a declaration no form of the program
+// gives (one a deftrait declares beside its trait) is at the one before it.
+// Its impls at their forms. Its modules in its declaration table's order:
+// each where its first form joins the program, after the module its first
+// import reads.
+record ProgramReading { slots: List[List[Placed]], impls: List[ImplDef], modules: List[Text] }
+record Placed { module: Module, key: Text, decl: Decl }
+
+fn program_reading(c: load::Compiler) -> ProgramReading {
+  reading_of(c, match engine::program_parts(c, false) { Ok(p) => p, Err(d) => host_fail(d.msg) })
+}
+
+// What P read, placed (module-definitions reads one module alone).
+fn reading_of(c: load::Compiler, p: engine::ProgramParts) -> ProgramReading {
+  let at = Map[i64, i64]();
+  let slots = List[List[Placed]]();
+  let impl_slots = List[List[ImplDef]]();
+  for i in 0..len(p.sequence) {
+    placed_at(c, p.sequence[i], i, at);
+    slots.push(List[Placed]());
+    impl_slots.push(List[ImplDef]());
+  }
+  let first = Map[Text, i64]();
+  for i in 0..len(p.owners) { if not first.has?(p.owners[i]) { first.put(p.owners[i], i); } }
+  for name in p.order {
+    let m = match c.modules.find(name) { Some(m) => m, None => continue };
+    var last = match first.find(name) { Some(i) => i, None => continue };
+    for key in m.order {
+      let d = match m.decls.find(key) { Some(d) => d, None => continue };
+      let form = declaring_form(d);
+      if not loom::null?(form) { match at.find(loom::syntax_id(form)) { Some(i) => { last = i; }, None => {} } }
+      slots[last].push(Placed { module: m, key: key, decl: d });
+    }
+  }
+  for imp in c.impls {
+    match at.find(loom::syntax_id(imp.form)) {
+      Some(i) => impl_slots[i].push(imp),
+      None => if first.has?(imp.module) { host_fail("an impl of {imp.module} is in no form of the program as it is read: {loom::syntax_text(imp.form)}") },
+    }
+  }
+  let impls = List[ImplDef]();
+  for slot in impl_slots { for imp in slot { impls.push(imp); } }
+  ProgramReading { slots: slots, impls: impls, modules: p.order }
+}
+
+// FORM, a top-level form of the program as read, at place I in AT, and so
+// is what it was read as at the top level: what its macro expanded to, the
+// forms of a (do …) of them, an impl with its members normalized
+// (load.loom: normalized_impl).
+fn placed_at(c: load::Compiler, form: Syntax, i: i64, at: Map[i64, i64]) {
+  at.put(loom::syntax_id(form), i);
+  match c.expansions.find(loom::handle(form)) {
+    Some(x) => if loom::handle(x) != loom::handle(form) {
+      if loom::syntax_list?(x) and loom::syntax_count(x) > 0 and loom::syntax_symbol_is?(loom::syntax_nth(x, 0), "do") {
+        for k in 1..loom::syntax_count(x) { placed_at(c, loom::syntax_nth(x, k), i, at); }
+      }
+      placed_at(c, x, i, at);
+    },
+    None => {}
+  }
+}
+
+// The form that declares D.
+fn declaring_form(d: Decl) -> Syntax {
+  match d {
+    DFunc(f) => f.form,
+    DStruct(def) => def.form,
+    DSum(def) => def.form,
+    DTrait(def) => def.form,
+    DConst(form, _) => form,
+    DStatic(form, _) => form,
+    DValueAlias(_, _, form) => form,
+    DAlias(_, _, at) => at,
+    _ => loom::null_syntax(),
+  }
+}
+
+// The name a program-facts query OP is asked of: a symbol's, or a local's
+// identity (an integer) as #N.
+fn queried_name(op: Text, c: Syntax) -> Text {
+  if loom::syntax_symbol?(c) { return loom::syntax_name(c); }
+  if loom::syntax_int?(c) { return "#{loom::syntax_int(c)}"; }
+  misshapen(op, 0)
+}
+
+// What the definition NAME depends on: (KIND TARGET WHERE...) for each
+// declaration its checking looked up, a field's (field STRUCT FIELD
+// WHERE...), by target (dependencies.logic).
+fn host_code_dependencies(out: Ptr[i64], name: Syntax) {
+  let name = kept(name);
+  let c = meta_state().compiler;
+  let owner = queried_name("code-dependencies", name);
+  if unchecked(out, "ProgramAnswer", "code-dependencies") { return; }
+  match dependency_rows(c, owner, name) {
+    Some(rows) => answer1(out, "ProgramAnswer", "Answer", rows),
+    None => answer(out, "ProgramAnswer", "NotInProgram"),
+  }
+}
+
+// The facts a query is answered from: before expansion in a JIT session's
+// submission, those of the state accepted so far; else C's own.
+fn told_dependencies(c: load::Compiler) -> Map[Text, List[DepRecord]] {
+  if c.before_expansion { match c.accepted_dependencies { Some(d) => return d, None => {} } }
+  c.dependencies
+}
+
+fn told_owners(c: load::Compiler) -> List[Text] {
+  if c.before_expansion and loom::some?(c.accepted_dependencies) { return c.accepted_owners; }
+  c.dependency_owners
+}
+
+// What OWNER's checking looked up, as (KIND TARGET WHERE...) rows by
+// target, placed at AT; none when C checked no definition OWNER.
+fn dependency_rows(c: load::Compiler, owner: Text, at: Syntax) -> Option[Syntax] {
+  let records = match told_dependencies(c).find(owner) { Some(r) => r, None => return None };
+  let rows = List[Syntax]();
+  let keys = List[Text]();
+  for r in records {
+    let parts = List[Syntax]();
+    parts.push(qualified(r.kind, at));
+    if r.kind == "field" {
+      let space = text_index(r.target, " ");
+      parts.push(qualified(loom::slice_text(r.target, 0, space), at));
+      parts.push(qualified(loom::slice_text(r.target, space + 1, len(r.target)), at));
+    } else {
+      parts.push(qualified(r.target, at));
+    }
+    for w in dependency_rules::where_named(r.declaration, r.body, r.address) { parts.push(qualified(w, at)); }
+    rows.push(loom::make_sequence(parts, false, at));
+    keys.push("{r.target} {r.kind}");
+  }
+  Some(loom::make_sequence(sorted_by(rows, keys), false, at))
+}
+
+// The definitions that depend on NAME (a qualified symbol, or (STRUCT
+// FIELD)): (OWNER KIND WHERE...), by owner.
+fn host_code_dependents(out: Ptr[i64], name: Syntax) {
+  let name = kept(name);
+  let c = meta_state().compiler;
+  if loom::syntax_list?(name) and loom::syntax_count(name) == 2 and loom::syntax_symbol?(loom::syntax_nth(name, 0))
+     and loom::syntax_symbol?(loom::syntax_nth(name, 1)) {
+    let target = "{loom::syntax_name(loom::syntax_nth(name, 0))} {loom::syntax_name(loom::syntax_nth(name, 1))}";
+    if unchecked(out, "ProgramAnswer", "code-dependents") { return; }
+    return answer1(out, "ProgramAnswer", "Answer", dependent_rows(c, target, true, name));
+  }
+  let target = queried_name("code-dependents", name);
+  if unchecked(out, "ProgramAnswer", "code-dependents") { return; }
+  answer1(out, "ProgramAnswer", "Answer", dependent_rows(c, target, false, name))
+}
+
+// The definitions of C whose checking looked TARGET up (a field's, "STRUCT
+// FIELD", when FIELD): (OWNER KIND WHERE...) rows by owner, placed at AT.
+fn dependent_rows(c: load::Compiler, target: Text, field: bool, at: Syntax) -> Syntax {
+  let rows = List[Syntax]();
+  let keys = List[Text]();
+  let told = told_dependencies(c);
+  for owner in told_owners(c) {
+    match told.find(owner) {
+      Some(records) => for r in records {
+        if r.target == target and (r.kind == "field") == field {
+          let parts = List[Syntax]();
+          parts.push(qualified(owner, at));
+          parts.push(qualified(r.kind, at));
+          for w in dependency_rules::where_named(r.declaration, r.body, r.address) { parts.push(qualified(w, at)); }
+          rows.push(loom::make_sequence(parts, false, at));
+          keys.push("{owner} {r.kind}");
+        }
+      },
+      None => {}
+    }
+  }
+  loom::make_sequence(sorted_by(rows, keys), false, at)
+}
+
+// ROWS in the order of their KEYS.
+fn sorted_by(rows: List[Syntax], keys: List[Text]) -> List[Syntax] {
+  // Each row placed after those whose keys come before its own.
+  let order = List[i64]();
+  for i in 0..len(rows) {
+    order.push(i);
+    var at = len(order) - 1;
+    while at > 0 and text_before?(keys[order[at]], keys[order[at - 1]]) {
+      let x = order[at];
+      order.set_at(at, order[at - 1]);
+      order.set_at(at - 1, x);
+      at -= 1;
+    }
+  }
+  let out = List[Syntax]();
+  for i in order { out.push(rows[i]); }
+  out
+}
+
+fn text_before?(a: Text, b: Text) -> bool {
+  var i = 0;
+  while i < len(a) and i < len(b) {
+    if a[i] != b[i] { return a[i] < b[i]; }
+    i += 1;
+  }
+  len(a) < len(b)
+}
+
+fn text_index(t: Text, part: Text) -> i64 {
+  var i = 0;
+  while i + len(part) <= len(t) {
+    if loom::slice_text(t, i, i + len(part)) == part { return i; }
+    i += 1;
+  }
+  -1
+}
+
+// ---- describing the program (program.logic) -----------------------------------------
+
+// Every module of the program, the library's included, in the order loaded.
+fn host_program_modules(out: Ptr[i64]) {
+  if unchecked(out, "ProgramAnswer", "program-modules") { return; }
+  let c = meta_state().compiler;
+  let names = List[Syntax]();
+  for name in program_reading(c).modules { names.push(loom::make_symbol(name, loom::null_syntax())); }
+  answer1(out, "ProgramAnswer", "Answer", loom::make_sequence(names, false, loom::null_syntax()));
+}
+
+// The forms of MODULE whose heads WANTED takes ("header" or "impls").
+fn module_forms_of(m: Module, wanted: Text) -> List[Syntax] {
+  let forms = List[Syntax]();
+  for f in m.forms {
+    if not loom::syntax_list?(f) or loom::syntax_count(f) == 0 { continue; }
+    let head = loom::syntax_nth(f, 0);
+    if not loom::syntax_symbol?(head) { continue; }
+    let h = loom::syntax_name(head);
+    let take = if wanted == "header" { program_rules::header_form?(h) } else { program_rules::impl_form?(h) };
+    if take { forms.push(f); }
+  }
+  forms
+}
+
+// (module M) and M's import and export forms; a module the program does not
+// have is its (module M) alone.
+fn host_module_header(out: Ptr[i64], module: Syntax) {
+  if unchecked(out, "ProgramAnswer", "module-header") { return; }
+  let module = kept(module);
+  if not loom::syntax_symbol?(module) { return answer(out, "ProgramAnswer", "NotInProgram"); }
+  let c = meta_state().compiler;
+  let forms = List[Syntax]();
+  let head = List[Syntax]();
+  head.push(loom::make_symbol("module", module));
+  head.push(loom::make_symbol(loom::syntax_name(module), module));
+  forms.push(loom::make_sequence(head, false, module));
+  match c.modules.find(loom::syntax_name(module)) {
+    Some(m) => for f in module_forms_of(m, "header") { forms.push(f); },
+    None => {}
+  }
+  answer1(out, "ProgramAnswer", "Answer", loom::make_sequence(forms, false, module));
+}
+
+// MODULE's impl and derive forms.
+fn host_module_impls(out: Ptr[i64], module: Syntax) {
+  if unchecked(out, "ProgramAnswer", "module-impls") { return; }
+  let module = kept(module);
+  if not loom::syntax_symbol?(module) { return answer(out, "ProgramAnswer", "NotInProgram"); }
+  let c = meta_state().compiler;
+  let forms = match c.modules.find(loom::syntax_name(module)) {
+    Some(m) => module_forms_of(m, "impls"),
+    None => List[Syntax](),
+  };
+  answer1(out, "ProgramAnswer", "Answer", loom::make_sequence(forms, false, module));
+}
+
+// The form that defines D.
+fn defining_form(d: Decl) -> Option[Syntax] {
+  match d {
+    // An impl's method is defined by its impl.
+    DFunc(f) => match f.owner { Some(imp) => Some(imp.form), None => Some(f.form) },
+    DConst(form, _) => Some(form),
+    DStatic(form, _) => Some(form),
+    // A trait's vtable and trait object have no form of their own.
+    DStruct(s) => if loom::some?(s.of_trait) { None } else { Some(s.form) },
+    DSum(s) => Some(s.form),
+    DTrait(t) => Some(t.form),
+    DAlias(_, _, at) => Some(at),
+    _ => None,
+  }
+}
+
+// The module a qualified NAME is defined in: the entry's for the program's
+// entry, main by itself.
+fn defining_module(name: Syntax) -> Option[Module] {
+  let c = meta_state().compiler;
+  let text = loom::syntax_name(name);
+  match impl_method_named(c, text) {
+    Some(f) => return match f.owner { Some(imp) => c.modules.find(imp.module), None => None },
+    None => {}
+  }
+  var dot = -1;
+  for i in 0..len(text) { if text[i] == '.' { dot = i; } }
+  if dot < 0 { return if loom::some?(definition(name)) { c.modules.find(c.entry) } else { None }; }
+  c.modules.find(loom::slice_text(text, 0, dot))
+}
+
+// The top-level form of M its author wrote that made the form F defines
+// with: F itself, or the form whose expansion it is.
+fn authored_form(c: load::Compiler, m: Module, f: Syntax) -> Syntax {
+  var authored = f;
+  for top in m.forms { if expanded_to?(c, top, f) { authored = top; } }
+  authored
+}
+
+// The authored form a top-level form of the program defines NAME with, as
+// written: NAME qualified by its module, or by itself, as the first module
+// that defines it (the reference's defining-forms-index files a form under
+// both). Whether the name is the program's entry does not matter here.
+fn written_definition(name: Syntax) -> Option[Syntax] {
+  if not loom::syntax_symbol?(name) { return None; }
+  let c = meta_state().compiler;
+  let text = loom::syntax_name(name);
+  var dot = -1;
+  for i in 0..len(text) { if text[i] == '.' { dot = i; } }
+  if dot >= 0 {
+    let m = match c.modules.find(loom::slice_text(text, 0, dot)) { Some(m) => m, None => return None };
+    return written_in(c, m, loom::slice_text(text, dot + 1, len(text)));
+  }
+  for module in c.module_order {
+    match c.modules.find(module) {
+      Some(m) => match written_in(c, m, text) { Some(f) => return Some(f), None => {} },
+      None => {}
+    }
+  }
+  None
+}
+
+fn written_in(c: load::Compiler, m: Module, short: Text) -> Option[Syntax] {
+  let d = match m.decls.find(short) {
+    Some(d) => d,
+    None => match m.decls.find("type:{short}") {
+      Some(d) => d,
+      None => match m.decls.find("trait:{short}") { Some(d) => d, None => return None },
+    },
+  };
+  let form = match defining_form(d) { Some(f) => f, None => return None };
+  for f in m.forms {
+    if loom::handle(f) == loom::handle(form) or expansion_holds?(c, f, form) { return Some(f); }
+  }
+  None
+}
+
+// The form that declares NAME to another unit: what a unit's interface
+// writes of the form that defines it.
+fn host_definition_declaration(out: Ptr[i64], name: Syntax) {
+  if unchecked(out, "ProgramAnswer", "definition-declaration") { return; }
+  let name = kept(name);
+  let c = meta_state().compiler;
+  let f = match definition(name) {
+    Some(d) => match defining_form(d) { Some(f) => f, None => return answer(out, "ProgramAnswer", "NotInProgram") },
+    None => return answer(out, "ProgramAnswer", "NotInProgram"),
+  };
+  let module = match defining_module(name) { Some(m) => m, None => return answer(out, "ProgramAnswer", "NotInProgram") };
+  // Written as its author wrote it: the defn a defn* expanded from.
+  let authored = authored_form(c, module, f);
+  // An impl's method is declared by its symbol's last part, as the
+  // reference's checked program names it (Trait$T$m, T$m); a generic impl's
+  // is its impl as written.
+  match definition(name) {
+    Some(DFunc(method)) => match method.owner {
+      Some(imp) => {
+        if len(imp.tparams) > 0 { return answer1(out, "ProgramAnswer", "Answer", authored); }
+        let _ = check::ensure_signature(c, method);
+        let declared = diagnostics::last_component(check::dependency_owner(method));
+        match loom::read_forms(units::declare_text(c, declared, method, method.params, method.result), -1) {
+          Ok(forms) => if len(forms) > 0 { return answer1(out, "ProgramAnswer", "Answer", loom::relocate(forms[0], f)); },
+          Err(_) => {}
+        }
+        return answer(out, "ProgramAnswer", "NotInProgram");
+      }
+      None => {}
+    },
+    _ => {}
+  }
+  let text = match units::declaration_text(c, module, f, authored) { Ok(t) => t, Err(_) => "" };
+  match loom::read_forms(text, -1) {
+    Ok(forms) => if len(forms) > 0 { return answer1(out, "ProgramAnswer", "Answer", loom::relocate(forms[0], f)); },
+    Err(_) => {}
+  }
+  answer(out, "ProgramAnswer", "NotInProgram")
+}
+
+// The :key value pairs a function or def carries before what it defines,
+// as one list.
+fn host_definition_annotations(out: Ptr[i64], name: Syntax) {
+  if unchecked(out, "ProgramAnswer", "definition-annotations") { return; }
+  let name = kept(name);
+  let form = match definition(name) {
+    Some(d) => match defining_form(d) { Some(f) => f, None => return answer(out, "ProgramAnswer", "NotInProgram") },
+    None => return answer(out, "ProgramAnswer", "NotInProgram"),
+  };
+  let pairs = List[Syntax]();
+  if loom::syntax_list?(form) and loom::syntax_count(form) > 2 and loom::syntax_symbol?(loom::syntax_nth(form, 0))
+     and program_rules::annotated?(loom::syntax_name(loom::syntax_nth(form, 0))) {
+    let items = loom::syntax_items_from(form, 2);
+    var i = 0;
+    while i + 1 < len(items) and loom::syntax_keyword?(items[i]) {
+      pairs.push(items[i]);
+      pairs.push(items[i + 1]);
+      i += 2;
+    }
+  }
+  answer1(out, "ProgramAnswer", "Answer", loom::make_sequence(pairs, false, name));
+}
+
+// (toolchain :compiler "<digest>" :target "<arch>-<os>").
+fn host_program_toolchain() -> Syntax {
+  let c = meta_state().compiler;
+  // The compiler running, or a JIT session's (whose process is its host's).
+  let digest = load::toolchain_digest(if loom::some?(c.published) { c.exe } else { running_program() });
+  match loom::read_forms(program_rules::toolchain_text(digest, c.target_arch, c.target_os), -1) {
+    Ok(forms) => forms[0],
+    Err(_) => loom::null_syntax(),
+  }
+}
+
+// The authored form that defines NAME: its defn, or the top-level macro call
+// whose expansion wrote it.
+fn host_code_definition_form(out: Ptr[i64], name: Syntax) {
+  if unchecked(out, "ProgramAnswer", "code-definition-form") { return; }
+  let name = kept(name);
+  match written_definition(name) {
+    Some(f) => answer1(out, "ProgramAnswer", "Answer", f),
+    None => answer(out, "ProgramAnswer", "NotInProgram"),
+  }
+}
+
+// Whether the top-level FORM expanded to TARGET itself, through expansions
+// of one form each.
+fn expanded_to?(c: load::Compiler, form: Syntax, target: Syntax) -> bool {
+  match c.expansions.find(loom::handle(form)) {
+    Some(x) => loom::handle(x) == loom::handle(target) or expanded_to?(c, x, target),
+    None => false,
+  }
+}
+
+// Whether the expansion of the top-level FORM wrote TARGET, itself or among
+// the forms of a do it expanded to.
+fn expansion_holds?(c: load::Compiler, form: Syntax, target: Syntax) -> bool {
+  match c.expansions.find(loom::handle(form)) {
+    Some(x) => {
+      if loom::handle(x) == loom::handle(target) { return true; }
+      if loom::syntax_list?(x) and loom::syntax_count(x) > 0 and loom::syntax_symbol_is?(loom::syntax_nth(x, 0), "do") {
+        for item in loom::syntax_items_from(x, 1) {
+          if loom::handle(item) == loom::handle(target) or expansion_holds?(c, item, target) { return true; }
+        }
+      }
+      expansion_holds?(c, x, target)
+    }
+    None => false,
+  }
+}
+
+// How many checked uses resolve to NAME: the references read as a value or
+// called, generated code included.
+fn host_code_resolved_uses(out: Ptr[i64], name: Syntax) {
+  if unchecked(out, "ProgramAnswer", "code-resolved-uses") { return; }
+  let name = kept(name);
+  let c = meta_state().compiler;
+  let target = loom::syntax_text(name);
+  var n = 0;
+  match c.target_nodes.find(target) {
+    Some(ids) => for id in ids {
+      let still = match c.node_targets.find(id) { Some(t) => t == target, None => false };
+      let role = match c.node_roles.find(id) { Some(r) => r, None => "" };
+      if still and program_rules::counted_use?(role) { n += 1; }
+    },
+    None => {}
+  }
+  answer1(out, "ProgramAnswer", "Answer", loom::make_int(n, name));
+}
+
+// The fields of STRUCT the checked program reads, writes or takes the
+// address of; `_` for those read through a type parameter.
+fn host_code_field_uses(out: Ptr[i64], structure: Syntax) {
+  if unchecked(out, "ProgramAnswer", "code-field-uses") { return; }
+  let structure = kept(structure);
+  let c = meta_state().compiler;
+  let names = List[Syntax]();
+  match c.field_uses.find(loom::syntax_text(structure)) {
+    Some(fields) => for f in fields { names.push(loom::make_symbol(f, structure)); },
+    None => {}
+  }
+  answer1(out, "ProgramAnswer", "Answer", loom::make_sequence(names, false, structure));
+}
+
+// The structs a pointer cast of the checked program converts to or from.
+fn host_code_cast_structs(out: Ptr[i64]) {
+  if unchecked(out, "ProgramAnswer", "code-cast-structs") { return; }
+  let c = meta_state().compiler;
+  let names = List[Syntax]();
+  for s in c.cast_structs { names.push(loom::make_symbol(s, loom::null_syntax())); }
+  answer1(out, "ProgramAnswer", "Answer", loom::make_sequence(names, false, loom::null_syntax()));
+}
+
+// MODULE's authored let binders: (binder MODULE NAME ID FORM VALUE).
+fn host_code_module_binders(out: Ptr[i64], module: Syntax) {
+  let module = kept(module);
+  let named = queried_name("code-module-binders", module);
+  if unchecked(out, "SourceView", "code-module-binders") { return; }
+  let c = meta_state().compiler;
+  let ix = facts::source_index(c);
+  let records = List[Syntax]();
+  match c.binders.find(named) {
+    Some(xs) => for b in xs {
+      if not ix.authored.has?(loom::syntax_id(b.form)) { continue; }
+      let parts = List[Syntax]();
+      parts.push(loom::make_symbol("binder", b.form));
+      parts.push(loom::make_symbol(named, b.form));
+      parts.push(b.name);
+      parts.push(loom::make_int(b.id, b.form));
+      parts.push(b.form);
+      parts.push(b.value);
+      records.push(loom::make_sequence(parts, false, b.form));
+    },
+    None => {}
+  }
+  answer1(out, "SourceView", "SourceIs", loom::make_sequence(records, false, module));
+}
+
+fn host_definition_kind(out: Ptr[i64], name: Syntax) {
+  if unchecked(out, "KindAnswer", "definition-kind") { return; }
+  // What the compiler works with is never the expansion's scratch.
+  let name = kept(name);
+  let kind = match definition(name) { Some(d) => kind_of(d), None => "" };
+  if kind == "" { return answer(out, "KindAnswer", "KindNotInProgram"); }
+  loom::put_word!(out, 0, answer_tag("KindAnswer", "KindIs"));
+  loom::put_word!(out, 1, answer_tag("DefinitionKind", kind));
+}
+
+// What a definition is, as definition-kind names it; "" for what it does not.
+// A def that names a primitive is the loader's alias of it, no definition
+// (transforms.logic: primitive_alias?); any other def is one.
+fn kind_of(d: Decl) -> Text {
+  let c = meta_state().compiler;
+  match d {
+    DFunc(f) => {
+      if f.kind == "primitive" { return ""; }
+      if f.kind == "extern" { return "Extern"; }
+      // What it takes and gives, as far as they resolve.
+      match check::ensure_signature(c, f) { _ => {} }
+      program_rules::function_kind(f)
+    }
+    DConst(_, _) => "Const",
+    DStatic(_, _) => "Def",
+    DStruct(_) => "Struct",
+    DSum(_) => "Sum",
+    DTrait(_) => "Trait",
+    DAlias(_, _, _) => "Alias",
+    DValueAlias(_, module, form) => match c.modules.find(module) {
+      Some(m) => if transform_rules::primitive_alias?(c, m, form) { "" } else { "Def" },
+      None => "Def",
+    },
+    _ => "",
+  }
+}
+
+// Every definition of the program that is a KIND, as qualified symbols, as
+// the reference reads each kind (program.logic: function_kind?): a
+// function by the name the program's questions know it by (the entry's main
+// bare), an impl's method by its symbol, named by its impl (naming.logic).
+fn host_definitions_of_kind(out: Ptr[i64], kind: Syntax) {
+  if unchecked(out, "ProgramAnswer", "definitions-of-kind") { return; }
+  let kind = kept(kind);
+  let want = loom::syntax_text(kind);
+  let c = meta_state().compiler;
+  let reading = program_reading(c);
+  let names = List[Syntax]();
+  let seen = Map[Text, bool]();
+  if want == "Alias" {
+    for module in reading.modules {
+      for slot in reading.slots {
+        for e in slot {
+          if e.module.name == module and kind_of(e.decl) == want { names.push(loom::make_symbol("{module}.{name_rules::declared_name(e.key)}", kind)); }
+        }
+      }
+    }
+    return answer1(out, "ProgramAnswer", "Answer", loom::make_sequence(names, false, kind));
+  }
+  for slot in reading.slots {
+    for e in slot {
+      if kind_of(e.decl) != want { continue; }
+      let name = match e.decl {
+        DFunc(f) => program_name(c, f),
+        _ => "{e.module.name}.{name_rules::declared_name(e.key)}",
+      };
+      if seen.has?(name) { continue; }
+      seen.put(name, true);
+      names.push(loom::make_symbol(name, kind));
+    }
+  }
+  if program_rules::function_kind?(want) {
+    for imp in reading.impls {
+      for f in imp.methods {
+        match check::ensure_signature(c, f) { _ => {} }
+        if program_rules::function_kind(f) == want { names.push(loom::make_symbol(program_name(c, f), kind)); }
+      }
+    }
+  }
+  answer1(out, "ProgramAnswer", "Answer", loom::make_sequence(names, false, kind));
+}
+
+fn host_definition_source(out: Ptr[i64], name: Syntax) {
+  if unchecked(out, "ProgramAnswer", "definition-source") { return; }
+  // What the compiler works with is never the expansion's scratch.
+  let name = kept(name);
+  let c = meta_state().compiler;
+  let form = match definition(name) {
+    // An impl's method's source is its impl.
+    Some(DFunc(f)) => match f.owner { Some(imp) => imp.form, None => f.form },
+    Some(DConst(form, _)) => form,
+    Some(DStatic(form, _)) => form,
+    Some(DStruct(d)) => match d.of_trait {
+      // What a deftrait declares was written by no one (codeops.logic:
+      // unretained_source).
+      Some(_) => host_fail(codeops::unretained_source("definition-source", loom::syntax_name(name))),
+      None => d.form,
+    },
+    Some(DSum(d)) => d.form,
+    Some(DTrait(d)) => d.form,
+    Some(DAlias(_, _, at)) => at,
+    _ => return answer(out, "ProgramAnswer", "NotInProgram"),
+  };
+  // As its author wrote it: the defn a defn* expanded from.
+  let written = match defining_module(name) { Some(m) => authored_form(c, m, form), None => form };
+  answer1(out, "ProgramAnswer", "Answer", written);
+}
+
+// ---- coil.meta-runtime's callbacks ----------------------------------------------
+// The allocator a metaprogram gets from (expansion-allocator) reaches the
+// compiler through these, C functions coil.meta-runtime keeps in cells. The
+// memory is the C heap's, kept while the compiler runs: what a metaprogram
+// returns is syntax the compiler holds on to.
+
+fn meta_allocate(bytes: i64, align: i64) -> Ptr[i8] {
+  let size = if bytes <= 0 { 1 } else { bytes };
+  loom::set_word(2, loom::word(2) + size);
+  if scratching?() { return scratch_allocate(size, if align < 16 { 16 } else { align }); }
+  // In a compilation of its own's arena (a generated module's owner), the
+  // arena's: let go with it.
+  if loom::heap_arena?() { return loom::heap_arena_take(size, if align < 16 { 16 } else { align }); }
+  if align <= 16 { return malloc(size); }
+  let cell = loom::raw(0 as Ptr[i8]);
+  if posix_memalign(cell, align, size) != 0 { return 0 as Ptr[i8]; }
+  loom::deref(cell)
+}
+
+// Growing in place: never; the caller allocates anew and copies.
+fn meta_resize(memory: Ptr[i8], old_bytes: i64, old_align: i64, new_bytes: i64, new_align: i64) -> i64 { 0 }
+
+fn meta_remap(memory: Ptr[i8], old_bytes: i64, old_align: i64, new_bytes: i64, new_align: i64) -> Ptr[i8] {
+  if in_any_chunk?(memory as i64) {
+    // Scratch is not freed piece by piece: a new block, the old one's bytes copied.
+    let size = if new_bytes <= 0 { 1 } else { new_bytes };
+    let out = scratch_allocate(size, if new_align < 16 { 16 } else { new_align });
+    memcpy(out, memory, if old_bytes < size { old_bytes } else { size });
+    return out;
+  }
+  // In an arena, a new block of it: what the arena holds is never given to
+  // realloc.
+  if loom::heap_arena?() {
+    let size = if new_bytes <= 0 { 1 } else { new_bytes };
+    let out = loom::heap_arena_take(size, if new_align < 16 { 16 } else { new_align });
+    memcpy(out, memory, if old_bytes < size { old_bytes } else { size });
+    return out;
+  }
+  if old_align <= 16 and new_align <= 16 { return realloc(memory, if new_bytes <= 0 { 1 } else { new_bytes }); }
+  0 as Ptr[i8]
+}
+
+fn meta_deallocate(memory: Ptr[i8], bytes: i64, align: i64) -> i64 {
+  // Scratch goes with its expansion; an arena's with the arena; anything
+  // else goes now.
+  if not in_any_chunk?(memory as i64) and not loom::heap_arena?() { free(memory); }
+  0
+}
+
+// ---- scratch ----------------------------------------------------------------------------
+
+extern fn memcpy(dst: Ptr[i8], src: Ptr[i8], n: i64) -> Ptr[i8];
+
+// A metaprogram run: the chunks before it (MARK), where the run around it
+// was bumping, and whether what it allocates is freed as it returns (an
+// expansion) or kept (a constant's value, the runtime's install).
+// PASS: a transform pass's own (pass_begin), into which what the
+// metaprograms it runs return is promoted, and freed with it.
+record ScratchFrame { mark: i64, cursor: i64, limit: i64, freed: bool, pass: bool }
+
+const scratch_chunk: i64 = 4194304;
+
+fn scratching?() -> bool {
+  let s = meta_state();
+  len(s.frames) > 0 and s.frames[len(s.frames) - 1].freed
+}
+
+fn in_any_chunk?(address: i64) -> bool {
+  let s = meta_state();
+  for i in 0..len(s.chunk_starts) {
+    if address >= s.chunk_starts[i] and address < s.chunk_ends[i] { return true; }
+  }
+  false
+}
+
+fn scratch_allocate(size: i64, align: i64) -> Ptr[i8] {
+  let s = meta_state();
+  var at = (s.cursor + align - 1) / align * align;
+  if s.cursor == 0 or at + size > s.limit {
+    let bytes = if size + align > scratch_chunk { size + align } else { scratch_chunk };
+    let chunk = malloc(bytes) as i64;
+    if chunk == 0 { fail "out of memory for a metaprogram's scratch ({bytes} bytes)"; }
+    s.chunk_starts.push(chunk);
+    s.chunk_ends.push(chunk + bytes);
+    s.limit = chunk + bytes;
+    at = (chunk + align - 1) / align * align;
+  }
+  s.cursor = at + size;
+  at as Ptr[i8]
+}
+
+// Every scratch chunk the installed engine holds, given back: its
+// compilation is done (a generated module's owner), and nothing it built is
+// looked at again.
+fn release_scratch() {
+  let s = meta_state();
+  for chunk in s.chunk_starts { free(chunk as Ptr[i8]); }
+  s.chunk_starts.truncate(0);
+  s.chunk_ends.truncate(0);
+  s.cursor = 0;
+  s.limit = 0;
+}
+
+// A metaprogram run begins: FREED, an expansion, whose scratch goes as it returns.
+fn scratch_begin(freed: bool) {
+  let s = meta_state();
+  s.frames.push(ScratchFrame { mark: len(s.chunk_starts), cursor: s.cursor, limit: s.limit, freed: freed, pass: false });
+  // A frame of its own starts a chunk of its own, so it can be freed alone.
+  if freed { s.cursor = 0; s.limit = 0; }
+}
+
+// It returned RESULT: promoted out of its scratch, which is then freed.
+// Within a transform pass's own scratch, into that: what the pass keeps of
+// it is kept as the pass stores it (pass_kept), the rest freed with the pass.
+fn scratch_end(result: Syntax) -> Syntax {
+  let s = meta_state();
+  let frame = loom::pop(s.frames);
+  if not frame.freed { return result; }
+  if len(s.frames) > 0 and s.frames[len(s.frames) - 1].pass { return promoted_into_pass(s, frame, result); }
+  let n = len(s.chunk_starts) - frame.mark;
+  let ranges = loom::zeroed_words(2 * n + 1) as Ptr[i64];
+  for i in 0..n {
+    loom::put_word!(ranges, 2 * i, s.chunk_starts[frame.mark + i]);
+    loom::put_word!(ranges, 2 * i + 1, s.chunk_ends[frame.mark + i]);
+  }
+  let promoted = loom::promote_syntax(result, ranges, n);
+  for i in 0..n { free(s.chunk_starts[frame.mark + i] as Ptr[i8]); }
+  free(ranges as Ptr[i8]);
+  s.chunk_starts.truncate(frame.mark);
+  s.chunk_ends.truncate(frame.mark);
+  s.cursor = frame.cursor;
+  s.limit = frame.limit;
+  promoted
+}
+
+// RESULT, made in FRAME's scratch, promoted into the transform pass's around
+// it: the pass's bumping goes on where FRAME began, and what promoting
+// allocates there is past FRAME's chunks, which are then freed alone.
+fn promoted_into_pass(s: MetaState, frame: ScratchFrame, result: Syntax) -> Syntax {
+  let n = len(s.chunk_starts) - frame.mark;
+  let ranges = loom::zeroed_words(2 * n + 1) as Ptr[i64];
+  for i in 0..n {
+    loom::put_word!(ranges, 2 * i, s.chunk_starts[frame.mark + i]);
+    loom::put_word!(ranges, 2 * i + 1, s.chunk_ends[frame.mark + i]);
+  }
+  s.cursor = frame.cursor;
+  s.limit = frame.limit;
+  let building = loom::word(3);
+  loom::set_word(3, 1);
+  loom::set_word(5, 1);
+  let promoted = loom::promote_syntax(result, ranges, n);
+  loom::set_word(5, 0);
+  loom::set_word(3, building);
+  for i in 0..n { free(s.chunk_starts[frame.mark + i] as Ptr[i8]); }
+  free(ranges as Ptr[i8]);
+  let starts = List[i64]();
+  let ends = List[i64]();
+  for i in 0..len(s.chunk_starts) {
+    if i < frame.mark or i >= frame.mark + n { starts.push(s.chunk_starts[i]); ends.push(s.chunk_ends[i]); }
+  }
+  s.chunk_starts.truncate(0);
+  s.chunk_ends.truncate(0);
+  for i in 0..len(starts) { s.chunk_starts.push(starts[i]); s.chunk_ends.push(ends[i]); }
+  promoted
+}
+
+// ---- a transform pass's scratch ---------------------------------------------------
+//
+// A transform pass composes the program it hands its transforms, and they
+// give it back, each round: syntax that lives only while the pass runs. It
+// is made in a scratch of the pass's own (all syntax made, not only a
+// metaprogram's: word 3 is set), what the transforms return promoted into it
+// (scratch_end), and freed when the pass ends. What the pass keeps -- the
+// modules it installs, a staged increment, a call's site -- is promoted out
+// as it is stored (pass_kept), and what stores it (indexing, the macros that
+// runs) runs with the scratch suspended (pass_suspend), as outside any pass.
+
+// A pass begins: what word 3 was, for pass_end.
+fn pass_begin() -> i64 {
+  let s = meta_state();
+  s.frames.push(ScratchFrame { mark: len(s.chunk_starts), cursor: s.cursor, limit: s.limit, freed: true, pass: true });
+  s.cursor = 0;
+  s.limit = 0;
+  let building = loom::word(3);
+  loom::set_word(3, 1);
+  building
+}
+
+// The pass ended: its scratch freed, word 3 as it was (BUILDING).
+fn pass_end(building: i64) {
+  let s = meta_state();
+  let frame = loom::pop(s.frames);
+  if not frame.pass { fail "a transform pass's scratch ended where another scratch is innermost"; }
+  for i in frame.mark..len(s.chunk_starts) { free(s.chunk_starts[i] as Ptr[i8]); }
+  s.chunk_starts.truncate(frame.mark);
+  s.chunk_ends.truncate(frame.mark);
+  s.cursor = frame.cursor;
+  s.limit = frame.limit;
+  loom::set_word(3, building);
+}
+
+// Whether a transform pass's scratch is the innermost.
+fn in_pass?() -> bool {
+  let s = meta_state();
+  len(s.frames) > 0 and s.frames[len(s.frames) - 1].pass
+}
+
+// NODE, kept past the transform pass whose scratch is innermost: what of it
+// is in that scratch promoted into the heap. Outside a pass, NODE.
+fn pass_kept(node: Syntax) -> Syntax {
+  if not in_pass?() { return node; }
+  let s = meta_state();
+  let frame = s.frames[len(s.frames) - 1];
+  let n = len(s.chunk_starts) - frame.mark;
+  if n == 0 { return node; }
+  let ranges = loom::zeroed_words(2 * n + 1) as Ptr[i64];
+  for i in 0..n {
+    loom::put_word!(ranges, 2 * i, s.chunk_starts[frame.mark + i]);
+    loom::put_word!(ranges, 2 * i + 1, s.chunk_ends[frame.mark + i]);
+  }
+  let promoted_to = loom::word(5);
+  loom::set_word(5, 0);
+  let out = loom::promote_syntax(node, ranges, n);
+  loom::set_word(5, promoted_to);
+  free(ranges as Ptr[i8]);
+  out
+}
+
+fn pass_kept_all(forms: List[Syntax]) -> List[Syntax] {
+  let out = List[Syntax]();
+  for f in forms { out.push(pass_kept(f)); }
+  out
+}
+
+// The innermost transform pass's scratch set aside: syntax made until
+// pass_resume goes in the heap, as outside any pass, and a metaprogram's
+// result is promoted there. What word 3 was, for pass_resume; -1 when no
+// pass is innermost.
+fn pass_suspend() -> i64 {
+  if not in_pass?() { return -1; }
+  let s = meta_state();
+  s.frames.push(ScratchFrame { mark: len(s.chunk_starts), cursor: s.cursor, limit: s.limit, freed: false, pass: false });
+  let building = loom::word(3);
+  loom::set_word(3, 0);
+  building
+}
+
+fn pass_resume(building: i64) {
+  if building < 0 { return; }
+  let s = meta_state();
+  let frame = loom::pop(s.frames);
+  if frame.freed or frame.pass { fail "a transform pass's scratch resumed where another scratch is innermost"; }
+  s.cursor = frame.cursor;
+  s.limit = frame.limit;
+  loom::set_word(3, building);
+}
+
+// Syntax a metaprogram hands the compiler to keep while it runs (a hoisted
+// form, an opaque handle): promoted out of the running expansion's scratch.
+fn kept(node: Syntax) -> Syntax {
+  let s = meta_state();
+  if not scratching?() { return node; }
+  let frame = s.frames[len(s.frames) - 1];
+  let n = len(s.chunk_starts) - frame.mark;
+  let ranges = loom::zeroed_words(2 * n + 1) as Ptr[i64];
+  for i in 0..n {
+    loom::put_word!(ranges, 2 * i, s.chunk_starts[frame.mark + i]);
+    loom::put_word!(ranges, 2 * i + 1, s.chunk_ends[frame.mark + i]);
+  }
+  let out = loom::promote_syntax(node, ranges, n);
+  free(ranges as Ptr[i8]);
+  out
+}
+
+// (generated-unit! NAME INTERFACE SOURCE): a generated module registered
+// with the compiler running the metaprogram (generated.loom), its texts
+// copied, as the producer's storage may be recycled once it returns.
+fn meta_generated_unit(name: Ptr[u8], name_len: i64, interface: Ptr[u8], interface_len: i64, source: Ptr[u8], source_len: i64) -> i64 {
+  let c = meta_state().compiler;
+  generated::submit(c, owned_text(name, name_len), owned_text(interface, interface_len), owned_text(source, source_len))
+}
+
+fn owned_text(p: Ptr[u8], n: i64) -> Text {
+  let b = loom::text_builder();
+  b.add_text(`slice::new`(p, n));
+  b.finish_text()
+}
+
+fn meta_callbacks() -> List[i64] {
+  let out = List[i64]();
+  out.push(address(`fnptr-of`(meta_allocate) as Ptr[i8]));
+  out.push(address(`fnptr-of`(meta_resize) as Ptr[i8]));
+  out.push(address(`fnptr-of`(meta_remap) as Ptr[i8]));
+  out.push(address(`fnptr-of`(meta_deallocate) as Ptr[i8]));
+  out.push(address(`fnptr-of`(meta_generated_unit) as Ptr[i8]));
+  out
+}
+
+// ---- building syntax in scratch -------------------------------------------------
+
+// A pure syntax builder begins: inside an expansion, the syntax it makes
+// goes in that expansion's scratch (loom.rt: syntax-heap). Whether it did.
+fn syntax_begin() -> bool {
+  if not scratching?() or loom::word(3) > 0 { return false; }
+  loom::set_word(3, 1);
+  true
+}
+
+fn syntax_end(on: bool) { if on { loom::set_word(3, 0); } }
+
+// What loom.rt's syntax-heap calls for scratch: a C function.
+fn syntax_scratch_allocate(bytes: i64, align: i64) -> Ptr[i8] {
+  if not scratching?() { fail "syntax scratch outside an expansion"; }
+  scratch_allocate(if bytes <= 0 { 1 } else { bytes }, if align < 16 { 16 } else { align })
+}
+
+fn install_syntax_scratch() { loom::set_word(4, address(`fnptr-of`(syntax_scratch_allocate) as Ptr[i8])); }
+
+// A retained JIT session's state for its metaprograms (load.loom:
+// CodeSession), when the compile is one of its submissions.
+fn host_code_session_active?() -> bool { loom::some?(meta_state().compiler.code_session) }
+
+fn host_code_session_submission() -> i64 {
+  match meta_state().compiler.code_session { Some(cs) => cs.submission, None => 0 }
+}
+
+fn code_session() -> load::CodeSession {
+  match meta_state().compiler.code_session {
+    Some(cs) => cs,
+    None => host_fail("retained Code state is only available inside a compiler SDK session"),
+  }
+}
+
+fn host_code_session_state(default: Syntax) -> Syntax {
+  match code_session().accepted { Some(state) => state, None => default }
+}
+
+fn host_code_session_staged_state(default: Syntax) -> Syntax {
+  match code_session().staged { Some(state) => state, None => default }
+}
+
+fn host_code_session_rejected_state(default: Syntax) -> Syntax {
+  match code_session().rejected { Some(state) => state, None => default }
+}
+
+// STATE staged: the submission's, accepted with it. It outlives the
+// expansion that staged it.
+fn host_code_session_stage!(state: Syntax) -> i64 {
+  let cs = code_session();
+  cs.staged = Some(kept(state));
+  0
+}
+
+// Whether the trait a (deftrait …) FORM declares has trait objects, asked
+// of the form before the trait exists (load.loom: deftrait_dyn?).
+fn host_code_deftrait_dyn?(form: Syntax) -> bool {
+  match load::deftrait_dyn?(kept(form)) { Ok(b) => b, Err(d) => host_fail(d.msg) }
+}
+
+// What the program the accepted state was staged with made of its generics
+// (session.loom: monomorph_report); an empty report before any.
+fn host_code_session_monomorphs() -> Syntax {
+  match code_session().monomorphs {
+    Some(report) => report,
+    None => match loom::read_forms("(monomorph-artifacts)", -1) {
+      Ok(forms) => forms[0],
+      Err(d) => host_fail(d.msg),
+    },
+  }
+}
+
+fn host_code_session_condition!(kind: i64) -> i64 {
+  // The session is asked for first, as the reference's host asks for it.
+  let session = code_session();
+  if kind <= 0 { host_fail("code-session-condition!: condition kind must be positive"); }
+  session.condition = kind;
+  0
+}

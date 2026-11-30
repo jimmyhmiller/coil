@@ -1,0 +1,1584 @@
+// (cimport "header.h" :use [names...] :probe [(NAME "C expression")...]
+//          :probe-only :flags "clang flags"): the header's declarations as
+// Coil's, made from what clang makes of it. Clang reads the C: its JSON
+// syntax tree gives the declarations, its macro dump the #defines, and its
+// constant folding the integer values, all of a cimport's at once (a
+// program that prints them only for a :probe's that do not fold:
+// cimport.logic, tiers); ctypes.syntax reads the types it
+// prints, and cimport.logic says what each C type is in Coil. What a binding
+// cannot say rightly is a loud error, never a wrong binding.
+//
+// Each name `:use` asks for brings what it needs: a function its parameter
+// and result types, a struct the structs of its fields. The bindings are
+// written as text, as `coil cimport` prints them, and read as the module's
+// own forms.
+use rewrite.model *;
+use rewrite.diag *;
+use rewrite.host *;
+use rewrite.cimport-rules as rules;
+use rewrite.ctypes as ctypes;
+use langkit.peg as peg;
+use coil.json as json;
+
+// A header as clang read it: its syntax tree, its declarations by name, and
+// its macros. One is kept for the compile for each header and set of flags.
+record CHeader {
+  path: Text,
+  flags: Text,
+  // The #include line every probe of it starts with.
+  include: Text,
+  // Whether its syntax tree and macros have been read: a probe-only cimport
+  // reads neither.
+  parsed: bool,
+  // What clang has said of expressions over it, kept, as each cimport of
+  // the header asks much the same: the integer each folds to, and those
+  // that do not fold; the type each has, and what clang said of those it
+  // gives none.
+  folded: Map[Text, Text],
+  unfolded: Map[Text, Text],
+  typed: Map[Text, Text],
+  untyped: Map[Text, Text],
+  json_text: Text,
+  doc: val json::Doc,
+  // Functions, typedefs and enumerators by name; records by "struct NAME"
+  // or "union NAME", enums by "enum NAME"; any declaration by its id.
+  decls: Map[Text, i64],
+  by_id: Map[Text, i64],
+  // Each enumerator's value, by name.
+  enumerators: Map[Text, i64],
+  // Object-like macros: NAME to its body, and their names in order.
+  macros: Map[Text, Text],
+  macro_order: List[Text],
+}
+
+// A C type, as its declarator builds it from its specifiers.
+data CType {
+  // A Coil type already: a builtin, a struct's name.
+  CNamed(coil: Text),
+  CVoid,
+  CPointer(to: CType),
+  // An array of N (-1: no size given).
+  CArray(of: CType, n: i64),
+  CFunction(result: CType, params: List[CType], variadic: bool),
+}
+
+// What one cimport writes: the bindings so far, and which names they have.
+record Writing {
+  sources: Sources,
+  // The compile's headers, by path and flags (read_header).
+  cache: Map[Text, CHeader],
+  h: CHeader,
+  out: List[Text],
+  // Names written, or being written (a struct that points at itself), and
+  // those this module's earlier cimports wrote.
+  done: Map[Text, bool],
+  written: List[Text],
+  at: Syntax,
+  // What was left out, and why: "macro NAME — reason".
+  skipped: List[Text],
+  // What waits for values clang gives, asked for all together once the
+  // rest is written (settle): records bound as their size and alignment,
+  // the macros :use names, the macros of the whole API that are no
+  // literals, and the probes.
+  layouts: List[PendingLayout],
+  named: List[PendingMacro],
+  asked: List[Text],
+  probes: List[PendingProbe],
+}
+
+// The defstruct at OUT[SLOT] of record NAME, which C spells SPELLED: its
+// size and alignment, once clang gives them.
+record PendingLayout { slot: i64, name: Text, spelled: Text }
+// The binding at OUT[SLOT] of macro NAME, which :use asks for.
+record PendingMacro { slot: i64, name: Text }
+// (NAME "C expression") of :probe; or (NAME :bits "struct S" "field"), a
+// bitfield's place in RECORD, which clang lays out.
+record PendingProbe { name: Text, expression: Text, record: Text, field: Text }
+// A value a cimport asks for: an expression, and who asks (cimport.logic:
+// tiers).
+record Asking { asker: Text, expression: Text }
+
+fn writing(sources: Sources, cache: Map[Text, CHeader], h: CHeader, at: Syntax) -> Writing {
+  Writing { sources: sources, cache: cache, h: h, out: List[Text](), done: Map[Text, bool](), written: List[Text](), at: at,
+            skipped: List[Text](), layouts: List[PendingLayout](), named: List[PendingMacro](), asked: List[Text](),
+            probes: List[PendingProbe]() }
+}
+
+// ---- the form ----------------------------------------------------------------------------
+
+// What (cimport HEADER options...) asks for.
+// EVERYTHING: no :use, so the header's whole API is bound.
+record Request { header: Text, uses: List[Text], probes: List[Syntax], probe_only: bool, flags: Text, everything: bool }
+
+fn request(form: Syntax, header: Syntax, options: List[Syntax]) -> Result[Request] {
+  if not loom::syntax_string?(header) { reject "cimport: expected a string header path" at form; }
+  let r = Request { header: loom::syntax_string(header), uses: List[Text](), probes: List[Syntax](),
+                    probe_only: false, flags: "", everything: false };
+  var use_present = false;
+  var i = 0;
+  while i < len(options) {
+    let opt = options[i];
+    if not loom::syntax_keyword?(opt) { reject "cimport: expected an option such as :use" at opt; }
+    let key = loom::syntax_keyword_name(opt);
+    if key == "probe-only" { r.probe_only = true; i += 1; continue; }
+    if i + 1 >= len(options) { reject "cimport: :{key} needs a value" at opt; }
+    let value = options[i + 1];
+    if key == "use" {
+      use_present = true;
+      for n in loom::syntax_items_from(value, 0) {
+        if not loom::syntax_symbol?(n) { reject "cimport: :use names the declarations to bind" at n; }
+        r.uses.push(loom::syntax_name(n));
+      }
+    } else if key == "probe" {
+      for p in loom::syntax_items_from(value, 0) { r.probes.push(p); }
+    } else if key == "flags" {
+      if not loom::syntax_string?(value) { reject "cimport: :flags is a string" at value; }
+      r.flags = loom::syntax_string(value);
+    } else {
+      reject "cimport: the option :{key} is not supported by this compiler" at opt;
+    }
+    i += 2;
+  }
+  r.everything = not use_present and not r.probe_only and len(r.probes) == 0;
+  Ok(r)
+}
+
+// The bindings of R's header at PATH (found as `header_path` says), for a
+// module that has bound DONE already: their text.
+fn bindings_text(sources: Sources, cache: Map[Text, CHeader], r: Request, path: Text, done: List[Text], at: Syntax) -> Result[Text] {
+  let h = try read_header(cache, path, r.flags, r.probe_only, at);
+  let w = writing(sources, cache, h, at);
+  for name in done { w.done.put(name, true); }
+  if not r.probe_only {
+    for name in r.uses { try bind_name(w, name); }
+  }
+  if r.everything { try bind_everything(w); }
+  if len(r.probes) > 0 { try ask_probes(w, r.probes); }
+  try settle(w);
+  for name in w.written { done.push(name); }
+  let b = loom::text_builder();
+  for line in w.out { b.add_text(line); b.add_text("\n"); }
+  Ok(b.finish_text())
+}
+
+// `coil cimport HEADER`: a module of the bindings of everything HEADER
+// declares, what was left out said in front of them.
+fn header_module(path: Text, spelled: Text) -> Result[Text] {
+  let cache = Map[Text, CHeader]();
+  let h = try read_header(cache, path, "", false, loom::null_syntax());
+  let w = writing(new_sources(), cache, h, loom::null_syntax());
+  try bind_everything(w);
+  try settle(w);
+  let b = loom::text_builder();
+  b.add_text("; Generated by `coil cimport {spelled}` — DO NOT EDIT.\n");
+  b.add_text("; A clang-parsed C binding (real header import). Audit before trusting the ABI.\n");
+  b.add_text("(module cbindings)\n(import \"coil.layout\")\n\n");
+  if len(w.skipped) > 0 {
+    b.add_text("; SKIPPED (unmappable — left out rather than emit a wrong binding):\n");
+    for line in w.skipped { b.add_text(";   {line}\n"); }
+    b.add_text("\n");
+  }
+  // Its sections (cimport.logic: output_section): the constants, the
+  // records, the functions, each block followed by a blank line.
+  for section in 0..3 {
+    var any = false;
+    for rank in rules::section_ranks(section) {
+      let lines = List[Text]();
+      for line in w.out { if rules::output_rank(form_head(line), enumerator?(w, line)) == rank { lines.push(line); } }
+      for line in if rules::sorted_rank?(rank) { sorted_lines(lines) } else { lines } { b.add_text(line); b.add_text("\n"); any = true; }
+    }
+    if any and section < 2 { b.add_text("\n"); }
+  }
+  Ok(b.finish_text())
+}
+
+// A binding's head: const, def, defstruct or extern.
+fn form_head(line: Text) -> Text {
+  var end = 1;
+  while end < len(line) and line[end] != ' ' { end += 1; }
+  loom::slice_text(line, 1, end)
+}
+
+// Whether a (const NAME ...) binding is an enumerator's.
+fn enumerator?(w: Writing, line: Text) -> bool {
+  if form_head(line) != "const" { return false; }
+  let start = 7;
+  var end = start;
+  while end < len(line) and line[end] != ' ' { end += 1; }
+  w.h.enumerators.has?(loom::slice_text(line, start, end))
+}
+
+// LINES in byte order, each once.
+fn sorted_lines(lines: List[Text]) -> List[Text] {
+  let out = List[Text]();
+  for t in lines {
+    var k = len(out);
+    out.push(t);
+    while k > 0 and text_less?(t, out[k - 1]) { out.set_at(k, out[k - 1]); k -= 1; }
+    out.set_at(k, t);
+  }
+  let once = List[Text]();
+  for t in out { if len(once) == 0 or once[len(once) - 1] != t { once.push(t); } }
+  once
+}
+
+fn text_less?(a: Text, b: Text) -> bool {
+  var i = 0;
+  while i < len(a) and i < len(b) {
+    if a[i] != b[i] { return a[i] < b[i]; }
+    i += 1;
+  }
+  len(a) < len(b)
+}
+
+// ---- the header ---------------------------------------------------------------------------
+
+// The header at PATH with FLAGS, as clang reads it: its syntax tree and
+// macros read once per compile, and only when a cimport binds from them (a
+// probe-only cimport needs neither).
+fn read_header(cache: Map[Text, CHeader], path: Text, flags: Text, probe_only: bool, at: Syntax) -> Result[CHeader] {
+  let key = "{path}\n{flags}";
+  let h = match cache.find(key) {
+    Some(found) => found,
+    None => {
+      let fresh = unread_header(path, flags, "#include \"{path}\"\n");
+      cache.put(key, fresh);
+      fresh
+    }
+  };
+  if probe_only or h.parsed { return Ok(h); }
+  let wrapper = scratch_file("cimport-input.c");
+  if not write_file(wrapper, h.include) { reject "cimport: cannot write {wrapper}" at at; }
+  // Its macros, then its syntax tree, as the reference reads them: a header
+  // clang cannot find fails listing its macros.
+  let macros = try clang_output("clang -dM -E -x c {flags} {shell_quote(wrapper)}", "macros", at);
+  let tree = try clang_output("clang -Xclang -ast-dump=json -fsyntax-only -x c {flags} {shell_quote(wrapper)}", "parse", at);
+  h.json_text = tree;
+  h.doc = match json::parse(loom::heap(), tree) {
+    Ok(d) => d,
+    Err(_) => reject "cimport: clang's syntax tree of {path} is not JSON" at at,
+  };
+  index_declarations(h);
+  index_macros(h, macros);
+  remove_file(wrapper);
+  h.parsed = true;
+  Ok(h)
+}
+
+// A header nothing has been read of: an empty tree stands for its own.
+fn unread_header(path: Text, flags: Text, include: Text) -> CHeader {
+  let empty = match json::parse(loom::heap(), "\{}") { Ok(d) => d, Err(_) => fail "an empty JSON object does not parse" };
+  CHeader { path: path, flags: flags, include: include, parsed: false,
+            folded: Map[Text, Text](), unfolded: Map[Text, Text](), typed: Map[Text, Text](), untyped: Map[Text, Text](),
+            json_text: "", doc: empty, decls: Map[Text, i64](), by_id: Map[Text, i64](), enumerators: Map[Text, i64](),
+            macros: Map[Text, Text](), macro_order: List[Text]() }
+}
+
+// What a shell command prints; FAILURE (with what it said on stderr) if it
+// fails.
+// COMMAND's output; when it fails, what clang said at STEP (cimport.logic:
+// clang_refused).
+fn clang_output(command: Text, step: Text, at: Syntax) -> Result[Text] {
+  let out = scratch_file("cimport-out.txt");
+  let err = scratch_file("cimport-err.txt");
+  let status = run_command("{command} > {shell_quote(out)} 2> {shell_quote(err)}");
+  let text = match read_file(out) { Some(t) => t, None => "" };
+  let said = match read_file(err) { Some(t) => t, None => "" };
+  remove_file(out);
+  remove_file(err);
+  if status != 0 { reject rules::clang_refused(step, clang_said(said)) at at; }
+  Ok(text)
+}
+
+// What clang said, without the blank space around it.
+fn clang_said(t: Text) -> Text {
+  var lo = 0;
+  var hi = len(t);
+  while lo < hi and (t[lo] == ' ' or t[lo] == '\t' or t[lo] == '\n' or t[lo] == '\r') { lo += 1; }
+  while hi > lo and (t[hi - 1] == ' ' or t[hi - 1] == '\t' or t[hi - 1] == '\n' or t[hi - 1] == '\r') { hi -= 1; }
+  loom::slice_text(t, lo, hi)
+}
+
+// A file of this compile's own in the temporary directory.
+fn scratch_file(name: Text) -> Text {
+  let dir = match env("TMPDIR") { Some(d) => d, None => "/tmp" };
+  join_path(dir, "rewrite-{process_id()}-{name}")
+}
+
+// The top-level declarations of the tree by name, and every declaration by
+// id; each enum's enumerators with their values, which count on from the
+// last one given.
+fn index_declarations(h: CHeader) {
+  let root = 0;
+  let inner = json::object_get(h.doc, root, "inner");
+  if inner < 0 { return; }
+  let n = json::child_count(json::token(h.doc, inner));
+  for k in 0..n {
+    let d = json::array_nth(h.doc, inner, k);
+    let kind = jstr(h, d, "kind");
+    let name = jstr(h, d, "name");
+    let id = jstr(h, d, "id");
+    if id != "" { h.by_id.put(id, d); }
+    if kind == "FunctionDecl" and name != "" { if not h.decls.has?(name) { h.decls.put(name, d); } }
+    else if kind == "TypedefDecl" and name != "" { h.decls.put(name, d); }
+    else if kind == "RecordDecl" {
+      let tag = jstr(h, d, "tagUsed");
+      // The definition, over a declaration of it.
+      if name != "" {
+        let key = "{tag} {name}";
+        if jbool(h, d, "completeDefinition") or not h.decls.has?(key) { h.decls.put(key, d); }
+      }
+    } else if kind == "EnumDecl" {
+      if name != "" { h.decls.put("enum {name}", d); }
+      var next = 0;
+      for e in jinner(h, d) {
+        if jstr(h, e, "kind") != "EnumConstantDecl" { continue; }
+        let value = match folded_value(h, e) { Some(v) => v, None => next };
+        h.enumerators.put(jstr(h, e, "name"), value);
+        h.decls.put(jstr(h, e, "name"), e);
+        next = value + 1;
+      }
+    }
+  }
+}
+
+// The first integer clang folded in a declaration's subtree: an
+// enumerator's value as written.
+fn folded_value(h: CHeader, node: i64) -> Option[i64] {
+  match folded_text(h.doc, node) { Some(v) => parse_integer(v), None => None }
+}
+
+// The first value clang folded in a subtree of DOC, as it prints it.
+fn folded_text(doc: val json::Doc, node: i64) -> Option[Text] {
+  if dstr(doc, node, "kind") == "ConstantExpr" {
+    let v = dstr(doc, node, "value");
+    if v != "" { return Some(v); }
+  }
+  for child in dinner(doc, node) {
+    match folded_text(doc, child) { Some(v) => return Some(v), None => {} }
+  }
+  None
+}
+
+// `#define NAME BODY` lines of clang's macro dump; function-like macros are
+// left out.
+fn index_macros(h: CHeader, dump: Text) {
+  var start = 0;
+  for i in 0..len(dump) + 1 {
+    if i == len(dump) or dump[i] == '\n' {
+      let line = loom::slice_text(dump, start, i);
+      start = i + 1;
+      if not starts_with?(line, "#define ") { continue; }
+      let rest = loom::slice_text(line, 8, len(line));
+      var end = 0;
+      while end < len(rest) and rest[end] != ' ' and rest[end] != '(' { end += 1; }
+      if end < len(rest) and rest[end] == '(' { continue; }
+      let name = loom::slice_text(rest, 0, end);
+      let body = if end < len(rest) { trim(loom::slice_text(rest, end + 1, len(rest))) } else { "" };
+      if not h.macros.has?(name) { h.macro_order.push(name); }
+      h.macros.put(name, body);
+    }
+  }
+}
+
+// ---- JSON ----------------------------------------------------------------------------------
+
+fn jstr(h: CHeader, node: i64, key: Text) -> Text { dstr(h.doc, node, key) }
+
+fn dstr(doc: val json::Doc, node: i64, key: Text) -> Text {
+  let v = json::object_get(doc, node, key);
+  if v < 0 { return ""; }
+  let t = json::token(doc, v);
+  if json::is_string?(t) { json::string_text(doc, t) } else { "" }
+}
+
+fn jbool(h: CHeader, node: i64, key: Text) -> bool {
+  let v = json::object_get(h.doc, node, key);
+  if v < 0 { return false; }
+  let t = json::token(h.doc, v);
+  json::is_bool?(t) and json::bool(t)
+}
+
+fn jinner(h: CHeader, node: i64) -> List[i64] { dinner(h.doc, node) }
+
+fn dinner(doc: val json::Doc, node: i64) -> List[i64] {
+  let out = List[i64]();
+  let inner = json::object_get(doc, node, "inner");
+  if inner < 0 { return out; }
+  for k in 0..json::child_count(json::token(doc, inner)) { out.push(json::array_nth(doc, inner, k)); }
+  out
+}
+
+// A declaration's type as clang prints it.
+fn jtype(h: CHeader, node: i64) -> Text {
+  let t = json::object_get(h.doc, node, "type");
+  if t < 0 { "" } else { jstr(h, t, "qualType") }
+}
+
+// ---- names -----------------------------------------------------------------------------------
+
+// NAME, which :use asks for, bound with what it needs; a struct or union
+// of that tag too, as C keeps tags apart from other names (stat, struct
+// stat).
+fn bind_name(w: Writing, name: Text) -> Result[bool] {
+  if w.done.has?(name) { return Ok(true); }
+  let tagged = w.h.decls.has?("struct {name}") or w.h.decls.has?("union {name}");
+  if tagged and w.h.decls.has?(name) {
+    try bind_value(w, name);
+    if w.h.decls.has?("struct {name}") { try record_type(w, "struct", name); } else { try record_type(w, "union", name); }
+    return Ok(true);
+  }
+  bind_value(w, name)
+}
+
+fn bind_value(w: Writing, name: Text) -> Result[bool] {
+  match w.h.decls.find(name) {
+    Some(d) => {
+      let kind = jstr(w.h, d, "kind");
+      let binding = match rules::binding_kind(kind) { Some(b) => b, None => "" };
+      if binding == "extern" { return bind_function(w, name, d); }
+      if binding == "constant" {
+        w.done.put(name, true);
+        w.written.push(name);
+        match w.h.enumerators.find(name) {
+          Some(v) => w.out.push("(const {name} {v})"),
+          None => reject "cimport: the enumerator {name} has no value" at w.at,
+        }
+        return Ok(true);
+      }
+      if binding == "typedef" { try ctype_of_typedef(w, name, d); return Ok(true); }
+      reject "cimport: {name} is a {kind}, which a binding cannot be made of" at w.at;
+    }
+    None => {}
+  }
+  if w.h.decls.has?("struct {name}") { try record_type(w, "struct", name); return Ok(true); }
+  if w.h.decls.has?("union {name}") { try record_type(w, "union", name); return Ok(true); }
+  match w.h.macros.find(name) {
+    Some(body) => return bind_macro(w, name, body),
+    None => {}
+  }
+  // A name the header does not declare gets no binding: a use of it is
+  // what is said to be undefined, as the reference leaves it.
+  Ok(false)
+}
+
+// Everything the header declares for its users: its own declarations and
+// those of the system headers it wraps (a file reached from it through
+// system headers only), every record (an ABI dependency of a typedef), and
+// its macros other than the compiler's own. What cannot be bound is left
+// out and said so, rather than bound wrongly.
+fn bind_everything(w: Writing) -> Result[bool] {
+  let top = jinner(w.h, 0);
+  // Which file included which: clang says so where a file's declarations start.
+  let includers = Map[Text, Text]();
+  for d in top {
+    let loc = json::object_get(w.h.doc, d, "loc");
+    if loc < 0 { continue; }
+    let f = jstr(w.h, loc, "file");
+    let from = json::object_get(w.h.doc, loc, "includedFrom");
+    if f != "" and from >= 0 { includers.put(f, jstr(w.h, from, "file")); }
+  }
+  var current = "";
+  var in_scope = false;
+  for d in top {
+    let loc = json::object_get(w.h.doc, d, "loc");
+    if loc >= 0 {
+      let f = jstr(w.h, loc, "file");
+      if f != "" { current = f; in_scope = header_scope?(includers, w.h.path, f); }
+    }
+    if jbool(w.h, d, "isImplicit") { continue; }
+    let kind = jstr(w.h, d, "kind");
+    let name = jstr(w.h, d, "name");
+    if name == "" and kind != "EnumDecl" { continue; }
+    // What an included system header declares is bound when it is a
+    // record: a tagged one, or an untagged one its typedef names.
+    if not in_scope and kind != "RecordDecl" and not (kind == "TypedefDecl" and names_untagged_record?(w, d)) { continue; }
+    if kind == "EnumDecl" {
+      for e in jinner(w.h, d) {
+        if jstr(w.h, e, "kind") == "EnumConstantDecl" { skip_unbindable(w, "enumerator", jstr(w.h, e, "name")); }
+      }
+    } else if kind == "RecordDecl" {
+      if name != "" and not w.done.has?(name) { skip_unbindable(w, jstr(w.h, d, "tagUsed"), name); }
+    } else if kind == "FunctionDecl" or kind == "TypedefDecl" {
+      skip_unbindable(w, if kind == "FunctionDecl" { "function" } else { "typedef" }, name);
+    }
+  }
+  let predefined = try predefined_macros(w);
+  let wanted = List[Text]();
+  for name in w.h.macro_order {
+    match predefined.find(name) {
+      Some(body) => match w.h.macros.find(name) {
+        Some(own) => if own == body { continue; },
+        None => {}
+      },
+      None => {}
+    }
+    if not w.done.has?(name) { wanted.push(name); }
+  }
+  try bind_macros(w, wanted);
+  Ok(true)
+}
+
+// Bind macros NAMES of the whole API: a literal as it is written; any other
+// value by the type clang gives it and the value it folds to, asked of clang
+// with the cimport's other values (settle). A macro that is no expression
+// (an include guard, a keyword) binds nothing; one whose value a binding
+// cannot hold is said.
+fn bind_macros(w: Writing, names: List[Text]) -> Result[bool] {
+  for name in names {
+    let body = match w.h.macros.find(name) { Some(b) => b, None => "" };
+    let plain = without_parens(body);
+    if plain == "" { continue; }
+    match parse_integer(plain) {
+      Some(v) => { bound(w, name, "(const {name} {v})"); continue; }
+      None => {}
+    }
+    match float_literal(plain) {
+      Some(text) => { bound(w, name, "(const {name} {text})"); continue; }
+      None => {}
+    }
+    w.asked.push(name);
+  }
+  Ok(true)
+}
+
+fn bound(w: Writing, name: Text, binding: Text) {
+  w.done.put(name, true);
+  w.written.push(name);
+  w.out.push(binding);
+}
+
+fn unbound(w: Writing, name: Text, why: Text) {
+  w.done.put(name, true);
+  w.skipped.push("macro {name} — {why}");
+  loom::print_error("cimport: SKIPPED (unmappable) — macro {name} — {why}");
+}
+
+// ---- values clang gives ----------------------------------------------------------------------
+
+// What waits for clang's values, given them: the macros' types first, in
+// one clang run, then every value the cimport asks for, each by the first
+// of its tiers that gives it (cimport.logic: tiers), all of a tier's values
+// together.
+fn settle(w: Writing) -> Result[bool] {
+  // The macros' types.
+  let typing = List[Text]();
+  for m in w.named { typing.push(m.name); }
+  for name in w.asked { typing.push(name); }
+  try type_all(w, typing);
+  // A macro :use names binds by its type, or is refused.
+  let named_askers = List[Text]();
+  let named_types = List[Text]();
+  for m in w.named {
+    let typed = match w.h.typed.find(m.name) {
+      Some(t) => t,
+      None => reject "cimport: clang cannot type the macro {m.name} of {w.h.path}:\n{untyped_why(w, m.name)}" at w.at,
+    };
+    let t = try parse_type(w, typed);
+    let coil = match t {
+      CPointer(_) => try render(w, t, "field"),
+      CArray(_, _) => reject "cimport: the macro {m.name} is an array, which a binding cannot hold" at w.at,
+      _ => match render(w, t, "field") { Ok(r) => r, Err(_) => "" },
+    };
+    match rules::macro_value_kind(coil) {
+      Some(kind) => {
+        named_askers.push("named {kind}");
+        named_types.push(if kind == "pointer" { coil } else { "" });
+      }
+      None => reject "cimport: clang does not fold {m.name} of {w.h.path} to an integer" at w.at,
+    }
+  }
+  // A macro of the whole API binds by its type, or is left out, said why.
+  // A line clang refused is no expression, whatever type it recovers.
+  let integers = List[Text]();
+  let pointers = List[Text]();
+  let pointer_types = List[Text]();
+  for name in w.asked {
+    let typed = match w.h.typed.find(name) { Some(t) => t, None => continue };
+    let coil = match parse_type(w, typed) {
+      Ok(t) => match render(w, t, "field") { Ok(r) => r, Err(_) => "" },
+      Err(_) => "",
+    };
+    match rules::macro_value_kind(coil) {
+      Some(kind) => if kind == "integer" { integers.push(name); } else { pointers.push(name); pointer_types.push(coil); },
+      None => if coil == "f64" or coil == "f32" {
+        unbound(w, name, "a {if coil == "f64" { "double" } else { "float" }} expression, not an integer constant");
+      } else {
+        unbound(w, name, "a value of type {typed}, not an integer or a pointer");
+      },
+    }
+  }
+  // Every value asked for.
+  let asks = List[Asking]();
+  for l in w.layouts {
+    asks.push(Asking { asker: "layout", expression: "sizeof({l.spelled})" });
+    asks.push(Asking { asker: "layout", expression: "_Alignof({l.spelled})" });
+  }
+  for k in 0..len(w.named) { asks.push(Asking { asker: named_askers[k], expression: w.named[k].name }); }
+  for name in integers { asks.push(Asking { asker: "integer", expression: name }); }
+  for name in pointers { asks.push(Asking { asker: "pointer", expression: name }); }
+  for p in w.probes { if p.record == "" { asks.push(Asking { asker: "probe", expression: p.expression }); } }
+  let printed = try give_values(w, asks);
+  // Each waiting binding, with its value or without.
+  for l in w.layouts {
+    let size = value_of(w, printed, "layout", "sizeof({l.spelled})");
+    let align = value_of(w, printed, "layout", "_Alignof({l.spelled})");
+    match size {
+      Some(s) => match align {
+        Some(a) => w.out.set_at(l.slot, "(defstruct {l.name} :layout (coil.layout.Explicit) :size {s} :align {a} [])"),
+        None => try no_value(w, "layout", "_Alignof({l.spelled})", "the alignment of {l.spelled}"),
+      },
+      None => try no_value(w, "layout", "sizeof({l.spelled})", "the size of {l.spelled}"),
+    }
+  }
+  for k in 0..len(w.named) {
+    let name = w.named[k].name;
+    match value_of(w, printed, named_askers[k], name) {
+      Some(v) => w.out.set_at(w.named[k].slot, macro_binding(name, named_types[k], v)),
+      None => try no_value(w, named_askers[k], name, name),
+    }
+  }
+  for name in integers {
+    match value_of(w, printed, "integer", name) {
+      Some(v) => bound(w, name, macro_binding(name, "", v)),
+      None => try no_value(w, "integer", name, name),
+    }
+  }
+  for k in 0..len(pointers) {
+    match value_of(w, printed, "pointer", pointers[k]) {
+      Some(v) => bound(w, pointers[k], macro_binding(pointers[k], pointer_types[k], v)),
+      None => try no_value(w, "pointer", pointers[k], pointers[k]),
+    }
+  }
+  for p in w.probes {
+    if w.done.has?(p.name) { continue; }
+    if p.record != "" { try bitfield(w, p); continue; }
+    match value_of(w, printed, "probe", p.expression) {
+      Some(v) => bound(w, p.name, "(const {p.name} {v})"),
+      None => try no_value(w, "probe", p.expression, p.name),
+    }
+  }
+  Ok(true)
+}
+
+// A bitfield probe's bindings: where clang's layout of P's record puts its
+// field, as NAME_byte (its storage unit's byte offset), NAME_bit (its first
+// bit there) and NAME_width; none when the layout has no such bitfield,
+// as the reference's cimport-probe gives none.
+fn bitfield(w: Writing, p: PendingProbe) -> Result[bool] {
+  let source = scratch_file("cimport-force.c");
+  let dump = scratch_file("cimport-layout.txt");
+  if not write_file(source, "{w.h.include}{p.record} __coil_force;\n") { reject "cimport: cannot write {source}" at w.at; }
+  let status = run_command("clang -Xclang -fdump-record-layouts -x c {w.h.flags} -c {shell_quote(source)} -o /dev/null > {shell_quote(dump)} 2>&1");
+  let text = match read_file(dump) { Some(t) => t, None => "" };
+  remove_file(source);
+  remove_file(dump);
+  if status != 0 { reject rules::layout_refused(p.record, clang_said(text)) at w.at; }
+  for line in lines(text) {
+    // OFFSET:FIRST-LAST |   TYPE FIELD, a bitfield's line of the dump.
+    let bar = find_from(line, "|", 0);
+    if bar < 0 { continue; }
+    let left = trim(loom::slice_text(line, 0, bar));
+    let colon = find_from(left, ":", 0);
+    if colon < 0 or last_word(loom::slice_text(line, bar + 1, len(line))) != p.field { continue; }
+    let rest = loom::slice_text(left, colon + 1, len(left));
+    let dash = find_from(rest, "-", 0);
+    if dash < 0 { continue; }
+    match parse_integer(loom::slice_text(rest, 0, dash)) {
+      Some(first) => match parse_integer(loom::slice_text(rest, dash + 1, len(rest))) {
+        Some(last) => {
+          let byte = trim(loom::slice_text(left, 0, colon));
+          bound(w, "{p.name}_byte", "(const {p.name}_byte {byte})");
+          bound(w, "{p.name}_bit", "(const {p.name}_bit {first})");
+          bound(w, "{p.name}_width", "(const {p.name}_width {last - first + 1})");
+          w.done.put(p.name, true);
+          return Ok(true);
+        }
+        None => {}
+      },
+      None => {}
+    }
+  }
+  Ok(true)
+}
+
+// The last word of LINE.
+fn last_word(line: Text) -> Text {
+  let t = trim(line);
+  var cut = 0;
+  for i in 0..len(t) { if t[i] == ' ' or t[i] == '\t' { cut = i + 1; } }
+  loom::slice_text(t, cut, len(t))
+}
+
+// A macro's binding of value V: an integer constant, or, when T is the Coil
+// type of the pointer it is, a typed def of that address.
+fn macro_binding(name: Text, t: Text, v: Text) -> Text {
+  if t == "" { return "(const {name} {v})"; }
+  let address = "(cast (ptr i8) {v})";
+  if t == "(ptr i8)" { "(def {name} {address})" } else { "(def {name} (cast {t} {address}))" }
+}
+
+// What a value none of its tiers gave is (cimport.logic: no_value): the
+// value EXPRESSION of NAME, which ASKER asked for.
+fn no_value(w: Writing, asker: Text, expression: Text, name: Text) -> Result[bool] {
+  let outcome = match rules::no_value(asker) { Some(o) => o, None => fail "cimport: no outcome for a value {asker} asks for" };
+  if outcome == "failed" {
+    w.out.push("; PROBE FAILED (not constant, and no runtime link): {name}");
+    return Ok(true);
+  }
+  if outcome == "left out" {
+    match rules::left_out_because(asker) {
+      Some(why) => unbound(w, name, why),
+      None => fail "cimport: no reason a {asker} macro is left out",
+    }
+    return Ok(true);
+  }
+  if outcome != "refused" { fail "cimport: the outcome {outcome} of a value no tier gives is not one cimport knows"; }
+  // What clang said of it.
+  let said = match w.h.unfolded.find(expression) { Some(t) => ":\n{t}", None => "" };
+  if asker == "named integer" { reject "cimport: clang does not fold {name} of {w.h.path} to an integer{said}" at w.at; }
+  if asker == "named pointer" { reject "cimport: the macro {name} is a pointer that is not a constant address{said}" at w.at; }
+  reject "cimport: clang does not fold {name}, which a record's layout needs{said}" at w.at
+}
+
+// The value EXPRESSION has, which ASKER asked for: from the first of its
+// tiers that gives one. PRINTED is what the probe programs printed.
+fn value_of(w: Writing, printed: Map[Text, Text], asker: Text, expression: Text) -> Option[Text] {
+  for tier in rules::tiers(asker) {
+    if tier == "fold" { match w.h.folded.find(expression) { Some(v) => return Some(v), None => {} } }
+    else if tier == "program" { match printed.find(expression) { Some(v) => return Some(v), None => {} } }
+    else { fail "cimport: the tier {tier} is not one cimport knows"; }
+  }
+  None
+}
+
+// Ask each tier, cheapest first, for the values of ASKS that the tiers
+// before it did not give: all of a tier's values together. What the probe
+// programs printed, by expression (what folds is kept in the header).
+fn give_values(w: Writing, asks: List[Asking]) -> Result[Map[Text, Text]] {
+  let printed = Map[Text, Text]();
+  var waiting = asks;
+  var step = 0;
+  while len(waiting) > 0 {
+    let folding = List[Text]();
+    let printing = List[Text]();
+    let next = List[Asking]();
+    for a in waiting {
+      let tiers = rules::tiers(a.asker);
+      if step >= len(tiers) { continue; }
+      let tier = tiers[step];
+      if tier == "fold" { folding.push(a.expression); }
+      else if tier == "program" { printing.push(a.expression); }
+      else { fail "cimport: the tier {tier} is not one cimport knows"; }
+      next.push(a);
+    }
+    if len(folding) > 0 { try fold_all(w, folding); }
+    if len(printing) > 0 { try print_all(w, printing, printed); }
+    waiting = List[Asking]();
+    for a in next {
+      match value_of(w, printed, a.asker, a.expression) { Some(_) => {}, None => waiting.push(a) }
+    }
+    step += 1;
+  }
+  Ok(printed)
+}
+
+// Fold EXPRESSIONS clang has not folded over this header yet, in one clang
+// run: each an enumerator of one enum, on a line of its own; the values
+// read from the syntax tree of that enum alone. An expression that is no
+// integer constant (a string, an unknown name, a call) fails its own line
+// only: those lines are left out, as not folding, and the rest tried again.
+fn fold_all(w: Writing, expressions: List[Text]) -> Result[bool] {
+  var live = unasked(expressions, w.h.folded, w.h.unfolded);
+  let first = line_count(w.h.include) + 2;
+  while len(live) > 0 {
+    let b = loom::text_builder();
+    b.add_text(w.h.include);
+    b.add_text("enum __coilprobes : long long \{\n");
+    for k in 0..len(live) { b.add_text("__v{k}=(long long)({one_line(live[k])}),\n"); }
+    b.add_text("};\n");
+    let p = probe_output(w, b.finish_text(), "-Xclang -ast-dump=json -fsyntax-only -ferror-limit=0 -Xclang -ast-dump-filter=__coilprobes");
+    if p.status == 0 {
+      let doc = match json::parse(loom::heap(), p.out) {
+        Ok(d) => d,
+        Err(_) => reject "cimport: clang's folding of values over {w.h.path} is not JSON" at w.at,
+      };
+      for e in dinner(doc, 0) {
+        if dstr(doc, e, "kind") != "EnumConstantDecl" { continue; }
+        let named = dstr(doc, e, "name");
+        if not starts_with?(named, "__v") { reject "cimport: clang folded {named}, which no value was asked as" at w.at; }
+        let k = match parse_integer(loom::slice_text(named, 3, len(named))) {
+          Some(n) => if n < len(live) { n } else { reject "cimport: clang folded {named}, which no value was asked as" at w.at },
+          None => reject "cimport: clang folded {named}, which no value was asked as" at w.at,
+        };
+        match folded_text(doc, e) {
+          Some(v) => w.h.folded.put(live[k], as_i64_text(v)),
+          None => reject "cimport: clang gives {live[k]} no value, yet folds it" at w.at,
+        }
+      }
+      for e in live {
+        if not w.h.folded.has?(e) { reject "cimport: clang does not say what {e} folds to" at w.at; }
+      }
+      return Ok(true);
+    }
+    let refused = refused_lines(p, first, len(live));
+    if len(refused) == 0 { reject "cimport: clang could not read {w.h.path}:\n{p.err}" at w.at; }
+    let kept = List[Text]();
+    for k in 0..len(live) {
+      match refused.find(k) { Some(said) => w.h.unfolded.put(live[k], said), None => kept.push(live[k]) }
+    }
+    live = kept;
+  }
+  Ok(true)
+}
+
+// The type clang gives each of the macros NAMES it has not typed over this
+// header yet, in one clang run: a declaration of each one's __typeof__, on a
+// line of its own. A line clang refuses is no expression, whatever type it
+// recovers: what clang said of it is kept instead.
+fn type_all(w: Writing, names: List[Text]) -> Result[bool] {
+  let live = unasked(names, w.h.typed, w.h.untyped);
+  if len(live) == 0 { return Ok(true); }
+  let b = loom::text_builder();
+  b.add_text(w.h.include);
+  for k in 0..len(live) { b.add_text("__typeof__(({live[k]})) __coil_typed_{k};\n"); }
+  let p = probe_output(w, b.finish_text(), "-Xclang -ast-dump=json -Xclang -ast-dump-filter=__coil_typed_ -fsyntax-only -ferror-limit=0");
+  let first = line_count(w.h.include) + 1;
+  let refused = refused_lines(p, first, len(live));
+  for k in 0..len(live) {
+    match refused.find(k) {
+      Some(said) => { w.h.untyped.put(live[k], said); continue; }
+      None => {}
+    }
+    let typed = declared_type(p.out, "__coil_typed_{k}");
+    if typed == "" { w.h.untyped.put(live[k], "clang declares nothing of its type"); }
+    else { w.h.typed.put(live[k], typed); }
+  }
+  Ok(true)
+}
+
+fn untyped_why(w: Writing, name: Text) -> Text {
+  match w.h.untyped.find(name) { Some(said) => said, None => fail "cimport: the macro {name} was never typed" }
+}
+
+// Of EXPRESSIONS, each once, those neither in GIVEN nor in REFUSED.
+fn unasked(expressions: List[Text], given: Map[Text, Text], refused: Map[Text, Text]) -> List[Text] {
+  let out = List[Text]();
+  let seen = Map[Text, bool]();
+  for e in expressions {
+    if given.has?(e) or refused.has?(e) or seen.has?(e) { continue; }
+    seen.put(e, true);
+    out.push(e);
+  }
+  out
+}
+
+// EXPRESSION on one line: a C expression's line breaks are spaces.
+fn one_line(expression: Text) -> Text {
+  let b = loom::text_builder();
+  for c in expression { loom::add_byte(b, if c == '\n' or c == '\r' { ' ' } else { c }); }
+  b.finish_text()
+}
+
+// The probes' values, each a program's to print when it does not fold.
+fn ask_probes(w: Writing, probes: List[Syntax]) -> Result[bool] {
+  for p in probes {
+    if loom::syntax_list?(p) and loom::syntax_count(p) == 4 and loom::syntax_keyword?(loom::syntax_nth(p, 1))
+       and loom::syntax_keyword_name(loom::syntax_nth(p, 1)) == "bits" {
+      if not loom::syntax_symbol?(loom::syntax_nth(p, 0)) or not loom::syntax_string?(loom::syntax_nth(p, 2))
+         or not loom::syntax_string?(loom::syntax_nth(p, 3)) {
+        reject "cimport: a bitfield probe is (NAME :bits \"struct S\" \"field\")" at p;
+      }
+      w.probes.push(PendingProbe { name: loom::syntax_name(loom::syntax_nth(p, 0)), expression: "",
+                                   record: loom::syntax_string(loom::syntax_nth(p, 2)), field: loom::syntax_string(loom::syntax_nth(p, 3)) });
+      continue;
+    }
+    if not loom::syntax_list?(p) or loom::syntax_count(p) != 2 or not loom::syntax_symbol?(loom::syntax_nth(p, 0))
+       or not loom::syntax_string?(loom::syntax_nth(p, 1)) {
+      reject "cimport: a probe is (NAME \"C expression\")" at p;
+    }
+    w.probes.push(PendingProbe { name: loom::syntax_name(loom::syntax_nth(p, 0)), expression: loom::syntax_string(loom::syntax_nth(p, 1)),
+                                 record: "", field: "" });
+  }
+  Ok(true)
+}
+
+// What programs print for EXPRESSIONS, into PRINTED by expression: one
+// program prints them all, each on a line of its own. An expression the
+// program does not compile with fails its own line: it is left out, and the
+// rest compiled again; when clang names no line (a symbol the link lacks),
+// each is a program of its own, so only those that cannot link go without.
+fn print_all(w: Writing, expressions: List[Text], printed: Map[Text, Text]) -> Result[bool] {
+  var live = unasked(expressions, printed, Map[Text, Text]());
+  while len(live) > 0 {
+    let compiled = try probe_program(w, live);
+    if compiled.status == 0 {
+      try run_probe_program(w, live, printed);
+      return Ok(true);
+    }
+    let refused = refused_lines(compiled, line_count(w.h.include) + 3, len(live));
+    if len(refused) == 0 {
+      if len(live) == 1 { return Ok(true); }
+      for e in live { try print_all(w, one_text(e), printed); }
+      return Ok(true);
+    }
+    let kept = List[Text]();
+    for k in 0..len(live) { if not refused.has?(k) { kept.push(live[k]); } }
+    live = kept;
+  }
+  Ok(true)
+}
+
+fn one_text(t: Text) -> List[Text] {
+  let out = List[Text]();
+  out.push(t);
+  out
+}
+
+// The probe program of EXPRESSIONS, compiled and linked (scratch_file
+// "cimport-probe"): what clang said.
+fn probe_program(w: Writing, expressions: List[Text]) -> Result[Probed] {
+  let b = loom::text_builder();
+  b.add_text("#include <stdio.h>\n{w.h.include}int main(void) \{\n");
+  for e in expressions { b.add_text("  printf(\"%lld\\n\", (long long)({one_line(e)}));\n"); }
+  b.add_text("  return 0;\n}\n");
+  let program = scratch_file("cimport-probe.c");
+  let exe = scratch_file("cimport-probe");
+  let err = scratch_file("cimport-probe-err.txt");
+  if not write_file(program, b.finish_text()) { reject "cimport: cannot write {program}" at w.at; }
+  let status = run_command("clang -ferror-limit=0 -x c {w.h.flags} -o {shell_quote(exe)} {shell_quote(program)} > /dev/null 2> {shell_quote(err)}");
+  let said = match read_file(err) { Some(t) => t, None => "" };
+  remove_file(program);
+  remove_file(err);
+  Ok(Probed { out: "", err: said, status: status, file: program })
+}
+
+// Run the compiled probe program of EXPRESSIONS: what it prints, into
+// PRINTED by expression.
+// One that fails running is found by running each alone, as the reference
+// runs each probe's program (cimport.logic: probe_run_failed).
+fn run_probe_program(w: Writing, expressions: List[Text], printed: Map[Text, Text]) -> Result[bool] {
+  let exe = scratch_file("cimport-probe");
+  let out = scratch_file("cimport-probe-out.txt");
+  let status = run_command("{shell_quote(exe)} > {shell_quote(out)} 2> /dev/null");
+  let said = match read_file(out) { Some(t) => t, None => "" };
+  remove_file(exe);
+  remove_file(out);
+  if status != 0 {
+    if len(expressions) == 1 { reject rules::probe_run_failed(expressions[0]) at w.at; }
+    for e in expressions {
+      let alone = one_text(e);
+      if (try probe_program(w, alone)).status == 0 { try run_probe_program(w, alone, printed); }
+    }
+    return Ok(true);
+  }
+  let values = lines(said);
+  if len(values) != len(expressions) { reject "cimport: the probe program printed {len(values)} values for {len(expressions)} expressions" at w.at; }
+  for k in 0..len(expressions) {
+    match parse_integer(values[k]) {
+      Some(_) => printed.put(expressions[k], values[k]),
+      None => reject "cimport: the runtime probe for {expressions[k]} printed no integer" at w.at,
+    }
+  }
+  Ok(true)
+}
+
+// What clang prints, and says, for a C file of TEXT (FILE), and its exit
+// status: it may refuse some of it.
+record Probed { out: Text, err: Text, status: i64, file: Text }
+
+fn probe_output(w: Writing, text: Text, options: Text) -> Probed {
+  let probe = scratch_file("cimport-batch.c");
+  let out = scratch_file("cimport-batch-out.txt");
+  let err = scratch_file("cimport-batch-err.txt");
+  write_file(probe, text);
+  let status = run_command("clang {options} -x c {w.h.flags} {shell_quote(probe)} > {shell_quote(out)} 2> {shell_quote(err)}");
+  let p = Probed { out: match read_file(out) { Some(t) => t, None => "" }, err: match read_file(err) { Some(t) => t, None => "" },
+                   status: status, file: probe };
+  remove_file(probe);
+  remove_file(out);
+  remove_file(err);
+  p
+}
+
+// The lines of P's file from FIRST, COUNT of them, that clang's errors name
+// (FILE:LINE:COLUMN: error: ...), by their place among them: what it said
+// of each.
+fn refused_lines(p: Probed, first: i64, count: i64) -> Map[i64, Text] {
+  let out = Map[i64, Text]();
+  let prefix = "{p.file}:";
+  for line in lines(p.err) {
+    if not starts_with?(line, prefix) { continue; }
+    let at = error_line(line);
+    if at < first or at >= first + count { continue; }
+    let k = at - first;
+    match out.find(k) { Some(said) => out.put(k, "{said}\n{line}"), None => out.put(k, line) }
+  }
+  out
+}
+
+// The type clang gives declaration NAME in a JSON dump: without its sugar
+// where it says, else as written; "" when it declares no NAME.
+fn declared_type(tree: Text, name: Text) -> Text {
+  let marker = find_from(tree, "\"name\": \"{name}\"", 0);
+  if marker < 0 { return ""; }
+  let type_at = find_from(tree, "\"type\": \{", marker);
+  if type_at < 0 { return ""; }
+  var close = type_at;
+  while close < len(tree) and tree[close] != '}' { close += 1; }
+  let object = loom::slice_text(tree, type_at, close);
+  let desugared = find_from(object, "\"desugaredQualType\": \"", 0);
+  let start = if desugared >= 0 { desugared + 22 } else {
+    let q = find_from(object, "\"qualType\": \"", 0);
+    if q < 0 { return ""; }
+    q + 13
+  };
+  var end = start;
+  while end < len(object) and object[end] != '"' { end += 1; }
+  loom::slice_text(object, start, end)
+}
+
+// The line a clang error names (FILE:LINE:COLUMN: error: ...), or -1.
+fn error_line(line: Text) -> i64 {
+  let at = find_from(line, ": error:", 0);
+  if at < 0 { return -1; }
+  // Back over :COLUMN, then read LINE.
+  var colon = at - 1;
+  while colon > 0 and line[colon] != ':' { colon -= 1; }
+  var start = colon - 1;
+  while start > 0 and line[start] != ':' { start -= 1; }
+  match parse_integer(loom::slice_text(line, start + 1, colon)) { Some(n) => n, None => -1 }
+}
+
+fn line_count(t: Text) -> i64 {
+  var n = 0;
+  for b in t { if b == '\n' { n += 1; } }
+  n
+}
+
+// Bind NAME, or say why it is left out.
+fn skip_unbindable(w: Writing, what: Text, name: Text) {
+  if w.done.has?(name) { return; }
+  match bind_name(w, name) {
+    Ok(_) => {}
+    Err(d) => {
+      w.done.put(name, true);
+      w.skipped.push("{what} {name} — {d.msg}");
+      loom::print_error("cimport: SKIPPED (unmappable) — {what} {name} — {d.msg}");
+    }
+  }
+}
+
+// Whether a declaration in file F is part of HEADER's API: F is the header,
+// a header of the project's own, or reached from it through system headers.
+fn header_scope?(includers: Map[Text, Text], header: Text, f: Text) -> bool {
+  if f == header or not system_header?(f) { return true; }
+  var at = f;
+  for depth in 0..64 {
+    match includers.find(at) {
+      Some(g) => {
+        if g == header { return true; }
+        if not system_header?(g) { return false; }
+        at = g;
+      }
+      None => return false,
+    }
+  }
+  false
+}
+
+fn system_header?(path: Text) -> bool { match rules::system_header(path) { Some(_) => true, None => false } }
+
+// The macros clang defines in a file that includes nothing, by name: read
+// once per compile for each set of flags, kept as the header of no path.
+fn predefined_macros(w: Writing) -> Result[Map[Text, Text]] {
+  let key = "\n{w.h.flags}";
+  match w.cache.find(key) { Some(h) => return Ok(h.macros), None => {} }
+  let dump = try clang_output("clang -dM -E -x c {w.h.flags} /dev/null", "macros", w.at);
+  let none = unread_header("", w.h.flags, "");
+  index_macros(none, dump);
+  none.parsed = true;
+  w.cache.put(key, none);
+  Ok(none.macros)
+}
+
+// An extern of the function D.
+fn bind_function(w: Writing, name: Text, d: i64) -> Result[bool] {
+  w.done.put(name, true);
+  let t = try parse_type(w, jtype(w.h, d));
+  match t {
+    CFunction(result, params, variadic) => {
+      let b = loom::text_builder();
+      b.add_text("(extern {name} :cc (coil.cc.C) [");
+      for k in 0..len(params) {
+        if k > 0 { b.add_text(" "); }
+        b.add_text(try render(w, params[k], "parameter"));
+      }
+      if variadic { b.add_text(if len(params) > 0 { " ..." } else { "..." }); }
+      b.add_text("] (-> {try render(w, result, "result")}))");
+      w.out.push(b.finish_text());
+      w.written.push(name);
+      Ok(true)
+    }
+    _ => reject "cimport: {name} is not a function" at w.at,
+  }
+}
+
+// A macro's value: an integer or a float as written, or else the value of
+// the C type clang gives it, asked of clang with the cimport's other values
+// (settle): a pointer's a typed def of its address, an integer's a constant.
+// Its binding waits in its place among the others.
+fn bind_macro(w: Writing, name: Text, body: Text) -> Result[bool] {
+  w.done.put(name, true);
+  w.written.push(name);
+  let plain = without_parens(body);
+  match parse_integer(plain) {
+    Some(v) => { w.out.push("(const {name} {v})"); return Ok(true); }
+    None => {}
+  }
+  match float_literal(plain) {
+    Some(text) => { w.out.push("(const {name} {text})"); return Ok(true); }
+    None => {}
+  }
+  if len(plain) > 0 and plain[0] == '"' {
+    reject "cimport: the macro {name} is a string, which a binding cannot hold" at w.at;
+  }
+  w.named.push(PendingMacro { slot: len(w.out), name: name });
+  w.out.push("(cimport-waiting-for-the-value-of {name})");
+  Ok(true)
+}
+
+// A folded value as an i64 holds it: an unsigned one past i64's range is
+// its bits, as C converts it (SIZE_MAX is -1).
+fn as_i64_text(t: Text) -> Text {
+  if len(t) == 0 or t[0] == '-' { return t; }
+  var v: u64 = 0;
+  for i in 0..len(t) {
+    if t[i] < '0' or t[i] > '9' { return t; }
+    v = v * 10 + ((t[i] - '0') as u64);
+  }
+  "{v as i64}"
+}
+
+// ---- types ----------------------------------------------------------------------------------
+
+// A C type clang printed, read.
+fn parse_type(w: Writing, text: Text) -> Result[CType] {
+  let tree = match peg::parse(ctypes::grammar(loom::heap()), text, loom::heap()) {
+    Ok(t) => t,
+    Err(_) => reject "cimport: cannot read the C type '{text}'" at w.at,
+  };
+  let root = first_tagged(tree, 0, "type");
+  if root < 0 { reject "cimport: cannot read the C type '{text}'" at w.at; }
+  let parts = kids(tree, root);
+  let base = try specifiers(w, tree, text, parts[0]);
+  declared(w, tree, text, parts[1], base)
+}
+
+// The children of node ID of a parse tree, in order.
+fn kids(tree: val peg::Tree, id: i64) -> List[i64] {
+  let all = peg::children(tree, id, loom::heap());
+  let out = List[i64]();
+  for k in 0..len(all) { out.push(all[k]); }
+  out
+}
+
+// The node tagged TAG at or under ID, or -1.
+fn first_tagged(tree: val peg::Tree, id: i64, tag: Text) -> i64 {
+  if id >= len(tree.nodes) { return -1; }
+  if tree.nodes[id].tag == tag { return id; }
+  for child in kids(tree, id) {
+    let found = first_tagged(tree, child, tag);
+    if found >= 0 { return found; }
+  }
+  -1
+}
+
+// What specifiers name: a builtin by its words, a struct or union by its
+// tag, an enum as an int, a typedef as what it names.
+fn specifiers(w: Writing, tree: val peg::Tree, text: Text, specs: i64) -> Result[CType] {
+  var unsigned = false;
+  var signed = false;
+  var longs = 0;
+  var short = false;
+  var base = "";
+  for s in kids(tree, specs) {
+    let tag = tree.nodes[s].tag;
+    let words = peg::text(tree, s, text);
+    if tag == "builtin" {
+      let word = trim(words);
+      if word == "unsigned" { unsigned = true; }
+      else if word == "signed" { signed = true; }
+      else if word == "long" { longs += 1; }
+      else if word == "short" { short = true; }
+      else if word == "bool" { base = "_Bool"; }
+      else { base = word; }
+    } else if tag == "tagged" {
+      let kids = kids(tree, s);
+      let kind = trim(peg::text(tree, kids[0], text));
+      let name = trim(peg::text(tree, kids[1], text));
+      if kind == "enum" { return Ok(CNamed("i32")); }
+      return Ok(CNamed(try record_type(w, kind, name)));
+    } else if tag == "named" {
+      let name = trim(words);
+      return typedef_type(w, name);
+    }
+  }
+  // The canonical spelling cimport.logic names builtins by.
+  if base == "" { base = "int"; }
+  if longs == 1 and base == "double" {
+    reject "cimport: unsupported C type 'long double'" at w.at;
+  }
+  let size = if short { "short " } else if longs == 1 { "long " } else if longs >= 2 { "long long " } else { "" };
+  let int_base = if (short or longs > 0) and base == "int" { "int" } else { base };
+  let sign = if unsigned { "unsigned " } else if signed and base == "char" { "signed " } else { "" };
+  let canonical = "{sign}{size}{int_base}";
+  if canonical == "void" { return Ok(CVoid); }
+  match rules::c_builtin(canonical) {
+    Some(t) => Ok(CNamed(t)),
+    None => reject "cimport: unsupported C type '{trim(text)}'" at w.at,
+  }
+}
+
+// What declarator node D makes of BASE: its pointers first, nearest the
+// base, then its suffixes from the last, then the declarator it wraps.
+fn declared(w: Writing, tree: val peg::Tree, text: Text, d: i64, base: CType) -> Result[CType] {
+  let parts = kids(tree, d);
+  var t = base;
+  for p in kids(tree, parts[0]) { t = CPointer(t); }
+  let suffixes = kids(tree, parts[2]);
+  var k = len(suffixes) - 1;
+  while k >= 0 {
+    let s = suffixes[k];
+    if tree.nodes[s].tag == "array" {
+      let size = trim(peg::text(tree, kids(tree, s)[0], text));
+      t = CArray(t, if size == "" { -1 } else { match parse_integer(size) { Some(n) => n, None => -1 } });
+    } else {
+      let params = List[CType]();
+      var variadic = false;
+      let list = kids(tree, s)[0];
+      for p in kids(tree, list) {
+        if tree.nodes[p].tag == "variadic" { variadic = true; continue; }
+        let pp = kids(tree, p);
+        let pt = try declared(w, tree, text, pp[1], try specifiers(w, tree, text, pp[0]));
+        params.push(pt);
+      }
+      // (void) takes nothing.
+      if len(params) == 1 and is_void(params[0]) { params.truncate(0); }
+      t = CFunction(t, params, variadic);
+    }
+    k -= 1;
+  }
+  let core = kids(tree, parts[1]);
+  if len(core) > 0 { t = try declared(w, tree, text, core[0], t); }
+  Ok(t)
+}
+
+fn is_void(t: CType) -> bool { match t { CVoid => true, _ => false } }
+
+// A typedef as what it names: an untagged struct or union it names takes
+// the typedef's name.
+fn typedef_type(w: Writing, name: Text) -> Result[CType] {
+  match w.h.decls.find(name) {
+    Some(d) => {
+      if jstr(w.h, d, "kind") != "TypedefDecl" { reject "cimport: {name} is not a type" at w.at; }
+      ctype_of_typedef(w, name, d)
+    }
+    None => match rules::predefined_typedef(name) {
+      // One clang predefines: the type its macro spells.
+      Some(macro) => match w.h.macros.find(macro) {
+        Some(body) => parse_type(w, if name == "__signed_size_t" { without_word(body, "unsigned") } else { body }),
+        None => reject "cimport: clang does not say what {name} is" at w.at,
+      },
+      None => reject "cimport: unsupported C type '{name}', which the header does not define" at w.at,
+    },
+  }
+}
+
+// TEXT without the word WORD, as types are spelled: words between spaces.
+fn without_word(text: Text, word: Text) -> Text {
+  let b = loom::text_builder();
+  var start = 0;
+  for i in 0..len(text) + 1 {
+    if i == len(text) or text[i] == ' ' {
+      let w = loom::slice_text(text, start, i);
+      if w != "" and w != word { b.add_text("{w} "); }
+      start = i + 1;
+    }
+  }
+  trim(b.finish_text())
+}
+
+// Whether the typedef D names a struct or union that has no tag of its own.
+fn names_untagged_record?(w: Writing, d: i64) -> bool { untagged_record(w, d) >= 0 }
+
+// The struct or union with no tag of its own that the type under D (a
+// typedef, or the ElaboratedType clang 20 wraps the record type in) is; -1
+// when it is none.
+fn untagged_record(w: Writing, d: i64) -> i64 {
+  for inner in jinner(w.h, d) {
+    let kind = jstr(w.h, inner, "kind");
+    if kind == "RecordType" {
+      let decl = json::object_get(w.h.doc, inner, "decl");
+      if decl >= 0 and jstr(w.h, decl, "name") == "" { return decl; }
+    } else if kind == "ElaboratedType" {
+      let found = untagged_record(w, inner);
+      if found >= 0 { return found; }
+    }
+  }
+  0 - 1
+}
+
+fn ctype_of_typedef(w: Writing, name: Text, d: i64) -> Result[CType] {
+  // typedef struct { ... } NAME: the record clang names by the typedef.
+  let decl = untagged_record(w, d);
+  if decl >= 0 {
+    match w.h.by_id.find(jstr(w.h, decl, "id")) {
+      Some(found) => { try write_record(w, name, found); return Ok(CNamed(name)); }
+      None => {}
+    }
+  }
+  parse_type(w, jtype(w.h, d))
+}
+
+// The struct or union named so, written if it is not yet: its Coil name.
+// Types are written under keys of their own (`type NAME`), as a type and a
+// function may share a name.
+fn record_type(w: Writing, kind: Text, name: Text) -> Result[Text] {
+  if w.done.has?("type {name}") { return Ok(name); }
+  match w.h.decls.find("{kind} {name}") {
+    Some(d) => { try write_record(w, name, d); Ok(name) }
+    None => {
+      // Declared and never defined here: a type only pointed at.
+      w.done.put("type {name}", true);
+      w.written.push("type {name}");
+      w.out.push("(defstruct {name} [])");
+      Ok(name)
+    }
+  }
+}
+
+// A record bound as its size and alignment only, its fields left out: the
+// values asked of clang with the cimport's others (settle), its defstruct
+// waiting in its place among the bindings.
+fn write_opaque(w: Writing, name: Text, d: i64) -> Result[bool] {
+  w.layouts.push(PendingLayout { slot: len(w.out), name: name, spelled: c_record_spelling(w, name, d) });
+  w.out.push("(cimport-waiting-for-the-layout-of {name})");
+  Ok(true)
+}
+
+// How C spells the record D, written NAME here: `struct NAME`, or for an
+// untagged one a typedef names, the typedef's name alone.
+fn c_record_spelling(w: Writing, name: Text, d: i64) -> Text {
+  if jstr(w.h, d, "name") == "" { name } else { "{jstr(w.h, d, "tagUsed")} {name}" }
+}
+
+// A record's defstruct: its fields, in order; a union's laid out at offset
+// 0 each, within its size; one of bitfields only, packed into one backing
+// integer. One without its definition here has no fields.
+fn write_record(w: Writing, name: Text, d: i64) -> Result[bool] {
+  if w.done.has?("type {name}") { return Ok(true); }
+  w.done.put("type {name}", true);
+  w.written.push("type {name}");
+  let is_union = jstr(w.h, d, "tagUsed") == "union";
+  if not jbool(w.h, d, "completeDefinition") {
+    w.out.push("(defstruct {name} [])");
+    return Ok(true);
+  }
+  let fields = List[i64]();
+  for f in jinner(w.h, d) { if jstr(w.h, f, "kind") == "FieldDecl" { fields.push(f); } }
+  var bits = 0;
+  for f in fields { if jbool(w.h, f, "isBitfield") { bits += 1; } }
+  if bits > 0 {
+    if bits != len(fields) or is_union { reject "cimport: the {jstr(w.h, d, "tagUsed")} {name} mixes bitfields with other fields, which needs its layout" at w.at; }
+    return write_bitfields(w, name, fields);
+  }
+  let b = loom::text_builder();
+  var size = 0;
+  var align = 1;
+  var aggregate = false;
+  let parts = List[Text]();
+  for f in fields {
+    let fname = jstr(w.h, f, "name");
+    // An unnamed member cannot be named: the record is bound as its bytes,
+    // of the size and alignment C gives it.
+    if fname == "" { return write_opaque(w, name, d); }
+    let t = try render(w, try parse_type(w, jtype(w.h, f)), "field");
+    if is_union {
+      match rules::scalar_size(t) {
+        Some(n) => {
+          if n > size { size = n; }
+          if n > align { align = n; }
+          parts.push("({fname} {t} :at 0)");
+        }
+        None => { aggregate = true; }
+      }
+    } else {
+      parts.push("({fname} {t})");
+    }
+  }
+  if is_union {
+    // A union of scalars: each at 0, within the largest, to the strictest
+    // alignment. One with an aggregate member: its size and alignment as
+    // clang folds them, its storage unnamed.
+    if aggregate { return write_opaque(w, name, d); }
+    let rounded = ((size + align - 1) / align) * align;
+    b.add_text("(defstruct {name} :layout (coil.layout.Explicit) :size {rounded} :align {align} [");
+  } else {
+    b.add_text("(defstruct {name} [");
+  }
+  for k in 0..len(parts) {
+    if k > 0 { b.add_text(" "); }
+    b.add_text(parts[k]);
+  }
+  b.add_text("])");
+  w.out.push(b.finish_text());
+  Ok(true)
+}
+
+// A struct of bitfields only: each field its width of bits, of the
+// signedness of its type, packed into an integer of the fields' type.
+fn write_bitfields(w: Writing, name: Text, fields: List[i64]) -> Result[bool] {
+  let b = loom::text_builder();
+  var backing = "";
+  let parts = List[Text]();
+  for f in fields {
+    let ft = try render(w, try parse_type(w, jtype(w.h, f)), "field");
+    let width = match folded_value(w.h, f) { Some(n) => n, None => reject "cimport: the bitfield {jstr(w.h, f, "name")} of {name} has no width" at w.at };
+    let unsigned = len(ft) > 0 and ft[0] == 'u';
+    if backing == "" { backing = "i{loom::slice_text(ft, 1, len(ft))}"; }
+    parts.push("({jstr(w.h, f, "name")} :bits {if unsigned { "u" } else { "i" }}{width})");
+  }
+  b.add_text("(defstruct {name} :layout (coil.layout.Bits) :backing {backing} [");
+  for k in 0..len(parts) {
+    if k > 0 { b.add_text(" "); }
+    b.add_text(parts[k]);
+  }
+  b.add_text("])");
+  w.out.push(b.finish_text());
+  Ok(true)
+}
+
+// T as a Coil type where it is a parameter, a result or a field: an array
+// parameter decays to a pointer, void is a result only, a function is
+// reached through a pointer.
+fn render(w: Writing, t: CType, role: Text) -> Result[Text] {
+  match t {
+    CNamed(coil) => Ok(coil),
+    CVoid => if role == "result" { Ok("void") } else { reject "cimport: a {role} of type void" at w.at },
+    CPointer(to) => match to {
+      CFunction(result, params, variadic) => function_pointer(w, result, params, variadic),
+      CVoid => Ok(match rules::c_pointer("void") { Some(p) => p, None => "(ptr i8)" }),
+      _ => {
+        let inner = try render(w, to, "pointee");
+        Ok(match rules::c_pointer(inner) { Some(p) => p, None => "(ptr {inner})" })
+      }
+    },
+    CArray(of, n) => {
+      if role == "parameter" { return render(w, CPointer(of), role); }
+      if n < 0 { reject "cimport: an array of no size as a {role}" at w.at; }
+      Ok("(array {try render(w, of, "element")} {n})")
+    }
+    CFunction(_, _, _) => reject "cimport: a function as a {role}, not a pointer to one" at w.at,
+  }
+}
+
+fn function_pointer(w: Writing, result: CType, params: List[CType], variadic: bool) -> Result[Text] {
+  if variadic { reject "cimport: a pointer to a variadic function, which a binding cannot call" at w.at; }
+  let b = loom::text_builder();
+  b.add_text("(fnptr (coil.cc.C) [");
+  for k in 0..len(params) {
+    if k > 0 { b.add_text(" "); }
+    b.add_text(try render(w, params[k], "parameter"));
+  }
+  b.add_text("] {try render(w, result, "result")})");
+  Ok(b.finish_text())
+}
+
+// ---- text ----------------------------------------------------------------------------------------
+
+fn trim(t: Text) -> Text {
+  var lo = 0;
+  var hi = len(t);
+  while lo < hi and (t[lo] == ' ' or t[lo] == '\t') { lo += 1; }
+  while hi > lo and (t[hi - 1] == ' ' or t[hi - 1] == '\t' or t[hi - 1] == '\r') { hi -= 1; }
+  loom::slice_text(t, lo, hi)
+}
+
+// A macro body with the parentheses around the whole of it taken off.
+fn without_parens(t: Text) -> Text {
+  var s = trim(t);
+  while len(s) >= 2 and s[0] == '(' and s[len(s) - 1] == ')' { s = trim(loom::slice_text(s, 1, len(s) - 1)); }
+  s
+}
+
+// A C integer literal: decimal, hex or octal, a sign before it, its
+// u/l suffixes dropped.
+fn parse_integer(t: Text) -> Option[i64] {
+  var s = trim(t);
+  var negative = false;
+  if len(s) > 0 and (s[0] == '-' or s[0] == '+') { negative = s[0] == '-'; s = trim(loom::slice_text(s, 1, len(s))); }
+  while len(s) > 0 and (s[len(s) - 1] == 'u' or s[len(s) - 1] == 'U' or s[len(s) - 1] == 'l' or s[len(s) - 1] == 'L') {
+    s = loom::slice_text(s, 0, len(s) - 1);
+  }
+  if len(s) == 0 { return None; }
+  var radix = 10;
+  var i = 0;
+  if len(s) > 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X') { radix = 16; i = 2; }
+  else if len(s) > 1 and s[0] == '0' { radix = 8; i = 1; }
+  var v = 0;
+  while i < len(s) {
+    let c = s[i];
+    let d = if c >= '0' and c <= '9' { (c - '0') as i64 }
+      else if c >= 'a' and c <= 'f' { (c - 'a') as i64 + 10 }
+      else if c >= 'A' and c <= 'F' { (c - 'A') as i64 + 10 }
+      else { return None; };
+    if d >= radix { return None; }
+    v = v * radix + d;
+    i += 1;
+  }
+  Some(if negative { 0 - v } else { v })
+}
+
+// A C floating literal, its f/F/l/L suffix dropped: its text, which Coil
+// reads alike. Integers are not floats.
+fn float_literal(t: Text) -> Option[Text] {
+  var s = trim(t);
+  if len(s) > 0 and (s[len(s) - 1] == 'f' or s[len(s) - 1] == 'F' or s[len(s) - 1] == 'l' or s[len(s) - 1] == 'L') {
+    s = loom::slice_text(s, 0, len(s) - 1);
+  }
+  var digits = 0;
+  var point = false;
+  var start = 0;
+  if len(s) > 0 and s[0] == '-' { start = 1; }
+  for i in start..len(s) {
+    let c = s[i];
+    if c >= '0' and c <= '9' { digits += 1; }
+    else if c == '.' or c == 'e' or c == 'E' { point = true; }
+    else if (c == '-' or c == '+') and i > 0 and (s[i - 1] == 'e' or s[i - 1] == 'E') {}
+    else { return None; }
+  }
+  if digits > 0 and point { Some(s) } else { None }
+}
+
+fn find_from(t: Text, part: Text, from: i64) -> i64 {
+  var i = from;
+  while i + len(part) <= len(t) {
+    if loom::slice_text(t, i, i + len(part)) == part { return i; }
+    i += 1;
+  }
+  -1
+}
+
+fn lines(t: Text) -> List[Text] {
+  let out = List[Text]();
+  var start = 0;
+  for i in 0..len(t) + 1 {
+    if i == len(t) or t[i] == '\n' {
+      let line = trim(loom::slice_text(t, start, i));
+      if line != "" { out.push(line); }
+      start = i + 1;
+    }
+  }
+  out
+}

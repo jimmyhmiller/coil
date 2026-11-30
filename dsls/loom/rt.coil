@@ -1,0 +1,1803 @@
+;;; The runtime Loom's output stands on: boxing, lists and maps with reference
+;;; semantics, text building, located diagnostics, and access to Coil syntax
+;;; for syntax patterns. Values are made in the thread's current region
+;;; (loom.region), or the process heap outside one; what a region's work
+;;; keeps is copied out when it ends.
+(module loom.rt)
+(import "coil.alloc" :as alloc :use [Allocator malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap for-entries])
+(import "coil.str" :as str :use [StrBuf])
+(import "coil.slice" :as slice)
+(import "coil.mem" :as mem)
+(import "coil.reader" :as rd :use [Sexp SexpKind Diag])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var")
+(import "coil.io" :as io :use [Writer])
+(import "coil.fmt" :as fmtlib)
+(import "coil.project" :as project)
+(import "coil.thread" :as thread)
+(import "coil.os" :as os)
+(import "coil.atomic" :as atomic)
+(import "loom.region" :as region :use [Kept Headed])
+
+
+;;; ---- the heap, and a heap of its own for one piece of work ----------------
+;;; What Loom code allocates comes from the process heap, unless the thread
+;;; has opened an arena (heap-arena-open!): then from the arena, which is let
+;;; go whole when the work is done (heap-arena-free!). Freeing anything in it
+;;; on its own does nothing. Each thread's arena is its own (the value of a
+;;; pthread key, arena-slot), so the backend's worker threads print their
+;;; partitions in arenas as the main thread prints a whole module.
+;;; BEFORE: what this thread allocated from when the arena was opened.
+(defstruct HeapArena [(chunk (ptr u8)) (used i64) (cap i64) (chunks (ArrayList (ptr u8))) (sizes (ArrayList i64)) (owner i64)
+                      (before i64)])
+(extern loom.rt.c-key-create :as "pthread_key_create" :cc (cc/C) [(ptr i64) (ptr i8)] (-> i32))
+(extern loom.rt.c-key-delete :as "pthread_key_delete" :cc (cc/C) [i64] (-> i32))
+(extern loom.rt.c-getspecific :as "pthread_getspecific" :cc (cc/C) [i64] (-> i64))
+(extern loom.rt.c-setspecific :as "pthread_setspecific" :cc (cc/C) [i64 i64] (-> i32))
+
+;;; The key whose value is each thread's arena, plus one: 0 until a thread
+;;; first allocates from an arena (pthread_key_t is unsigned long on Darwin
+;;; and unsigned int on glibc, where the first key is 0).
+(defn heap-key-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+
+(defn heap-key [] (-> i64)
+  (let [cell (heap-key-cell)
+        k (atomic/read cell)]
+    (if (!= k 0)
+        (- k 1)
+        (let [(mut made) 0]
+          (when (!= (loom.rt.c-key-create (mut made) (primitive/cast (ptr i8) 0)) (: 0 i32))
+            (panic "loom.rt: cannot make the key of threads' arenas"))
+          ;; Another thread may have made one meanwhile: its key is kept.
+          (let [seen (atomic/cas cell 0 (+ made 1))]
+            (if (= seen 0)
+                made
+                (do (loom.rt.c-key-delete made) (- seen 1))))))))
+
+;;; The arena this thread allocates from, or 0.
+(defn arena-slot [] (-> i64)
+  (let [k (atomic/read (heap-key-cell))]
+    (if (= k 0) 0 (loom.rt.c-getspecific (- k 1)))))
+
+(defn set-arena-slot! [(a i64)] (-> void)
+  (when (or (!= a 0) (!= (atomic/read (heap-key-cell)) 0))
+    (loom.rt.c-setspecific (heap-key) a)
+    0)
+  (do))
+(extern loom.rt.c-free :as "free" :cc (cc/C) [(ptr i8)] (-> void))
+;;; An arena's chunks are mapped from the system and unmapped when it is let
+;;; go, so what it held is the system's again at once (freed to malloc, it
+;;; stayed resident, in regions malloc kept for itself).
+(extern loom.rt.c-mmap :as "mmap" :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
+(extern loom.rt.c-munmap :as "munmap" :cc (cc/C) [(ptr u8) i64] (-> i32))
+
+;;; Private anonymous memory, readable and writable: MAP_PRIVATE|MAP_ANON is
+;;; 0x22 on Linux, 0x1002 on Darwin.
+(defn map-chunk [(size i64)] (-> (ptr u8))
+  (let [p (loom.rt.c-mmap (primitive/cast (ptr u8) 0) size 3 (os/os-pick 0x22 0x1002 0) -1 0)]
+    (when (= (primitive/cast i64 p) -1) (panic "loom.rt: cannot map {} bytes for an arena" size))
+    p))
+
+(defn heap [] (-> (dyn Allocator))
+  (let [a (arena-slot)]
+    (if (and (!= a 0) (= (.owner (load (primitive/cast (ptr HeapArena) a))) (thread/current-id)))
+        (primitive/make-dyn alloc/Allocator (primitive/cast (ptr HeapArena) a))
+        (malloc-allocator))))
+
+(defn arena-take! [(a (ptr HeapArena)) (bytes i64) (align i64)] (-> (ptr i8))
+  (let [al (if (< align 1) 1 align)
+        base (primitive/cast i64 (load (field a chunk)))
+        start (& (+ (+ base (load (field a used))) (- al 1)) (- 0 al))]
+    (if (and (!= base 0) (<= (+ (- start base) bytes) (load (field a cap))))
+        (do (store! (field a used) (+ (- start base) bytes))
+            (primitive/cast (ptr i8) start))
+        ;; A chunk of its own: four megabytes, or what one allocation needs,
+        ;; in whole pages.
+        (let [want (+ bytes al)
+              size (& (+ (if (> want 4194304) want 4194304) 16383) (- 0 16384))
+              fresh (map-chunk size)]
+          (push! (field a chunks) fresh)
+          (push! (field a sizes) size)
+          (store! (field a chunk) fresh)
+          (store! (field a cap) size)
+          (let [s (& (+ (primitive/cast i64 fresh) (- al 1)) (- 0 al))]
+            (store! (field a used) (+ (- s (primitive/cast i64 fresh)) bytes))
+            (primitive/cast (ptr i8) s))))))
+
+(impl alloc/Allocator HeapArena
+  (allocate [(self (ptr HeapArena)) (request (ref alloc/AllocRequest))] (-> (Option (ptr i8)))
+    (Some (arena-take! self (load (field request bytes)) (load (field request align)))))
+  (resize [(self (ptr HeapArena)) (memory (ptr i8)) (old (ref alloc/AllocRequest)) (new (ref alloc/AllocRequest))] (-> bool)
+    false)
+  (remap [(self (ptr HeapArena)) (memory (ptr i8)) (old (ref alloc/AllocRequest)) (new (ref alloc/AllocRequest))]
+         (-> (Option (ptr i8)))
+    (let [n (load (field new bytes))
+          o (load (field old bytes))
+          p (arena-take! self n (load (field new align)))]
+      (mem/copy [u8] (primitive/cast (ptr u8) p) (primitive/cast (ptr u8) memory) (if (< o n) o n))
+      (Some p)))
+  (deallocate [(self (ptr HeapArena)) (memory (ptr i8)) (request (ref alloc/AllocRequest))] (-> i64)
+    0))
+
+;;; Whether this thread allocates from an arena now.
+(defn heap-arena? [] (-> bool)
+  (let [a (arena-slot)]
+    (and (!= a 0) (= (.owner (load (primitive/cast (ptr HeapArena) a))) (thread/current-id)))))
+
+;;; BYTES aligned to ALIGN from the thread's arena (heap-arena? must hold).
+(defn heap-arena-take [(bytes i64) (align i64)] (-> (ptr i8))
+  (arena-take! (primitive/cast (ptr HeapArena) (arena-slot)) bytes align))
+
+;;; An arena, empty, this thread's.
+(defn new-heap-arena [] (-> (ptr HeapArena))
+  (alloc/box! (malloc-allocator) HeapArena
+              (HeapArena :chunk (primitive/cast (ptr u8) 0) :used 0 :cap 0
+                         :chunks (ArrayList::new [(ptr u8)] (malloc-allocator))
+                         :sizes (ArrayList::new [i64] (malloc-allocator))
+                         :owner (thread/current-id)
+                         :before 0)))
+
+;;; A emptied, its first chunk kept for what it is used for next.
+(defn heap-arena-empty! [(a (ptr HeapArena))] (-> void)
+  (let [chunks (field a chunks)
+        sizes (field a sizes)]
+    (when (> (len chunks) 0)
+      (for i (range 1 (len chunks)) (loom.rt.c-munmap (get chunks i) (get sizes i)))
+      (set! (.len chunks) 1)
+      (set! (.len sizes) 1)
+      (store! (field a chunk) (get chunks 0))
+      (store! (field a used) 0)
+      (store! (field a cap) (get sizes 0))))
+  (do))
+
+;;; An arena for this thread's allocations from here on; what was before it,
+;;; for heap-arena-close! to put back.
+(defn heap-arena-open! [] (-> i64)
+  (let [before (arena-slot)
+        a (new-heap-arena)]
+    (store! (field a before) before)
+    (set-arena-slot! (primitive/cast i64 a))
+    before))
+
+;;; The arena A, which heap-arena-close! gave, this thread's to allocate from
+;;; again, emptied but for its first chunk: one piece of work after another in
+;;; the same arena, where an arena for each maps a chunk, faults its pages in
+;;; and unmaps it (an unmap stops every thread of the process to forget it).
+;;; What was before it, for heap-arena-close! to put back.
+(defn heap-arena-reopen! [(a i64)] (-> i64)
+  (let [before (arena-slot)
+        arena (primitive/cast (ptr HeapArena) a)]
+    (heap-arena-empty! arena)
+    (store! (field arena before) before)
+    (store! (field arena owner) (thread/current-id))
+    (set-arena-slot! a)
+    before))
+
+;;; What is allocated from here on outlives the arena this thread allocates
+;;; from: it comes from what was before that arena. The arena, for
+;;; heap-arena-return! (0 when this thread allocates from none).
+(defn heap-arena-leave! [] (-> i64)
+  (if (heap-arena?)
+      (let [a (arena-slot)]
+        (set-arena-slot! (.before (load (primitive/cast (ptr HeapArena) a))))
+        a)
+      0))
+
+;;; Allocation from the arena A again, which heap-arena-leave! left.
+(defn heap-arena-return! [(a i64)] (-> void)
+  (when (!= a 0) (set-arena-slot! a))
+  (do))
+
+;;; The thread's allocations from the heap again (BEFORE, what open gave):
+;;; the arena, to be freed once nothing looks into it.
+(defn heap-arena-close! [(before i64)] (-> i64)
+  (let [a (arena-slot)]
+    (set-arena-slot! before)
+    a))
+
+;;; Everything the arena A held, let go.
+(defn heap-arena-free! [(a i64)] (-> void)
+  (let [arena (primitive/cast (ptr HeapArena) a)
+        chunks (field arena chunks)]
+    (for i (range 0 (len chunks)) (loom.rt.c-munmap (get chunks i) (get (field arena sizes) i)))
+    (ArrayList::free! (field arena chunks))
+    (ArrayList::free! (field arena sizes))
+    (loom.rt.c-free (primitive/cast (ptr i8) arena))
+    (do)))
+
+;;; ---- values -----------------------------------------------------------------
+;;; BYTES aligned to ALIGN where values are made now: the thread's current
+;;; region; else its open arena (a thread no region is open on, as the
+;;; backend's partitions); else the process heap. Within a region an arena
+;;; makes nothing: what it held would go before the region's end copies out
+;;; what was stored into it.
+(defn value-bytes [(bytes i64) (align i64)] (-> i64)
+  (cond (region/making?) (region/allocate bytes align)
+        (heap-arena?) (primitive/cast i64 (heap-arena-take bytes align))
+        :else (region/allocate bytes align)))
+
+;;; What allocates where values are made now (a list's elements, a map's
+;;; table, text being built).
+(defn value-heap [] (-> (dyn Allocator))
+  (cond (region/making?) (region/allocator-of (region/current))
+        (heap-arena?) (heap)
+        :else (malloc-allocator)))
+
+;;; A record or data value: its data, in a cell of its own (a header: where
+;;; it was copied to, its identity and its copier; loom.region).
+(defn box [(T Headed)] [(v T)] (-> (ptr T))
+  (let [p (+ (value-bytes (+ (primitive/sizeof T) (region/header-bytes)) 8) (region/header-bytes))
+        id (region/next-identity)]
+    (store! (primitive/cast (ptr i64) (- p 24)) 0)
+    (store! (primitive/cast (ptr i64) (- p 16)) id)
+    (store! (primitive/cast (ptr i64) (- p 8)) (cell-evacuator (primitive/zeroed T)))
+    (store! (primitive/cast (ptr T) p) v)
+    (region/made! (fields-evacuator (primitive/zeroed T)) p)
+    (primitive/cast (ptr T) p)))
+
+;;; A Coil value of a library's (a backend's module, an assembler) that a
+;;; Loom program holds by pointer: malloc's, no region's, given back with
+;;; unbox! by whatever frees it.
+(defn raw [T] [(v T)] (-> (ptr T)) (alloc/box! (malloc-allocator) T v))
+(defn zeroed-raw [T] [] (-> (ptr T)) (alloc/box! (malloc-allocator) T (primitive/zeroed T)))
+(defn unbox! [T] [(p (ptr T))] (-> void)
+  (alloc/destroy [T] (malloc-allocator) p)
+  (do))
+
+;;; The identity of a value: a record's, its cell's (the same wherever it is
+;;; copied to); any other pointer's, its address.
+(deftrait Identity [Self] (identity [(x Self)] (-> i64)))
+(impl [T] Identity (ptr T) (identity [(x (ptr T))] (-> i64) (primitive/cast i64 x)))
+(defn cell-identity [T] [(p (ptr T))] (-> i64) (region/identity-of (primitive/cast i64 p)))
+(defn handle [(T Identity)] [(x T)] (-> i64) (identity x))
+
+;;; Whether A and B are one value.
+(defn same? [(T Identity)] [(a T) (b T)] (-> bool) (= (identity a) (identity b)))
+
+;;; V stored at SLOT, a field of a record: remembered when V outlives its
+;;; region by it (loom.region: write!).
+(defn write! [(T Kept)] [(slot (ptr T)) (v T)] (-> void) (region/write! slot v))
+
+;;; A region for a piece of work, and its end: the work's value, V, copied
+;;; out to where the region was begun, with whatever the work kept.
+(defn region-begin! [] (-> i64) (region/begin!))
+(defn region-end [(T Kept)] [(depth i64) (v T)] (-> T)
+  (when (!= (.depth (load (region/current))) depth)
+    (panic "regions: a region ended that is not the innermost"))
+  (region/end! v))
+
+;;; Every region this thread is in ended (loom.region: unwind!).
+(defn regions-unwind! [] (-> void) (region/unwind!))
+
+;;; The end of a region whose work has no value: only what it kept is
+;;; copied out.
+(defn region-end-void [(depth i64)] (-> void)
+  (region-end [i64] depth 0)
+  (do))
+
+;;; A cell of the process's holding V: its address, the same for the life
+;;; of the process. V stays where it was made; the cell is one more holder
+;;; of it (region/write!), so the region's end that copies V out copies it
+;;; once, for the cell and every other holder alike. For a table the
+;;; process keeps (memo-end!), and an address code compiled here embeds.
+(defn hold [(T Kept)] [(v T)] (-> i64)
+  (let [cell (primitive/cast (ptr T) (alloc/malloc (primitive/sizeof T)))]
+    (region/write! [T] cell v)
+    (primitive/cast i64 cell)))
+
+;;; What the cell at ADDRESS (hold) holds now.
+(defn held [T] [(address i64)] (-> T) (load (primitive/cast (ptr T) address)))
+
+;;; ---- syntax scratch ----------------------------------------------------------
+;;; While a metaprogram builds syntax (process-wide word 3 is set), the syntax
+;;; goes in the scratch of the expansion it runs in: word 4 is the address of
+;;; the compiler's (size align) -> pointer for it. What the metaprogram
+;;; returns is promoted out (promote-syntax) and the scratch freed at once,
+;;; so scratch is never freed piece by piece.
+(defstruct SyntaxScratch [])
+
+(defn syntax-scratch-state [] (-> (ptr SyntaxScratch)) (primitive/alloc-static SyntaxScratch))
+
+(defn scratch-allocate [(bytes i64) (align i64)] (-> (ptr i8))
+  (let [f (primitive/cast (fnptr (cc/C) [i64 i64] (ptr i8)) (primitive/cast (ptr i8) (word 4)))]
+    (primitive/call-ptr f bytes align)))
+
+(impl alloc/Allocator SyntaxScratch
+  (allocate [(self (ptr SyntaxScratch)) (request (ref alloc/AllocRequest))] (-> (Option (ptr i8)))
+    (let [p (scratch-allocate (load (field request bytes)) (load (field request align)))]
+      (if (= (primitive/cast i64 p) 0) (None) (Some p))))
+  (resize [(self (ptr SyntaxScratch)) (memory (ptr i8)) (old (ref alloc/AllocRequest)) (new (ref alloc/AllocRequest))] (-> bool)
+    false)
+  (remap [(self (ptr SyntaxScratch)) (memory (ptr i8)) (old (ref alloc/AllocRequest)) (new (ref alloc/AllocRequest))]
+         (-> (Option (ptr i8)))
+    (let [n (load (field new bytes))
+          o (load (field old bytes))
+          p (scratch-allocate n (load (field new align)))]
+      (if (= (primitive/cast i64 p) 0)
+          (None)
+          (do (mem/copy [u8] (primitive/cast (ptr u8) p) (primitive/cast (ptr u8) memory) (if (< o n) o n)) (Some p)))))
+  (deallocate [(self (ptr SyntaxScratch)) (memory (ptr i8)) (request (ref alloc/AllocRequest))] (-> i64)
+    0))
+
+;;; V boxed where syntax being built goes.
+(defn box-in-syntax-heap [T] [(v T)] (-> (ptr T)) (alloc/box! (syntax-heap) T v))
+
+;;; Where syntax being built goes: the running expansion's scratch while a
+;;; metaprogram builds it, else the heap.
+(defn syntax-heap [] (-> (dyn Allocator))
+  (if (> (word 3) 0)
+      (primitive/make-dyn alloc/Allocator (syntax-scratch-state))
+      (heap)))
+
+;;; ---- lists -----------------------------------------------------------------
+;;; A list is shared: every copy of the handle sees the same elements. Its
+;;; elements are in a body that is a cell (loom.region: ListBody), with what
+;;; copies one of them out of a region.
+(defstruct List [T] [(items (ptr (ArrayList T)))])
+
+(defn list-body [T] [(xs (List T))] (-> (ptr (region/ListBody T))) (primitive/cast (ptr (region/ListBody T)) (.items xs)))
+
+(defn new-list [(T Kept)] [] (-> (List T))
+  (let [p (+ (value-bytes (+ (primitive/sizeof (region/ListBody T)) (region/header-bytes)) 8) (region/header-bytes))
+        id (region/next-identity)
+        body (primitive/cast (ptr (region/ListBody T)) p)]
+    (store! (primitive/cast (ptr i64) (- p 24)) 0)
+    (store! (primitive/cast (ptr i64) (- p 16)) id)
+    (store! (primitive/cast (ptr i64) (- p 8)) (region/list-evacuator))
+    (store! body (region/ListBody :items (ArrayList::new [T] (value-heap))
+                                  :element (region/evacuator-for [T])
+                                  :size (primitive/sizeof T)))
+    (List :items (primitive/cast (ptr (ArrayList T)) body))))
+
+(impl [T] Kept (List T) (evacuator [(x (List T))] (-> i64) (region/pointer-evacuator)))
+(impl [T] Identity (List T) (identity [(x (List T))] (-> i64) (region/identity-of (primitive/cast i64 (.items x)))))
+
+;;; A list for building syntax: a list as any other (syntax is no region's).
+(defn new-syntax-list [] (-> (List (ptr Sexp))) (new-list [(ptr Sexp)]))
+
+(impl [T] Len (List T)
+  (len [(xs (List T))] (-> i64) (len (load (.items xs)))))
+
+(impl [T] Get (List T)
+  (get [(xs (List T)) (i i64)] (-> T)
+    (when (or (< i 0) (>= i (len (load (.items xs)))))
+      (panic "list index {} out of bounds for length {}" i (len (load (.items xs)))))
+    (get (load (.items xs)) i)))
+
+;;; A list's iterator reads each element through the list as it is when it is
+;;; read, up to the length the list had when the loop began. A loop whose body
+;;; pushes to the list it walks moves the elements, and a slice taken before
+;;; that would be read after it was freed.
+(defstruct ListIter [T] [(items (ptr (ArrayList T))) (end i64) (pos i64)])
+
+(impl [T] Iterable (List T)
+  (iter [(xs (List T))] (-> (ListIter T))
+    (ListIter :items (.items xs) :end (len (load (.items xs))) :pos 0)))
+
+(impl [T] Iterator (ListIter T)
+  (next [(it (mut (ListIter T)))] (-> (Option T))
+    (let [p (.pos it)]
+      (if (and (< p (.end it)) (< p (len (load (.items it)))))
+          (do
+            (set! (.pos it) (+ p 1))
+            (Some (get (load (.items it)) p)))
+          (None)))))
+
+;;; Each store into a list says so (loom.region: element-written!).
+(defn push [T] [(xs (List T)) (v T)] (-> (List T))
+  (push! (.items xs) v)
+  (region/element-written! (primitive/cast i64 (.items xs)) (- (len (load (.items xs))) 1))
+  xs)
+
+(defn set-at [T] [(xs (List T)) (i i64) (v T)] (-> void)
+  (when (or (< i 0) (>= i (len (load (.items xs)))))
+    (panic "list index {} out of bounds for length {}" i (len (load (.items xs)))))
+  (set! (.items xs) i v)
+  (region/element-written! (primitive/cast i64 (.items xs)) i)
+  0)
+
+(defn pop [T] [(xs (List T))] (-> T)
+  (match (pop! (.items xs))
+    (Some [v] v)
+    (None [] (panic "pop from an empty list"))))
+
+(defn last [T] [(xs (List T))] (-> T)
+  (let [n (len (load (.items xs)))]
+    (when (= n 0) (panic "last of an empty list"))
+    (get (load (.items xs)) (- n 1))))
+
+(defn truncate [T] [(xs (List T)) (n i64)] (-> void)
+  (when (or (< n 0) (> n (len (load (.items xs)))))
+    (panic "truncate to {} of a list of length {}" n (len (load (.items xs)))))
+  (set! (.len (.items xs)) n)
+  0)
+
+(defn empty? [T] [(xs (List T))] (-> bool) (= (len (load (.items xs))) 0))
+
+;;; XS freed, its elements with it: for a list nothing else holds. One a
+;;; region holds goes with the region.
+(defn release [T] [(xs (List T))] (-> void)
+  (let [body (primitive/cast i64 (.items xs))]
+    (when (and (= (region/depth-of body) 0) (not (heap-arena?)))
+      (free! (.items xs))
+      (loom.rt.c-free (primitive/cast (ptr i8) (- body (region/header-bytes))))))
+  (do))
+
+;;; NAME#MARK in one buffer reused by every call: a key to look something up
+;;; by, valid until the next call.
+(defstruct KeyBuffer [(buf (ptr StrBuf))])
+(defn key-buffer [] (-> (ptr KeyBuffer))
+  (let [kb (primitive/alloc-static KeyBuffer)]
+    ;; The process's, whatever arena is open when it is first wanted.
+    (when (= (primitive/cast i64 (.buf kb)) 0)
+      (set! (.buf kb) (alloc/box! (malloc-allocator) StrBuf (StrBuf::new (malloc-allocator)))))
+    kb))
+(defn lookup-key [(name (slice u8)) (mark i64)] (-> (slice u8))
+  (let [kb (key-buffer)]
+    (let [b (.buf kb)]
+      (set! (.len (.bytes b)) 0)
+      (push-str! b name)
+      (push-str! b "#")
+      (push-decimal! b mark)
+      (slice (.bytes b)))))
+
+;;; PREFIX NAME, and #MARK when MARK is not negative, in the same reused
+;;; buffer: a key to look a declaration up by, valid until the next key.
+(defn decl-key [(prefix (slice u8)) (name (slice u8)) (mark i64)] (-> (slice u8))
+  (let [kb (key-buffer)]
+    (let [b (.buf kb)]
+      (set! (.len (.bytes b)) 0)
+      (push-str! b prefix)
+      (push-str! b name)
+      (when (>= mark 0) (push-str! b "#") (push-decimal! b mark))
+      (slice (.bytes b)))))
+
+;;; The elements as a slice, valid until the list next grows.
+(defn items [T] [(xs (List T))] (-> (slice T)) (slice (load (.items xs))))
+
+(defn copy [(T Kept)] [(xs (List T))] (-> (List T))
+  (let [out (new-list [T])]
+    (for x (slice (load (.items xs))) (push out x))
+    out))
+
+;;; ---- maps ------------------------------------------------------------------
+;;; Text keys are copied; integer keys are compared as integers. Each key is
+;;; to the index of its value in the map's values, a list (loom.region:
+;;; MapBody), so a value has one place whatever the table of keys does; the
+;;; keys' table keeps the order it always had.
+(defstruct Map [K V] [(table (ptr (region/MapBody K V)))])
+
+(defn new-map-of [K (V Kept)] [(keys (HashMap K i64)) (text-keys bool)] (-> (Map K V))
+  (let [p (+ (value-bytes (+ (primitive/sizeof (region/MapBody K V)) (region/header-bytes)) 8) (region/header-bytes))
+        id (region/next-identity)
+        body (primitive/cast (ptr (region/MapBody K V)) p)
+        values (new-list [V])]
+    (store! (primitive/cast (ptr i64) (- p 24)) 0)
+    (store! (primitive/cast (ptr i64) (- p 16)) id)
+    (store! (primitive/cast (ptr i64) (- p 8)) (region/map-evacuator))
+    (store! body (region/MapBody :keys keys :values (list-body values) :text-keys text-keys :parent 0 :copier 0))
+    (Map :table body)))
+
+(impl [K V] Kept (Map K V) (evacuator [(x (Map K V))] (-> i64) (region/pointer-evacuator)))
+(impl [K V] Identity (Map K V) (identity [(x (Map K V))] (-> i64) (region/identity-of (primitive/cast i64 (.table x)))))
+
+;;; A map's own keys table and values: what was put in it, of a layer only
+;;; what was put in the layer.
+(defn own-keys [K V] [(m (Map K V))] (-> (ptr (HashMap K i64))) (field (.table m) keys))
+(defn own-values [K V] [(m (Map K V))] (-> (List V))
+  (List :items (primitive/cast (ptr (ArrayList V)) (.values (load (.table m))))))
+(defn map-parent [K V] [(m (Map K V))] (-> i64) (.parent (load (.table m))))
+(defn parent-map [K V] [(m (Map K V))] (-> (Map K V))
+  (Map :table (primitive/cast (ptr (region/MapBody K V)) (.parent (load (.table m))))))
+;;; The keys table and values of M with every layer it is folded in: M's own.
+(defn map-keys-table [K V] [(m (Map K V))] (-> (ptr (HashMap K i64))) (flatten! m) (own-keys m))
+(defn map-values-list [K V] [(m (Map K V))] (-> (List V)) (flatten! m) (own-values m))
+
+(defn new-text-map [(V Kept)] [] (-> (Map (slice u8) V))
+  (new-map-of [(slice u8) V] (HashMap::new [(slice u8) i64] (value-heap) (str/keyops)) true))
+
+(defn new-int-map [(V Kept)] [] (-> (Map i64 V))
+  (new-map-of [i64 V] (HashMap::new-scalar [i64 i64] (value-heap)) false))
+
+;;; K's value in M, read through the layers M is over, copying nothing.
+(defn lookup [K V] [(m (Map K V)) (k K)] (-> (Option V))
+  (match (get (load (own-keys m)) k)
+    (Some [i] (if (< i 0) (None [V]) (Some (get (own-values m) i))))
+    (None [] (if (= (map-parent m) 0) (None [V]) (lookup (parent-map m) k)))))
+
+;;; K's value in M. A layer of lists reads its parent's list as a copy of
+;;; its own, kept, so a change to it is the layer's (overlay-list-map).
+(defn find [K V] [(m (Map K V)) (k K)] (-> (Option V))
+  (match (get (load (own-keys m)) k)
+    (Some [i] (if (< i 0) (None [V]) (Some (get (own-values m) i))))
+    (None []
+          (if (= (map-parent m) 0)
+              (None [V])
+              (match (lookup (parent-map m) k)
+                (Some [v] (if (= (.copier (load (.table m))) 0)
+                              (Some v)
+                              (let [w (through-copier m v)]
+                                (put m k w)
+                                (Some w))))
+                (None [] (None [V])))))))
+
+;;; V, a value M's parent holds, as M keeps it: copied by M's copier.
+(defn through-copier [K V] [(m (Map K V)) (v V)] (-> V)
+  (let [c (.copier (load (.table m)))]
+    (if (= c 0)
+        v
+        (let [(mut cell) v
+              w (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64] i64) (primitive/cast (ptr i8) c))
+                                    (load (primitive/cast (ptr i64) (mut cell))))]
+          (store! (primitive/cast (ptr i64) (mut cell)) w)
+          cell))))
+
+;;; The list whose elements are at ITEMS copied, as the word a list is.
+(defn copied-list-word [(T Kept)] [(items i64)] (-> i64)
+  (primitive/cast i64 (.items (copy [T] (List :items (primitive/cast (ptr (ArrayList T)) items))))))
+
+(defn has? [K V] [(m (Map K V)) (k K)] (-> bool)
+  (match (get (load (own-keys m)) k)
+    (Some [i] (>= i 0))
+    (None [] (and (!= (map-parent m) 0) (has? (parent-map m) k)))))
+
+(defn put [K V] [(m (Map K V)) (k K) (v V)] (-> void)
+  (let [values (own-values m)]
+    (match (get (load (own-keys m)) k)
+      (Some [i] (if (>= i 0)
+                    (set-at values i v)
+                    (do (push values v) (set! (own-keys m) k (- (len values) 1)))))
+      (None []
+            (push values v)
+            (set! (own-keys m) k (- (len values) 1)))))
+  0)
+
+;;; A map of its own holding M's entries now: what is put in either later is
+;;; not the other's. The copy's table has M's capacity before any key goes
+;;; in, so it holds them in M's order (a smaller table, which masks the same
+;;; hashes to fewer slots, piled neighbours into one run each insert probed
+;;; whole: a copy of a large map took minutes).
+(defn copy-map [K (V Kept)] [(m (Map K V))] (-> (Map K V))
+  (let [src (map-keys-table m)
+        values (own-values m)
+        out (new-map-of [K V] (HashMap::new [K i64] (value-heap) (load (field src ops))) (.text-keys (load (.table m))))]
+    (when (> (cap (load src)) 0)
+      (grow! (own-keys out) (cap (load src))))
+    (for-entries [k v src] (put out (load k) (get values (load v))))
+    out))
+
+;;; A map that reads as M does now, and holds what is put in it apart from
+;;; M: a layer over M, copying nothing. What M is given later shows through
+;;; the layer where the layer has nothing of its own, so M is given nothing
+;;; while the layer is used; a layer settled into M (settle-map) puts in M
+;;; what the layer was given. A layer over a layer that holds nothing is a
+;;; layer over what that one is over.
+(defn overlay-map [K (V Kept)] [(m (Map K V))] (-> (Map K V))
+  (let [base (if (and (!= (map-parent m) 0) (= (len (load (own-keys m))) 0)) (map-parent m) (primitive/cast i64 (.table m)))
+        src (own-keys m)
+        out (new-map-of [K V] (HashMap::new [K i64] (value-heap) (load (field src ops))) (.text-keys (load (.table m))))]
+    (store! (field (.table out) parent) base)
+    out))
+
+;;; A layer over M whose values are lists: each list M holds is copied when
+;;; first read through it, as copy-list-map copies them all.
+(defn overlay-list-map [K (T Kept)] [(m (Map K (List T)))] (-> (Map K (List T)))
+  (let [out (overlay-map m)]
+    (store! (field (.table out) copier) (primitive/cast i64 (primitive/cast (ptr i8) (primitive/fnptr-of copied-list-word [T]))))
+    out))
+
+;;; What layer M was given put in the map it is over, at the cost of what it
+;;; was given, not of everything below it; M holds nothing of its own after,
+;;; its storage given back, and reads as it did. A map that is no layer is as
+;;; it is.
+(defn settle-map [K (V Kept)] [(m (Map K V))] (-> void)
+  (when (!= (map-parent m) 0)
+    (let [under (parent-map m)
+          values (own-values m)]
+      (for-entries [k v (own-keys m)]
+        (if (< (load v) 0) (remove under (load k)) (put under (load k) (get values (load v)))))
+      ;; What it held is the map's below now: its table and its values' storage
+      ;; are given back, and it is an empty layer.
+      (free! (own-keys m))
+      (free! (.items values))
+      0))
+  (do))
+
+;;; settle-map for a map of lists (overlay-list-map): what the map below held
+;;; at a key the layer gives a list of its own, it held alone, and is given
+;;; back.
+(defn settle-list-map [K (T Kept)] [(m (Map K (List T)))] (-> void)
+  (when (!= (map-parent m) 0)
+    (let [under (parent-map m)
+          below (own-values under)
+          values (own-values m)]
+      (for-entries [k v (own-keys m)]
+        (match (get (load (own-keys under)) (load k))
+          (Some [i] (when (and (>= i 0)
+                               (or (< (load v) 0)
+                                   (!= (primitive/cast i64 (.items (get below i)))
+                                       (primitive/cast i64 (.items (get values (load v)))))))
+                      (free-list (get below i))
+                      0))
+          (None [] 0)))
+      0))
+  (settle-map m)
+  ;; Settled, it is a state's to read: reading it copies nothing into it.
+  (store! (field (.table m) copier) 0)
+  (do))
+
+;;; release-layer for a map of lists: the lists the layer holds, its own,
+;;; given back with it.
+(defn release-list-layer [K (T Kept)] [(m (Map K (List T)))] (-> void)
+  (when (!= (map-parent m) 0)
+    (let [values (own-values m)]
+      (for-entries [k v (own-keys m)]
+        (when (>= (load v) 0) (free-list (get values (load v))) 0)))
+    0)
+  (release-layer m))
+
+;;; A copy's layer M given back whole (free-map). Of a state later copies
+;;; were made of (SERVED), only a layer holding nothing: a copy made of it
+;;; while it held something is a layer over it (overlay-map), and one read
+;;; whole (flatten!) holds every entry itself, so it stays.
+(defn free-layer [K V] [(m (Map K V)) (served bool)] (-> void)
+  (when (or (not served) (empty-layer? m)) (free-map m) 0)
+  (do))
+
+;;; free-layer for a layer of lists (free-list-map).
+(defn free-list-layer [K (T Kept)] [(m (Map K (List T))) (served bool)] (-> void)
+  (when (or (not served) (empty-layer? m)) (free-list-map m) 0)
+  (do))
+
+(defn empty-layer? [K V] [(m (Map K V))] (-> bool)
+  (and (!= (map-parent m) 0) (= (len (load (own-keys m))) 0)))
+
+;;; Map M given back whole with the lists it holds of its own (of a layer,
+;;; those it was given or copied; the map below keeps its own).
+(defn free-list-map [K (T Kept)] [(m (Map K (List T)))] (-> void)
+  (let [values (own-values m)]
+    (for-entries [k v (own-keys m)]
+      (when (>= (load v) 0) (free-list (get values (load v))) 0)))
+  (free-map m))
+
+;;; Layer M given up, read no more: what it was given let go, its storage
+;;; given back. A map that is no layer is as it is.
+(defn release-layer [K V] [(m (Map K V))] (-> void)
+  (when (!= (map-parent m) 0)
+    (free! (own-keys m))
+    (free! (.items (own-values m)))
+    0)
+  (do))
+
+;;; The storage of M's own table and values given back through what made it
+;;; (a region's or an arena's is theirs to give back): M is an empty map
+;;; after, for a copy no one reads again (meta: a JIT session's copy of its
+;;; state).
+(defn free-map-storage [K V] [(m (Map K V))] (-> void)
+  (free! (own-keys m))
+  (free! (.items (own-values m)))
+  (do))
+
+;;; The cell at CELL (a record's, a list's or map's body) given back, when it
+;;; is the process's: malloc made it, at its header (loom.region: allocate,
+;;; allocate-at). A region's is the region's to give back, and an arena's
+;;; (the thread has one while it prints LLVM) the arena's.
+(defn free-cell [(cell i64)] (-> void)
+  (when (and (!= cell 0) (= (region/depth-of cell) 0) (not (heap-arena?)))
+    (loom.rt.c-free (primitive/cast (ptr i8) (- cell (region/header-bytes))))
+    0)
+  (do))
+
+;;; List XS given back whole, its elements' storage and its body: for a list
+;;; no one holds any more (meta: a JIT session's copy of its state).
+(defn free-list [T] [(xs (List T))] (-> void)
+  (free! (.items xs))
+  (free-cell (primitive/cast i64 (.items xs)))
+  (do))
+
+;;; Map M given back whole, as free-list: its table, its values and its body.
+(defn free-map [K V] [(m (Map K V))] (-> void)
+  (free-map-storage m)
+  (free-cell (primitive/cast i64 (.values (load (.table m)))))
+  (free-cell (primitive/cast i64 (.table m)))
+  (do))
+
+;;; How many entries M holds through its layers, a key two layers hold
+;;; counted twice (what a compaction is measured by).
+(defn entry-count [K V] [(m (Map K V))] (-> i64)
+  (+ (len (load (own-keys m))) (if (= (map-parent m) 0) 0 (entry-count (parent-map m)))))
+
+;;; M, and the maps it is a layer over, holding only the entries M reads
+;;; whose keys KEEP has: what a compaction keeps of a table (compact.loom).
+;;; They go in the map at the bottom, in storage of its own, since every
+;;; layer over it reads through its body; each layer down to it is left
+;;; empty, its storage given back, and M reads as it did of what is kept.
+;;; Only M's layers may be over the maps below it.
+(defn keep-only! [K (V Kept)] [(m (Map K V)) (keep (Map K bool))] (-> void)
+  (let [bottom (bottom-map m)
+        src (own-keys bottom)
+        out (new-map-of [K V] (HashMap::new [K i64] (value-heap) (load (field src ops))) (.text-keys (load (.table bottom))))
+        (mut seen) (HashMap::new [K i64] (malloc-allocator) (load (field src ops)))]
+    (map-kept-into! m keep out (mut seen))
+    (free! (mut seen))
+    (empty-through! m)
+    ;; The bottom's body holds OUT's table and values; OUT's cells go back.
+    (let [out-values (list-body (own-values out))]
+      (store! (own-keys bottom) (load (own-keys out)))
+      (store! (field (list-body (own-values bottom)) items) (load (field out-values items)))
+      (free-cell (primitive/cast i64 out-values))
+      (free-cell (primitive/cast i64 (.table out)))
+      0))
+  (do))
+
+(defn bottom-map [K V] [(m (Map K V))] (-> (Map K V))
+  (if (= (map-parent m) 0) m (bottom-map (parent-map m))))
+
+;;; M and each map it is over holding nothing, their storage given back.
+(defn empty-through! [K V] [(m (Map K V))] (-> void)
+  (free-map-storage m)
+  (when (!= (map-parent m) 0) (empty-through! (parent-map m)) 0)
+  (do))
+
+(defn map-kept-into! [K (V Kept)] [(m (Map K V)) (keep (Map K bool)) (out (Map K V)) (seen (mut (HashMap K i64)))] (-> void)
+  (let [values (own-values m)]
+    (for-entries [k v (own-keys m)]
+      (when (not (contains? (load (mut seen)) (load k)))
+        (set! (mut seen) (load k) 1)
+        (when (and (>= (load v) 0) (has? keep (load k)))
+          (put out (load k) (get values (load v)))))))
+  (when (!= (map-parent m) 0) (map-kept-into! (parent-map m) keep out (mut seen)))
+  (do))
+
+;;; The values M reads, through its layers, without making it a map of its
+;;; own (as map-values would): for going through what a table holds.
+(defn values-through [K (V Kept)] [(m (Map K V))] (-> (List V))
+  (let [out (new-list [V])
+        (mut seen) (HashMap::new [K i64] (malloc-allocator) (load (field (own-keys m) ops)))]
+    (values-through-into! m out (mut seen))
+    (free! (mut seen))
+    out))
+
+(defn values-through-into! [K (V Kept)] [(m (Map K V)) (out (List V)) (seen (mut (HashMap K i64)))] (-> void)
+  (let [values (own-values m)]
+    (for-entries [k v (own-keys m)]
+      (when (not (contains? (load (mut seen)) (load k)))
+        (set! (mut seen) (load k) 1)
+        (when (>= (load v) 0) (push out (get values (load v)))))))
+  (when (!= (map-parent m) 0) (values-through-into! (parent-map m) out (mut seen)))
+  (do))
+
+;;; Layer M made a map of its own, its entries the same, in the order a copy
+;;; of the maps it is over would hold them with what M was given put in it:
+;;; the parent's keys in the parent's order, M's values where M has one,
+;;; then the keys only M has. A list the parent holds is copied as M's.
+(defn flatten! [K V] [(m (Map K V))] (-> void)
+  (when (!= (map-parent m) 0)
+    (let [under (parent-map m)
+          own (own-keys m)
+          values (own-values m)]
+      (flatten! under)
+      ;; M's own keys, apart, each to its value's index (-1: removed).
+      (let [(mut mine) (HashMap::new [K i64] (malloc-allocator) (load (field own ops)))
+            (mut order) (ArrayList::new [K] (malloc-allocator))]
+        (for-entries [k v own]
+          (set! (mut mine) (load k) (load v))
+          (push! (mut order) (load k)))
+        (for k (slice order) (remove! own k))
+        (when (> (cap (load (own-keys under))) (cap (load own)))
+          (grow! own (cap (load (own-keys under)))))
+        (let [below (own-values under)]
+          (for-entries [k v (own-keys under)]
+            (match (get mine (load k))
+              (Some [i] (when (>= i 0) (put m (load k) (get values i))))
+              (None [] (put m (load k) (through-copier m (get below (load v))))))))
+        (for k (slice order)
+          (when (not (contains? (load (own-keys under)) k))
+            (match (get mine k)
+              (Some [i] (when (>= i 0) (put m k (get values i))))
+              (None [] 0))))
+        (free! (mut mine))
+        (free! (mut order)))
+      (store! (field (.table m) parent) 0)
+      0))
+  (do))
+
+;;; A map of its own holding M's entries now, each list a list of its own.
+(defn copy-list-map [K (T Kept)] [(m (Map K (List T)))] (-> (Map K (List T)))
+  (let [src (map-keys-table m)
+        values (own-values m)
+        out (new-map-of [K (List T)] (HashMap::new [K i64] (value-heap) (load (field src ops))) (.text-keys (load (.table m))))]
+    (for-entries [k v src] (put out (load k) (copy [T] (get values (load v)))))
+    out))
+
+;;; M's keys, in the order its table holds them.
+(defn map-keys [(K Kept) V] [(m (Map K V))] (-> (List K))
+  (let [out (new-list [K])]
+    (for-entries [k v (map-keys-table m)] (push out (load k)))
+    out))
+
+;;; M's values, in the order its table holds their keys.
+(defn map-values [K (V Kept)] [(m (Map K V))] (-> (List V))
+  (let [out (new-list [V])
+        values (map-values-list m)]
+    (for-entries [k v (map-keys-table m)] (push out (get values (load v))))
+    out))
+
+;;; M without K (its value's place stays, holding nothing anyone reads). A
+;;; layer remembers K removed, over what its parent has.
+(defn remove [K V] [(m (Map K V)) (k K)] (-> void)
+  (if (= (map-parent m) 0)
+      (remove! (own-keys m) k)
+      (set! (own-keys m) k -1))
+  (do))
+
+(impl [K V] Len (Map K V)
+  (len [(m (Map K V))] (-> i64) (len (load (map-keys-table m)))))
+
+;;; ---- text --------------------------------------------------------------------
+(defn text-builder [] (-> (ptr StrBuf))
+  (let [p (primitive/cast (ptr StrBuf) (value-bytes (primitive/sizeof StrBuf) 8))]
+    (store! p (StrBuf::new (value-heap)))
+    p))
+
+;;; A builder of text that goes where syntax being built goes (syntax-heap):
+;;; a node's own text, which lives as long as the node does.
+(defn syntax-text-builder [] (-> (ptr StrBuf)) (box-in-syntax-heap (StrBuf::new (syntax-heap))))
+
+(defn add-text [(b (ptr StrBuf)) (t (slice u8))] (-> void)
+  (push-str! b t)
+  0)
+
+;;; N's decimal digits at the end of B, N taken as unsigned: pushed straight
+;;; onto its bytes, where str/format! writes each through a Writer. Every
+;;; number a key or a text holds is made here, and checking makes many.
+(defn push-digits! [(b (ptr StrBuf)) (n i64)] (-> void)
+  (let [rest (primitive/udiv n 10)]
+    (when (!= rest 0) (push-digits! b rest))
+    (push! (primitive/field b bytes) (primitive/cast u8 (primitive/iadd (primitive/urem n 10) 48)))
+    0))
+
+;;; N in decimal at the end of B, as str/format! writes it: a minus sign,
+;;; then the digits of its magnitude (i64's least has one only unsigned).
+(defn push-decimal! [(b (ptr StrBuf)) (n i64)] (-> void)
+  (if (< n 0)
+      (do (push! (primitive/field b bytes) (: 45 u8)) (push-digits! b (- 0 n)))
+      (push-digits! b n))
+  0)
+
+(defn add-int [(b (ptr StrBuf)) (n i64)] (-> void)
+  (push-decimal! b n)
+  0)
+
+(defn add-byte [(b (ptr StrBuf)) (c u8)] (-> void)
+  (push! (primitive/field b bytes) c)
+  0)
+
+(defn finish-text [(b (ptr StrBuf))] (-> (slice u8)) (finish! b))
+
+(defn concat [(a (slice u8)) (b (slice u8))] (-> (slice u8))
+  (let [out (text-builder)]
+    (add-text out a)
+    (add-text out b)
+    (finish-text out)))
+
+(defn int-text [(n i64)] (-> (slice u8))
+  (let [out (text-builder)] (add-int out n) (finish-text out)))
+
+;;; Text the heap gave (a file read, say), given back: nothing may still look
+;;; into it.
+(defn release-text [(t (slice u8))] (-> void)
+  ;; Text a region holds goes with the region.
+  (when (and (= (region/depth-of (primitive/cast i64 (data t))) 0) (not (heap-arena?)))
+    (alloc/free-bytes (heap) t 1))
+  (do))
+
+;;; ---- files -----------------------------------------------------------------
+(extern loom.rt.c-read :as "read" :cc (cc/C) [i32 (ptr i8) i64] (-> i64))
+(extern loom.rt.c-lseek :as "lseek" :cc (cc/C) [i32 i64 i32] (-> i64))
+
+;;; The bytes of the file at PATH, from the heap: room for the file's size
+;;; taken at once and filled 64 KB at a time, as the reference's loader reads
+;;; a source (source_io.coil: read-fd-exact); None when it cannot be opened or
+;;; read. coil.fs's read-file pushes each byte of 4 KB reads onto a list one at
+;;; a time: the library's 3.7 MB, which every command scans for its modules,
+;;; took 11 ms to read with it.
+(defn read-file-whole [(path (slice u8))] (-> (Option (slice u8)))
+  (let [a (heap)
+        cp (str/to-cstr a path)]
+    (if (= (primitive/cast i64 cp) 0)
+        (None [(slice u8)])
+        (let [fd (os/open cp (os/os-pick (: 524288 i32) (: 16777216 i32) (: 0 i32)))]
+          (alloc/free-bytes a (slice::new [u8] (primitive/cast (ptr u8) cp) (+ (len path) 1)) 1)
+          (if (< fd (: 0 i32))
+              (None [(slice u8)])
+              (let [size (loom.rt.c-lseek fd 0 2)
+                    (mut bytes) (ArrayList::new [u8] a)
+                    buf (primitive/cast (ptr i8) (primitive/alloc-stack (array u8 65536)))
+                    (mut failed) false
+                    (mut reading) true]
+                (loom.rt.c-lseek fd 0 0)
+                (when (> size 0) (reserve! (mut bytes) (+ size 1)))
+                (while reading
+                  (let [n (loom.rt.c-read fd buf 65536)]
+                    (if (> n 0)
+                        (extend! (mut bytes) (primitive/cast (ptr u8) buf) n)
+                        (do (when (or (= n 0) (!= (os/errno) 4))
+                              (set! failed (< n 0))
+                              (set! reading false))
+                            0))))
+                (os/close fd)
+                (if failed
+                    (do (free! (mut bytes)) (None [(slice u8)]))
+                    (Some (into-slice (mut bytes))))))))))
+
+(defn slice-text [(t (slice u8)) (lo i64) (hi i64)] (-> (slice u8))
+  (slice/subslice t lo hi))
+
+;;; Interpolation calls `show` on each interpolated value.
+(deftrait Show [Self] (show [(x Self)] (-> (slice u8))))
+(impl Show (slice u8) (show [(x (slice u8))] (-> (slice u8)) x))
+(impl Show i64 (show [(x i64)] (-> (slice u8)) (int-text x)))
+(impl Show bool (show [(x bool)] (-> (slice u8)) (if x "true" "false")))
+(impl Show (ptr Sexp) (show [(x (ptr Sexp))] (-> (slice u8)) (syntax-text x)))
+
+;;; ---- diagnostics -----------------------------------------------------------
+;;; A judgment's failure: the message and the span of the syntax it is about.
+(defn diag [(at (ptr Sexp)) (message (slice u8))] (-> Diag)
+  (if (= (primitive/cast i64 at) 0)
+      (rd/mk-diag-src -1 -1 -1 message)
+      ;; The expansion that made AT, if one did: where a mistake in a
+      ;; library's template is the user's.
+      (let [d (primitive/alloc-stack Diag)]
+        (store! d (rd/mk-diag-src (.source at) (.lo at) (.hi at) message))
+        (set! (.ctxt d) (made-in at))
+        (load d))))
+
+;;; The expansion AT was made in, for what is said of it: the one a template
+;;; made it in (set-made-in!), else its mark, a list's own or its head's, as
+;;; a macro marks what it makes.
+(defn made-in [(at (ptr Sexp))] (-> i64)
+  (cond (!= (.ctxt at) 0) (.ctxt at)
+        (and (= (.hyg at) 0) (and (syntax-list? at) (> (syntax-count at) 0))) (.hyg (syntax-nth at 0))
+        :else (.hyg at)))
+
+;;; ---- syntax ----------------------------------------------------------------
+(defn null-syntax [] (-> (ptr Sexp)) (primitive/cast (ptr Sexp) 0))
+(defn null? [(s (ptr Sexp))] (-> bool) (= (primitive/cast i64 s) 0))
+
+(defn syntax-list? [(s (ptr Sexp))] (-> bool) (rd/sexp-list? s))
+(defn syntax-vector? [(s (ptr Sexp))] (-> bool) (rd/sexp-vec? s))
+(defn syntax-symbol? [(s (ptr Sexp))] (-> bool) (rd/sexp-sym? s))
+(defn syntax-keyword? [(s (ptr Sexp))] (-> bool) (rd/sexp-kw? s))
+(defn syntax-int? [(s (ptr Sexp))] (-> bool) (rd/sexp-int? s))
+(defn syntax-string? [(s (ptr Sexp))] (-> bool) (rd/sexp-str? s))
+(defn syntax-count [(s (ptr Sexp))] (-> i64) (rd/sexp-count s))
+(defn syntax-nth [(s (ptr Sexp)) (i i64)] (-> (ptr Sexp)) (rd/sexp-nth s i))
+(defn syntax-name [(s (ptr Sexp))] (-> (slice u8)) (rd/sexp-sym s))
+(defn syntax-keyword-name [(s (ptr Sexp))] (-> (slice u8)) (rd/sexp-kw s))
+(defn syntax-int [(s (ptr Sexp))] (-> i64) (rd/sexp-int s))
+(defn syntax-string [(s (ptr Sexp))] (-> (slice u8)) (rd/sexp-str s))
+
+(defn syntax-symbol-is? [(s (ptr Sexp)) (name (slice u8))] (-> bool)
+  (and (rd/sexp-sym? s) (= (rd/sexp-sym s) name)))
+(defn syntax-keyword-is? [(s (ptr Sexp)) (name (slice u8))] (-> bool)
+  (and (rd/sexp-kw? s) (= (rd/sexp-kw s) name)))
+(defn syntax-int-is? [(s (ptr Sexp)) (n i64)] (-> bool)
+  (and (rd/sexp-int? s) (= (rd/sexp-int s) n)))
+(defn syntax-string-is? [(s (ptr Sexp)) (t (slice u8))] (-> bool)
+  (and (rd/sexp-str? s) (= (rd/sexp-str s) t)))
+
+;;; Whether S is a list (or vector) of at least N items.
+(defn syntax-shape? [(s (ptr Sexp)) (vector bool) (n i64) (exact bool)] (-> bool)
+  (and (if vector (rd/sexp-vec? s) (rd/sexp-list? s))
+       (if exact (= (rd/sexp-count s) n) (>= (rd/sexp-count s) n))))
+
+;;; The items of a list or vector from index LO, as a list of syntax.
+(defn syntax-items-from [(s (ptr Sexp)) (lo i64)] (-> (List (ptr Sexp)))
+  (let [out (new-list [(ptr Sexp)])]
+    (for i (range lo (rd/sexp-count s)) (push out (rd/sexp-nth s i)))
+    out))
+
+;;; The items of a list or vector from LO up to (count - TRAILING).
+(defn syntax-items-between [(s (ptr Sexp)) (lo i64) (trailing i64)] (-> (List (ptr Sexp)))
+  (let [out (new-list [(ptr Sexp)])]
+    (for i (range lo (- (rd/sexp-count s) trailing)) (push out (rd/sexp-nth s i)))
+    out))
+
+;;; Construction. A built node takes its span from AT (null for none).
+(defn located [(kind SexpKind) (at (ptr Sexp))] (-> (ptr Sexp))
+  (let [node (if (null? at)
+                 (rd/mk-sexp kind -1 -1)
+                 (rd/mk-sexp-src kind at))]
+    (alloc/box! (syntax-heap) Sexp node)))
+
+;;; A node built by the compiler, placed where AT is, so what is reported about
+;;; it points at the source it stands for.
+(defn relocate [(s (ptr Sexp)) (at (ptr Sexp))] (-> (ptr Sexp))
+  (located (.kind s) at))
+
+;;; S where AT is, when S has no place in the source of its own (a node a
+;;; macro built): its kind, hygiene and identity kept.
+;;; D said as MESSAGE: its place and the expansion it is in kept.
+(defn reworded [(d Diag) (message (slice u8))] (-> Diag)
+  (let [out (primitive/alloc-stack Diag)]
+    (store! out d)
+    (set! (.msg out) message)
+    (load out)))
+
+;;; D said where AT is: its message and the expansion it is in kept.
+(defn moved [(d Diag) (at (ptr Sexp))] (-> Diag)
+  (let [out (primitive/alloc-stack Diag)]
+    (store! out d)
+    (set! (.source out) (.source at))
+    (set! (.lo out) (.lo at))
+    (set! (.hi out) (.hi at))
+    (load out)))
+
+;;; S as made in the expansion MARK, for what is said of it (its ctxt, as the
+;;; reader keeps provenance apart from hygiene), in place.
+(defn set-made-in! [(s (ptr Sexp)) (mark i64)] (-> void)
+  (set! (.ctxt s) mark)
+  0)
+
+;;; S marked as made by the expansion MARK, in place.
+(defn set-mark! [(s (ptr Sexp)) (mark i64)] (-> void)
+  (set! (.hyg s) mark)
+  0)
+
+;;; S placed where AT is, in place.
+(defn set-place! [(s (ptr Sexp)) (at (ptr Sexp))] (-> void)
+  (set! (.lo s) (.lo at))
+  (set! (.hi s) (.hi at))
+  (set! (.source s) (.source at))
+  0)
+
+(defn place-unplaced [(s (ptr Sexp)) (at (ptr Sexp))] (-> (ptr Sexp))
+  (if (or (null? at) (>= (.lo s) 0))
+      s
+      (let [(mut node) (load s)]
+        (set! (.lo node) (.lo at))
+        (set! (.hi node) (.hi at))
+        (set! (.source node) (.source at))
+        (alloc/box! (syntax-heap) Sexp node))))
+
+(defn make-symbol [(name (slice u8)) (at (ptr Sexp))] (-> (ptr Sexp))
+  (located (rd/KSym (syntax-owned name)) at))
+(defn make-keyword [(name (slice u8)) (at (ptr Sexp))] (-> (ptr Sexp))
+  (located (rd/KKw (syntax-owned name)) at))
+(defn make-int [(n i64) (at (ptr Sexp))] (-> (ptr Sexp)) (located (rd/KInt n) at))
+(defn make-string [(t (slice u8)) (at (ptr Sexp))] (-> (ptr Sexp)) (located (rd/KStr (syntax-owned t)) at))
+
+;;; T as syntax holds it: syntax is no region's (it lives as long as the
+;;; compiler does), so text a region, or an arena, holds is copied to where
+;;; syntax goes.
+(defn syntax-owned [(t (slice u8))] (-> (slice u8))
+  (if (or (> (region/depth-of (primitive/cast i64 (data t))) 0) (heap-arena?))
+      (copy-text-into (syntax-heap) t)
+      t))
+
+(defn make-sequence [(items (List (ptr Sexp))) (vector bool) (at (ptr Sexp))] (-> (ptr Sexp))
+  ;; Exactly as long as it is: syntax lives as long as the compiler does.
+  (let [(mut out) (ArrayList::new [Sexp] (syntax-heap))]
+    (reserve! (mut out) (len (load (.items items))))
+    (for item (slice (load (.items items))) (push! (mut out) (load item)))
+    (let [boxed (alloc/box! (syntax-heap) (ArrayList Sexp) (load out))]
+      (located (if vector (rd/KVec boxed) (rd/KList boxed)) at))))
+
+;;; OF with ITEMS for its elements, a list or vector: the same node, its parts
+;;; made again -- its place, provenance, hygiene and identity kept.
+(defn remade-sequence [(items (List (ptr Sexp))) (vector bool) (of (ptr Sexp))] (-> (ptr Sexp))
+  (let [(mut out) (ArrayList::new [Sexp] (syntax-heap))]
+    (reserve! (mut out) (len (load (.items items))))
+    (for item (slice (load (.items items))) (push! (mut out) (load item)))
+    (let [boxed (alloc/box! (syntax-heap) (ArrayList Sexp) (load out))
+          (mut node) (load of)]
+      (set! (.kind node) (if vector (rd/KVec boxed) (rd/KList boxed)))
+      (alloc/box! (syntax-heap) Sexp node))))
+
+;;; ITEMS's elements as a list or vector placed where AT is, sharing ITEMS's
+;;; storage when it has its own: a syntax node's items never change once it
+;;; is made. None when ITEMS is a view of another list's.
+(defn share-sequence [(items (ptr Sexp)) (vector bool) (at (ptr Sexp))] (-> (Option (ptr Sexp)))
+  (match (.kind items)
+    (rd/KList [xs] (Some (located (if vector (rd/KVec xs) (rd/KList xs)) at)))
+    (rd/KVec [xs] (Some (located (if vector (rd/KVec xs) (rd/KList xs)) at)))
+    (_ (None))))
+
+;;; Items LO..HI of the list or vector ITEMS, as a list placed where AT is
+;;; that shares ITEMS's storage: each of its items is the very node ITEMS
+;;; holds, so what is recorded of one by its address is of the other.
+(defn share-window [(items (ptr Sexp)) (lo i64) (hi i64) (at (ptr Sexp))] (-> (ptr Sexp))
+  (let [xs (rd/sexp-items items)]
+    (when (or (< lo 0) (or (> hi (len (load xs))) (> lo hi)))
+      (panic "share-window: the window is not within the list"))
+    (let [window (alloc/box! (syntax-heap) (ArrayList Sexp) (load xs))]
+      (set! (.data window) (primitive/index (.data xs) lo))
+      (set! (.len window) (- hi lo))
+      (set! (.cap window) (- hi lo))
+      (located (rd/KList window) at))))
+
+;;; ---- promoting what a metaprogram returns ----------------------------------------
+;;; A metaprogram's scratch memory lasts until it returns; what it returns is
+;;; promoted into the compiler's: every node, item array and text of the
+;;; syntax that lies in one of the N scratch ranges [lo, hi) at RANGES (2N
+;;; words) is copied to the heap. Syntax outside them is fixed up in place.
+
+(defn in-scratch? [(address i64) (ranges (ptr i64)) (n i64)] (-> bool)
+  (let [(mut found) false]
+    (for i (range 0 n)
+      (when (and (>= address (load (primitive/index ranges (* 2 i))))
+                 (< address (load (primitive/index ranges (+ (* 2 i) 1)))))
+        (set! found true)))
+    found))
+
+;;; Where syntax promoted out of a scratch goes: the heap, or while a transform
+;;; pass keeps what its metaprograms return in a scratch of its own (process-
+;;; wide word 5 is set; meta.loom: scratch_end), that scratch.
+(defn promotion-heap [] (-> (dyn Allocator)) (if (> (word 5) 0) (syntax-heap) (heap)))
+
+;;; T, in the heap when it is scratch's or a region's (text the compiler
+;;; handed the metaprogram): syntax outlives both.
+(defn promote-text [(t (slice u8)) (ranges (ptr i64)) (n i64)] (-> (slice u8))
+  (if (and (> (len t) 0)
+           (or (in-scratch? (primitive/cast i64 (data t)) ranges n)
+               (> (region/depth-of (primitive/cast i64 (data t))) 0)))
+      (copy-text-into (promotion-heap) t)
+      t))
+
+;;; T's bytes copied into the heap (heap).
+(defn heap-text [(t (slice u8))] (-> (slice u8)) (copy-text-into (heap) t))
+
+;;; T's bytes copied into what A allocates.
+(defn copy-text-into [(a (dyn Allocator)) (t (slice u8))] (-> (slice u8))
+  (match (alloc/alloc-bytes a (if (= (len t) 0) 1 (len t)) 1)
+    (Some [out]
+          (let [b (data out)]
+            (for i (range 0 (len t)) (store! (primitive/index b i) (get t i)))
+            (slice::new b (len t))))
+    (None [] (panic "loom.rt: no memory for syntax's text"))))
+
+;;; ITEMS's elements, in the heap when ITEMS or its storage is scratch.
+(defn promote-items [(xs (ptr (ArrayList Sexp))) (ranges (ptr i64)) (n i64)] (-> (ptr (ArrayList Sexp)))
+  (if (or (in-scratch? (primitive/cast i64 xs) ranges n)
+          (in-scratch? (primitive/cast i64 (.data xs)) ranges n))
+      (let [(mut out) (ArrayList::new [Sexp] (promotion-heap))]
+        (reserve! (mut out) (len (load xs)))
+        (for i (range 0 (len (load xs))) (push! (mut out) (get (load xs) i)))
+        (let [boxed (alloc/box! (promotion-heap) (ArrayList Sexp) (load out))]
+          (for i (range 0 (len (load boxed))) (promote-node! (elem boxed i) ranges n))
+          boxed))
+      (do (for i (range 0 (len (load xs))) (promote-node! (elem xs i) ranges n))
+          xs)))
+
+;;; A view or a joined list, laid out as a plain list in the heap.
+(defn flatten-items [(node (ptr Sexp)) (ranges (ptr i64)) (n i64)] (-> (ptr (ArrayList Sexp)))
+  (let [(mut out) (ArrayList::new [Sexp] (promotion-heap))
+        count (rd/sexp-count node)]
+    (reserve! (mut out) count)
+    (for i (range 0 count) (push! (mut out) (load (rd/sexp-nth node i))))
+    (let [boxed (alloc/box! (promotion-heap) (ArrayList Sexp) (load out))]
+      (for i (range 0 (len (load boxed))) (promote-node! (elem boxed i) ranges n))
+      boxed)))
+
+;;; NODE's own pointers fixed up in place.
+(defn promote-node! [(node (ptr Sexp)) (ranges (ptr i64)) (n i64)] (-> void)
+  (match (.kind node)
+    (rd/KSym [s] (set! (.kind node) (rd/KSym (promote-text s ranges n))))
+    (rd/KKw [s] (set! (.kind node) (rd/KKw (promote-text s ranges n))))
+    (rd/KStr [s] (set! (.kind node) (rd/KStr (promote-text s ranges n))))
+    (rd/KCStr [s] (set! (.kind node) (rd/KCStr (promote-text s ranges n))))
+    (rd/KList [xs] (set! (.kind node) (rd/KList (promote-items xs ranges n))))
+    (rd/KVec [xs] (set! (.kind node) (rd/KVec (promote-items xs ranges n))))
+    (rd/KView [_] (set! (.kind node) (rd/KList (flatten-items node ranges n))))
+    (rd/KSeg [_] (set! (.kind node) (rd/KList (flatten-items node ranges n))))
+    (_ 0))
+  0)
+
+;;; S promoted: a copy when S itself is scratch.
+(defn promote-syntax [(s (ptr Sexp)) (ranges (ptr i64)) (n i64)] (-> (ptr Sexp))
+  (if (null? s)
+      s
+      (let [out (if (in-scratch? (primitive/cast i64 s) ranges n) (alloc/box! (promotion-heap) Sexp (load s)) s)]
+        (promote-node! out ranges n)
+        out)))
+
+;;; The source text of a node, as Coil prints it.
+(defn syntax-text [(s (ptr Sexp))] (-> (slice u8))
+  (let [out (text-builder)]
+    (write-syntax! out s)
+    (finish-text out)))
+
+(defn write-syntax! [(out (ptr StrBuf)) (s (ptr Sexp))] (-> void)
+  (match (.kind (load s))
+    (rd/KInt [v] (add-int out v))
+    (rd/KFloat [_] (write-source! out s))
+    (rd/KSym [t] (add-text out t))
+    (rd/KKw [t] (do (add-text out ":") (add-text out t)))
+    (rd/KStr [t] (do (add-text out "\"") (add-text out t) (add-text out "\"")))
+    (rd/KCStr [t] (do (add-text out "c\"") (add-text out t) (add-text out "\"")))
+    (_ (if (or (rd/sexp-list? s) (rd/sexp-vec? s))
+           (let [vector (rd/sexp-vec? s)]
+             (add-text out (if vector "[" "("))
+             (for i (range 0 (rd/sexp-count s))
+               (when (> i 0) (add-text out " "))
+               (write-syntax! out (rd/sexp-nth s i)))
+             (add-text out (if vector "]" ")")))
+           (add-text out "<syntax>"))))
+  0)
+
+;;; A list holding V, the start of a list literal.
+(defn list-of [(T Kept)] [(v T)] (-> (List T)) (push (new-list [T]) v))
+
+;;; The forms of a parsed file, as a list of syntax.
+(defn syntax-array-items [(items (ptr (ArrayList Sexp)))] (-> (List (ptr Sexp)))
+  (let [out (new-list [(ptr Sexp)])]
+    (for i (range 0 (len (load items)))
+      (push out (primitive/index (load (primitive/field items data)) i)))
+    out))
+
+;;; Parse Coil text read from SOURCE into its top-level forms.
+;;; ---- what a read works with ----------------------------------------------------
+;;; What the reader works with while it reads (its tokens, its parser's
+;;; frames) is wanted only until the forms are made, and costs about as much
+;;; as they do: it comes from an arena kept for reads, taken by one read at a
+;;; time (another at the same time has one of its own), and emptied after each.
+(defstruct ReadScratch [(arena i64)])
+(defn read-scratch [] (-> (ptr ReadScratch)) (primitive/alloc-static ReadScratch))
+
+(defn read-scratch-take! [] (-> (ptr HeapArena))
+  (let [a (atomic/xchg (field (read-scratch) arena) 0)]
+    (if (= a 0) (new-heap-arena) (primitive/cast (ptr HeapArena) a))))
+
+(defn read-scratch-give! [(a (ptr HeapArena))] (-> void)
+  (heap-arena-empty! a)
+  (when (!= (atomic/cas (field (read-scratch) arena) 0 (primitive/cast i64 a)) 0)
+    (heap-arena-free! (primitive/cast i64 a)))
+  (do))
+
+;;; SRC's forms (from SOURCE) read with CONFIG: the forms, and the text of
+;;; their literals, in the heap; what reading them took, given back. An
+;;; atom's text is a slice of SRC, so SRC is kept as long as syntax is
+;;; (syntax-owned): a region's text would be gone with the region.
+(defn read-with-scratch [(text (slice u8)) (source i64) (config rd/ReaderConfig)]
+  (-> (Result (ptr (ArrayList Sexp)) Diag))
+  (let [src (syntax-owned text)
+        scratch (read-scratch-take!)
+        read (rd/read-all-scratch (heap) (primitive/make-dyn alloc/Allocator scratch) src source config)]
+    (read-scratch-give! scratch)
+    read))
+
+(defn read-forms [(text (slice u8)) (source i64)] (-> (Result (List (ptr Sexp)) Diag))
+  (match (read-with-scratch text source (rd/default-reader-config))
+    (Ok [items] (Ok (syntax-array-items items)))
+    (Err [d] (Err d))))
+
+;;; TEXT's forms, as read-forms reads them, and the line directives it holds
+;;; (`;#line "FILE" LINE:COL`, coil.reader's LineDirective), in order, pushed
+;;; onto DIRS: each, and its name, in the heap, as the origins made of them
+;;; last as long as the source they place.
+(defn read-forms-located [(text (slice u8)) (source i64) (dirs (List (ptr rd/LineDirective)))]
+  (-> (Result (List (ptr Sexp)) Diag))
+  (read-forms-located-with text source -1 -1 dirs))
+
+;;; `read-forms-located`, with UNQUOTE and SPLICE as the reader's unquote and
+;;; unquote-splicing characters, or the reader's own when UNQUOTE is -1. The
+;;; forms are slices of TEXT, which must last as long as they do.
+(defn read-forms-located-with [(text (slice u8)) (source i64) (unquote i64) (splice i64)
+                               (dirs (List (ptr rd/LineDirective)))]
+  (-> (Result (List (ptr Sexp)) Diag))
+  (let [(mut config) (rd/default-reader-config)
+        src (syntax-owned text)
+        scratch (read-scratch-take!)
+        work (primitive/make-dyn alloc/Allocator scratch)
+        (mut found) (ArrayList::new [rd/LineDirective] work)]
+    (when (>= unquote 0)
+      (set! (.unquote config) unquote)
+      (set! (.alternate-unquote config) -1)
+      (set! (.unquote-splicing config) splice))
+    (let [read (rd/read-all-located (heap) work src source config (mut found))]
+      (for i (range 0 (len found))
+        (let [d (get found i)
+              (mut kept) d]
+          (set! (.name kept) (heap-text (.name d)))
+          (push dirs (alloc/box! (heap) rd/LineDirective kept))))
+      (read-scratch-give! scratch)
+      (match read
+        (Ok [items] (Ok (syntax-array-items items)))
+        (Err [e] (Err e))))))
+
+;;; TEXT's forms read with UNQUOTE and SPLICE as the reader's unquote and
+;;; unquote-splicing characters, or the reader's own when UNQUOTE is -1. The
+;;; forms are read from a copy of TEXT, which they keep.
+(defn read-forms-with [(text (slice u8)) (unquote i64) (splice i64)] (-> (Result (List (ptr Sexp)) Diag))
+  (let [(mut config) (rd/default-reader-config)
+        (mut kept) (ArrayList::new [u8] (heap))]
+    (for b text (push! (mut kept) b))
+    (when (>= unquote 0)
+      (set! (.unquote config) unquote)
+      (set! (.alternate-unquote config) -1)
+      (set! (.unquote-splicing config) splice))
+    (match (read-with-scratch (slice kept) -1 config)
+      (Ok [items] (Ok (syntax-array-items items)))
+      (Err [d] (Err d)))))
+
+(defn syntax-float? [(s (ptr Sexp))] (-> bool) (rd/sexp-float? s))
+(defn syntax-cstring? [(s (ptr Sexp))] (-> bool)
+  (match (.kind (load s)) (rd/KCStr [_] true) (_ false)))
+(defn syntax-cstring [(s (ptr Sexp))] (-> (slice u8))
+  (match (.kind (load s)) (rd/KCStr [t] t) (_ (panic "not a C string"))))
+(defn syntax-float-bits [(s (ptr Sexp))] (-> i64)
+  (match (.kind (load s)) (rd/KFloat [b] b) (_ (panic "not a float"))))
+(defn syntax-id [(s (ptr Sexp))] (-> i64) (.node-id s))
+;;; The last identity a node was given: a node made after now has a greater one.
+(defn syntax-id-mark [] (-> i64) (load (field (rd/node-id-cell) n)))
+;;; S given an identity of its own, as a node made now is: its kind, place and
+;;; hygiene kept.
+(defn renew-syntax-id! [(s (ptr Sexp))] (-> void)
+  (set! (.node-id s) (rd/next-node-id))
+  0)
+
+;;; The value a pointer points to.
+(defn deref [T] [(p (ptr T))] (-> T) (load p))
+
+
+
+;;; BYTES bytes at ADDRESS + OFFSET, as an integer extended as SIGNED says.
+(defn peek [(address i64) (offset i64) (bytes i64) (signed bool)] (-> i64)
+  (let [p (primitive/cast (ptr u8) (+ address offset))]
+    (cond (= bytes 1) (if signed (cast i64 (load (primitive/cast (ptr i8) p))) (cast i64 (load p)))
+          (= bytes 2) (if signed (cast i64 (load (primitive/cast (ptr i16) p))) (cast i64 (load (primitive/cast (ptr u16) p))))
+          (= bytes 4) (if signed (cast i64 (load (primitive/cast (ptr i32) p))) (cast i64 (load (primitive/cast (ptr u32) p))))
+          :else (load (primitive/cast (ptr i64) p)))))
+
+(defn make-float [(bits i64) (at (ptr Sexp))] (-> (ptr Sexp)) (located (rd/KFloat bits) at))
+
+;;; Whether an optional answer is there.
+(defn some? [T] [(o (Option T))] (-> bool)
+  (match o (Some [_] true) (None [] false)))
+
+;;; N zeroed words of the heap, as an address: room for a value code the
+;;; compiler runs stores into.
+(defn zeroed-words [(n i64)] (-> i64)
+  (let [p (primitive/cast (ptr i64) (alloc/malloc (* n 8)))]
+    (for i (range 0 n) (store! (primitive/index p i) 0))
+    (primitive/cast i64 p)))
+
+;;; Word I of the storage at P set to V: how the compiler fills a value a
+;;; metaprogram's host call writes into.
+(defn put-word! [(p (ptr i64)) (i i64) (v i64)] (-> void)
+  (store! (primitive/index p i) v))
+
+;;; A Coil ArrayList's elements as a slice.
+(defn array-slice [T] [(xs (ArrayList T))] (-> (slice T)) (slice xs))
+
+;;; A Coil ArrayList copied into a Loom list.
+(defn from-array [(T Kept)] [(xs (ArrayList T))] (-> (List T))
+  (let [out (new-list [T])]
+    (for x (slice xs) (push out x))
+    out))
+
+;;; A Coil ArrayList the heap gave, as a Loom list: its storage is the list's,
+;;; not copied, and goes with it (release).
+(defn adopt-array [(T Kept)] [(xs (ArrayList T))] (-> (List T))
+  (let [out (new-list [T])]
+    (store! (.items out) xs)
+    ;; Made in the process while regions are suspended: what its elements
+    ;; reach in one is remembered, as pushing each would have.
+    (when (region/suspended?)
+      (for i (range 0 (len xs)) (region/element-written! (primitive/cast i64 (.items out)) i)))
+    out))
+
+;;; Values made in the process until regions-resume!, whatever regions are
+;;; open (loom.region: suspend!).
+(defn regions-suspend! [] (-> i64) (region/suspend!))
+(defn regions-resume! [(token i64)] (-> void) (region/resume! token))
+
+;;; A line on standard error.
+(defn print-error [(t (slice u8))] (-> void)
+  (eprintln "{}" t)
+  0)
+
+;;; Text on standard output, as it is.
+(defn print-text [(t (slice u8))] (-> void)
+  (print "{}" t)
+  0)
+
+;;; Text on standard error, as it is.
+(defn print-error-text [(t (slice u8))] (-> void)
+  (eprint "{}" t)
+  0)
+
+;;; A line on standard output.
+(defn print-line [(t (slice u8))] (-> void)
+  (println "{}" t)
+  0)
+
+;;; The bits of an f32 holding the value of the f64 whose bits are BITS.
+(defn f64-bits-to-f32-bits [(bits i64)] (-> i64)
+  (let [(mut word) bits
+        d (load (primitive/cast (ptr f64) (mut word)))
+        (mut single) (cast f32 d)]
+    (cast i64 (load (primitive/cast (ptr u32) (mut single))))))
+
+;;; The bits of an f64 holding the value of the f32 whose bits are BITS.
+(defn f32-bits-to-f64-bits [(bits i64)] (-> i64)
+  (let [(mut word) (cast u32 bits)
+        s (load (primitive/cast (ptr f32) (mut word)))
+        (mut double) (cast f64 s)]
+    (load (primitive/cast (ptr i64) (mut double)))))
+
+;;; One process-wide word, for state that code called from outside (a
+;;; metaprogram's host calls) reaches without being handed it.
+(def GLOBAL (coil.var/var-static i64 0))
+(defn global [] (-> i64) (get GLOBAL))
+(defn set-global [(v i64)] (-> void) (set GLOBAL v) 0)
+
+;;; Process-wide words by number, 0 to 15, as GLOBAL is: state code reaches
+;;; without being handed it, such as a mode the compiler is in.
+(defn words [] (-> (ptr i64)) (primitive/cast (ptr i64) (primitive/alloc-static (array i64 16))))
+(defn word [(i i64)] (-> i64)
+  (when (or (< i 0) (>= i 16)) (panic "process-wide word {} is not one of 0 to 15" i))
+  (load (primitive/index (words) i)))
+(defn set-word [(i i64) (v i64)] (-> void)
+  (when (or (< i 0) (>= i 16)) (panic "process-wide word {} is not one of 0 to 15" i))
+  (store! (primitive/index (words) i) v))
+
+(extern loom.rt.exit-process :as "exit" :cc (cc/C) [i32] (-> never))
+(defn exit [(status i64)] (-> never) (loom.rt.exit-process (cast i32 status)))
+
+;;; A Loom list's elements as a Coil ArrayList, sharing them.
+(defn array-of [T] [(xs (List T))] (-> (ArrayList T)) (load (.items xs)))
+
+;;; ---- tables of answers, for tabled relations ------------------------------------
+;;; A query's state is 0 when unknown, 1 while it is being answered and 2 once
+;;; its answer, a boxed value, is kept.
+(defstruct Memo [(states (ptr (HashMap (slice u8) i64))) (values (ptr (HashMap (slice u8) i64)))])
+(def MEMO (coil.var/var-static i64 0))
+
+(defn memo [] (-> (ptr Memo))
+  (when (= (get MEMO) 0) (set MEMO (primitive/cast i64 (memo-tables))))
+  (primitive/cast (ptr Memo) (get MEMO)))
+
+;;; Empty tables, the process's own: never in an arena open when they are
+;;; made (a table made in one was gone with it, the next query reading freed
+;;; memory).
+(defn memo-tables [] (-> (ptr Memo))
+  (alloc/box! (malloc-allocator) Memo
+              (Memo :states (alloc/box! (malloc-allocator) (HashMap (slice u8) i64)
+                                        (HashMap::new [(slice u8) i64] (malloc-allocator) (str/keyops)))
+                    :values (alloc/box! (malloc-allocator) (HashMap (slice u8) i64)
+                                        (HashMap::new [(slice u8) i64] (malloc-allocator) (str/keyops))))))
+
+;;; Every table forgotten: the answers were another compilation's, whose
+;;; types and declarations the next one does not share, or an arena's, gone.
+;;; The tables themselves are given back.
+(defn memo-reset! [] (-> void)
+  (when (!= (get MEMO) 0)
+    (let [m (primitive/cast (ptr Memo) (get MEMO))]
+      (free! (.states m))
+      (free! (.values m))
+      (alloc/destroy [(HashMap (slice u8) i64)] (malloc-allocator) (.states m))
+      (alloc/destroy [(HashMap (slice u8) i64)] (malloc-allocator) (.values m))
+      (alloc/destroy [Memo] (malloc-allocator) m)))
+  (set MEMO (primitive/cast i64 (memo-tables))))
+
+;;; How many queries the tables hold: whether a piece of work asked new ones.
+;;; Asking makes no tables: the partitions' threads ask it together.
+(defn memo-size [] (-> i64)
+  (if (= (get MEMO) 0) 0 (len (.states (primitive/cast (ptr Memo) (get MEMO))))))
+
+;;; TABLE and KEY as one text, in a buffer every call reuses (its tables copy
+;;; a key they keep): valid until the next call.
+(defstruct MemoKeyBuffer [(buf (ptr StrBuf))])
+(defn memo-key-buffer [] (-> (ptr MemoKeyBuffer)) (primitive/alloc-static MemoKeyBuffer))
+(defn memo-key [(table (slice u8)) (key (slice u8))] (-> (slice u8))
+  (let [kb (memo-key-buffer)]
+    (when (= (primitive/cast i64 (.buf kb)) 0)
+      (set! (.buf kb) (alloc/box! (malloc-allocator) StrBuf (StrBuf::new (malloc-allocator)))))
+    (let [b (.buf kb)]
+      (set! (.len (.bytes b)) 0)
+      (push-str! b table)
+      (push! (primitive/field b bytes) (: 0 u8))
+      (push-str! b key)
+      (slice (.bytes b)))))
+
+;;; ---- a tabled query's key, made in scratch ------------------------------------
+;;; A tabled relation's key is text made of its arguments (a type's identity,
+;;; a name), wanted only to look its answer up. It is made in a scratch arena
+;;; of this thread's, given back once the answer is found, and copied out only
+;;; when the answer is still to be computed and kept. Queries nest (a key made
+;;; within another's, an answer computed while a key is made): each frame takes
+;;; from the scratch above the one before it, and an answer is computed, and
+;;; kept, where the outermost query's caller allocates.
+(defstruct KeyFrame [(before i64) (chunks i64) (chunk (ptr u8)) (used i64) (cap i64)])
+(defstruct KeyScratch [(arena (ptr HeapArena)) (frames (ArrayList KeyFrame))])
+(def KEY-SCRATCH (coil.var/var-static i64 0))
+
+(defn key-scratch [] (-> (ptr KeyScratch))
+  (when (= (get KEY-SCRATCH) 0)
+    (let [arena (alloc/box! (malloc-allocator) HeapArena
+                            (HeapArena :chunk (primitive/cast (ptr u8) 0) :used 0 :cap 0
+                                       :chunks (ArrayList::new [(ptr u8)] (malloc-allocator))
+                                       :sizes (ArrayList::new [i64] (malloc-allocator))
+                                       :owner (thread/current-id) :before 0))]
+      (set KEY-SCRATCH (primitive/cast i64 (alloc/box! (malloc-allocator) KeyScratch
+                                                       (KeyScratch :arena arena
+                                                                   :frames (ArrayList::new [KeyFrame] (malloc-allocator))))))))
+  (primitive/cast (ptr KeyScratch) (get KEY-SCRATCH)))
+
+;;; A key is made from here on in the scratch: its frame's depth, or 0 when
+;;; the scratch is another thread's, busy, and the key is made where
+;;; everything else is.
+(defn key-scratch-begin! [] (-> i64)
+  ;; The tables are the heap's: made before any key is made in scratch.
+  (memo)
+  (memo-key "" "")
+  (let [ks (key-scratch)
+        a (.arena ks)]
+    (if (and (> (len (.frames ks)) 0) (!= (.owner (load a)) (thread/current-id)))
+        0
+        (do
+          (store! (field a owner) (thread/current-id))
+          (push! (field ks frames)
+                 (KeyFrame :before (arena-slot) :chunks (len (.chunks (load a))) :chunk (.chunk (load a))
+                           :used (.used (load a)) :cap (.cap (load a))))
+          (set-arena-slot! (primitive/cast i64 a))
+          (len (.frames ks))))))
+
+;;; Frame DEPTH given back: the scratch as it was when the frame began, and
+;;; allocation where it was.
+(defn key-scratch-end! [(depth i64)] (-> void)
+  (when (> depth 0)
+    (let [ks (key-scratch)
+          a (.arena ks)
+          f (get (.frames ks) (- depth 1))
+          chunks (field a chunks)
+          sizes (field a sizes)
+          ;; The first chunk is kept for the next key, empty.
+          first (and (= (.chunks f) 0) (> (len chunks) 0))
+          keep (if first 1 (.chunks f))]
+      (for i (range keep (len chunks)) (loom.rt.c-munmap (get chunks i) (get sizes i)))
+      (set! (.len chunks) keep)
+      (set! (.len sizes) keep)
+      (if first
+          (do (store! (field a chunk) (get chunks 0))
+              (store! (field a used) 0)
+              (store! (field a cap) (get sizes 0)))
+          (do (store! (field a chunk) (.chunk f))
+              (store! (field a used) (.used f))
+              (store! (field a cap) (.cap f))))
+      (set! (.len (field ks frames)) (- depth 1))
+      (set-arena-slot! (.before f))))
+  (do))
+
+;;; KEY, made in frame DEPTH, kept: copied where the outermost query's caller
+;;; allocates, where its answer is computed, and the frame given back.
+(defn key-scratch-keep! [(depth i64) (key (slice u8))] (-> (slice u8))
+  (if (= depth 0)
+      key
+      (let [ks (key-scratch)
+            base (.before (get (.frames ks) 0))]
+        (set-arena-slot! base)
+        (let [b (text-builder)]
+          (add-text b key)
+          (let [kept (finish-text b)]
+            (key-scratch-end! depth)
+            (set-arena-slot! base)
+            kept)))))
+
+;;; An answer computed: a key being made around its query is made in the
+;;; scratch again.
+(defn key-scratch-resume! [] (-> void)
+  (let [ks (key-scratch)
+        a (.arena ks)]
+    (when (and (> (len (.frames ks)) 0) (= (.owner (load a)) (thread/current-id)))
+      (set-arena-slot! (primitive/cast i64 a))))
+  (do))
+
+(defn memo-state [(table (slice u8)) (key (slice u8))] (-> i64)
+  (match (get (load (.states (memo))) (memo-key table key)) (Some [s] s) (None [] 0)))
+
+(defn memo-begin! [(table (slice u8)) (key (slice u8))] (-> void)
+  (set! (.states (memo)) (memo-key table key) 1))
+
+(defn memo-end! [(table (slice u8)) (key (slice u8)) (value i64)] (-> void)
+  (let [k (memo-key table key)]
+    (set! (.states (memo)) k 2)
+    (set! (.values (memo)) k value)))
+
+(defn memo-value [(table (slice u8)) (key (slice u8))] (-> i64)
+  (match (get (load (.values (memo))) (memo-key table key)) (Some [v] v) (None [] 0)))
+
+(extern rt-strtod :as "strtod" :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f64))
+(extern rt-free :as "free" :cc (cc/C) [(ptr i8)] (-> void))
+
+;;; The double TEXT writes, as C reads it, by its bits.
+(defn text-float-bits [(t (slice u8))] (-> i64)
+  (let [buf (primitive/cast (ptr u8) (alloc/malloc (+ (len t) 1)))]
+    (for i (range 0 (len t)) (store! (primitive/index buf i) (get t i)))
+    (store! (primitive/index buf (len t)) (: 0 u8))
+    (let [(mut x) (rt-strtod (primitive/cast (ptr i8) buf) (primitive/cast (ptr (ptr i8)) 0))]
+      (rt-free (primitive/cast (ptr i8) buf))
+      (load (primitive/cast (ptr i64) (mut x))))))
+
+;;; S as Coil source the reader reads back as S: integers, floats as their
+;;; shortest exact decimal, strings escaped, keywords, symbols, and lists and
+;;; vectors of them.
+(defn syntax-source [(s (ptr Sexp))] (-> (slice u8))
+  (let [out (text-builder)]
+    (write-source! out s)
+    (finish-text out)))
+
+(defn write-source! [(out (ptr StrBuf)) (s (ptr Sexp))] (-> void)
+  (match (.kind (load s))
+    (rd/KInt [v] (add-int out v))
+    (rd/KFloat [bits]
+      (let [(mut word) bits]
+        (write-float-source! out (load (primitive/cast (ptr f64) (mut word))))))
+    (rd/KSym [t] (add-text out t))
+    (rd/KKw [t] (do (add-text out ":") (add-text out t)))
+    (rd/KStr [t] (write-source-string! out t))
+    (rd/KCStr [t] (do (add-text out "c") (write-source-string! out t)))
+    (_ (if (or (rd/sexp-list? s) (rd/sexp-vec? s))
+           (let [vector (rd/sexp-vec? s)]
+             (add-text out (if vector "[" "("))
+             (for i (range 0 (rd/sexp-count s))
+               (when (> i 0) (add-text out " "))
+               (write-source! out (rd/sexp-nth s i)))
+             (add-text out (if vector "]" ")")))
+           (panic "code-source: a node with no source form"))))
+  0)
+
+;;; A float literal's source, as the reference writes one (parser.coil:
+;;; f64-debug): the shortest text that reads back as X, positional for
+;;; 1e-4 <= |X| < 1e16 as the library writes it, else a significand and an
+;;; exponent, a significand of one digit without ".0" (1e-10, 1.5e-7). Any
+;;; NaN is NaN.
+(defn write-float-source! [(out (ptr StrBuf)) (x f64)] (-> void)
+  (if (primitive/fcmp-ne x x)
+      (add-text out "NaN")
+      (let [t (text-builder)
+            (mut w) (primitive/zeroed Writer)]
+        (fmtlib/write-f64-shortest (StrBuf::writer (mut w) t) x)
+        (let [s (finish-text t)
+              (mut e) 0]
+          (while (and (< e (len s)) (!= (get s e) (: 101 u8))) (set! e (+ e 1)))
+          (if (and (< e (len s)) (>= e 3) (= (get s (- e 1)) (: 48 u8)) (= (get s (- e 2)) (: 46 u8)))
+              (do (add-text out (slice-text s 0 (- e 2))) (add-text out (slice-text s e (len s))))
+              (add-text out s))
+          (release-text s))))
+  (do))
+
+(defn write-source-string! [(out (ptr StrBuf)) (t (slice u8))] (-> void)
+  (add-text out "\"")
+  (for b t
+    (let [c (cast i64 b)]
+      (cond (= c 34) (add-text out "\\\"")
+            (= c 92) (add-text out "\\\\")
+            (= c 10) (add-text out "\\n")
+            (= c 13) (add-text out "\\r")
+            (= c 9) (add-text out "\\t")
+            (= c 0) (add-text out "\\0")
+            (or (< c 32) (= c 127))
+              (do (add-text out "\\x")
+                  (add-byte out (get "0123456789abcdef" (>> c 4)))
+                  (add-byte out (get "0123456789abcdef" (& c 15)))
+                  (add-text out ";"))
+            :else (add-byte out b))))
+  (add-text out "\"")
+  0)
+
+;;; A package's Coil.toml, read by the library's manifest parser (which
+;;; reports a mistake in it and stops).
+(defn manifest-read [(text (slice u8))] (-> (ptr project/Manifest))
+  (project/parse-manifest (heap) text))
+
+;;; TEXT as a manifest, or the first mistake in it, said as a command would
+;;; say it but not said: what a process that outlives the mistake reads (a JIT
+;;; session).
+(defn manifest-read-checked [(text (slice u8))] (-> (Result (ptr project/Manifest) (slice u8)))
+  (let [e (project/manifest-errors)
+        prior (load e)]
+    (store! e (project/ManifestErrors :checked true :failed false :message ""))
+    (let [m (project/parse-manifest (heap) text)
+          failed (.failed e)
+          message (.message e)]
+      (store! e prior)
+      (if failed
+          (Err [(ptr project/Manifest) (slice u8)] message)
+          (Ok [(ptr project/Manifest) (slice u8)] m)))))
+
+;;; A Coil ArrayList behind a pointer, possibly null, as a Loom list.
+(defn array-items [(T Kept)] [(xs (ptr (ArrayList T)))] (-> (List T))
+  (let [out (new-list [T])]
+    (when (!= (primitive/cast i64 xs) 0)
+      (for x (load xs) (push out x)))
+    out))
+
+(defn text-items [(xs (ptr (ArrayList (slice u8))))] (-> (List (slice u8)))
+  (let [out (new-list [(slice u8)])]
+    (when (!= (primitive/cast i64 xs) 0)
+      (for x (load xs) (push out x)))
+    out))
+
+;;; A manifest's [section] mapping, its keys and its values.
+(defn mapping-keys [(xs (ptr (ArrayList project/ManifestMapping)))] (-> (List (slice u8)))
+  (let [out (new-list [(slice u8)])]
+    (when (!= (primitive/cast i64 xs) 0) (for x (load xs) (push out (.key x))))
+    out))
+
+(defn mapping-values [(xs (ptr (ArrayList project/ManifestMapping)))] (-> (List (slice u8)))
+  (let [out (new-list [(slice u8)])]
+    (when (!= (primitive/cast i64 xs) 0) (for x (load xs) (push out (.value x))))
+    out))
+
+;;; A manifest's [native-dependencies] the package itself links (those an
+;;; executable artifact selects are its own): their names, pkg-config
+;;; packages, and flags-commands; each has one of the two.
+(defn native-dep-names [(m (ptr project/Manifest))] (-> (List (slice u8)))
+  (let [out (new-list [(slice u8)])]
+    (when (!= (primitive/cast i64 (.native-deps m)) 0) (for d (load (.native-deps m)) (push out (.name d))))
+    out))
+
+(defn native-dep-pkgs [(m (ptr project/Manifest))] (-> (List (slice u8)))
+  (let [out (new-list [(slice u8)])]
+    (when (!= (primitive/cast i64 (.native-deps m)) 0) (for d (load (.native-deps m)) (push out (.pkg d))))
+    out))
+
+(defn native-dep-commands [(m (ptr project/Manifest))] (-> (List (slice u8)))
+  (let [out (new-list [(slice u8)])]
+    (when (!= (primitive/cast i64 (.native-deps m)) 0) (for d (load (.native-deps m)) (push out (.flags-command d))))
+    out))
+
+;;; A manifest's test suites: how many, and each one's name, whether it
+;;; runs when none is named, its roots and its file suffixes.
+(defn suite-count [(m (ptr project/Manifest))] (-> i64)
+  (if (= (primitive/cast i64 (.suites m)) 0) 0 (len (load (.suites m)))))
+
+(defn suite-name [(m (ptr project/Manifest)) (i i64)] (-> (slice u8)) (.name (get (load (.suites m)) i)))
+
+(defn suite-default? [(m (ptr project/Manifest)) (i i64)] (-> bool) (.is-default (get (load (.suites m)) i)))
+
+(defn suite-roots [(m (ptr project/Manifest)) (i i64)] (-> (List (slice u8)))
+  (text-items (.roots (get (load (.suites m)) i))))
+
+(defn suite-suffixes [(m (ptr project/Manifest)) (i i64)] (-> (List (slice u8)))
+  (text-items (.suffixes (get (load (.suites m)) i))))
+
+;;; A manifest's dependencies: their names, local paths, and git sources.
+(defn dep-names [(m (ptr project/Manifest))] (-> (List (slice u8)))
+  (let [out (new-list [(slice u8)])]
+    (when (!= (primitive/cast i64 (.deps m)) 0) (for d (load (.deps m)) (push out (.name d))))
+    out))
+
+(defn dep-paths [(m (ptr project/Manifest))] (-> (List (slice u8)))
+  (let [out (new-list [(slice u8)])]
+    (when (!= (primitive/cast i64 (.deps m)) 0) (for d (load (.deps m)) (push out (.path d))))
+    out))
+
+(defn dep-gits [(m (ptr project/Manifest))] (-> (List (slice u8)))
+  (let [out (new-list [(slice u8)])]
+    (when (!= (primitive/cast i64 (.deps m)) 0) (for d (load (.deps m)) (push out (.git d))))
+    out))
+
+;;; S and everything in it placed in SOURCE: what a reader made of a file is
+;;; reported in that file, at the place its text put it.
+(defn stamp-source! [(s (ptr Sexp)) (source i64)] (-> void)
+  (rd/stamp-source-node s source)
+  0)
+
+;;; `stamp-source!`, leaving every node whose source is FLOOR or more as it
+;;; is: one located in a source registered since FLOOR was the count.
+(defn stamp-source-below! [(s (ptr Sexp)) (source i64) (floor i64)] (-> void)
+  (when (< (load (field s source)) floor) (store! (field s source) source))
+  (match (load (field s kind))
+    (rd/KList [items] (rd/stamp-source-list-below items source floor))
+    (rd/KVec [items] (rd/stamp-source-list-below items source floor))
+    (rd/KView [dc] (rd/stamp-source-list-below (.items dc) source floor))
+    (rd/KSeg [dc] (rd/stamp-source-list-below (.parts dc) source floor))
+    (_ 0))
+  0)

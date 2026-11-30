@@ -1,0 +1,416 @@
+;;; The object language's compiler: an .object file becomes `write`, the bytes
+;;; of an image and the writer's own sections as a file of that layout.
+;;;
+;;; As the declarative backend's lang/layout.coil does: the blocks are written
+;;; twice, once for their sizes and offsets and once with them; the image's
+;;; symbols are numbered defined first, and a symbol's name starts at `strx`
+;;; in a table of names that begins with one zero byte and gives each name its
+;;; prefix and a zero after it. A relocation's kind is the target's: `kind`
+;;; maps the relocation names its instructions carry to numbers.
+(module object.reader)
+(import "coil.primitive" :as p)
+(import "coil.meta" :as meta)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "langkit.peg" :as peg)
+(import "langkit.reader" :as reader)
+(import "lang.isa" :as isa)
+(import "lang.project" :as project)
+(import "coil.project" :as manifest)
+(import "coil.fs" :as fs)
+(import "object.grammar" :as grammar)
+
+(reader-provider "object.reader" read-object)
+
+;;; What a name in a repetition stands for: a symbol, a relocation or a
+;;; pointer of the image, a section of the writer's, or one of a section's
+;;; relocations (OF: its section's name).
+(defstruct Var [(name (slice u8)) (kind (slice u8)) (of (slice u8))])
+
+(defstruct Cx
+  [(input reader/Input)
+   (tree peg/Tree)
+   (target isa/Spec)
+   (blocks (ArrayList (slice u8)))
+   (element-blocks (ArrayList (slice u8)))
+   (vars (ArrayList Var))
+   (local-first bool)])
+
+(defn kids [(c (mut Cx)) (id i64)] (-> (ArrayList i64)) (peg/children (.tree c) id (meta/expansion-allocator)))
+(defn kid [(c (mut Cx)) (id i64) (n i64)] (-> i64) (reader/child (.input c) (.tree c) id n))
+(defn tag [(c (mut Cx)) (id i64)] (-> (slice u8)) (.tag (get (.nodes (.tree c)) id)))
+;;; A capture's text up to the space after it: a token takes the space (and a
+;;; comment) that follows it.
+(defn text [(c (mut Cx)) (id i64)] (-> (slice u8))
+  (let [t (peg/text (.tree c) id (.text (.input c)))
+        (mut end) (len t)]
+    (for i (range 0 (len t))
+      (let [ch (get t i)]
+        (when (and (= end (len t)) (or (= ch (: 32 u8)) (= ch (: 9 u8)) (= ch (: 10 u8)) (= ch (: 13 u8)) (= ch (: 35 u8))))
+          (set! end i))))
+    (subslice t 0 end)))
+
+;;; A string literal's text, as written.
+(defn raw [(c (mut Cx)) (id i64)] (-> (slice u8)) (peg/text (.tree c) id (.text (.input c))))
+(defn fail [(c (mut Cx)) (id i64) (message (slice u8))] (-> never)
+  (reader/fail (.input c) (.span (get (.nodes (.tree c)) id)) message))
+
+;;; A name of the file as a symbol of the code made from it.
+(defn var-sym [(name (slice u8))] (-> Code) (p/code-symbol (p/code-str "object-" name)))
+
+(defn index-of [(names (ArrayList (slice u8))) (name (slice u8))] (-> i64)
+  (let [(mut found) -1]
+    (for i (range 0 (len names)) (when (and (< found 0) (= (get names i) name)) (set! found i)))
+    found))
+
+(defn var-of [(c (mut Cx)) (id i64)] (-> Var)
+  (let [name (text (mut c) id)
+        (mut found) (Var :name "" :kind "" :of "")]
+    (for v (.vars c) (when (= (.name v) name) (set! found v)))
+    (when (= (len (.kind found)) 0) (fail (mut c) id "no repetition names this"))
+    found))
+
+(defn expect-kind [(c (mut Cx)) (id i64) (kind (slice u8))] (-> Var)
+  (let [v (var-of (mut c) id)]
+    (unless (= (.kind v) kind) (fail (mut c) id (p/code-str "this names a " (.kind v) ", not a " kind)))
+    v))
+
+;;; The file of the module NAME, as the build finds it: the manifest of the
+;;; build names it in [modules], or the manifest of a dependency it has by
+;;; path does.
+(defn module-file [(c (mut Cx)) (context Code) (name (slice u8)) (at i64)] (-> (slice u8))
+  (let [own (meta/read-context-manifest context)
+        (mut found) (in-manifest own name)]
+    (when (= (len found) 0)
+      (let [m (read-manifest own)]
+        (for d (load (.deps m))
+          (when (and (= (len found) 0) (> (len (.path d)) 0))
+            (set! found (in-manifest (p/code-str (project/dir-of own) "/" (.path d) "/Coil.toml") name))))))
+    (when (= (len found) 0) (fail (mut c) at (p/code-str "neither the manifest nor a dependency's names a module " name)))
+    found))
+
+(defn read-manifest [(path (slice u8))] (-> (ptr manifest/Manifest))
+  (manifest/parse-manifest (malloc-allocator) (project/read-file path path)))
+
+;;; The file the manifest at PATH maps NAME to, or "".
+(defn in-manifest [(path (slice u8)) (name (slice u8))] (-> (slice u8))
+  (match (fs/read-file (malloc-allocator) path)
+    (Ok [_] (let [m (read-manifest path)
+                  (mut file) ""]
+              (for e (load (.modules m))
+                (when (= (.key e) name) (set! file (p/code-str (project/dir-of path) "/" (.value e)))))
+              file))
+    (Err [_] "")))
+
+;;; A number as written: decimal, or hexadecimal after 0x.
+(defn number [(t (slice u8))] (-> i64)
+  (let [(mut v) 0
+        hex (and (> (len t) 1) (= (get t 1) (: 120 u8)))]
+    (for i (range (if hex 2 0) (len t))
+      (let [ch (p/cast i64 (get t i))
+            d (cond (and (>= ch 48) (<= ch 57)) (- ch 48)
+                    (and (>= ch 97) (<= ch 102)) (+ (- ch 97) 10)
+                    :else (+ (- ch 65) 10))]
+        (set! v (+ (* v (if hex 16 10)) d))))
+    v))
+
+;;; Where a block's size or offset is: a block of the file by its place, or
+;;; the one made for section X.
+(defn block-slot [(c (mut Cx)) (name-id i64) (of i64)] (-> Code)
+  (let [name (text (mut c) name-id)]
+    (if (= (kid-count (mut c) of) 0)
+        (let [i (index-of (.blocks c) name)]
+          (when (< i 0) (fail (mut c) name-id (if (>= (index-of (.element-blocks c) name) 0)
+                                                    "a block made for each section is named with one: NAME[x]"
+                                                    "no block has this name")))
+          `~i)
+        (let [j (index-of (.element-blocks c) name)
+              x (expect-kind (mut c) (kid (mut c) of 0) "section")]
+          (when (< j 0) (fail (mut c) name-id "no block is made for each section with this name"))
+          `(+ BLOCKS (+ (* ~j object-sections) ~(var-sym (.name x))))))))
+
+(defn kid-count [(c (mut Cx)) (id i64)] (-> i64) (peg/child-count (.tree c) id))
+
+(defn section-of [(v Var)] (-> Code) `(obj/section secs ~(var-sym (if (= (.kind v) "section") (.name v) (.of v)))))
+
+;;; r.kind(branch26: 2, page21: 3, else 0): a number by the relocation's name.
+(defn kind-code [(c (mut Cx)) (id i64)] (-> Code)
+  (let [r (expect-kind (mut c) (kid (mut c) id 0) "relocation")
+        k (p/code-symbol "object-kind")
+        (mut arms) (p/code-list-new)
+        otherwise (kid (mut c) id 2)]
+    (for case (kids (mut c) (kid (mut c) id 1))
+      (let [name (text (mut c) (kid (mut c) case 0))
+            value (expr (mut c) (kid (mut c) case 1))
+            (mut tests) (p/code-list-new)]
+        (for i (range 0 (len (.insts (.target c))))
+          (when (= (.reloc (get (.insts (.target c)) i)) name)
+            (push! (mut tests) `(= ~k ~(+ i 1)))))
+        (when (= (p/code-count (p/code-list-done tests)) 0)
+          (fail (mut c) (kid (mut c) case 0) "the target has no relocation with this name"))
+        (push! (mut arms) `(or false ~@(p/code-list-done tests)))
+        (push! (mut arms) value)))
+    `(let [~k (get (.reloc-op im) ~(var-sym (.name r)))]
+       (cond ~@(p/code-list-done arms)
+             :else ~(if (= (kid-count (mut c) otherwise) 0) `0 (expr (mut c) (kid (mut c) otherwise 0)))))))
+
+;;; v.field: what a name in a repetition has.
+(defn member-code [(c (mut Cx)) (id i64)] (-> Code)
+  (let [v (var-of (mut c) (kid (mut c) id 0))
+        s (var-sym (.name v))
+        field (text (mut c) (kid (mut c) id 1))
+        more-id (kid (mut c) id 2)
+        more (if (= (kid-count (mut c) more-id) 0) "" (text (mut c) (kid (mut c) more-id 0)))
+        kind (.kind v)]
+    (cond
+      (= kind "symbol")
+        (cond (= field "defined") `(>= (get (.defined im) ~s) 0)
+              (= field "local") `(and (>= (get (.defined im) ~s) 0) (= (obj/binding secs ~s) 1))
+              (= field "weak") `(= (obj/binding secs ~s) 2)
+              (= field "value") `(get (.defined im) ~s)
+              (= field "in-data") `(get (.in-data im) ~s)
+              (= field "number") `(get numbers ~s)
+              (= field "strx") `(get strx ~s)
+              :else (fail (mut c) id "a symbol has defined, local, weak, value, in-data, number and strx"))
+      (or (= kind "relocation") (= kind "pointer"))
+        (let [at (if (= kind "relocation") `(.reloc-at im) `(.pointer-at im))
+              to (if (= kind "relocation") `(.reloc-symbol im) `(.pointer-symbol im))]
+          (cond (= field "at") `(get ~at ~s)
+                (and (= field "symbol") (= more "number")) `(get numbers (get ~to ~s))
+                :else (fail (mut c) id "a relocation or pointer has at and symbol.number")))
+      (= kind "section")
+        (cond (= field "flags") `(.flags ~(section-of v))
+              ;; Its place among the writer's own sections, from 0.
+              (= field "index") s
+              :else (fail (mut c) id "a section has name, segment, flags, index and relocs"))
+      :else
+        (let [sec (section-of v)]
+          (cond (= field "at") `(get (.reloc-at ~sec) ~s)
+                (= field "section") `(get (.reloc-section ~sec) ~s)
+                (= field "size") `(get (.reloc-size ~sec) ~s)
+                (= field "addend") `(get (.reloc-addend ~sec) ~s)
+                :else (fail (mut c) id "a section's relocation has at, section, size and addend"))))))
+
+(defn count-code [(c (mut Cx)) (id i64)] (-> Code)
+  (let [inner (kid (mut c) id 0)]
+    (if (= (tag (mut c) inner) "count_relocs_of")
+        (let [v (expect-kind (mut c) (kid (mut c) inner 0) "section")]
+          `(len (.reloc-at ~(section-of v))))
+        (let [what (text (mut c) inner)]
+          (cond (= what "symbols") `(len (.names im))
+                (= what "defined") `defined-count
+                (= what "undefined") `(- (len (.names im)) defined-count)
+                (= what "local") `local-count
+                (= what "external") `(- defined-count local-count)
+                (= what "relocs") `(len (.reloc-at im))
+                (= what "pointers") `(len (.pointer-at im))
+                :else `object-sections)))))
+
+;;; A chain of one operator's level, left to right.
+(defn chain [(c (mut Cx)) (id i64) (fixed (slice u8))] (-> Code)
+  (let [parts (kids (mut c) id)
+        (mut acc) (expr (mut c) (get parts 0))
+        (mut i) 1]
+    (while (< i (len parts))
+      (if (> (len fixed) 0)
+          (do (set! acc `(~(p/code-symbol fixed) ~acc ~(expr (mut c) (get parts i))))
+              (set! i (+ i 1)))
+          (let [op (text (mut c) (get parts i))]
+            (set! acc `(~(p/code-symbol op) ~acc ~(expr (mut c) (get parts (+ i 1)))))
+            (set! i (+ i 2)))))
+    acc))
+
+(defn expr [(c (mut Cx)) (id i64)] (-> Code)
+  (let [t (tag (mut c) id)]
+    (cond
+      (= t "if") `(if ~(expr (mut c) (kid (mut c) id 0)) ~(expr (mut c) (kid (mut c) id 1)) ~(expr (mut c) (kid (mut c) id 2)))
+      (= t "or") (chain (mut c) id "or")
+      (= t "and") (chain (mut c) id "and")
+      (= t "not") `(not ~(expr (mut c) (kid (mut c) id 0)))
+      (= t "compare")
+        (if (= (kid-count (mut c) id) 1)
+            (expr (mut c) (kid (mut c) id 0))
+            (let [op (text (mut c) (kid (mut c) id 1))]
+              `(~(p/code-symbol (if (= op "==") "=" op)) ~(expr (mut c) (kid (mut c) id 0)) ~(expr (mut c) (kid (mut c) id 2)))))
+      (= t "bitor") (chain (mut c) id "|")
+      (= t "bitand") (chain (mut c) id "&")
+      (or (= t "shift") (= t "arith")) (chain (mut c) id "")
+      (= t "int") `~(number (text (mut c) id))
+      (= t "size") `(get sizes ~(block-slot (mut c) (kid (mut c) id 0) (kid (mut c) id 1)))
+      (= t "offset") `(get offsets ~(block-slot (mut c) (kid (mut c) id 0) (kid (mut c) id 1)))
+      (= t "count") (count-code (mut c) id)
+      (= t "bytes_size") `(len (.code im))
+      (= t "kind") (kind-code (mut c) id)
+      (= t "member") (member-code (mut c) id)
+      :else (fail (mut c) id (p/code-str "an expression the object language has no meaning for: " t)))))
+
+(defn pad-code [(c (mut Cx)) (id i64)] (-> Code)
+  (if (= (kid-count (mut c) id) 0) `0 (expr (mut c) (kid (mut c) id 0))))
+
+;;; A repetition's body, its name standing for each element.
+(defn repeat [(c (mut Cx)) (v Var) (over Code) (body i64)] (-> Code)
+  (push! (mut (.vars c)) v)
+  (let [inner (items (mut c) body)]
+    (pop! (mut (.vars c)))
+    `(for ~(var-sym (.name v)) ~over (do ~@inner (do)))))
+
+;;; A block's items, as code that appends to `out`.
+(defn items [(c (mut Cx)) (id i64)] (-> Code)
+  (let [(mut out) (p/code-list-new)]
+    (for item (kids (mut c) id)
+      (let [t (tag (mut c) item)]
+        (push! (mut out)
+          (cond
+            (= t "field")
+              (let [w (text (mut c) (kid (mut c) item 0))]
+                `(~(p/code-symbol (p/code-str "bytes/" w "!")) (mut out) ~(expr (mut c) (kid (mut c) item 1))))
+            (= t "text")
+              (let [what (kid (mut c) item 0)
+                    pad (pad-code (mut c) (kid (mut c) item 1))
+                    wt (tag (mut c) what)]
+                (cond
+                  (= wt "literal") `(bytes/text! (mut out) ~(raw (mut c) (kid (mut c) what 0)) ~pad)
+                  :else
+                    (let [v (var-of (mut c) (kid (mut c) what 0))
+                          s (var-sym (.name v))
+                          field (if (= wt "symbol_name") "name" (text (mut c) (kid (mut c) what 1)))]
+                      (cond
+                        ;; A symbol's name is written with the file's prefix.
+                        (and (= (.kind v) "symbol") (= field "name"))
+                          `(do (bytes/text! (mut out) PREFIX 0) (bytes/text! (mut out) (get (.names im) ~s) ~pad))
+                        (= (.kind v) "section")
+                          (if (= field "name")
+                              `(bytes/text! (mut out) (.name ~(section-of v)) ~pad)
+                              `(bytes/text! (mut out) (.segment ~(section-of v)) ~pad))
+                        :else (fail (mut c) what "text takes a string, a symbol's name, or a section's name or segment")))))
+            ;; Bytes as they are, copied whole.
+            (= t "code") `(let [b (.code im)] (extend! (mut out) (.data b) (len b)))
+            (= t "data") `(let [b (.data im)] (extend! (mut out) (.data b) (len b)))
+            (= t "bytes")
+              (let [v (expect-kind (mut c) (kid (mut c) item 0) "section")]
+                `(let [b (.bytes ~(section-of v))] (extend! (mut out) (.data b) (len b))))
+            (= t "align") `(bytes/align! (mut out) ~(expr (mut c) (kid (mut c) item 0)))
+            (= t "each")
+              (let [name (text (mut c) (kid (mut c) item 0))
+                    over (kid (mut c) item 1)
+                    body (kid (mut c) item 2)]
+                (if (= (tag (mut c) over) "over_relocs_of")
+                    (let [x (expect-kind (mut c) (kid (mut c) over 0) "section")]
+                      (repeat (mut c) (Var :name name :kind "section relocation" :of (.name x))
+                              `(range 0 (len (.reloc-at ~(section-of x)))) body))
+                    (let [what (text (mut c) (kid (mut c) over 0))]
+                      (cond (= what "symbols") (repeat (mut c) (Var :name name :kind "symbol" :of "") `order body)
+                            (= what "relocs") (repeat (mut c) (Var :name name :kind "relocation" :of "")
+                                                      `(range 0 (len (.reloc-at im))) body)
+                            (= what "pointers") (repeat (mut c) (Var :name name :kind "pointer" :of "")
+                                                        `(range 0 (len (.pointer-at im))) body)
+                            :else (repeat (mut c) (Var :name name :kind "section" :of "") `(range 0 object-sections) body)))))
+            :else (fail (mut c) item (p/code-str "a field the object language has no meaning for: " t))))))
+    (p/code-list-done out)))
+
+;;; A block: where it starts and how long it is, at SLOT.
+(defn block-code [(c (mut Cx)) (def i64) (slot Code)] (-> Code)
+  `(do (set! (mut offsets) ~slot (len out))
+       ~@(items (mut c) (kid (mut c) def 1))
+       (set! (mut sizes) ~slot (- (len out) (get offsets ~slot)))))
+
+(defn read-object [(context Code)] (-> Code)
+  (let [input (reader/context context)
+        tree (reader/parse input (grammar/grammar (meta/expansion-allocator)))
+        a (malloc-allocator)
+        (mut c) (Cx :input input :tree tree :target (isa/parse "" "")
+                    :blocks (ArrayList::new [(slice u8)] a) :element-blocks (ArrayList::new [(slice u8)] a)
+                    :vars (ArrayList::new [Var] a) :local-first false)
+        settings (kid (mut c) 0 0)
+        tops (kid (mut c) 0 1)
+        (mut prefix) ""
+        (mut depends) (p/code-list-new)]
+    (for s (kids (mut c) settings)
+      (let [t (tag (mut c) s)]
+        (cond
+          (= t "target")
+            (let [name (text (mut c) (kid (mut c) s 0))
+                  file (module-file (mut c) context name (kid (mut c) s 0))]
+              (set! (.target c) (isa/parse (project/read-file file (.path input)) file))
+              (push! (mut depends) `(depends-on ~file)))
+          (= t "prefix") (set! prefix (raw (mut c) (kid (mut c) s 0)))
+          (= t "local_first") (set! (.local-first c) true)
+          :else 0)))
+    ;; Block names first, so a field may name a block that comes later.
+    (for top (kids (mut c) tops)
+      (if (= (tag (mut c) top) "block")
+          (push! (mut (.blocks c)) (text (mut c) (kid (mut c) (kid (mut c) top 0) 0)))
+          (for def (kids (mut c) (kid (mut c) top 1))
+            (push! (mut (.element-blocks c)) (text (mut c) (kid (mut c) def 0))))))
+    (let [(mut body) (p/code-list-new)]
+      (for top (kids (mut c) tops)
+        (if (= (tag (mut c) top) "block")
+            (let [def (kid (mut c) top 0)]
+              (push! (mut body) (block-code (mut c) def `~(index-of (.blocks c) (text (mut c) (kid (mut c) def 0))))))
+            (let [name (text (mut c) (kid (mut c) top 0))
+                  x (var-sym name)
+                  (mut each) (p/code-list-new)]
+              (push! (mut (.vars c)) (Var :name name :kind "section" :of ""))
+              (for def (kids (mut c) (kid (mut c) top 1))
+                (let [j (index-of (.element-blocks c) (text (mut c) (kid (mut c) def 0)))]
+                  (push! (mut each) (block-code (mut c) def `(+ BLOCKS (+ (* ~j object-sections) ~x))))))
+              (pop! (mut (.vars c)))
+              (push! (mut body) `(for ~x (range 0 object-sections) (do ~@(p/code-list-done each) (do)))))))
+      (reader/finish input
+        `(do
+           ~@(p/code-list-done depends)
+           (import "coil.alloc" :use [Allocator])
+           (import "coil.arraylist" :use [ArrayList])
+           (import "declarative.rt.image" :as image)
+           (import "declarative.rt.bytes" :as bytes)
+           (import "object.rt" :as obj)
+           (const PREFIX ~prefix)
+           (const BLOCKS ~(len (.blocks c)))
+           (const ELEMENT-BLOCKS ~(len (.element-blocks c)))
+           (defn emit [(im image/Image) (secs obj/Sections) (out (mut (ArrayList u8))) (sizes (mut (ArrayList i64)))
+                       (offsets (mut (ArrayList i64))) (order (ArrayList i64)) (numbers (ArrayList i64))
+                       (strx (ArrayList i64)) (defined-count i64) (local-count i64)] (-> void)
+             (let [object-sections (obj/count secs)]
+               ~@(p/code-list-done body)
+               (do)))
+           ;;; The image and the writer's own sections as a file of this layout.
+           (defn write [(im image/Image) (secs obj/Sections) (a (dyn Allocator))] (-> (ArrayList u8))
+             (let [(mut out) (ArrayList::new [u8] a)
+                   (mut sizes) (ArrayList::new [i64] a)
+                   (mut offsets) (ArrayList::new [i64] a)
+                   (mut order) (ArrayList::new [i64] a)
+                   (mut numbers) (ArrayList::new [i64] a)
+                   (mut strx) (ArrayList::new [i64] a)
+                   (mut defined-count) 0
+                   (mut local-count) 0
+                   (mut at) 1]
+               (for _ (range 0 (+ BLOCKS (* ELEMENT-BLOCKS (obj/count secs))))
+                 (push! (mut sizes) 0) (push! (mut offsets) 0))
+               (for s (range 0 (len (.names im))) (push! (mut numbers) 0) (push! (mut strx) 0))
+               ;; Those local to the file first, when the layout says so.
+               (for s (range 0 (len (.names im)))
+                 (when (and ~(if (.local-first c) `true `false) (>= (get (.defined im) s) 0) (= (obj/binding secs s) 1))
+                   (push! (mut order) s) (set! local-count (+ local-count 1))))
+               (for s (range 0 (len (.names im)))
+                 (when (>= (get (.defined im) s) 0) (set! defined-count (+ defined-count 1))))
+               (for s (range 0 (len (.names im)))
+                 (when (and (>= (get (.defined im) s) 0)
+                            (or ~(if (.local-first c) `false `true) (!= (obj/binding secs s) 1)))
+                   (push! (mut order) s)))
+               (for s (range 0 (len (.names im)))
+                 (when (< (get (.defined im) s) 0) (push! (mut order) s)))
+               (for i (range 0 (len order))
+                 (set! (mut numbers) (get order i) i)
+                 (set! (mut strx) (get order i) at)
+                 (set! at (+ at (+ (+ (len PREFIX) (len (get (.names im) (get order i)))) 1))))
+               ;; Once for the blocks' sizes and offsets, once with them.
+               (emit im secs (mut out) (mut sizes) (mut offsets) order numbers strx defined-count local-count)
+               (clear! (mut out))
+               (emit im secs (mut out) (mut sizes) (mut offsets) order numbers strx defined-count local-count)
+               (free! (mut sizes))
+               (free! (mut offsets))
+               (free! (mut order))
+               (free! (mut numbers))
+               (free! (mut strx))
+               out)))))))

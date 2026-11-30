@@ -1,0 +1,762 @@
+;;; Scannerless PEG tables. No implicit whitespace, AST schema, or global state.
+(module langkit.peg)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :as str)
+(import "coil.result" :use [Result Ok Err])
+(import "langkit.source" :use [Span Diagnostic])
+
+(export Op
+        Token
+        label!
+        SequenceOf
+        ChoiceOf
+        add-items!
+        first-child
+        next-sibling
+        children
+        Literal
+        ByteRange
+        AnyByte
+        Sequence
+        Choice
+        Many
+        Maybe
+        Ahead
+        Not
+        Call
+        Capture
+        Expr
+        Rule
+        Grammar
+        create
+        add!
+        declare!
+        define!
+        release!
+        validate
+        issue
+        Node
+        Tree
+        release-tree!
+        release-diagnostic!
+        text
+        child-at
+        child-count
+        Limits
+        default-limits
+        parse
+        parse-with-limits
+        parse-concrete
+        CAPTURE
+        TOKEN
+        COMMENT
+        SPACE)
+
+(defsum Op
+  (Literal [(text (slice u8))])
+  (ByteRange [(lo u8) (hi u8)])
+  (AnyByte)
+  (Sequence [(left i64) (right i64)])
+  (Choice [(left i64) (right i64)])
+  ;; N-ary forms over a run of `items`: each alternative or element is one
+  ;; level deeper, not one level per element.
+  (SequenceOf [(start i64) (count i64)])
+  (ChoiceOf [(start i64) (count i64)])
+  (Many [(item i64)])
+  (Maybe [(item i64)])
+  (Ahead [(item i64)])
+  (Not [(item i64)])
+  (Call [(rule i64)])
+  (Capture [(name (slice u8)) (item i64)])
+  ;; A token: `text`, then unless `word` is -1 no match of rule `word`, then
+  ;; rule `space` unless it is -1. It fails as one expectation, its text.
+  (Token [(text (slice u8)) (word i64) (space i64)]))
+
+(defstruct Expr [(op Op) (at i64)])
+
+;;; A labeled rule that fails where it started reports `label` as what was
+;;; expected instead of what its body tried. A rule labeled with the empty
+;;; label (the `space` rule) never reports anything.
+(defstruct Rule [(name (slice u8)) (body i64) (at i64) (labeled bool) (label (slice u8))])
+
+;;; Builder strings are borrowed. Runtime grammar compilation records owned strings separately.
+;;; Expression children precede their parents; Call targets rule ids.
+(defstruct Grammar
+  [(exprs (ArrayList Expr))
+   (items (ArrayList i64))
+   (rules (ArrayList Rule))
+   (owned-text (ArrayList (slice u8)))
+   (start i64)
+   ;; The rules named by the `space` and `comment` directives, or -1. A
+   ;; concrete parse records no tokens inside the space rule, and records
+   ;; each match of the comment rule as one comment.
+   (space i64)
+   (comment i64)])
+
+(defn create [(alc (dyn Allocator))] (-> Grammar)
+  (Grammar
+    :exprs (ArrayList::new [Expr] alc)
+    :items (ArrayList::new [i64] alc)
+    :rules (ArrayList::new [Rule] alc)
+    :owned-text (ArrayList::new [(slice u8)] alc)
+    :start 0
+    :space -1
+    :comment -1))
+
+;;; Append a run of expression ids for SequenceOf/ChoiceOf; returns its start.
+(defn add-items! [(g (mut Grammar)) (ids (slice i64))] (-> i64)
+  (let [start (len (.items g))]
+    (for id ids (push! (mut (.items g)) id))
+    start))
+
+(defn add! [(g (mut Grammar)) (op Op)] (-> i64)
+  (let [id (len (.exprs g))]
+    (push! (mut (.exprs g)) (Expr :op op :at 0))
+    id))
+
+;;; Declare before defining a recursive rule. Duplicate names are rejected by validate.
+(defn declare! [(g (mut Grammar)) (name (slice u8))] (-> i64)
+  (let [id (len (.rules g))]
+    (push! (mut (.rules g))
+           (Rule
+             :name name
+             :body -1
+             :at 0
+             :labeled false
+             :label ""))
+    id))
+
+(defn label! [(g (mut Grammar)) (rule i64) (label (slice u8))] (-> void)
+  (let [(mut r) (get (.rules g) rule)]
+    (set! (.labeled r) true)
+    (set! (.label r) label)
+    (set! (mut (.rules g)) rule r)))
+
+(defn define! [(g (mut Grammar)) (rule i64) (body i64)] (-> void)
+  (let [(mut r) (get (.rules g) rule)]
+    (set! (.body r) body)
+    (set! (mut (.rules g)) rule r)))
+
+(defn release! [(g (mut Grammar))] (-> void)
+  (for text (.owned-text g) (alloc/free (.alc (.owned-text g)) text))
+  (free! (mut (.owned-text g)))
+  (free! (mut (.exprs g)))
+  (free! (mut (.items g)))
+  (free! (mut (.rules g))))
+
+(defn issue [(at i64) (message (slice u8))] (-> Diagnostic)
+  (Diagnostic
+    :span (Span :lo at :hi at)
+    :message message))
+
+(defn child-valid? [(id i64) (parent i64)] (-> bool)
+  (and (>= id 0) (< id parent)))
+
+(defn items-valid? [(g Grammar) (start i64) (count i64) (parent i64)] (-> bool)
+  (if (or (< start 0) (< count 1) (> (+ start count) (len (.items g))))
+      false
+      (let [(mut ok) true]
+        (for k (range start (+ start count))
+          (unless (child-valid? (get (.items g) k) parent) (set! ok false)))
+        ok)))
+
+;;; May succeed without consuming input. Predicates conservatively count as nullable.
+(defn nullable [(g Grammar) (op Op) (values (ArrayList bool))] (-> bool)
+  (match op
+    (Literal [s] (= (len s) 0))
+    (Token [s _ _] (= (len s) 0))
+    (Sequence [a b] (and (get values a) (get values b)))
+    (Choice [a b] (or (get values a) (get values b)))
+    (SequenceOf [start count]
+      (let [(mut all) true]
+        (for k (range start (+ start count))
+          (unless (get values (get (.items g) k)) (set! all false)))
+        all))
+    (ChoiceOf [start count]
+      (let [(mut any) false]
+        (for k (range start (+ start count))
+          (when (get values (get (.items g) k)) (set! any true)))
+        any))
+    (Many [_] true)
+    (Maybe [_] true)
+    (Ahead [_] true)
+    (Not [_] true)
+    (Call [r] (get values (.body (get (.rules g) r))))
+    (Capture [_ a] (get values a))
+    (_ false)))
+
+;;; DFS over the edges which may run before consuming input. Colors cache completed DAG
+;;; subgraphs as well as detecting cycles; shared expressions never expand exponentially.
+(defn left-cycle? [(g Grammar)
+                   (id i64)
+                   (nulls (ArrayList bool))
+                   (colors (mut (ArrayList i64)))]
+  (-> bool)
+  (cond (= (get colors id) 1) true
+        (= (get colors id) 2) false
+        :else
+          (do
+            (set! (mut colors) id 1)
+            (let [cycle
+                    (match (.op (get (.exprs g) id))
+                      (Call [r]
+                            (left-cycle? g
+                                         (.body (get (.rules g) r))
+                                         nulls
+                                         (mut colors)))
+                      (Sequence [a b]
+                                (or (left-cycle? g a nulls (mut colors))
+                                    (and (get nulls a)
+                                         (left-cycle? g b nulls (mut colors)))))
+                      (Choice [a b]
+                              (or (left-cycle? g a nulls (mut colors))
+                                  (left-cycle? g b nulls (mut colors))))
+                      (SequenceOf [start count]
+                        (let [(mut found) false
+                              (mut k) start
+                              (mut go) true]
+                          (while (and go (< k (+ start count)))
+                            (let [item (get (.items g) k)]
+                              (when (left-cycle? g item nulls (mut colors)) (set! found true))
+                              (unless (get nulls item) (set! go false)))
+                            (set! k (+ k 1)))
+                          found))
+                      (ChoiceOf [start count]
+                        (let [(mut found) false]
+                          (for k (range start (+ start count))
+                            (when (left-cycle? g (get (.items g) k) nulls (mut colors))
+                              (set! found true)))
+                          found))
+                      (Many [a] (left-cycle? g a nulls (mut colors)))
+                      (Maybe [a] (left-cycle? g a nulls (mut colors)))
+                      (Ahead [a] (left-cycle? g a nulls (mut colors)))
+                      (Not [a] (left-cycle? g a nulls (mut colors)))
+                      (Capture [_ a] (left-cycle? g a nulls (mut colors)))
+                      (_ false))]
+              (set! (mut colors) id 2)
+              cycle))))
+
+;;; Check handles, undefined/duplicate rules, nullable repetition and left recursion.
+;;; Rejects even unreachable unsafe rules. Predicate nullability is conservative.
+(defn validate [(g Grammar) (alc (dyn Allocator))] (-> (Result bool Diagnostic))
+  (let [(mut error) (None [Diagnostic])]
+    (unless (and (>= (.start g) 0) (< (.start g) (len (.rules g))))
+      (set! error (Some (issue 0 "invalid start rule"))))
+    (unless (and (>= (.space g) -1) (< (.space g) (len (.rules g)))
+                 (>= (.comment g) -1) (< (.comment g) (len (.rules g))))
+      (set! error (Some (issue 0 "invalid space or comment rule"))))
+    (for i (range 0 (len (.rules g)))
+      (let [r (get (.rules g) i)]
+        (unless (and (>= (.body r) 0) (< (.body r) (len (.exprs g))))
+          (set! error (Some (issue (.at r) "undefined rule"))))
+        (for j (range 0 i)
+          (when (= (.name r) (.name (get (.rules g) j)))
+            (set! error (Some (issue (.at r) "duplicate rule name")))))))
+    (for i (range 0 (len (.exprs g)))
+      (let [e (get (.exprs g) i)
+            ok
+              (match (.op e)
+                (Sequence [a b] (and (child-valid? a i) (child-valid? b i)))
+                (Choice [a b] (and (child-valid? a i) (child-valid? b i)))
+                (SequenceOf [start count] (items-valid? g start count i))
+                (ChoiceOf [start count] (items-valid? g start count i))
+                (Many [a] (child-valid? a i))
+                (Maybe [a] (child-valid? a i))
+                (Ahead [a] (child-valid? a i))
+                (Not [a] (child-valid? a i))
+                (Capture [_ a] (child-valid? a i))
+                (Call [r] (and (>= r 0) (< r (len (.rules g)))))
+                (Token [_ w sp] (and (< w (len (.rules g))) (< sp (len (.rules g)))))
+                (ByteRange [lo hi] (<= lo hi))
+                (_ true))]
+        (unless ok
+          (set! error
+                (Some (issue (.at e) "invalid expression handle or byte range"))))))
+    (match error
+      (Some [e] (Err e))
+      (None []
+            (let [(mut nulls) (ArrayList::new [bool] alc)
+                  (mut colors) (ArrayList::new [i64] alc)
+                  (mut changed) true]
+              (for _ (.exprs g)
+                (push! (mut nulls) false)
+                (push! (mut colors) 0))
+              (while changed
+                (set! changed false)
+                (for i (range 0 (len (.exprs g)))
+                  (when (and (not (get nulls i))
+                             (nullable g (.op (get (.exprs g) i)) nulls))
+                    (set! (mut nulls) i true)
+                    (set! changed true))))
+              (for e (.exprs g)
+                (match (.op e)
+                  (Many [a]
+                        (when (get nulls a)
+                          (set! error
+                                (Some (issue (.at e)
+                                             "repetition can match empty input")))))
+                  (_ 0)))
+              (for r (.rules g)
+                (when (left-cycle? g (.body r) nulls (mut colors))
+                  (set! error
+                        (Some (issue (.at r) "left recursion is not supported")))))
+              (free! (mut nulls))
+              (free! (mut colors))
+              (match error (Some [e] (Err e)) (None [] (Ok true))))))))
+
+;;; Captures in preorder. `end` skips the entire subtree; node 0 is the implicit root.
+;;; What a node is. A parse records only captures. A concrete parse also
+;;; records, as nodes with no children, each token (a literal or 'token' the
+;;; grammar matched outside the space rule), each comment, and each match of
+;;; the space rule (empty ones too: they say where space may go). A space
+;;; node follows the comments inside it, so it is the one node out of
+;;; position order.
+(const CAPTURE 0)
+(const TOKEN 1)
+(const COMMENT 2)
+(const SPACE 3)
+
+(defstruct Node [(tag (slice u8)) (span Span) (end i64) (kind i64)])
+
+(defstruct Tree [(nodes (ArrayList Node))])
+
+(defn release-tree! [(t (mut Tree))] (-> void)
+  (free! (mut (.nodes t))))
+
+;;; A failed parse's message belongs to the allocator given to parse.
+(defn release-diagnostic! [(d Diagnostic) (alc (dyn Allocator))] (-> void)
+  (alloc/free alc (.message d)))
+
+(defn text [(t Tree) (id i64) (input (slice u8))] (-> (slice u8))
+  (let [s (.span (get (.nodes t) id))] (subslice input (.lo s) (.hi s))))
+
+;;; The first immediate child of `parent`, if any.
+(defn first-child [(t Tree) (parent i64)] (-> (Option i64))
+  (if (< (+ parent 1) (.end (get (.nodes t) parent)))
+      (Some (+ parent 1))
+      (None [i64])))
+
+;;; The sibling after `node` inside `parent`, if any. O(1): a node's `end` is
+;;; where its next sibling starts.
+(defn next-sibling [(t Tree) (parent i64) (node i64)] (-> (Option i64))
+  (let [after (.end (get (.nodes t) node))]
+    (if (< after (.end (get (.nodes t) parent))) (Some after) (None [i64]))))
+
+;;; Every immediate child id, in order, in one pass.
+(defn children [(t Tree) (parent i64) (alc (dyn Allocator))] (-> (ArrayList i64))
+  (let [(mut out) (ArrayList::new [i64] alc)
+        end (.end (get (.nodes t) parent))
+        (mut at) (+ parent 1)]
+    (while (< at end)
+      (push! (mut out) at)
+      (set! at (.end (get (.nodes t) at))))
+    out))
+
+;;; The nth immediate child (zero-based), skipping nested subtrees.
+(defn child-at [(t Tree) (parent i64) (index i64)] (-> (Option i64))
+  (if (or (< parent 0) (>= parent (len (.nodes t))) (< index 0))
+      (None [i64])
+      (let [end (.end (get (.nodes t) parent))
+            (mut at) (+ parent 1)
+            (mut n) 0]
+        (while (and (< at end) (< n index))
+          (set! at (.end (get (.nodes t) at)))
+          (set! n (+ n 1)))
+        (if (< at end) (Some at) (None [i64])))))
+
+;;; Count only immediate children. Nodes themselves remain plain data for custom traversals.
+(defn child-count [(t Tree) (parent i64)] (-> i64)
+  (let [end (.end (get (.nodes t) parent))
+        (mut at) (+ parent 1)
+        (mut count) 0]
+    (while (< at end)
+      (set! count (+ count 1))
+      (set! at (.end (get (.nodes t) at))))
+    count))
+
+;;; `depth` bounds nesting of grammar expressions; `steps` is a fixed budget
+;;; plus `steps-per-byte` for each byte of input, so long inputs are not
+;;; rejected by a limit sized for short ones.
+(defstruct Limits [(depth i64) (steps i64) (steps-per-byte i64)])
+
+(defn default-limits [] (-> Limits)
+  (Limits :depth 6000 :steps 2000000 :steps-per-byte 400))
+
+;;; At most this many distinct expectations are kept for the farthest failure.
+(const EXPECTATIONS 8)
+
+;;; One thing the input lacked at the farthest failure: a grammar literal,
+;;; shown quoted, or a description (a rule label, "character in class"),
+;;; shown as it is.
+(defstruct Expectation [(text (slice u8)) (literal bool)])
+
+;;; `expected` only grows while a snapshot is open: the expectations of the
+;;; farthest failure are `expected[base..]`, and the entries below `floor`
+;;; belong to an open snapshot, so a farther failure starts a new run above
+;;; them instead of overwriting them. Closing a snapshot restores all four.
+(defstruct State
+  [(g Grammar)
+   (input (slice u8))
+   (pos i64)
+   (nodes (ArrayList Node))
+   (farthest i64)
+   (expected (ArrayList Expectation))
+   (base i64)
+   (floor i64)
+   (depth i64)
+   (steps i64)
+   (budget i64)
+   (limits Limits)
+   ;; Whether tokens and comments are recorded, and how deep inside the
+   ;; space rule and the comment rule the parse is.
+   (concrete bool)
+   (in-space i64)
+   (in-comment i64)
+   (fatal (Option Diagnostic))])
+
+(defn expect! [(s (mut State)) (at i64) (e Expectation)] (-> void)
+  (when (> at (.farthest s))
+    (set! (.farthest s) at)
+    (set! (.len (.expected s)) (.floor s))
+    (set! (.base s) (.floor s)))
+  (when (and (= at (.farthest s)) (< (- (len (.expected s)) (.base s)) EXPECTATIONS))
+    (let [(mut seen) false]
+      (for k (range (.base s) (len (.expected s)))
+        (let [old (get (.expected s) k)]
+          (when (and (= (.text old) (.text e)) (= (.literal old) (.literal e)))
+            (set! seen true))))
+      (unless seen (push! (mut (.expected s)) e)))))
+
+;;; Record that `literal` was expected at `at`; always false.
+(defn fail-literal! [(s (mut State)) (at i64) (literal (slice u8))] (-> bool)
+  (expect! (mut s) at (Expectation :text literal :literal true))
+  false)
+
+;;; Record that `description` was expected here; always false.
+(defn fail! [(s (mut State)) (description (slice u8))] (-> bool)
+  (expect! (mut s) (.pos s) (Expectation :text description :literal false))
+  false)
+
+(defstruct Snapshot [(farthest i64) (base i64) (len i64) (floor i64)])
+
+;;; Expectations recorded until `restore!` can be dropped exactly.
+(defn snapshot! [(s (mut State))] (-> Snapshot)
+  (let [saved (Snapshot :farthest (.farthest s)
+                        :base (.base s)
+                        :len (len (.expected s))
+                        :floor (.floor s))]
+    (set! (.floor s) (len (.expected s)))
+    saved))
+
+;;; Forget every expectation recorded since `saved` was taken.
+(defn restore! [(s (mut State)) (saved Snapshot)] (-> void)
+  (set! (.farthest s) (.farthest saved))
+  (set! (.base s) (.base saved))
+  (set! (.len (.expected s)) (.len saved))
+  (set! (.floor s) (.floor saved)))
+
+;;; Keep what was recorded since `saved` was taken.
+(defn commit! [(s (mut State)) (saved Snapshot)] (-> void)
+  (set! (.floor s) (.floor saved)))
+
+(defn has-fatal? [(s State)] (-> bool)
+  (match (.fatal s) (Some [_] true) (None [] false)))
+
+(defn run-op! [(op Op) (s (mut State))] (-> bool)
+  (match op
+    (Literal [lit]
+             (let [start (.pos s)
+                   (mut i) 0]
+               (while (and (< i (len lit))
+                           (< (.pos s) (len (.input s)))
+                           (= (get lit i) (get (.input s) (.pos s))))
+                 (set! i (+ i 1))
+                 (set! (.pos s) (+ (.pos s) 1)))
+               (if (= i (len lit))
+                   (do (leaf! (mut s) TOKEN start) true)
+                   (fail-literal! (mut s) start lit))))
+    (ByteRange [lo hi]
+               (if (and (< (.pos s) (len (.input s)))
+                        (>= (get (.input s) (.pos s)) lo)
+                        (<= (get (.input s) (.pos s)) hi))
+                   (do (set! (.pos s) (+ (.pos s) 1)) true)
+                   (fail! (mut s) "character in class")))
+    (AnyByte []
+             (if (< (.pos s) (len (.input s)))
+                 (do (set! (.pos s) (+ (.pos s) 1)) true)
+                 (fail! (mut s) "any character")))
+    (Sequence [a b] (and (run! a (mut s)) (run! b (mut s))))
+    (Choice [a b]
+            (or (run! a (mut s))
+                (and (not (has-fatal? s)) (run! b (mut s)))))
+    (SequenceOf [start count]
+      (let [(mut k) start
+            (mut ok) true]
+        (while (and ok (< k (+ start count)))
+          (set! ok (run! (get (.items (.g s)) k) (mut s)))
+          (set! k (+ k 1)))
+        ok))
+    (ChoiceOf [start count]
+      (let [(mut k) start
+            (mut ok) false]
+        (while (and (not ok) (not (has-fatal? s)) (< k (+ start count)))
+          (set! ok (run! (get (.items (.g s)) k) (mut s)))
+          (set! k (+ k 1)))
+        ok))
+    (Call [r] (call-rule! r (mut s)))
+    (Token [lit word space]
+      (let [start (.pos s)
+            (mut i) 0]
+        (while (and (< i (len lit))
+                    (< (.pos s) (len (.input s)))
+                    (= (get lit i) (get (.input s) (.pos s))))
+          (set! i (+ i 1))
+          (set! (.pos s) (+ (.pos s) 1)))
+        (if (and (= i (len lit))
+                 (or (< word 0) (not (word-follows? word (mut s)))))
+            (do (leaf! (mut s) TOKEN start)
+                (if (< space 0) true (call-rule! space (mut s))))
+            (do (set! (.pos s) start) (fail-literal! (mut s) start lit)))))
+    (Many [a]
+          (let [(mut go) true]
+            (while (and go (not (has-fatal? s)))
+              (let [before (.pos s)]
+                (set! go (run! a (mut s)))
+                (when (and go (= before (.pos s)))
+                  (set! (.fatal s)
+                        (Some (issue before "repetition made no progress"))))))
+            (not (has-fatal? s))))
+    (Maybe [a] (run! a (mut s)) (not (has-fatal? s)))
+    (Ahead [a] (predicate! a false (mut s)))
+    (Not [a] (predicate! a true (mut s)))
+    (Capture [name a]
+             (if (and (.concrete s) (trivia? s))
+                 (run! a (mut s))
+                 (let [id (len (.nodes s))
+                       lo (.pos s)]
+                   (push! (mut (.nodes s))
+                          (Node
+                            :tag name
+                            :span (Span :lo lo :hi lo)
+                            :end 0
+                            :kind CAPTURE))
+                   (if (run! a (mut s))
+                       (do
+                         (set! (mut (.nodes s))
+                               id
+                               (Node
+                                 :tag name
+                                 :span (Span :lo lo :hi (.pos s))
+                                 :end (len (.nodes s))
+                                 :kind CAPTURE))
+                         true)
+                       false))))))
+
+;;; Inside the space rule or a comment, where a concrete parse records no
+;;; tokens or captures.
+(defn trivia? [(s State)] (-> bool)
+  (or (> (.in-space s) 0) (> (.in-comment s) 0)))
+
+;;; In a concrete parse, record the text from `lo` to here as a node of
+;;; `kind` with no children, unless it is empty or inside trivia.
+(defn leaf! [(s (mut State)) (kind i64) (lo i64)] (-> void)
+  (when (and (.concrete s) (not (trivia? s)) (> (.pos s) lo))
+    (push! (mut (.nodes s))
+           (Node :tag ""
+                 :span (Span :lo lo :hi (.pos s))
+                 :end (+ (len (.nodes s)) 1)
+                 :kind kind))))
+
+;;; A concrete parse records a match of the comment rule as one comment, and
+;;; records no tokens inside the space rule.
+(defn trivia-rule! [(r i64) (s (mut State))] (-> bool)
+  (let [g (.g s)]
+    (cond (= r (.comment g))
+            (let [lo (.pos s)]
+              (set! (.in-comment s) (+ (.in-comment s) 1))
+              (let [ok (labeled-rule! r (mut s))]
+                (set! (.in-comment s) (- (.in-comment s) 1))
+                (when (and ok (= (.in-comment s) 0))
+                  (push! (mut (.nodes s))
+                         (Node :tag ""
+                               :span (Span :lo lo :hi (.pos s))
+                               :end (+ (len (.nodes s)) 1)
+                               :kind COMMENT)))
+                ok))
+          :else
+            (let [lo (.pos s)
+                  outer (not (trivia? s))]
+              (set! (.in-space s) (+ (.in-space s) 1))
+              (let [ok (labeled-rule! r (mut s))]
+                (set! (.in-space s) (- (.in-space s) 1))
+                (when (and ok outer)
+                  (push! (mut (.nodes s))
+                         (Node :tag ""
+                               :span (Span :lo lo :hi (.pos s))
+                               :end (+ (len (.nodes s)) 1)
+                               :kind SPACE)))
+                ok)))))
+
+(defn call-rule! [(r i64) (s (mut State))] (-> bool)
+  (if (and (.concrete s) (or (= r (.comment (.g s))) (= r (.space (.g s)))))
+      (trivia-rule! r (mut s))
+      (labeled-rule! r (mut s))))
+
+(defn labeled-rule! [(r i64) (s (mut State))] (-> bool)
+  (let [rule (get (.rules (.g s)) r)]
+    (if (not (.labeled rule))
+        (run! (.body rule) (mut s))
+        (let [start (.pos s)
+              saved (snapshot! (mut s))
+              ok (run! (.body rule) (mut s))]
+          ;; A rule that failed where it began is reported by its label, not
+          ;; by what its body tried; one that got past its start keeps what
+          ;; its body recorded there. The empty label (the `space` rule)
+          ;; never reports anything.
+          (if (or (<= (.farthest s) start) (= (len (.label rule)) 0))
+              (do
+                (restore! (mut s) saved)
+                (unless (or ok (= (len (.label rule)) 0))
+                  (expect! (mut s) start (Expectation :text (.label rule) :literal false))))
+              (commit! (mut s) saved))
+          ok))))
+
+;;; Whether rule `word` matches here; consumes and records nothing.
+(defn word-follows? [(word i64) (s (mut State))] (-> bool)
+  (let [pos (.pos s)
+        size (len (.nodes s))
+        saved (snapshot! (mut s))
+        matched (run! (.body (get (.rules (.g s)) word)) (mut s))]
+    (set! (.pos s) pos)
+    (set! (.len (.nodes s)) size)
+    (restore! (mut s) saved)
+    matched))
+
+;;; Lookahead consumes and captures nothing. When `&A` fails, what `A` lacked
+;;; is what the input lacked, so its expectations stay. What `!A` tried is not
+;;; what the input lacked, so it records nothing, except that a failed `!.`
+;;; expected the end of input.
+(defn predicate! [(id i64) (negated bool) (s (mut State))] (-> bool)
+  (let [pos (.pos s)
+        size (len (.nodes s))
+        saved (snapshot! (mut s))
+        matched (run! id (mut s))]
+    (set! (.pos s) pos)
+    (set! (.len (.nodes s)) size)
+    (if negated (restore! (mut s) saved) (commit! (mut s) saved))
+    (cond (has-fatal? s) false
+          (= negated (not matched)) true
+          ;; `!.` is how a grammar says end of input.
+          (and negated (match (.op (get (.exprs (.g s)) id)) (AnyByte [] true) (_ false)))
+            (fail! (mut s) "end of input")
+          :else false)))
+
+;;; A failed expression is transactional: both input and captures roll back.
+(defn run! [(id i64) (s (mut State))] (-> bool)
+  (let [pos (.pos s)
+        size (len (.nodes s))]
+    (set! (.steps s) (+ (.steps s) 1))
+    (if (or (>= (.depth s) (.depth (.limits s)))
+            (> (.steps s) (.budget s)))
+        (do
+          (when (not (has-fatal? s))
+            (set! (.fatal s)
+                  (Some (issue pos (if (>= (.depth s) (.depth (.limits s)))
+                                       "input nests deeper than the parser's depth limit"
+                                       "parser step budget exhausted")))))
+          false)
+        (do
+          (set! (.depth s) (+ (.depth s) 1))
+          (let [ok (run-op! (.op (get (.exprs (.g s)) id)) (mut s))]
+            (set! (.depth s) (- (.depth s) 1))
+            (unless ok (set! (.pos s) pos) (set! (.len (.nodes s)) size))
+            ok)))))
+
+;;; A copy of `text` in `alc`.
+(defn copy-text [(text (slice u8)) (alc (dyn Allocator))] (-> (slice u8))
+  (let [(mut out) (str/StrBuf::new alc)]
+    (push-str! (mut out) text)
+    (finish! (mut out))))
+
+;;; "expected X" or "expected one of X, Y", literals quoted.
+(defn expectation-message [(s State) (alc (dyn Allocator))] (-> (slice u8))
+  (let [(mut out) (str/StrBuf::new alc)
+        count (- (len (.expected s)) (.base s))]
+    (push-str! (mut out) (if (= count 1) "expected " "expected one of "))
+    (for k (range (.base s) (len (.expected s)))
+      (let [e (get (.expected s) k)]
+        (when (> k (.base s)) (push-str! (mut out) ", "))
+        (when (.literal e) (push-str! (mut out) "'"))
+        (push-str! (mut out) (.text e))
+        (when (.literal e) (push-str! (mut out) "'"))))
+    (finish! (mut out))))
+
+;;; Parse the entire input using a validated grammar. Output owns one node array;
+;;; tags borrow grammar strings, spans borrow no memory. Call validate after editing a grammar.
+(defn parse-with-limits [(g Grammar)
+                         (input (slice u8))
+                         (alc (dyn Allocator))
+                         (limits Limits)]
+  (-> (Result Tree Diagnostic))
+  (run-parse g input alc limits false))
+
+;;; A parse that also records every token and comment, for tools that
+;;; rewrite source (a formatter): the tree's leaves, in order, are each
+;;; token and comment of the input. What lies between them is whitespace
+;;; or text the grammar matched with classes rather than literals.
+(defn parse-concrete [(g Grammar) (input (slice u8)) (alc (dyn Allocator))]
+  (-> (Result Tree Diagnostic))
+  (run-parse g input alc (default-limits) true))
+
+(defn run-parse [(g Grammar) (input (slice u8)) (alc (dyn Allocator)) (limits Limits) (concrete bool)]
+  (-> (Result Tree Diagnostic))
+  (let [(mut s)
+          (State
+            :g g
+            :input input
+            :pos 0
+            :nodes (ArrayList::new [Node] alc)
+            :farthest 0
+            :expected (ArrayList::new [Expectation] alc)
+            :base 0
+            :floor 0
+            :depth 0
+            :steps 0
+            :budget (+ (.steps limits) (* (.steps-per-byte limits) (len input)))
+            :limits limits
+            :concrete concrete
+            :in-space 0
+            :in-comment 0
+            :fatal (None [Diagnostic]))]
+    (push! (mut (.nodes s))
+           (Node
+             :tag ""
+             :span (Span :lo 0 :hi (len input))
+             :end 0
+             :kind CAPTURE))
+    (let [ok (run! (.body (get (.rules g) (.start g))) (mut s))]
+      (if (and ok (= (.pos s) (len input)))
+          (do
+            (set! (mut (.nodes s))
+                  0
+                  (Node
+                    :tag ""
+                    :span (Span :lo 0 :hi (len input))
+                    :end (len (.nodes s))
+                    :kind CAPTURE))
+            (free! (mut (.expected s)))
+            (Ok (Tree :nodes (.nodes s))))
+          (do
+            (when ok (fail! (mut s) "end of input"))
+            (free! (mut (.nodes s)))
+            (let [d (match (.fatal s)
+                      (Some [d] (Diagnostic :span (.span d) :message (copy-text (.message d) alc)))
+                      (None [] (issue (.farthest s) (expectation-message s alc))))]
+              (free! (mut (.expected s)))
+              (Err d)))))))
+
+(defn parse [(g Grammar) (input (slice u8)) (alc (dyn Allocator))]
+  (-> (Result Tree Diagnostic))
+  (parse-with-limits g input alc (default-limits)))

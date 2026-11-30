@@ -1,0 +1,861 @@
+;;; Formatting any language a grammar reads. A concrete parse gives every
+;;; token and comment of the source in order, plus where the grammar's space
+;;; rule matched; whatever else lies between tokens (text the grammar matched
+;;; with classes, not literals) is kept as written. A Spec says what goes
+;;; between two neighbouring pieces, which lines go further in, and which
+;;; nodes are laid flat when they fit the width. Only whitespace the space
+;;; rule matched is ever changed, and the result is parsed again: a format
+;;; that would change how the source reads is refused.
+(module langkit.layout)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "coil.str" :as str)
+(import "coil.result" :use [Result Ok Err])
+(import "langkit.source" :use [Span Diagnostic])
+(import "langkit.peg" :as peg)
+
+(export Pick
+        Any
+        Text
+        Tag
+        Comment
+        NONE
+        SPACE
+        SOFTLINE
+        LINE
+        HARDLINE
+        BLANK
+        KEEP
+        EXACT
+        Rule
+        Pair
+        Spec
+        spec
+        rule!
+        indent-tag!
+        indent-pair!
+        group-tag!
+        group-pair!
+        fill-tag!
+        fill-pair!
+        align-tag!
+        align-pair!
+        release!
+        check
+        format)
+
+;;; ---- the spec -----------------------------------------------------------------
+
+;;; One side of a boundary: any piece, a piece with this text, the edge of a
+;;; node with this tag (the left side: a node ending there; the right: one
+;;; starting there), or a comment.
+(defsum Pick
+  (Any)
+  (Text [(text (slice u8))])
+  (Tag [(tag (slice u8))])
+  (Comment))
+
+;;; What goes between two pieces. A softline is nothing, a line a space,
+;;; when the group around them is laid flat; otherwise both break. KEEP is
+;;; what was written: a line break if there was one, else a space if there
+;;; was any, else nothing. EXACT is what was written to the byte, when it
+;;; holds no line break (comments lined up in a column stay lined up).
+(const NONE 0)
+(const SPACE 1)
+(const SOFTLINE 2)
+(const LINE 3)
+(const HARDLINE 4)
+(const BLANK 5)
+(const KEEP 6)
+(const EXACT 7)
+
+;;; Between LEFT and RIGHT, when their innermost common node is tagged
+;;; `within` (or anywhere when it is ""), put `sep`. `at` locates the rule in
+;;; its spec, for errors.
+(defstruct Rule [(left Pick) (right Pick) (within (slice u8)) (sep i64) (at (slice u8))])
+
+(defstruct Pair [(open (slice u8)) (close (slice u8))])
+
+;;; The last rule that matches a boundary decides it; with none, KEEP.
+(defstruct Spec
+  [(width i64)
+   (indent i64)
+   (blank i64)
+   (rules (ArrayList Rule))
+   (indent-tags (ArrayList Rule))
+   (indent-pairs (ArrayList Pair))
+   (group-tags (ArrayList Rule))
+   (group-pairs (ArrayList Pair))
+   (fill-tags (ArrayList Rule))
+   (fill-pairs (ArrayList Pair))
+   (align-tags (ArrayList Rule))
+   (align-pairs (ArrayList Pair))])
+
+;;; 80 columns, 2 spaces a level, at most 1 blank line kept, no rules.
+(defn spec [(alc (dyn Allocator))] (-> Spec)
+  (Spec :width 80
+        :indent 2
+        :blank 1
+        :rules (ArrayList::new [Rule] alc)
+        :indent-tags (ArrayList::new [Rule] alc)
+        :indent-pairs (ArrayList::new [Pair] alc)
+        :group-tags (ArrayList::new [Rule] alc)
+        :group-pairs (ArrayList::new [Pair] alc)
+        :fill-tags (ArrayList::new [Rule] alc)
+        :fill-pairs (ArrayList::new [Pair] alc)
+        :align-tags (ArrayList::new [Rule] alc)
+        :align-pairs (ArrayList::new [Pair] alc)))
+
+(defn rule! [(s (mut Spec)) (left Pick) (right Pick) (within (slice u8)) (sep i64) (at (slice u8))]
+  (-> void)
+  (push! (mut (.rules s)) (Rule :left left :right right :within within :sep sep :at at)))
+
+;;; Line breaks inside a node tagged TAG go one level further in.
+(defn indent-tag! [(s (mut Spec)) (tag (slice u8)) (at (slice u8))] (-> void)
+  (push! (mut (.indent-tags s)) (Rule :left (Tag tag) :right (Any) :within tag :sep NONE :at at)))
+
+;;; Line breaks after OPEN and before its CLOSE go one level further in; the
+;;; break before CLOSE does not.
+(defn indent-pair! [(s (mut Spec)) (open (slice u8)) (close (slice u8))] (-> void)
+  (push! (mut (.indent-pairs s)) (Pair :open open :close close)))
+
+;;; A node tagged TAG is laid flat when it fits, else its lines break.
+(defn group-tag! [(s (mut Spec)) (tag (slice u8)) (at (slice u8))] (-> void)
+  (push! (mut (.group-tags s)) (Rule :left (Tag tag) :right (Any) :within tag :sep NONE :at at)))
+
+;;; From OPEN to its CLOSE is laid flat when it fits, else its lines break.
+(defn group-pair! [(s (mut Spec)) (open (slice u8)) (close (slice u8))] (-> void)
+  (push! (mut (.group-pairs s)) (Pair :open open :close close)))
+
+;;; Inside a node tagged TAG, lines fill like a paragraph: a line or
+;;; softline breaks only where what follows it, up to the next place a line
+;;; may break, would not fit. (Inside a group laid flat, nothing breaks.)
+(defn fill-tag! [(s (mut Spec)) (tag (slice u8)) (at (slice u8))] (-> void)
+  (push! (mut (.fill-tags s)) (Rule :left (Tag tag) :right (Any) :within tag :sep NONE :at at)))
+
+;;; From OPEN to its CLOSE, lines fill like a paragraph.
+(defn fill-pair! [(s (mut Spec)) (open (slice u8)) (close (slice u8))] (-> void)
+  (push! (mut (.fill-pairs s)) (Pair :open open :close close)))
+
+;;; Line breaks inside a node tagged TAG go to the column the node starts at
+;;; (and further in by the indent levels opened inside it).
+(defn align-tag! [(s (mut Spec)) (tag (slice u8)) (at (slice u8))] (-> void)
+  (push! (mut (.align-tags s)) (Rule :left (Tag tag) :right (Any) :within tag :sep NONE :at at)))
+
+;;; Line breaks between what follows OPEN and its CLOSE go to the column of
+;;; what follows OPEN: arguments under the first argument.
+(defn align-pair! [(s (mut Spec)) (open (slice u8)) (close (slice u8))] (-> void)
+  (push! (mut (.align-pairs s)) (Pair :open open :close close)))
+
+(defn release! [(s (mut Spec))] (-> void)
+  (free! (mut (.rules s)))
+  (free! (mut (.indent-tags s)))
+  (free! (mut (.indent-pairs s)))
+  (free! (mut (.group-tags s)))
+  (free! (mut (.group-pairs s)))
+  (free! (mut (.fill-tags s)))
+  (free! (mut (.fill-pairs s)))
+  (free! (mut (.align-tags s)))
+  (free! (mut (.align-pairs s))))
+
+;;; ---- the pieces of a source -------------------------------------------------------
+
+;;; A token or comment of the concrete parse, or a run of other text.
+(const VERBATIM 4)
+
+(defstruct Piece [(kind i64) (lo i64) (hi i64) (parent i64)])
+
+;;; A concrete parse, cut into pieces. For each capture node (by node id):
+;;; the capture around it, its depth, and its first and last piece (first >
+;;; last when it holds none). `covered` and `touched`, by byte offset: inside
+;;; a match of the space rule, and at or inside one (empty matches too).
+(defstruct Cut
+  [(pieces (ArrayList Piece))
+   (up (ArrayList i64))
+   (depth (ArrayList i64))
+   (first (ArrayList i64))
+   (last (ArrayList i64))
+   (covered (ArrayList bool))
+   (touched (ArrayList bool))])
+
+(defn blank? [(b u8)] (-> bool)
+  (or (= b #\space) (= b #\tab) (= b #\newline) (= b #\return) (= b (: 11 u8)) (= b (: 12 u8))))
+
+;;; Text from LO to HI no token or comment covers. Outside the space rule,
+;;; each run of non-blank bytes is a verbatim piece inside PARENT. Inside it,
+;;; text that is not whitespace is a comment the grammar did not declare: it
+;;; is kept whole, from its first non-blank byte to its last, as one comment.
+(defn fill! [(c (mut Cut)) (text (slice u8)) (lo i64) (hi i64) (parent i64)] (-> void)
+  (let [(mut i) lo]
+    (while (< i hi)
+      (let [inside (get (.covered c) i)
+            (mut j) i]
+        (if inside
+            (do (while (and (< j hi) (get (.covered c) j)) (set! j (+ j 1)))
+                (let [(mut a) i
+                      (mut b) j]
+                  (while (and (< a b) (blank? (get text a))) (set! a (+ a 1)))
+                  (while (and (> b a) (blank? (get text (- b 1)))) (set! b (- b 1)))
+                  (when (< a b)
+                    (push! (mut (.pieces c)) (Piece :kind peg/COMMENT :lo a :hi b :parent parent)))))
+            (if (blank? (get text i))
+                (set! j (+ i 1))
+                (do (while (and (< j hi) (not (blank? (get text j))) (not (get (.covered c) j)))
+                      (set! j (+ j 1)))
+                    (push! (mut (.pieces c)) (Piece :kind VERBATIM :lo i :hi j :parent parent)))))
+        (set! i j)))))
+
+(defn fill-list! [(xs (mut (ArrayList i64))) (n i64) (v i64)] (-> void)
+  (for _ (range 0 n) (push! (mut xs) v)))
+
+(defn cut [(t peg/Tree) (text (slice u8)) (alc (dyn Allocator))] (-> Cut)
+  (let [nodes (.nodes t)
+        n (len nodes)
+        (mut c) (Cut :pieces (ArrayList::new [Piece] alc)
+                     :up (ArrayList::new [i64] alc)
+                     :depth (ArrayList::new [i64] alc)
+                     :first (ArrayList::new [i64] alc)
+                     :last (ArrayList::new [i64] alc)
+                     :covered (ArrayList::new [bool] alc)
+                     :touched (ArrayList::new [bool] alc))
+        (mut stack) (ArrayList::new [i64] alc)
+        (mut cursor) 0]
+    (fill-list! (mut (.up c)) n -1)
+    (fill-list! (mut (.depth c)) n 0)
+    (fill-list! (mut (.first c)) n 0)
+    (fill-list! (mut (.last c)) n -1)
+    (for _ (range 0 (+ (len text) 1))
+      (push! (mut (.covered c)) false)
+      (push! (mut (.touched c)) false))
+    ;; where the space rule matched, first: its nodes follow their comments
+    (for node nodes
+      (when (= (.kind node) peg/SPACE)
+        (for k (range (.lo (.span node)) (.hi (.span node))) (set! (mut (.covered c)) k true))
+        (for k (range (.lo (.span node)) (+ (.hi (.span node)) 1)) (set! (mut (.touched c)) k true))))
+    (push! (mut stack) 0)
+    (for i (range 1 n)
+      (let [node (get nodes i)
+            lo (.lo (.span node))
+            hi (.hi (.span node))]
+        (if (= (.kind node) peg/SPACE)
+            (do)
+            (do
+              (while (>= i (.end (get nodes (get stack (- (len stack) 1)))))
+                (set! cursor (close! (mut c) (mut stack) nodes text cursor)))
+              (let [top (get stack (- (len stack) 1))]
+                (fill! (mut c) text cursor lo top)
+                (set! cursor lo)
+                (if (= (.kind node) peg/CAPTURE)
+                    (do (set! (mut (.up c)) i top)
+                        (set! (mut (.depth c)) i (+ (get (.depth c) top) 1))
+                        (set! (mut (.first c)) i (len (.pieces c)))
+                        (push! (mut stack) i))
+                    (do (push! (mut (.pieces c))
+                               (Piece :kind (.kind node) :lo lo :hi (trimmed text node) :parent top))
+                        (set! cursor hi))))))))
+    (while (> (len stack) 0)
+      (set! cursor (close! (mut c) (mut stack) nodes text cursor)))
+    (free! (mut stack))
+    c))
+
+;;; A comment ends at its last non-blank byte; the rest is space.
+(defn trimmed [(text (slice u8)) (node peg/Node)] (-> i64)
+  (let [(mut hi) (.hi (.span node))]
+    (when (= (.kind node) peg/COMMENT)
+      (while (and (> hi (.lo (.span node))) (blank? (get text (- hi 1))))
+        (set! hi (- hi 1))))
+    hi))
+
+;;; Close the innermost open capture. The comments at either edge of it
+;;; belong to the node around it: a token's trailing space holds the comment
+;;; after it, so without this the comment after a node's last token would be
+;;; inside the node.
+(defn close! [(c (mut Cut)) (stack (mut (ArrayList i64))) (nodes (ArrayList peg/Node)) (text (slice u8)) (cursor i64)]
+  (-> i64)
+  (let [top (get stack (- (len stack) 1))
+        hi (.hi (.span (get nodes top)))
+        outer (get (.up c) top)]
+    (fill! (mut c) text cursor hi top)
+    (let [(mut first) (get (.first c) top)
+          (mut last) (- (len (.pieces c)) 1)]
+      (when (>= outer 0)
+        (while (and (<= first last) (= (.kind (get (.pieces c) last)) peg/COMMENT))
+          (reparent! (mut c) last outer)
+          (set! last (- last 1)))
+        (while (and (<= first last) (= (.kind (get (.pieces c) first)) peg/COMMENT))
+          (reparent! (mut c) first outer)
+          (set! first (+ first 1))))
+      (set! (mut (.first c)) top first)
+      (set! (mut (.last c)) top last))
+    (set! (.len stack) (- (len stack) 1))
+    (if (> hi cursor) hi cursor)))
+
+(defn reparent! [(c (mut Cut)) (k i64) (parent i64)] (-> void)
+  (let [(mut piece) (get (.pieces c) k)]
+    (set! (.parent piece) parent)
+    (set! (mut (.pieces c)) k piece)))
+
+(defn release-cut! [(c (mut Cut))] (-> void)
+  (free! (mut (.pieces c)))
+  (free! (mut (.up c)))
+  (free! (mut (.depth c)))
+  (free! (mut (.first c)))
+  (free! (mut (.last c)))
+  (free! (mut (.covered c)))
+  (free! (mut (.touched c))))
+
+(defn piece-text [(text (slice u8)) (p Piece)] (-> (slice u8)) (subslice text (.lo p) (.hi p)))
+
+;;; ---- deciding each boundary ----------------------------------------------------------
+
+;;; Whether a node tagged TAG starts (RIGHT) or ends (left) at piece K.
+(defn edge? [(c Cut) (nodes (ArrayList peg/Node)) (k i64) (tag (slice u8)) (right bool)] (-> bool)
+  (let [(mut node) (.parent (get (.pieces c) k))
+        (mut found) false]
+    (while (and (not found) (> node 0)
+                (= (if right (get (.first c) node) (get (.last c) node)) k))
+      (when (= (.tag (get nodes node)) tag) (set! found true))
+      (set! node (get (.up c) node)))
+    found))
+
+(defn picks? [(c Cut) (nodes (ArrayList peg/Node)) (text (slice u8)) (k i64) (p Pick) (right bool)] (-> bool)
+  (let [piece (get (.pieces c) k)]
+    (match p
+      (Any [] true)
+      (Text [t] (and (!= (.kind piece) peg/COMMENT) (= (piece-text text piece) t)))
+      (Tag [t] (edge? c nodes k t right))
+      (Comment [] (= (.kind piece) peg/COMMENT)))))
+
+;;; The innermost capture holding both pieces.
+(defn common [(c Cut) (a i64) (b i64)] (-> i64)
+  (let [(mut x) a
+        (mut y) b]
+    (while (> (get (.depth c) x) (get (.depth c) y)) (set! x (get (.up c) x)))
+    (while (> (get (.depth c) y) (get (.depth c) x)) (set! y (get (.up c) y)))
+    (while (!= x y)
+      (set! x (get (.up c) x))
+      (set! y (get (.up c) y)))
+    x))
+
+;;; How the boundary before piece K was written: its line breaks, and
+;;; whether there was any space at all.
+(defn breaks-in [(text (slice u8)) (lo i64) (hi i64)] (-> i64)
+  (let [(mut n) 0]
+    (for i (range lo hi) (when (= (get text i) #\newline) (set! n (+ n 1))))
+    n))
+
+;;; The space rule matched the whole gap before piece K: only there may its
+;;; whitespace change.
+(defn flexible? [(c Cut) (k i64)] (-> bool)
+  (let [lo (.hi (get (.pieces c) (- k 1)))
+        hi (.lo (get (.pieces c) k))
+        (mut ok) (or (< lo hi) (get (.touched c) lo))]
+    (for i (range lo hi) (unless (get (.covered c) i) (set! ok false)))
+    ok))
+
+;;; What goes before piece K (K >= 1): the last rule that matches, else
+;;; what was written. A comment never changes lines: one written on a line
+;;; of its own stays there, one written after something stays after it (a
+;;; rule may only say whether a space comes between), and a line break
+;;; written after a comment stays.
+(defn decide [(c Cut) (nodes (ArrayList peg/Node)) (text (slice u8)) (s Spec) (k i64)] (-> i64)
+  (let [a (get (.pieces c) (- k 1))
+        b (get (.pieces c) k)
+        written (breaks-in text (.hi a) (.lo b))
+        kept (cond (> written 0) HARDLINE (< (.hi a) (.lo b)) SPACE :else NONE)
+        (mut sep) KEEP
+        (mut lca) -1]
+    (for r (.rules s)
+      (when (and (picks? c nodes text (- k 1) (.left r) false)
+                 (picks? c nodes text k (.right r) true)
+                 (or (= (len (.within r)) 0)
+                     (do (when (< lca 0) (set! lca (common c (.parent a) (.parent b))))
+                         (= (.tag (get nodes lca)) (.within r)))))
+        (set! sep (.sep r))))
+    (cond (= sep KEEP) kept
+          (and (= sep EXACT) (> written 0)) HARDLINE
+          (and (= (.kind b) peg/COMMENT) (> written 0)) HARDLINE
+          (= (.kind b) peg/COMMENT) (cond (= sep NONE) NONE (= sep EXACT) EXACT :else SPACE)
+          (and (= (.kind a) peg/COMMENT) (> written 0)) HARDLINE
+          :else sep)))
+
+;;; ---- widths -------------------------------------------------------------------------
+
+;;; Columns are counted in characters (UTF-8 lead bytes). Text holding a line
+;;; break cannot be laid flat.
+(const INF 1000000000000)
+
+(defn width-of [(t (slice u8))] (-> i64)
+  (let [(mut w) 0
+        (mut broken) false]
+    (for b t
+      (when (= b #\newline) (set! broken true))
+      (when (!= (top-bits b) 128) (set! w (+ w 1))))
+    (if broken INF w)))
+
+;;; The top two bits of B, to tell a UTF-8 continuation byte (10xxxxxx) from a lead.
+(defn top-bits [(b u8)] (-> i64) (* (/ (cast i64 b) 64) 64))
+
+;;; ---- planning ------------------------------------------------------------------------
+
+;;; Per piece K: what goes at the boundary before it (-1 when that gap is not
+;;; the space rule's, and is kept as written), the indent around it, the flat
+;;; widths of the piece and of that boundary (INF when either cannot be flat),
+;;; running totals of both, and what must follow it on its line. Groups are
+;;; listed from the piece they start at. `fill` is above 0 at a boundary
+;;; inside a fill; `owner` is the piece whose column a break there aligns
+;;; to, or -1; `scope` the piece that opened the innermost indent around a
+;;; break there (an indent pair's opener, an indented node's first piece), or
+;;; -1; `opener` the piece that opened the indent pair piece K closes, or -1.
+(defstruct Plan
+  [(sep (ArrayList i64))
+   (scope (ArrayList i64))
+   (fill (ArrayList i64))
+   (owner (ArrayList i64))
+   (own (ArrayList i64))
+   (gap (ArrayList i64))
+   (sum (ArrayList i64))
+   (infs (ArrayList i64))
+   (trail (ArrayList i64))
+   (head (ArrayList i64))
+   (glast (ArrayList i64))
+   (gnext (ArrayList i64))
+   (opener (ArrayList i64))])
+
+(defn gap-width [(text (slice u8)) (c Cut) (sep i64) (k i64)] (-> i64)
+  (cond (= k 0) 0
+        (or (< sep 0) (= sep EXACT))
+          (width-of (subslice text (.hi (get (.pieces c) (- k 1))) (.lo (get (.pieces c) k))))
+        (or (= sep NONE) (= sep SOFTLINE)) 0
+        (or (= sep SPACE) (= sep LINE)) 1
+        :else INF))
+
+(defn breakable? [(sep i64)] (-> bool)
+  (or (= sep SOFTLINE) (= sep LINE) (= sep HARDLINE) (= sep BLANK)))
+
+(defn add-group! [(p (mut Plan)) (first i64) (last i64)] (-> void)
+  (when (< first last)
+    (let [g (len (.glast p))]
+      (push! (mut (.glast p)) last)
+      (push! (mut (.gnext p)) (get (.head p) first))
+      (set! (mut (.head p)) first g))))
+
+;;; Breaks before pieces FROM..TO are inside the indent piece OPENER opened,
+;;; unless an inner one (opened later) already holds them.
+(defn scope! [(p (mut Plan)) (opener i64) (from i64) (to i64)] (-> void)
+  (for k (range from (+ to 1))
+    (when (< (get (.scope p) k) opener) (set! (mut (.scope p)) k opener))))
+
+;;; Breaks before pieces FROM..TO align to piece BASE, unless an inner
+;;; alignment (one with a later base) already claims them.
+(defn align! [(p (mut Plan)) (base i64) (from i64) (to i64)] (-> void)
+  (for k (range from (+ to 1))
+    (when (< (get (.owner p) k) base) (set! (mut (.owner p)) k base))))
+
+(defn indent! [(delta (mut (ArrayList i64))) (from i64) (to i64)] (-> void)
+  (when (<= from to)
+    (set! (mut delta) from (+ (get delta from) 1))
+    (set! (mut delta) (+ to 1) (- (get delta (+ to 1)) 1))))
+
+;;; Whether capture A is B or holds it.
+(defn holds? [(c Cut) (a i64) (b i64)] (-> bool)
+  (let [(mut x) b]
+    (while (and (>= x 0) (!= x a)) (set! x (get (.up c) x)))
+    (= x a)))
+
+;;; The pieces where each OPEN of PS meets its CLOSE, as flat pairs. Pairs
+;;; nest. A CLOSE closes the innermost open pair when it is that pair's, and
+;;; it lies in the node the OPEN does or in one around it (so a `;` inside a
+;;; nested block does not close a `when`); otherwise it is not a CLOSE. Only
+;;; a token the grammar matched opens or closes a pair: a `{` inside a string
+;;; or a character literal is text, not structure.
+(defn pairs [(c Cut) (text (slice u8)) (ps (ArrayList Pair)) (alc (dyn Allocator))] (-> (ArrayList i64))
+  (let [(mut out) (ArrayList::new [i64] alc)
+        (mut stack) (ArrayList::new [i64] alc)
+        (mut which) (ArrayList::new [i64] alc)]
+    (for k (range 0 (len (.pieces c)))
+      (let [piece (get (.pieces c) k)
+            t (piece-text text piece)
+            (mut closed) -1]
+        (when (= (.kind piece) peg/TOKEN)
+          ;; a piece may close one pair and open another: `{` ends `'relation' '{'`
+          ;; and starts `'{' '}'`; a pair whose ends are alike closes before it opens
+          (when (> (len stack) 0)
+            (let [j (get which (- (len which) 1))
+                  opener (get stack (- (len stack) 1))]
+              (when (and (= t (.close (get ps j)))
+                         (holds? c (.parent piece) (.parent (get (.pieces c) opener))))
+                (push! (mut out) opener)
+                (push! (mut out) k)
+                (set! (.len stack) (- (len stack) 1))
+                (set! (.len which) (- (len which) 1))
+                (set! closed j))))
+          (let [(mut opened) false]
+            (for j (range 0 (len ps))
+              (when (and (not opened) (!= j closed) (= t (.open (get ps j))))
+                (push! (mut stack) k)
+                (push! (mut which) j)
+                (set! opened true)))))))
+    (free! (mut stack))
+    (free! (mut which))
+    out))
+
+(defn plan [(c Cut) (nodes (ArrayList peg/Node)) (text (slice u8)) (s Spec) (alc (dyn Allocator))] (-> Plan)
+  (let [n (len (.pieces c))
+        (mut p) (Plan :sep (ArrayList::new [i64] alc)
+                      :scope (ArrayList::new [i64] alc)
+                      :fill (ArrayList::new [i64] alc)
+                      :owner (ArrayList::new [i64] alc)
+                      :own (ArrayList::new [i64] alc)
+                      :gap (ArrayList::new [i64] alc)
+                      :sum (ArrayList::new [i64] alc)
+                      :infs (ArrayList::new [i64] alc)
+                      :trail (ArrayList::new [i64] alc)
+                      :head (ArrayList::new [i64] alc)
+                      :glast (ArrayList::new [i64] alc)
+                      :gnext (ArrayList::new [i64] alc)
+                      :opener (ArrayList::new [i64] alc))
+        (mut filled) (ArrayList::new [i64] alc)]
+    (fill-list! (mut filled) (+ n 1) 0)
+    (fill-list! (mut (.scope p)) n -1)
+    (fill-list! (mut (.owner p)) n -1)
+    (fill-list! (mut (.head p)) n -1)
+    (fill-list! (mut (.opener p)) n -1)
+    ;; each boundary, and the flat widths
+    (for k (range 0 n)
+      (let [sep (cond (= k 0) NONE
+                      (flexible? c k) (decide c nodes text s k)
+                      :else -1)
+            own (width-of (piece-text text (get (.pieces c) k)))
+            gap (gap-width text c sep k)
+            inf (+ (if (>= own INF) 1 0) (if (>= gap INF) 1 0))
+            finite (+ (if (>= own INF) 0 own) (if (>= gap INF) 0 gap))]
+        (push! (mut (.sep p)) sep)
+        (push! (mut (.own p)) own)
+        (push! (mut (.gap p)) gap)
+        (push! (mut (.sum p)) (+ (if (= k 0) 0 (get (.sum p) (- k 1))) finite))
+        (push! (mut (.infs p)) (+ (if (= k 0) 0 (get (.infs p) (- k 1))) inf))))
+    ;; what must stay on the line after each piece: up to where a line may
+    ;; next break
+    (fill-list! (mut (.trail p)) n 0)
+    (let [(mut k) (- n 2)]
+      (while (>= k 0)
+        (let [next (+ k 1)]
+          (set! (mut (.trail p)) k
+                (if (or (breakable? (get (.sep p) next))
+                        (>= (get (.gap p) next) INF)
+                        (>= (get (.own p) next) INF))
+                    0
+                    (+ (get (.gap p) next) (get (.own p) next) (get (.trail p) next)))))
+        (set! k (- k 1))))
+    ;; indentation and groups, by tag and by bracket pair
+    (for node (range 1 (len nodes))
+      (when (= (.kind (get nodes node)) peg/CAPTURE)
+        (let [first (get (.first c) node)
+              last (get (.last c) node)
+              tag (.tag (get nodes node))]
+          (for r (.indent-tags s)
+            (when (= (.within r) tag) (scope! (mut p) first (+ first 1) last)))
+          (for r (.group-tags s)
+            (when (= (.within r) tag) (add-group! (mut p) first last)))
+          (for r (.fill-tags s)
+            (when (= (.within r) tag) (indent! (mut filled) (+ first 1) last)))
+          (for r (.align-tags s)
+            (when (= (.within r) tag) (align! (mut p) first (+ first 1) last))))))
+    (let [(mut opened) (pairs c text (.indent-pairs s) alc)]
+      (for i (range 0 (/ (len opened) 2))
+        (scope! (mut p) (get opened (* 2 i)) (+ (get opened (* 2 i)) 1) (- (get opened (+ (* 2 i) 1)) 1))
+        (set! (mut (.opener p)) (get opened (+ (* 2 i) 1)) (get opened (* 2 i))))
+      (free! (mut opened)))
+    (let [(mut grouped) (pairs c text (.group-pairs s) alc)]
+      (for i (range 0 (/ (len grouped) 2))
+        (add-group! (mut p) (get grouped (* 2 i)) (get grouped (+ (* 2 i) 1))))
+      (free! (mut grouped)))
+    (let [(mut aligned) (pairs c text (.align-pairs s) alc)]
+      (for i (range 0 (/ (len aligned) 2))
+        (let [open (get aligned (* 2 i))
+              close (get aligned (+ (* 2 i) 1))]
+          (when (< (+ open 1) close) (align! (mut p) (+ open 1) (+ open 2) (- close 1)))))
+      (free! (mut aligned)))
+    (let [(mut fills) (pairs c text (.fill-pairs s) alc)]
+      (for i (range 0 (/ (len fills) 2))
+        (indent! (mut filled) (+ (get fills (* 2 i)) 1) (get fills (+ (* 2 i) 1))))
+      (free! (mut fills)))
+    (let [(mut fill) 0]
+      (for k (range 0 n)
+        (set! fill (+ fill (get filled k)))
+        (push! (mut (.fill p)) fill)))
+    (free! (mut filled))
+    p))
+
+(defn release-plan! [(p (mut Plan))] (-> void)
+  (free! (mut (.sep p)))
+  (free! (mut (.scope p)))
+  (free! (mut (.fill p)))
+  (free! (mut (.owner p)))
+  (free! (mut (.own p)))
+  (free! (mut (.gap p)))
+  (free! (mut (.sum p)))
+  (free! (mut (.infs p)))
+  (free! (mut (.trail p)))
+  (free! (mut (.head p)))
+  (free! (mut (.glast p)))
+  (free! (mut (.gnext p)))
+  (free! (mut (.opener p))))
+
+;;; Whether pieces FIRST..LAST, and what must follow them on the line, fit
+;;; flat from column COL.
+(defn fits? [(p Plan) (first i64) (last i64) (col i64) (width i64)] (-> bool)
+  (let [own (get (.own p) first)
+        infs (+ (- (get (.infs p) last) (get (.infs p) first)) (if (>= own INF) 1 0))
+        flat (+ (- (get (.sum p) last) (get (.sum p) first)) own (get (.trail p) last))]
+    (and (= infs 0) (<= (+ col flat) width))))
+
+;;; Whether the boundary before piece K, laid flat, and what follows it up to
+;;; the next place a line may break, fit from column COL.
+(defn fits-after? [(p Plan) (k i64) (col i64) (width i64)] (-> bool)
+  (let [gap (get (.gap p) k)
+        own (get (.own p) k)]
+    (and (< gap INF) (< own INF) (<= (+ col gap own (get (.trail p) k)) width))))
+
+;;; Where the pieces laid out so far are: each one's line, how far in that
+;;; line is, and its column; and the anchor of each indent, as far as it is
+;;; known (-1: not yet).
+(defstruct Placed [(line (ArrayList i64)) (indent (ArrayList i64)) (cols (ArrayList i64)) (anchors (ArrayList i64))])
+
+;;; How far in what the indent piece O opened is anchored: its lines go one
+;;; indent past this and its closer here. Indentation hangs from the lines
+;;; above: an indent opened on the line its enclosing one opened on counts
+;;; once (`let x = match y {`'s arms are one level in, not two); one opened
+;;; further down goes one indent past the enclosing one's anchor, but never
+;;; further in than its line (`} else {`); and one opened on a line an
+;;; alignment continues hangs from that line.
+(defn anchor [(p Plan) (s Spec) (at (mut Placed)) (o i64)] (-> i64)
+  (let [known (get (.anchors at) o)]
+    (if (>= known 0)
+        known
+        (let [base (get (.owner p) o)
+              e (get (.scope p) o)
+              line-in (get (.indent at) o)
+              hung (cond (< e 0) 0
+                         (= (get (.line at) e) (get (.line at) o)) (anchor p s (mut at) e)
+                         :else (+ (anchor p s (mut at) e) (.indent s)))
+              out (cond (and (>= base 0) (!= (get (.line at) base) (get (.line at) o))) line-in
+                        (< line-in hung) line-in
+                        :else hung)]
+          (set! (mut (.anchors at)) o out)
+          out))))
+
+;;; How far in a line break before piece K goes: an indent pair's closer to
+;;; its indent's anchor; a break inside an alignment with no indent opened
+;;; since its base, to the column of the base; any other one indent past
+;;; the anchor of the indent around it.
+(defn indent-at [(p Plan) (s Spec) (at (mut Placed)) (k i64)] (-> i64)
+  (let [base (get (.owner p) k)
+        e (get (.scope p) k)]
+    (cond (>= (get (.opener p) k) 0) (anchor p s (mut at) (get (.opener p) k))
+          (and (>= base 0) (< e base)) (get (.cols at) base)
+          (< e 0) 0
+          :else (+ (anchor p s (mut at) e) (.indent s)))))
+
+;;; ---- rendering ----------------------------------------------------------------------
+
+(defstruct Out [(bytes (ArrayList u8)) (col i64)])
+
+(defn emit! [(o (mut Out)) (t (slice u8))] (-> void)
+  (for b t
+    (push! (mut (.bytes o)) b)
+    (cond (= b #\newline) (set! (.col o) 0)
+          (!= (top-bits b) 128) (set! (.col o) (+ (.col o) 1))
+          :else (do))))
+
+;;; A line break (and BLANKS empty lines), then INDENT spaces. Blanks the
+;;; line ended with are dropped.
+(defn newline! [(o (mut Out)) (blanks i64) (indent i64)] (-> void)
+  (while (and (> (len (.bytes o)) 0)
+              (blank-in-line? (get (.bytes o) (- (len (.bytes o)) 1))))
+    (set! (.len (.bytes o)) (- (len (.bytes o)) 1)))
+  (for _ (range 0 (+ blanks 1)) (push! (mut (.bytes o)) #\newline))
+  (for _ (range 0 indent) (push! (mut (.bytes o)) #\space))
+  (set! (.col o) indent))
+
+(defn blank-in-line? [(b u8)] (-> bool) (or (= b #\space) (= b #\tab)))
+
+;;; The source laid out by its plan. `starts` gets each piece's offset in
+;;; the output, to locate a failed check.
+(defn render [(c Cut) (p Plan) (text (slice u8)) (s Spec) (starts (mut (ArrayList i64))) (alc (dyn Allocator))]
+  (-> (slice u8))
+  (let [n (len (.pieces c))
+        (mut o) (Out :bytes (ArrayList::new [u8] alc) :col 0)
+        (mut at) (Placed :line (ArrayList::new [i64] alc) :indent (ArrayList::new [i64] alc)
+                         :cols (ArrayList::new [i64] alc) :anchors (ArrayList::new [i64] alc))
+        (mut line) 0
+        (mut indent) 0
+        (mut flat-to) -1]
+    (fill-list! (mut (.anchors at)) n -1)
+    (for k (range 0 n)
+      (when (> k 0)
+        (let [sep (get (.sep p) k)
+              before (get (.pieces c) (- k 1))
+              piece (get (.pieces c) k)
+              written (breaks-in text (.hi before) (.lo piece))
+              blanks (if (> written 1) (if (< (- written 1) (.blank s)) (- written 1) (.blank s)) 0)
+              flat (or (<= k flat-to)
+                       ;; in a fill, a line breaks only when what follows does not fit
+                       (and (> (get (.fill p) k) 0)
+                            (or (= sep LINE) (= sep SOFTLINE))
+                            (fits-after? p k (.col o) (.width s))))]
+          (cond (or (< sep 0) (= sep EXACT)) (emit! (mut o) (subslice text (.hi before) (.lo piece)))
+                (= sep NONE) (do)
+                (= sep SPACE) (emit! (mut o) " ")
+                (and flat (= sep SOFTLINE)) (do)
+                (and flat (= sep LINE)) (emit! (mut o) " ")
+                :else
+                  (let [in (indent-at p s (mut at) k)]
+                    (set! line (+ line 1))
+                    (set! indent in)
+                    (newline! (mut o) (if (= sep BLANK) (if (> blanks 0) blanks 1) blanks) in)))))
+      ;; the widest group starting here that fits is laid flat
+      (when (> k flat-to)
+        (let [(mut g) (get (.head p) k)]
+          (while (>= g 0)
+            (let [last (get (.glast p) g)]
+              (when (and (> last flat-to) (fits? p k last (.col o) (.width s)))
+                (set! flat-to last)))
+            (set! g (get (.gnext p) g)))))
+      (push! (mut starts) (len (.bytes o)))
+      (push! (mut (.cols at)) (.col o))
+      (push! (mut (.line at)) line)
+      (push! (mut (.indent at)) indent)
+      (emit! (mut o) (piece-text text (get (.pieces c) k))))
+    (when (> n 0) (newline! (mut o) 0 0))
+    (free! (mut (.line at)))
+    (free! (mut (.indent at)))
+    (free! (mut (.cols at)))
+    (free! (mut (.anchors at)))
+    (into-slice (mut (.bytes o)))))
+
+;;; ---- checking and formatting -------------------------------------------------------------
+
+;;; Whether TAG is captured anywhere in the grammar.
+(defn captured? [(g peg/Grammar) (tag (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for e (.exprs g)
+      (match (.op e)
+        (peg/Capture [name _] (when (= name tag) (set! found true)))
+        (_ (do))))
+    found))
+
+(defn tag-of [(p Pick)] (-> (slice u8))
+  (match p (Tag [t] t) (_ "")))
+
+;;; A spec may only name tags its grammar captures: a misspelled tag would
+;;; otherwise never match. The error names the rule.
+(defn check [(g peg/Grammar) (s Spec) (alc (dyn Allocator))] (-> (Result bool Diagnostic))
+  (let [(mut bad) (None [Rule])
+        (mut name) ""]
+    (for r (.rules s)
+      (for t [(tag-of (.left r)) (tag-of (.right r)) (.within r)]
+        (when (and (> (len t) 0) (not (captured? g t)))
+          (set! bad (Some r)) (set! name t))))
+    (for r (.indent-tags s)
+      (unless (captured? g (.within r)) (set! bad (Some r)) (set! name (.within r))))
+    (for r (.group-tags s)
+      (unless (captured? g (.within r)) (set! bad (Some r)) (set! name (.within r))))
+    (for r (.fill-tags s)
+      (unless (captured? g (.within r)) (set! bad (Some r)) (set! name (.within r))))
+    (for r (.align-tags s)
+      (unless (captured? g (.within r)) (set! bad (Some r)) (set! name (.within r))))
+    (match bad
+      (None [] (Ok true))
+      (Some [r]
+            (let [(mut out) (str/StrBuf::new alc)]
+              (str/format! (mut out) "{}: the grammar captures nothing as @{}" (.at r) name)
+              (Err (Diagnostic :span (Span :lo 0 :hi 0) :message (finish! (mut out)))))))))
+
+(defn fail [(at i64) (message (slice u8)) (alc (dyn Allocator))] (-> Diagnostic)
+  (let [(mut out) (str/StrBuf::new alc)]
+    (push-str! (mut out) message)
+    (Diagnostic :span (Span :lo at :hi at) :message (finish! (mut out)))))
+
+;;; The first piece at which two cuts read differently, or -1: their pieces
+;;; and their captures must be the same.
+(defn differs [(a Cut) (at (slice u8)) (an (ArrayList peg/Node)) (b Cut) (bt (slice u8)) (bn (ArrayList peg/Node))]
+  (-> i64)
+  (let [(mut k) 0
+        n (if (< (len (.pieces a)) (len (.pieces b))) (len (.pieces a)) (len (.pieces b)))]
+    (while (and (< k n)
+                (= (.kind (get (.pieces a) k)) (.kind (get (.pieces b) k)))
+                (= (piece-text at (get (.pieces a) k)) (piece-text bt (get (.pieces b) k))))
+      (set! k (+ k 1)))
+    (cond (< k n) k
+          (!= (len (.pieces a)) (len (.pieces b))) n
+          :else
+            (let [(mut i) 0
+                  (mut j) 0
+                  (mut first) -1]
+              (while (and (< first 0) (or (< i (len an)) (< j (len bn))))
+                (while (and (< i (len an)) (!= (.kind (get an i)) peg/CAPTURE)) (set! i (+ i 1)))
+                (while (and (< j (len bn)) (!= (.kind (get bn j)) peg/CAPTURE)) (set! j (+ j 1)))
+                (cond (and (>= i (len an)) (>= j (len bn))) (do)
+                      (or (>= i (len an)) (>= j (len bn))
+                          (!= (.tag (get an i)) (.tag (get bn j)))
+                          (!= (get (.first a) i) (get (.first b) j))
+                          (!= (get (.last a) i) (get (.last b) j)))
+                        (set! first (if (< i (len an))
+                                        (if (< (get (.first a) i) n) (get (.first a) i) (- n 1))
+                                        0))
+                      :else (do))
+                (set! i (+ i 1))
+                (set! j (+ j 1)))
+              first))))
+
+;;; TEXT laid out by S. The result belongs to ALC; so does a failure's
+;;; message (peg/release-diagnostic!). A syntax error in TEXT is reported
+;;; as the parse reports it. A spec whose layout would change how the text
+;;; parses (joining two tokens, or splitting one) is refused, located at the
+;;; first piece that would read differently.
+(defn format [(g peg/Grammar) (s Spec) (text (slice u8)) (alc (dyn Allocator))]
+  (-> (Result (slice u8) Diagnostic))
+  (match (check g s alc)
+    (Err [d] (Err d))
+    (Ok [_]
+        (match (peg/parse-concrete g text alc)
+          (Err [d] (Err d))
+          (Ok [parsed]
+              (let [(mut tree) parsed
+                    (mut c) (cut tree text alc)
+                    (mut p) (plan c (.nodes tree) text s alc)
+                    (mut starts) (ArrayList::new [i64] alc)
+                    out (render c p text s (mut starts) alc)
+                    (mut result) (Ok [(slice u8) Diagnostic] out)]
+                (match (peg/parse-concrete g out alc)
+                        (Err [d]
+                             (let [at (piece-at starts (.lo (.span d)))]
+                               (peg/release-diagnostic! d alc)
+                               (set! result (Err (fail (if (< at (len (.pieces c))) (.lo (get (.pieces c) at)) 0)
+                                                       "the format makes this unreadable to the grammar" alc)))))
+                        (Ok [again]
+                            (let [(mut tree2) again
+                                  (mut c2) (cut tree2 out alc)
+                                  k (differs c text (.nodes tree) c2 out (.nodes tree2))]
+                              (release-cut! (mut c2))
+                              (peg/release-tree! (mut tree2))
+                              (when (>= k 0)
+                                (set! result (Err (fail (.lo (get (.pieces c) k))
+                                                        "the format changes how this reads: a rule joins or splits tokens here"
+                                                        alc)))))))
+                (free! (mut starts))
+                (release-plan! (mut p))
+                (release-cut! (mut c))
+                (peg/release-tree! (mut tree))
+                (match result
+                  (Err [d] (alloc/free alc out) (Err d))
+                  (Ok [o] (Ok o)))))))))
+
+;;; The piece whose output starts at or after AT, or the last.
+(defn piece-at [(starts (ArrayList i64)) (at i64)] (-> i64)
+  (let [(mut k) 0]
+    (while (and (< k (- (len starts) 1)) (< (get starts k) at)) (set! k (+ k 1)))
+    k))

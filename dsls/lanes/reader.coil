@@ -1,0 +1,253 @@
+;;; The vector table compiler: a .lanes file becomes `vector-rule`, the rule
+;;; for each vector primitive by its name, built from the vocabulary of
+;;; rewrite.lane-rules. Operand names in kinds and results resolve to
+;;; positions here, and names in lane expressions are checked against the
+;;; operands, so a misspelled one is reported in the table.
+(module lanes.reader)
+(import "coil.primitive" :as p)
+(import "coil.meta" :as meta)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "langkit.peg" :as peg)
+(import "langkit.reader" :as reader)
+(import "lanes.grammar" :as grammar)
+
+(reader-provider "lanes.reader" read-lanes)
+
+(defstruct Cx [(input reader/Input) (tree peg/Tree)])
+
+(defn kids [(c Cx) (id i64)] (-> (ArrayList i64)) (peg/children (.tree c) id (meta/expansion-allocator)))
+(defn kid [(c Cx) (id i64) (n i64)] (-> i64) (reader/child (.input c) (.tree c) id n))
+(defn tag [(c Cx) (id i64)] (-> (slice u8)) (.tag (get (.nodes (.tree c)) id)))
+(defn text [(c Cx) (id i64)] (-> (slice u8)) (peg/text (.tree c) id (.text (.input c))))
+(defn fail [(c Cx) (id i64) (message (slice u8))] (-> never)
+  (reader/fail (.input c) (.span (get (.nodes (.tree c)) id)) message))
+
+(defn list-of [(element Code) (items Code)] (-> Code)
+  (let [(mut acc) `(loom/new-list [~element])]
+    (for item items (set! acc `(loom/push ~acc ~item)))
+    acc))
+
+(defstruct Rule [(names (ArrayList (slice u8))) (tparams (ArrayList (slice u8)))])
+
+;;; An operand's position, or a type parameter's: -1 the first.
+(defn operand-index [(c Cx) (r Rule) (id i64)] (-> i64)
+  (let [name (trimmed (text c id))
+        (mut found) -2147483648]
+    (for i (range 0 (len (.names r))) (when (= (get (.names r) i) name) (set! found i)))
+    (for i (range 0 (len (.tparams r))) (when (= (get (.tparams r) i) name) (set! found (- -1 i))))
+    (when (= found -2147483648) (fail c id "no operand or type parameter has this name"))
+    found))
+
+(defn kind [(c Cx) (names Rule) (id i64)] (-> Code)
+  (let [t (tag c id)]
+    (cond (= t "same") `(loom/box (VSame ~(operand-index c names (kid c id 0))))
+          (= t "maskof") `(loom/box (VMaskOf ~(operand-index c names (kid c id 0))))
+          (= t "laneof") `(loom/box (VLaneOf ~(operand-index c names (kid c id 0))))
+          (= t "ptrto") `(loom/box (VPointerTo ~(operand-index c names (kid c id 0))))
+          (= t "indicesof") `(loom/box (VIndicesOf ~(operand-index c names (kid c id 0))))
+          :else
+            (let [k (trimmed (text c (kid c id 0)))]
+              (unless (or (= k "numbers") (= k "ints") (= k "floats") (= k "bitwise") (= k "any")
+                          (= k "masks") (= k "bytes") (= k "indices") (= k "integer") (= k "index")
+                          (= k "word") (= k "pointer"))
+                (fail c id "unknown operand kind: numbers, ints, floats, bitwise, any, masks, bytes, indices, integer, index, word or pointer"))
+              `(loom/box (VKindNamed ~k))))))
+
+(defn result [(c Cx) (names Rule) (id i64)] (-> Code)
+  (let [t (tag c id)]
+    (cond (= t "rsame") `(loom/box (VRSame ~(operand-index c names (kid c id 0))))
+          (= t "rmask") `(loom/box (VRMask ~(operand-index c names (kid c id 0))))
+          (= t "rlane") `(loom/box (VRLane ~(operand-index c names (kid c id 0))))
+          (= t "rlanes") `(loom/box (VRLanes ~(operand-index c names (kid c id 0))
+                                             ~(operand-index c names (kid c id 1))))
+          :else
+            (let [n (trimmed (text c (kid c id 0)))
+                  (mut tparam) -1]
+              (for i (range 0 (len (.tparams names))) (when (= (get (.tparams names) i) n) (set! tparam i)))
+              (cond (>= tparam 0) `(loom/box (VRSame ~(- -1 tparam)))
+                    (or (= n "i64") (= n "u64") (= n "bool") (= n "void")) `(loom/box (VRNamed ~n))
+                    :else (fail c id "a result is same/mask/lane/lanes OPERAND, a type parameter, i64, u64, bool or void"))))))
+
+(defn check-rel [(c Cx) (names Rule) (id i64)] (-> Code)
+  (let [n (trimmed (text c (kid c id 0)))]
+    (unless (or (= n "same-count") (= n "same-size") (= n "same-kind") (= n "halves") (= n "word-lanes"))
+      (fail c id "a check is same-count, same-size, same-kind, halves or word-lanes"))
+    (let [a (operand-index c names (kid c id 1))
+          second (kids c (kid c id 2))
+          b (if (> (len second) 0) (operand-index c names (get second 0)) a)]
+      (when (and (= n "word-lanes") (> (len second) 0)) (fail c id "word-lanes names one type"))
+      (when (and (!= n "word-lanes") (= (len second) 0)) (fail c id "this check relates two types"))
+      `(loom/box (VCheck :name ~n :a ~a :b ~b)))))
+
+;;; Names a lane expression may use: the operands, the lets around it, and
+;;; what lane-rules.loom lists for LName.
+(defn known-name? [(names (ArrayList (slice u8))) (n (slice u8))] (-> bool)
+  (let [(mut found) (or (= n "i") (= n "n") (= n "width") (= n "signed") (= n "float")
+                        (= n "lane-max") (= n "lane-min") (= n "result-max") (= n "result-min"))]
+    (for x names (when (= x n) (set! found true)))
+    found))
+
+;;; The lane functions an expression may call, by name and arity: what the
+;;; lowering carries out itself. Everything else is written with them.
+(defn lane-function? [(name (slice u8)) (arity i64)] (-> bool)
+  (cond (= arity 1)
+          (or (= name "convert") (= name "unsigned") (= name "bits-of") (= name "float-of")
+              (= name "popcount") (= name "clz") (= name "ctz") (= name "bswap") (= name "bitrev")
+              (= name "sqrt") (= name "floor") (= name "ceil") (= name "trunc") (= name "round")
+              (= name "rank") (= name "active") (= name "lanes") (= name "bytes"))
+        (= arity 2) (or (= name "lshr") (= name "ashr") (= name "load") (= name "put"))
+        (= arity 3) (or (= name "fma") (= name "store"))
+        :else false))
+
+(defn op-of [(c Cx) (id i64)] (-> (slice u8)) (trimmed (text c id)))
+
+;;; TEXT without the spaces after it.
+(defn trimmed [(t (slice u8))] (-> (slice u8))
+  (let [(mut end) (len t)]
+    (while (and (> end 0) (or (= (get t (- end 1)) #\space) (= (get t (- end 1)) #\newline)
+                              (= (get t (- end 1)) #\tab)))
+      (set! end (- end 1)))
+    (subslice t 0 end)))
+
+;;; A decimal or 0x literal, with _ between digits.
+(defn int-value [(t (slice u8))] (-> i64)
+  (let [s (trimmed t)
+        hex (and (> (len s) 2) (= (get s 0) #\0) (= (get s 1) #\x))
+        (mut n) 0]
+    (for k (range (if hex 2 0) (len s))
+      (let [ch (get s k)]
+        (cond (= ch #\_) 0
+              (and (>= ch #\0) (<= ch #\9)) (set! n (+ (* n (if hex 16 10)) (cast i64 (- ch #\0))))
+              (and (>= ch #\a) (<= ch #\f)) (set! n (+ (* n 16) (+ 10 (cast i64 (- ch #\a)))))
+              :else (set! n (+ (* n 16) (+ 10 (cast i64 (- ch #\A))))))))
+    n))
+
+(defn op-node [(op (slice u8)) (args Code)] (-> Code)
+  `(loom/box (LOp ~op ~(list-of `(ptr LaneExpr) args))))
+
+;;; A left-associative chain: operand (op operand)*.
+(defn chain [(c Cx) (names (ArrayList (slice u8))) (id i64)] (-> Code)
+  (let [parts (kids c id)
+        (mut acc) (expr c names (get parts 0))
+        (mut k) 1]
+    (while (< k (len parts))
+      (let [(mut args) (p/code-list-new)]
+        (push! (mut args) acc)
+        (push! (mut args) (expr c names (get parts (+ k 1))))
+        (set! acc (op-node (op-of c (get parts k)) (p/code-list-done args))))
+      (set! k (+ k 2)))
+    acc))
+
+;;; A chain whose operator is the node's own word: and, or.
+(defn joined [(c Cx) (names (ArrayList (slice u8))) (id i64) (op (slice u8))] (-> Code)
+  (let [parts (kids c id)
+        (mut acc) (expr c names (get parts 0))]
+    (for k (range 1 (len parts))
+      (let [(mut args) (p/code-list-new)]
+        (push! (mut args) acc)
+        (push! (mut args) (expr c names (get parts k)))
+        (set! acc (op-node op (p/code-list-done args)))))
+    acc))
+
+(defn expr [(c Cx) (names (ArrayList (slice u8))) (id i64)] (-> Code)
+  (let [t (tag c id)]
+    (cond (= t "if") `(loom/box (LIf ~(expr c names (kid c id 0)) ~(expr c names (kid c id 1))
+                                      ~(expr c names (kid c id 2))))
+          (= t "let")
+            (let [n (trimmed (text c (kid c id 0)))
+                  value (expr c names (kid c id 1))
+                  (mut inner) (ArrayList::new [(slice u8)] (meta/expansion-allocator))]
+              (for x names (push! (mut inner) x))
+              (push! (mut inner) n)
+              `(loom/box (LLet ~n ~value ~(expr c inner (kid c id 2)))))
+          (= t "or") (joined c names id "or")
+          (= t "and") (joined c names id "and")
+          (= t "not") (op-node "not" `(~(expr c names (kid c id 0))))
+          (or (= t "compare") (= t "bits") (= t "shift") (= t "arith")) (chain c names id)
+          (= t "neg") (op-node "neg" `(~(expr c names (kid c id 0))))
+          (= t "inv") (op-node "inv" `(~(expr c names (kid c id 0))))
+          (= t "at")
+            (let [v (trimmed (text c (kid c id 0)))]
+              (unless (known-name? names v) (fail c (kid c id 0) "no operand has this name"))
+              `(loom/box (LAt ~v ~(expr c names (kid c id 1)))))
+          (= t "int") (let [n (int-value (text c id))] `(loom/box (LInt ~n)))
+          (= t "call")
+            (let [name (trimmed (text c (kid c id 0)))
+                  args (kids c (kid c id 1))
+                  (mut out) (p/code-list-new)]
+              (unless (lane-function? name (len args)) (fail c id "no lane function has this name and arity"))
+              (for a args (push! (mut out) (expr c names a)))
+              (op-node name (p/code-list-done out)))
+          (= t "name")
+            (let [n (trimmed (text c (kid c id 0)))]
+              (unless (known-name? names n) (fail c id "no operand has this name; i, n and bits are the lane, the lane count and the lane width"))
+              `(loom/box (LName ~n)))
+          ;; the node's one child: a token rule (cmp, bitop, ...) or a wrapper
+          :else (expr c names (kid c id 0)))))
+
+(defn optional [(c Cx) (names (ArrayList (slice u8))) (id i64)] (-> Code)
+  (let [inner (kids c id)]
+    (if (> (len inner) 0) `(Some ~(expr c names (get inner 0))) `(None))))
+
+(defn meaning [(c Cx) (r Rule) (id i64)] (-> Code)
+  (let [t (tag c id)
+        names (.names r)]
+    (cond (= t "each")
+            (let [start (kids c (kid c id 0))]
+              (when (> (len start) 0) (operand-index c r (get start 0)))
+              `(loom/box (MEach ~(if (> (len start) 0) `(Some ~(trimmed (text c (get start 0)))) `(None))
+                                ~(optional c names (kid c id 1))
+                                ~(expr c names (kid c id 2)))))
+          (= t "fold") `(loom/box (MFold ~(trimmed (text c (kid c id 0))) ~(optional c names (kid c id 1))
+                                         ~(optional c names (kid c id 2))))
+          (= t "scan") `(loom/box (MScan ~(trimmed (text c (kid c id 0)))))
+          :else `(loom/box (MIs ~(expr c names (kid c id 0)))))))
+
+(defn rule [(c Cx) (id i64)] (-> Code)
+  (let [parts (kids c id)
+        name (trimmed (text c (get parts 0)))
+        (mut tparams) (ArrayList::new [(slice u8)] (meta/expansion-allocator))
+        (mut tparam-code) (p/code-list-new)
+        (mut tkind-code) (p/code-list-new)
+        (mut names) (ArrayList::new [(slice u8)] (meta/expansion-allocator))
+        (mut operands) (p/code-list-new)
+        (mut checks) (p/code-list-new)
+        operand-ids (kids c (get parts 2))]
+    (for t (kids c (get parts 1))
+      (let [n (trimmed (text c (kid c t 0)))
+            k (trimmed (text c (kid c t 1)))]
+        (unless (or (= k "any") (= k "numbers") (= k "ints") (= k "floats") (= k "masks"))
+          (fail c (kid c t 1) "a type parameter's kind is any, numbers, ints, floats or masks"))
+        (push! (mut tparams) n) (push! (mut tparam-code) `~n) (push! (mut tkind-code) `~k)))
+    ;; Names first, so a kind may name a later operand: (m: mask a, a: vector).
+    (for o operand-ids (push! (mut names) (trimmed (text c (kid c o 0)))))
+    (let [r (Rule :names names :tparams tparams)
+          (mut name-code) (p/code-list-new)]
+      (for o operand-ids (push! (mut operands) (kind c r (kid c o 1))))
+      (for k (kids c (get parts 4)) (push! (mut checks) (check-rel c r k)))
+      (for n names (push! (mut name-code) `~n))
+      `((= name ~name)
+        (Some (loom/box (VectorRule :name ~name
+                                    :tparams ~(list-of `(slice u8) (p/code-list-done tparam-code))
+                                    :tparam-kinds ~(list-of `(slice u8) (p/code-list-done tkind-code))
+                                    :names ~(list-of `(slice u8) (p/code-list-done name-code))
+                                    :operands ~(list-of `(ptr VKind) (p/code-list-done operands))
+                                    :result ~(result c r (get parts 3))
+                                    :checks ~(list-of `(ptr VCheck) (p/code-list-done checks))
+                                    :meaning ~(meaning c r (get parts 5)))))))))
+
+(defn read-lanes [(context Code)] (-> Code)
+  (let [input (reader/context context)
+        tree (reader/parse input (grammar/grammar (meta/expansion-allocator)))
+        c (Cx :input input :tree tree)
+        (mut clauses) (p/code-list-new)]
+    (for id (kids c 0)
+      (for piece (rule c id) (push! (mut clauses) piece)))
+    (reader/finish input
+      `(do
+         (import "rewrite.lane-rules" :use *)
+         (import "loom.rt" :as loom)
+         (defn vector-rule [(name (slice u8))] (-> (Option (ptr VectorRule)))
+           (cond ~@(p/code-list-done clauses)
+                 :else (None)))))))

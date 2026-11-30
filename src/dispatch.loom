@@ -1,0 +1,707 @@
+// Traits, impls and generic instances.
+//
+// A call of a trait's method finds the impl for the type in the method's
+// Self position: the arguments are checked, the method's declared parameter
+// types are unified with theirs (a borrowed argument stands for what it
+// borrows), and the impl whose target that type is an instance of supplies
+// the method. A generic function is checked once for each list of type
+// arguments it is used with: its instance is its body with them in place.
+use rewrite.model *;
+use rewrite.diag *;
+use rewrite.load *;
+use rewrite.types *;
+use rewrite.naming as naming;
+use rewrite.check *;
+use rewrite.host (ends_with?);
+use rewrite.traits as traits;
+use rewrite.generics as generics;
+use rewrite.declarations as declarations;
+
+// ---- impls -------------------------------------------------------------------------
+
+// Impls are resolved once their module is indexed: one in a module still
+// being read (a macro ran while it was) waits until that module is done.
+fn ensure_impls(c: Compiler) -> Result[bool] {
+  var i = 0;
+  while i < len(c.impls) {
+    let imp = c.impls[i];
+    if imp.state == 0 {
+      match c.modules.find(imp.module) {
+        Some(m) => if m.state == 2 {
+          match resolve_impl(c, imp) {
+            Ok(_) => {}
+            Err(d) => {
+              // A name it uses may be in a module still being read.
+              if indexing?(c) {
+                imp.state = 0;
+                imp.tparams = List[Text]();
+                imp.bounds = List[Syntax]();
+                imp.trait = None;
+                imp.methods = List[Func]();
+              } else {
+                // The impl's own mistake, whatever asked for the impls: it
+                // is said of the impl, alone, as the program's are reported.
+                imp.state = 3;
+                c.setup_mistakes.put(diag_key(d), true);
+                c.body_errors.push(d);
+              }
+            }
+          }
+        },
+        None => {}
+      }
+    }
+    i += 1;
+  }
+  Ok(true)
+}
+
+fn indexing?(c: Compiler) -> bool {
+  var any = false;
+  for name in c.module_order { match c.modules.find(name) { Some(m) => if m.state != 2 { any = true; }, None => {} } }
+  any
+}
+
+// The name an inherent impl's target is filed under: its type's name.
+fn type_key(t: Type) -> Text {
+  match t {
+    TStruct(d, _) => naming::versioned_name(d.module, d.name, d.version, true),
+    TSum(d, _) => naming::versioned_name(d.module, d.name, d.version, true),
+    TPtr(_, _) => "ptr",
+    TRef(_, _) => "ref",
+    TSlice(_) => "slice",
+    TArray(_, _) => "array",
+    TVec(_, _) => "vec",
+    TFn(_, _, _, _) => "fnptr",
+    _ => type_text(t),
+  }
+}
+
+// (impl [T (U Bound)...]? Trait? Target (method [params] (-> R) body...)...)
+fn resolve_impl(c: Compiler, imp: ImplDef) -> Result[bool] {
+  imp.state = 1;
+  let m = try require_module(c, imp.module, imp.form);
+  let items = loom::syntax_items_from(imp.form, 1);
+  var at = 0;
+  if len(items) > 0 and loom::syntax_vector?(items[0]) {
+    match declarations::impl_parameters_misread(items[0]) { Some(said) => reject said at imp.form, None => {} }
+    for p in loom::syntax_items_from(items[0], 0) {
+      match p {
+        // A value parameter has no bounds.
+        #(const $name $ty) => { imp.tparams.push(try symbol_name(name)); imp.bounds.push(name); }
+        #($name $bounds...) => { imp.tparams.push(try symbol_name(name)); imp.bounds.push(p); }
+        _ => { imp.tparams.push(try symbol_name(p)); imp.bounds.push(p); }
+      }
+    }
+    at = 1;
+  }
+  if at >= len(items) { reject "expected (impl Trait Type methods...) or (impl Type methods...)" at imp.form; }
+  // An inherent impl's target is followed by its methods; anything else
+  // after the first is a trait impl's target, so the first names a trait
+  // (parser.coil: impl-method-form?; resolve.coil: qualify-trait-name). The
+  // shape decides, not what the first names: a type and a trait may share a
+  // name, (impl Tally (count ...)) being the struct's and (impl Tally Dog ...)
+  // the trait's.
+  let first = items[at];
+  if at + 1 >= len(items) { reject "impl: missing implementing type" at imp.form; }
+  if not traits::method_shaped?(items[at + 1]) and loom::syntax_symbol?(first) {
+    let name = loom::syntax_name(first);
+    match try lookup_trait(c, m, name, first) {
+      Some(DTrait(def)) => { imp.trait = Some(def); }
+      _ => {
+        let hint = import_hint(c, m, name);
+        let more = if hint == "" { "" } else { "; {hint}" };
+        reject "unknown trait '{name}' in bound{more}" at loom::null_syntax();
+      }
+    }
+    at += 1;
+  }
+  // The target is read as a type first (generics.logic:
+  // unsupported_type_part); then each type parameter is bound by the
+  // target, or a trait impl's by a method's signature
+  // (declarations.logic: impl_parameter_mistake).
+  match generics::unsupported_type_part(items[at]) {
+    Some(part) => reject "unsupported type: {loom::syntax_text(part)}" at part,
+    None => {}
+  }
+  let members = List[Syntax]();
+  for k in at + 1..len(items) { members.push(items[k]); }
+  for n in imp.tparams {
+    match declarations::impl_parameter_mistake(n, items[at], members, not loom::some?(imp.trait)) {
+      Some(said) => reject said at items[at],
+      None => {}
+    }
+  }
+  // Read as written once every module is read: an impl for a type no
+  // declaration gives is one, and so is one for a generic type given the
+  // wrong number of arguments, said of where a signature needs that type
+  // (types.loom: written_type), as the reference keeps an impl's self type
+  // as parsed until its methods are checked (check.coil: validate-params).
+  // While modules are read, the type may be in one still being read: the
+  // impl is set up again later.
+  imp.written = items[at];
+  imp.target = if indexing?(c) { try resolve_type(c, m, imp.tparams, items[at]) } else { try written_type(c, m, imp.tparams, items[at]) };
+  at += 1;
+  for k in at..len(items) {
+    let mform = items[k];
+    if not loom::syntax_list?(mform) or loom::syntax_count(mform) < 1 { reject "expected a method (name [params] (-> Type) body...)" at mform; }
+    let head = loom::syntax_nth(mform, 0);
+    if not loom::syntax_symbol?(head) { reject "defn name: expected symbol, got {loom::syntax_text(head)}" at head; }
+    let name = loom::syntax_name(head);
+    // A method is a function whose form, (name ...), reads as (defn* name ...).
+    let f = Func { declared: false,
+                   name: name, module: imp.module, form: method_form(mform), tparams: List[Text](),
+                   params: List[Local](), result: TVoid, body: List[Syntax](),
+                   cc: "C", variadic: false, kind: "defn", symbol: "", opcode: "", state: 0,
+                   checked: None, targs: List[Type](), generic: List[Text](), exported: false,
+                   owner: Some(imp), instances: Map[Text, Func](), bounds: List[Bound](), machine: None, inline: "", copies: "", generics: List[GenericParam]()
+    };
+    imp.methods.push(f);
+    // The impl as the program holds it has the method as its function
+    // reads it: the very nodes of the function's body, so what checking or
+    // expansion records of them is of the member the program is handed.
+    c.expansions.put(loom::handle(mform), loom::share_window(f.form, 1, loom::syntax_count(f.form), mform));
+  }
+  match imp.trait {
+    Some(def) => {
+      // One impl of a trait for a type: another for the same type is a mistake.
+      for other in def.impls {
+        if not loom::same?(other, imp) and type_identity(other.target) == type_identity(imp.target) {
+          // Said at the one written later.
+          let later = if other.form.source == imp.form.source and other.form.lo > imp.form.lo { other.form } else { imp.form };
+          reject "duplicate impl of '{def.module}.{def.name}' for '{type_text(imp.target)}'" at later;
+        }
+      }
+      def.impls.push(imp);
+    }
+    None => {
+      for f in imp.methods { c.inherent_names.put(f.name, true); }
+      let key = type_key(imp.target);
+      match c.inherent.find(key) {
+        Some(list) => list.push(imp),
+        None => { let list = List[ImplDef](); list.push(imp); c.inherent.put(key, list); }
+      }
+    }
+  }
+  imp.state = 2;
+  Ok(true)
+}
+
+// What the impl IMP's target, kept as written, says once its methods are
+// checked (declarations.logic: target_refused?): the target read again as
+// checked, where it is wrong.
+fn target_mistake(c: Compiler, imp: ImplDef) -> Option[Diag] {
+  if imp.state != 2 or not declarations::target_refused?(imp.target, imp.methods) { return None; }
+  let m = match c.modules.find(imp.module) { Some(m) => m, None => fail "impl of an unloaded module {imp.module}" };
+  match resolve_type(c, m, imp.tparams, imp.written) {
+    Err(d) => Some(d),
+    Ok(t) => fail "the impl target {type_text(imp.target)}, read as written, is {type_text(t)} as checked",
+  }
+}
+
+// A method form (name options... [params] (-> R) body...) as the
+// (defn* name ...) a function's signature is read from.
+fn method_form(m: Syntax) -> Syntax {
+  let items = List[Syntax]();
+  items.push(loom::make_symbol("defn*", m));
+  for x in loom::syntax_items_from(m, 0) { items.push(x); }
+  loom::make_sequence(items, false, m)
+}
+
+// The method NAME of the impl, if it has one.
+fn impl_method(imp: ImplDef, name: Text) -> Option[Func] {
+  var found: Option[Func] = None;
+  for f in imp.methods { if f.name == name { found = Some(f); } }
+  found
+}
+
+// A chosen impl and what its generic parameters bound (traits.logic).
+record ImplMatch { imp: ImplDef, bound: Map[Text, Type] }
+
+// What an impl's bound asks: that a type implement a trait.
+// What an impl's bound on its parameter PARAM asks: that TY implement TRAIT.
+record Requirement { trait: TraitDef, ty: Type, param: Text }
+
+// The impls of a trait read so far.
+fn known_impls(def: TraitDef) -> List[ImplDef] { def.impls }
+
+// The trait a bound names, in the module the impl is in.
+fn trait_named(c: Compiler, module: Text, name: Syntax) -> Option[Decl] {
+  match c.modules.find(module) {
+    Some(m) => match lookup_trait(c, m, loom::syntax_name(name), name) {
+      Ok(found) => found,
+      Err(_) => None,
+    },
+    None => None,
+  }
+}
+
+// The value NAME names in module M, if any: a name that does not resolve
+// names none.
+fn value_named(c: Compiler, m: Module, name: Syntax) -> Option[Decl] {
+  match lookup(c, m, loom::syntax_name(name), name) {
+    Ok(found) => found,
+    Err(_) => None,
+  }
+}
+
+// The impl of a trait for a type, once every impl that can be is resolved.
+fn find_impl(c: Compiler, def: TraitDef, t: Type) -> Result[Option[ImplMatch]] {
+  try ensure_impls(c);
+  Ok(traits::implementation(c, def, t))
+}
+
+// The inherent method NAME of a type, with its impl's generic bindings.
+record MethodMatch { func: Func, bound: Map[Text, Type] }
+
+// The method NAME of T's inherent impls: the most specific impl's that
+// has one (traits.logic: inherent_method).
+fn find_inherent(c: Compiler, t: Type, name: Text) -> Result[Option[MethodMatch]] {
+  try ensure_impls(c);
+  Ok(traits::inherent_method(c, t, name))
+}
+
+// The inherent impls filed under T's key.
+fn inherent_impls(c: Compiler, t: Type) -> List[ImplDef] {
+  match c.inherent.find(type_key(t)) { Some(list) => list, None => List[ImplDef]() }
+}
+
+// ---- trait methods -------------------------------------------------------------------
+
+// A trait method's declared parameter and result types, with Self and the
+// trait's parameters as generic parameters. They are read as written: a
+// name no declaration gives stands for itself (written_type), as the
+// reference parses a trait's method and resolves nothing of it
+// (parser.coil: parse-trait-method). What uses one says what it lacks: an
+// impl's method that does not match, a call's result.
+fn ensure_method_signature(c: Compiler, tm: TraitMethod) -> Result[bool] {
+  if tm.state == 2 { return Ok(true); }
+  let def = tm.trait;
+  let m = try require_module(c, def.module, def.form);
+  // Read as the reference reads a trait's method (parser.coil:
+  // parse-trait-method): its annotations, its parameters, its result.
+  let items = loom::syntax_items_from(tm.form, 1);
+  var i = 0;
+  while i < len(items) and loom::syntax_keyword?(items[i]) {
+    if i + 1 >= len(items) { reject "trait method '{tm.name}': annotation missing value" at def.form; }
+    i += 2;
+  }
+  if i >= len(items) { reject "trait method '{tm.name}': missing typed signature" at tm.form; }
+  if not loom::syntax_vector?(items[i]) { reject "trait method '{tm.name}': expected a param vector" at tm.form; }
+  for p in loom::syntax_items_from(items[i], 0) {
+    // (args Args...) ...: the pack's parameter, spread.
+    if loom::syntax_symbol_is?(p, "...") { continue; }
+    if not loom::syntax_list?(p) or loom::syntax_vector?(p) { reject "method param must be (name :type)" at p; }
+    if loom::syntax_count(p) == 0 { reject "method param must be (name :type): `()` names nothing" at p; }
+    let name = loom::syntax_nth(p, 0);
+    if not loom::syntax_symbol?(name) { reject "param name: expected symbol, got {loom::syntax_text(name)}" at name; }
+    if loom::syntax_count(p) < 2 { reject "method param missing type" at def.form; }
+    tm.params.push(try written_binder_type(c, m, def.params, loom::syntax_nth(p, 1)));
+  }
+  if i + 1 >= len(items) { reject "trait method: missing (-> ret)" at def.form; }
+  let result = items[i + 1];
+  if not loom::syntax_list?(result) or loom::syntax_vector?(result) { reject "expected (-> ret)" at result; }
+  if loom::syntax_count(result) == 0 { reject "empty list" at def.form; }
+  let head = loom::syntax_nth(result, 0);
+  if not loom::syntax_symbol?(head) { reject "expected a symbol head, got {loom::syntax_text(head)}" at head; }
+  if not loom::syntax_symbol_is?(head, "->") { reject "trait method '{tm.name}': expected (-> ret)" at tm.form; }
+  if loom::syntax_count(result) < 2 { reject "(-> ) missing type" at def.form; }
+  tm.result = try written_type(c, m, def.params, loom::syntax_nth(result, 1));
+  tm.state = 2;
+  Ok(true)
+}
+
+// What a value of type T stands for as Self: a borrow or pointer stands for
+// what it points at.
+fn pointee(t: Type) -> Type {
+  match t { TRef(_, inner) => inner, TPtr(inner, _) => inner, _ => t }
+}
+
+// The Self type a call of a trait method gives: the type of the argument in
+// the first parameter that mentions Self.
+fn self_type(tm: TraitMethod, args: List[Expr]) -> Option[Type] {
+  var found: Option[Type] = None;
+  for i in 0..len(tm.params) {
+    if i < len(args) {
+      match found {
+        Some(_) => {}
+        None => {
+          let bound = Map[Text, Type]();
+          if bind_argument(tm.params[i], args[i].ty, bound) {
+            if let Some(t) = bound.find("Self") { found = Some(t); }
+          }
+        }
+      }
+    }
+  }
+  found
+}
+
+// ---- instances -----------------------------------------------------------------------
+
+fn instance_key(targs: List[Type]) -> Text {
+  let b = loom::text_builder();
+  for t in targs { b.add_text(type_identity(t)); b.add_text(";"); }
+  b.finish_text()
+}
+
+// The instance of a generic function for type arguments, made once.
+fn instantiate(c: Compiler, f: Func, targs: List[Type]) -> Result[Func] {
+  try ensure_signature(c, f);
+  if len(f.tparams) == 0 { return Ok(f); }
+  if len(targs) != len(f.tparams) { fail "instantiating {f.name} with the wrong number of type arguments"; }
+  // No instance is made of what a recovering check typed as a mistake: the
+  // call that would make it fails as that mistake's consequence, never
+  // said (check.loom: recovering_check).
+  for t in targs {
+    if mentions_error?(t) { reject "{f.name} has no instance for a form whose mistake was said" at loom::null_syntax(); }
+  }
+  let key = instance_key(targs);
+  if let Some(existing) = f.instances.find(key) { return Ok(existing); }
+  // A generic that calls itself on a wrapped version of its argument makes
+  // a deeper type each round and never closes its instances: past the
+  // reference's depth, that is the program's mistake.
+  var deepest = 0;
+  for t in targs { let d = type_depth(t); if d > deepest { deepest = d; } }
+  if deepest > instance_depth_limit {
+    let named = "{f.module}.{f.name}__{instance_name(targs)}";
+    let shown = if len(named) > 100 { "{loom::slice_text(named, 0, 100)} …" } else { named };
+    reject "monomorphization: generic function '{f.module}.{f.name}' is being instantiated with an ever-growing type, so it never reaches a fixpoint. A generic that recurses on a WRAPPED version of its own argument (T -> (Box T) -> (Box (Box T)) -> …) mints a type nobody has seen every round and instantiates forever. Last instantiation: {shown}" at f.form;
+  }
+  let params = List[Local]();
+  for p in f.params {
+    // A spread parameter, (args Args...) ...: one parameter for each type
+    // its pack took, args.0, args.1, ...
+    match pack_name(p.ty) {
+      Some(n) => {
+        var items = List[Type]();
+        for k in 0..len(f.tparams) {
+          if f.tparams[k] == n { match targs[k] { TPack(xs) => { items = xs; } _ => fail "a pack parameter bound to {type_text(targs[k])}" } }
+        }
+        for k in 0..len(items) {
+          params.push(Local { id: fresh_id(c), name: "{p.name}.{k}", mark: p.mark, ty: items[k],
+                              mutable: false, addressed: false, positional: true, pattern: false, fills: false,
+                              init: None, binder: p.binder, at: p.at, parts: List[Local](), whole: None, path: "" });
+        }
+        continue;
+      }
+      None => {}
+    }
+    params.push(Local { id: fresh_id(c), name: p.name, mark: p.mark, ty: subst(p.ty, f.tparams, targs),
+                        mutable: p.mutable, addressed: false, positional: p.positional, pattern: false, fills: p.fills,
+                        init: p.init, binder: p.binder, at: p.at, parts: List[Local](), whole: None, path: "" });
+  }
+  let inst = Func { declared: false,
+                    name: f.name, module: f.module, form: f.form, tparams: List[Text](),
+                    params: params, result: subst(f.result, f.tparams, targs), body: f.body,
+                    cc: f.cc, variadic: f.variadic and pack_index(param_types(f)) < 0, kind: f.kind, symbol: session_symbol(c, naming::instance_symbol(f.symbol, targs)),
+                    opcode: f.opcode, state: 2, checked: None, targs: targs, generic: f.tparams, exported: false,
+                    owner: f.owner, instances: Map[Text, Func](), bounds: List[Bound](), machine: f.machine, inline: f.inline, copies: f.copies, generics: f.generics
+  };
+  f.instances.put(key, inst);
+  Ok(inst)
+}
+
+fn mangle_types(targs: List[Type]) -> Text {
+  let b = loom::text_builder();
+  for t in targs {
+    for ch in type_text(t) {
+      if (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') { loom::add_byte(b, ch); }
+      else { b.add_text("_{ch as i64}"); }
+    }
+    b.add_text("__");
+  }
+  b.finish_text()
+}
+
+// The type arguments of F's generic parameters: those already bound, then
+// those its parameters' types bind from the arguments'.
+fn infer_targs(c: Compiler, f: Func, bound: Map[Text, Type], args: List[Expr], at: Syntax) -> Result[List[Type]] {
+  let types = param_types(f);
+  let k = pack_index(types);
+  for i in 0..len(f.params) {
+    if i == k {
+      // The spread parameter takes the arguments in its place, as a pack.
+      match pack_name(types[i]) {
+        Some(n) => if not bound.has?(n) {
+          let items = List[Type]();
+          for j in i..(i + pack_width(types, len(args))) { items.push(args[j].ty); }
+          bound.put(n, TPack(items));
+        },
+        None => {}
+      }
+    } else {
+      let a = argument_of(types, i, len(args));
+      if a >= 0 and a < len(args) { bind_argument(f.params[i].ty, args[a].ty, bound); }
+    }
+  }
+  let out = List[Type]();
+  for name in f.tparams {
+    match bound.find(name) {
+      Some(t) => {
+        if is_void(t) { reject "a void value cannot be used as a type argument (a (-> void) call yields nothing)" at at; }
+        out.push(t);
+      }
+      None => {
+        // An argument that would have told it, and could not: its
+        // mismatch is the mistake.
+        for i in 0..len(f.params) {
+          let a = argument_of(types, i, len(args));
+          let mentions = not same_type(subst(f.params[i].ty, one_name(name), one_type(TVoid)), f.params[i].ty);
+          if a >= 0 and a < len(args) and mentions and not bind_argument(f.params[i].ty, args[a].ty, Map[Text, Type]()) {
+            reject "argument {a + 1} to '{f.module}.{f.name}' has type {type_text(args[a].ty)} but expected {type_text(f.params[i].ty)}" at at;
+          }
+        }
+        // A parameter the arguments bound whose bound it does not meet: that
+        // is why the rest cannot be told.
+        try check_bounds(c, f, bound, at);
+        reject generics::cannot_infer_mistake(name, "{f.module}.{f.name}") at at
+      }
+    }
+  }
+  Ok(out)
+}
+
+// What an argument of type ACTUAL binds in a parameter of type PARAM: the
+// type itself, what it borrows (a borrow is read), or for a borrowing
+// parameter given a value, the value's type (the value is borrowed).
+fn bind_argument(param: Type, actual: Type, bound: Map[Text, Type]) -> bool {
+  // A raw pointer given for a bare (ref T) is the value borrowed: T is the
+  // pointer type, as (!= p q) compares two pointers.
+  match param {
+    TRef(_, TParam(n)) => match actual {
+      TPtr(_, _) => if not bound.has?(n) { bound.put(n, actual); return true; },
+      _ => {}
+    },
+    _ => {}
+  }
+  if unify(param, actual, bound) { return true; }
+  match param {
+    TRef(_, inner) => if not is_pointer(actual) and unify(inner, actual, bound) { return true; },
+    // An array, or one lent, given for a slice borrows as one.
+    TSlice(elem) => match actual {
+      TArray(e, _) => if unify(elem, e, bound) { return true; },
+      TRef(_, TArray(e, _)) => if unify(elem, e, bound) { return true; },
+      _ => {}
+    },
+    _ => {}
+  }
+  unify(param, pointee(actual), bound)
+}
+
+// A declaration of the prelude, coil.core, by name.
+fn core_decl(c: Compiler, name: Text) -> Option[Decl] {
+  match c.modules.find("coil.core") {
+    Some(m) => match lookup_type(c, m, name, loom::null_syntax()) {
+      Ok(found) => found,
+      Err(_) => None,
+    },
+    None => None,
+  }
+}
+
+// A trait of the prelude, coil.core, by name.
+fn core_trait(c: Compiler, name: Text) -> Option[TraitDef] {
+  match c.modules.find("coil.core") {
+    Some(m) => match lookup_trait(c, m, name, loom::null_syntax()) {
+      Ok(Some(DTrait(def))) => Some(def),
+      _ => None,
+    },
+    None => None,
+  }
+}
+
+// The drop of T's Drop impl, instantiated for T, when T has one.
+fn drop_method(c: Compiler, t: Type) -> Option[Func] {
+  let drop = match core_trait(c, "Drop") { Some(d) => d, None => return None };
+  let found = match find_impl(c, drop, t) {
+    Ok(Some(found)) => found,
+    Ok(None) => return None,
+    Err(d) => fail "finding the Drop impl of {type_text(t)}: {d.msg}",
+  };
+  let f = match impl_method(found.imp, "drop") { Some(f) => f, None => return None };
+  match ensure_signature(c, f) { Ok(_) => {} Err(d) => fail "the drop of {type_text(t)}: {d.msg}" }
+  let inst = match instantiate(c, f, bound_args(f.tparams, found.bound)) {
+    Ok(i) => i,
+    Err(d) => fail "instantiating the drop of {type_text(t)}: {d.msg}",
+  };
+  use_function(c, inst);
+  Some(inst)
+}
+
+// What an impl of TRAIT at T makes the trait's other parameters: the impl's
+// methods' signatures matched against the trait's declarations of them, so
+// (Iterable (slice T)) has It = (SliceIter T) because its iter returns one.
+fn trait_arguments(c: Compiler, tr: TraitDef, t: Type) -> Result[Option[Map[Text, Type]]] {
+  let found = match try find_impl(c, tr, t) {
+    Some(found) => found,
+    // An array without an impl of its own is its slice.
+    None => match t {
+      TArray(elem, _) => return trait_arguments(c, tr, TSlice(elem)),
+      _ => return Ok(None),
+    },
+  };
+  let given = Map[Text, Type]();
+  for tm in tr.methods {
+    try ensure_method_signature(c, tm);
+    match impl_method(found.imp, tm.name) {
+      Some(f) => {
+        try ensure_signature(c, f);
+        var i = 0;
+        while i < len(tm.params) and i < len(f.params) {
+          unify(tm.params[i], subst_bound(f.params[i].ty, found.bound), given);
+          i += 1;
+        }
+        unify(tm.result, subst_bound(f.result, found.bound), given);
+      }
+      None => {}
+    }
+  }
+  Ok(Some(given))
+}
+
+// A bound's trait: Ord, or (Iterator T)'s Iterator.
+fn bound_head(spec: Syntax) -> Syntax {
+  if loom::syntax_list?(spec) and loom::syntax_count(spec) > 0 { loom::syntax_nth(spec, 0) } else { spec }
+}
+
+// A trait's method of NAME that an impl for T has: what an unqualified call
+// whose first argument is a T reaches, when the trait itself is not in scope.
+fn trait_method_of(c: Compiler, t: Type, name: Text) -> Result[Option[TraitMethod]] {
+  try ensure_impls(c);
+  for imp in c.impls {
+    match imp.trait {
+      Some(tr) => if imp.state >= 2 {
+        let b = Map[Text, Type]();
+        if unify_target(imp.target, t, b) {
+          match impl_method(imp, name) {
+            Some(_) => { for tm in tr.methods { if tm.name == name { return Ok(Some(tm)); } } }
+            None => {}
+          }
+        }
+      },
+      None => {}
+    }
+  }
+  Ok(None)
+}
+
+// ---- type packs ----------------------------------------------------------------------
+
+// A pack parameter's name, Args..., when T is one.
+fn pack_name(t: Type) -> Option[Text] {
+  match t { TParam(n) => if ends_with?(n, "...") { Some(n) } else { None }, _ => None }
+}
+
+// The index of a function's spread parameter, (args Args...) ..., or -1.
+fn pack_index(params: List[Type]) -> i64 {
+  var at = -1;
+  for i in 0..len(params) { match pack_name(params[i]) { Some(_) => { at = i; } None => {} } }
+  at
+}
+
+// Which argument parameter I takes when NARGS are given to PARAMS, a spread
+// parameter among them taking all the arguments the fixed ones leave: the
+// first argument of its range.
+fn argument_of(params: List[Type], i: i64, nargs: i64) -> i64 {
+  let k = pack_index(params);
+  if k < 0 or i <= k { i } else { nargs - (len(params) - i) }
+}
+
+// How many arguments the spread parameter takes.
+fn pack_width(params: List[Type], nargs: i64) -> i64 { nargs - (len(params) - 1) }
+
+fn param_types(f: Func) -> List[Type] {
+  let out = List[Type]();
+  for p in f.params { out.push(p.ty); }
+  out
+}
+
+// The parameter argument J of NARGS goes to, a spread parameter taking the
+// arguments the fixed ones leave.
+fn param_of(params: List[Type], j: i64, nargs: i64) -> i64 {
+  let k = pack_index(params);
+  if k < 0 or j < k { return j; }
+  let width = pack_width(params, nargs);
+  if j < k + width { k } else { j - width + 1 }
+}
+
+// The mistake of a bound (TR ARGS...) met by T: an argument the impl makes
+// something else.
+fn associated_mistake(c: Compiler, tr: TraitDef, args: List[Type], t: Type) -> Result[Option[Text]] {
+  if len(args) == 0 or open?(t) { return Ok(None); }
+  // A trait with a pack parameter (Callable's Args...) is met through its
+  // pack, not by binding each parameter.
+  if pack_trait?(tr) { return Ok(None); }
+  let b = match try trait_arguments(c, tr, t) { Some(b) => b, None => return Ok(None) };
+  for k in 0..len(args) {
+    if k + 1 < len(tr.params) {
+      match b.find(tr.params[k + 1]) {
+        // An argument still open (a parameter the call does not settle) asks nothing.
+        Some(got) => if not open?(args[k]) and not open?(got) and not same_type(got, args[k]) {
+          let name = if tr.module == "coil.core" { tr.name } else { "{tr.module}.{tr.name}" };
+          return Ok(Some("associated type mismatch for '{name}': expected {type_text(args[k])}, got {type_text(got)}"));
+        },
+        None => {}
+      }
+    }
+  }
+  Ok(None)
+}
+
+// Whether a trait declares a pack parameter: [Self Args... R].
+fn pack_trait?(tr: TraitDef) -> bool {
+  for item in loom::syntax_items_from(tr.form, 2) {
+    if loom::syntax_vector?(item) {
+      for p in loom::syntax_items_from(item, 0) {
+        if loom::syntax_symbol?(p) and ends_with?(loom::syntax_name(p), "...") { return true; }
+      }
+      return false;
+    }
+  }
+  false
+}
+
+// How deep generic instances' arguments may nest, as the reference allows.
+const instance_depth_limit: i64 = 64;
+
+// How deeply a type nests: (Box (Box i64)) is 3.
+fn type_depth(t: Type) -> i64 {
+  match t {
+    TPtr(x, _) => 1 + type_depth(x),
+    TRef(_, x) => 1 + type_depth(x),
+    TSlice(x) => 1 + type_depth(x),
+    TArray(x, _) => 1 + type_depth(x),
+    TVec(x, _) => 1 + type_depth(x),
+    TStruct(_, args) => 1 + deepest_of(args),
+    TSum(_, args) => 1 + deepest_of(args),
+    TFn(_, ps, r, _) => {
+      let d = deepest_of(ps);
+      let rd = type_depth(r);
+      1 + if rd > d { rd } else { d }
+    }
+    TPack(xs) => 1 + deepest_of(xs),
+    _ => 1,
+  }
+}
+
+fn deepest_of(ts: List[Type]) -> i64 {
+  var deepest = 0;
+  for t in ts { let d = type_depth(t); if d > deepest { deepest = d; } }
+  deepest
+}
+
+// An instance's arguments as the reference names them: each struct or sum
+// by its qualified name, then its own arguments, joined by __.
+fn instance_name(ts: List[Type]) -> Text {
+  let b = loom::text_builder();
+  for i in 0..len(ts) {
+    if i > 0 { b.add_text("__"); }
+    match ts[i] {
+      TStruct(d, args) => { b.add_text("{d.module}.{d.name}"); if len(args) > 0 { b.add_text("__{instance_name(args)}"); } }
+      TSum(d, args) => { b.add_text("{d.module}.{d.name}"); if len(args) > 0 { b.add_text("__{instance_name(args)}"); } }
+      t => b.add_text(type_text(t)),
+    }
+  }
+  b.finish_text()
+}

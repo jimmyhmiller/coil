@@ -1,0 +1,486 @@
+// A checker's replacement as the source text a fix writes, and `help: try:`
+// shows: laid out as if it began at a column, the author's own nodes as
+// they wrote them, the comments between them kept.
+//
+// A replacement is assembled from the author's nodes and the rule's own.
+// An author's node is written as its text, its later lines moved with it to
+// where it now starts. The rule's lists are laid out as `coil fmt` would
+// start them (fix.logic: on one line when they fit, else the head with the
+// rest under the first argument, cond and case in pairs). What no node
+// holds is the text between nodes, which in a Lisp is comments: a comment
+// leads the next node the replacement keeps and is written in front of it
+// wherever that lands; one on a node's line after it trails it; what is left
+// after the last kept node goes after the form. An identifier the rule
+// introduced is renamed `NAME__N` where it would capture one of the
+// author's locals.
+use rewrite.model *;
+use rewrite.load *;
+use rewrite.diag *;
+use rewrite.fix *;
+
+record Renderer {
+  c: Compiler,
+  ix: SourceIndex,
+  buf: List[u8],
+  start: i64,
+  // The span being replaced, in the file whose text is SRC.
+  on: bool,
+  source: i64,
+  src: Text,
+  lo: i64,
+  end: i64,
+  // [lo hi) pairs, flattened, of the author's nodes the replacement keeps,
+  // and the offsets of the comments already written.
+  emitted: List[i64],
+  carried: List[i64],
+  // The column to go on at once a line that ends in a comment ends, or -1.
+  eol_col: i64,
+  // A trailing comment waiting for the forms its node ends to close.
+  pending_at: i64,
+  pending_closers: i64,
+  pending_col: i64,
+  // Renamed identifiers, by spelling and mark.
+  renames: Map[Text, Text],
+}
+
+// REPL laid out to replace NODE, beginning at column COL.
+fn replacement_text(c: Compiler, ix: SourceIndex, node: Syntax, repl: Syntax, col: i64) -> Text {
+  let src = match source_of(c.sources, node.source) { Some(s) => s.text, None => "" };
+  let r = Renderer { c: c, ix: ix, buf: List[u8](), start: layout_col(col), on: true, source: node.source, src: src,
+                     lo: node.lo, end: node.hi, emitted: List[i64](), carried: List[i64](), eol_col: -1,
+                     pending_at: -1, pending_closers: 0, pending_col: 0, renames: Map[Text, Text]() };
+  build_renames(r, repl);
+  collect_emitted(r, repl);
+  emit(r, repl);
+  flush_pending(r);
+  if len(r.emitted) > 0 { carry_tail(r, node.hi, r.start); }
+  // The edit ends here: if the source after it goes on on the same line,
+  // a rendering that ends in a comment would swallow it.
+  if r.eol_col >= 0 and text_follows_on_line?(src, node.hi) { newline(r, r.start); }
+  bytes_text(r.buf)
+}
+
+fn bytes_text(buf: List[u8]) -> Text {
+  let b = loom::text_builder();
+  for x in buf { loom::add_byte(b, x); }
+  b.finish_text()
+}
+
+fn put(r: Renderer, t: Text) { for i in 0..len(t) { r.buf.push(t[i]); } }
+
+fn put_spaces(r: Renderer, n: i64) { for _ in 0..n { r.buf.push(' '); } }
+
+fn newline(r: Renderer, col: i64) {
+  r.buf.push('\n');
+  put_spaces(r, layout_col(col));
+  r.eol_col = -1;
+}
+
+// The column the next byte lands in.
+fn cur_col(r: Renderer) -> i64 {
+  var i = len(r.buf);
+  while i > 0 and r.buf[i - 1] != '\n' { i -= 1; }
+  if i == 0 { r.start + len(r.buf) } else { len(r.buf) - i }
+}
+
+// The column OFFSET is at in TEXT.
+fn col_at(text: Text, offset: i64) -> i64 {
+  var i = if offset > len(text) { len(text) } else { offset };
+  var c = 0;
+  while i > 0 and text[i - 1] != '\n' { c += 1; i -= 1; }
+  c
+}
+
+// ---- the author's nodes ---------------------------------------------------------
+
+// X's own text, when the author wrote X in a file this compile may edit;
+// else "".
+fn verbatim(r: Renderer, x: Syntax) -> Text {
+  if not r.ix.authored.has?(loom::syntax_id(x)) or x.lo < 0 or x.hi <= x.lo { return ""; }
+  match source_of(r.c.sources, x.source) {
+    Some(s) => if x.hi <= len(s.text) { loom::slice_text(s.text, x.lo, x.hi) } else { "" },
+    None => "",
+  }
+}
+
+fn in_span?(r: Renderer, x: Syntax) -> bool {
+  r.on and x.source == r.source and x.lo >= r.lo and x.hi <= r.end and x.lo < x.hi
+}
+
+fn collect_emitted(r: Renderer, x: Syntax) {
+  if renamed(r, x) != "" { return; }
+  if verbatim(r, x) != "" {
+    if in_span?(r, x) { r.emitted.push(x.lo); r.emitted.push(x.hi); }
+    return;
+  }
+  if loom::syntax_list?(x) or loom::syntax_vector?(x) { for y in loom::syntax_items_from(x, 0) { collect_emitted(r, y); } }
+}
+
+// Where the comments leading the author's node at LO..HI begin: past the
+// last kept node before it, or the span's start; -1 inside a kept node.
+fn lead_start(r: Renderer, lo: i64, hi: i64) -> i64 {
+  var start = r.lo;
+  var k = 0;
+  while k + 1 < len(r.emitted) {
+    let elo = r.emitted[k];
+    let ehi = r.emitted[k + 1];
+    if ehi <= lo and ehi > start { start = ehi; }
+    else if elo <= lo and ehi >= hi and (elo < lo or ehi > hi) { return -1; }
+    k += 2;
+  }
+  start
+}
+
+// The next comment in SRC from FROM to TO, or -1: not a ; in a string or a
+// character literal.
+fn next_comment(src: Text, from: i64, to: i64) -> i64 {
+  var i = from;
+  var in_string = false;
+  while i < to {
+    let ch = src[i];
+    if in_string {
+      if ch == '\\' { i += 2; } else { if ch == '"' { in_string = false; } i += 1; }
+    } else if ch == '"' { in_string = true; i += 1; }
+    else if ch == '\\' { i += 2; }
+    else if ch == ';' { return i; }
+    else { i += 1; }
+  }
+  -1
+}
+
+fn carried?(r: Renderer, at: i64) -> bool {
+  for x in r.carried { if x == at { return true; } }
+  false
+}
+
+// The comment at AT, to its line's end, without the blanks it ends with.
+fn comment_text(src: Text, at: i64) -> Text {
+  var e = at;
+  while e < len(src) and src[e] != '\n' { e += 1; }
+  while e > at and (src[e - 1] == ' ' or src[e - 1] == '\t' or src[e - 1] == '\r') { e -= 1; }
+  loom::slice_text(src, at, e)
+}
+
+fn line_end(src: Text, at: i64, to: i64) -> i64 {
+  var e = at;
+  while e < to and src[e] != '\n' { e += 1; }
+  e
+}
+
+// The comments from FROM to TO not yet written, each on a line of its own
+// at COL: before the line break mid-form (LEAD false), after it past the form.
+fn put_comments(r: Renderer, from: i64, to: i64, col: i64, lead: bool) {
+  var at = next_comment(r.src, from, to);
+  while at >= 0 {
+    if not carried?(r, at) {
+      r.carried.push(at);
+      if lead { newline(r, col); }
+      put(r, comment_text(r.src, at));
+      if not lead { newline(r, col); }
+    }
+    at = next_comment(r.src, line_end(r.src, at, to), to);
+  }
+}
+
+fn gap_commented?(r: Renderer, x: Syntax) -> bool {
+  if not in_span?(r, x) { return false; }
+  let from = lead_start(r, x.lo, x.hi);
+  if from < 0 { return false; }
+  var at = next_comment(r.src, from, x.lo);
+  while at >= 0 {
+    if not carried?(r, at) { return true; }
+    at = next_comment(r.src, line_end(r.src, at, x.lo), x.lo);
+  }
+  false
+}
+
+fn carry_at(r: Renderer, x: Syntax, col: i64) {
+  if not in_span?(r, x) { return; }
+  let from = lead_start(r, x.lo, x.hi);
+  if from >= 0 { put_comments(r, from, x.lo, col, false); }
+}
+
+fn carry_tail(r: Renderer, hi: i64, col: i64) {
+  if not r.on { return; }
+  let from = lead_start(r, hi, hi);
+  if from < 0 or hi > len(r.src) { return; }
+  let before = len(r.carried);
+  put_comments(r, from, hi, col, true);
+  if len(r.carried) > before { r.eol_col = col; }
+}
+
+// A comment on the line after HI, past only blanks and closers, before END.
+fn trailing_comment_at(src: Text, hi: i64, end: i64) -> i64 {
+  let stop = if end < len(src) { end } else { len(src) };
+  for i in hi..stop {
+    let ch = src[i];
+    if ch == ';' { return i; }
+    if not (ch == ' ' or ch == '\t' or ch == '\r' or ch == ')' or ch == ']') { return -1; }
+  }
+  -1
+}
+
+fn closers_between(src: Text, hi: i64, at: i64) -> i64 {
+  var k = 0;
+  for i in hi..at { if src[i] == ')' or src[i] == ']' { k += 1; } }
+  k
+}
+
+fn put_trailing(r: Renderer, at: i64, col: i64) {
+  put(r, "  ");
+  put(r, comment_text(r.src, at));
+  r.eol_col = col;
+}
+
+fn closed(r: Renderer, col: i64) {
+  if r.pending_at >= 0 {
+    r.pending_closers -= 1;
+    if r.pending_closers <= 0 { r.pending_col = col; flush_pending(r); }
+  }
+}
+
+fn flush_pending(r: Renderer) {
+  let at = r.pending_at;
+  if at >= 0 { r.pending_at = -1; put_trailing(r, at, r.pending_col); }
+}
+
+fn trailing_commented?(r: Renderer, x: Syntax) -> bool {
+  if not in_span?(r, x) { return false; }
+  let at = trailing_comment_at(r.src, x.hi, r.end);
+  at >= 0 and not carried?(r, at) and closers_between(r.src, x.hi, at) == 0
+}
+
+fn carry_trailing(r: Renderer, x: Syntax, col: i64) {
+  if not in_span?(r, x) { return; }
+  let at = trailing_comment_at(r.src, x.hi, r.end);
+  if at < 0 or carried?(r, at) { return; }
+  r.carried.push(at);
+  let k = closers_between(r.src, x.hi, at);
+  if k == 0 { put_trailing(r, at, col); }
+  else {
+    flush_pending(r);
+    r.pending_at = at;
+    r.pending_closers = k;
+    r.pending_col = col;
+  }
+}
+
+fn end_comment_line(r: Renderer) {
+  let col = r.eol_col;
+  if col >= 0 {
+    while len(r.buf) > 0 and r.buf[len(r.buf) - 1] == ' ' { r.buf.pop(); }
+    newline(r, col);
+  }
+}
+
+fn text_follows_on_line?(src: Text, at: i64) -> bool {
+  for i in at..len(src) {
+    let ch = src[i];
+    if ch == '\n' { return false; }
+    if not (ch == ' ' or ch == '\t' or ch == '\r') { return true; }
+  }
+  false
+}
+
+// Text written at column FROM, now at TO: every later line moved with it.
+fn put_reindented(r: Renderer, t: Text, from: i64, to: i64) {
+  let delta = layout_col(to) - from;
+  var i = 0;
+  while i < len(t) {
+    let ch = t[i];
+    r.buf.push(ch);
+    i += 1;
+    if ch == '\n' {
+      if delta > 0 { put_spaces(r, delta); }
+      else {
+        var k = 0;
+        while k < 0 - delta and i < len(t) and t[i] == ' ' { i += 1; k += 1; }
+      }
+    }
+  }
+}
+
+// ---- identifiers the rule introduced -------------------------------------------
+
+fn introduced?(x: Syntax) -> bool { loom::syntax_symbol?(x) and (x.horigin == 1 or x.horigin == 2) }
+
+fn capturable?(r: Renderer, x: Syntax) -> bool {
+  loom::syntax_symbol?(x) and x.horigin == 0 and r.c.node_bindings.has?(loom::syntax_id(x))
+}
+
+fn symbols_of(x: Syntax, out: List[Text], only_capturable: bool, r: Renderer) {
+  if loom::syntax_symbol?(x) and (not only_capturable or capturable?(r, x)) {
+    let name = loom::syntax_name(x);
+    var seen = false;
+    for y in out { if y == name { seen = true; } }
+    if not seen { out.push(name); }
+  }
+  if loom::syntax_list?(x) or loom::syntax_vector?(x) { for y in loom::syntax_items_from(x, 0) { symbols_of(y, out, only_capturable, r); } }
+}
+
+fn rename_key(x: Syntax) -> Text { "{loom::syntax_name(x)}#{x.hyg}" }
+
+fn renamed(r: Renderer, x: Syntax) -> Text {
+  if not introduced?(x) { return ""; }
+  match r.renames.find(rename_key(x)) { Some(n) => n, None => "" }
+}
+
+fn build_renames(r: Renderer, repl: Syntax) {
+  let locals = List[Text]();
+  symbols_of(repl, locals, true, r);
+  if len(locals) == 0 { return; }
+  let seen = List[Text]();
+  symbols_of(repl, seen, false, r);
+  assign_renames(r, repl, locals, seen);
+}
+
+fn assign_renames(r: Renderer, x: Syntax, locals: List[Text], seen: List[Text]) {
+  if introduced?(x) and not r.renames.has?(rename_key(x)) {
+    let name = loom::syntax_name(x);
+    var local = false;
+    for l in locals { if l == name { local = true; } }
+    if local {
+      var k = 1;
+      var taken = true;
+      while taken {
+        taken = false;
+        for s in seen { if s == "{name}__{k}" { taken = true; } }
+        if taken { k += 1; }
+      }
+      seen.push("{name}__{k}");
+      r.renames.put(rename_key(x), "{name}__{k}");
+    }
+  }
+  if loom::syntax_list?(x) or loom::syntax_vector?(x) { for y in loom::syntax_items_from(x, 0) { assign_renames(r, y, locals, seen); } }
+}
+
+// ---- layout ---------------------------------------------------------------------
+
+// X's width laid flat.
+fn width(r: Renderer, x: Syntax) -> i64 {
+  let rn = renamed(r, x);
+  let v = if rn != "" { "" } else { verbatim(r, x) };
+  if v != "" {
+    if find_byte(v, '\n') >= 0 or gap_commented?(r, x) or trailing_commented?(r, x) { return unflattenable(); }
+    return len(v);
+  }
+  if loom::syntax_int?(x) { return len("{loom::syntax_int(x)}"); }
+  if loom::syntax_symbol?(x) { return if rn != "" { len(rn) } else { len(loom::syntax_name(x)) }; }
+  if loom::syntax_keyword?(x) { return 1 + len(loom::syntax_keyword_name(x)); }
+  if loom::syntax_string?(x) { return 2 + len(loom::syntax_string(x)); }
+  if loom::syntax_cstring?(x) { return 3 + len(loom::syntax_cstring(x)); }
+  if loom::syntax_list?(x) or loom::syntax_vector?(x) {
+    var w = 2;
+    let items = loom::syntax_items_from(x, 0);
+    for i in 0..len(items) { w += (if i > 0 { 1 } else { 0 }) + width(r, items[i]); }
+    return w;
+  }
+  3
+}
+
+fn atom(r: Renderer, x: Syntax) {
+  if loom::syntax_int?(x) { put(r, "{loom::syntax_int(x)}"); }
+  else if loom::syntax_symbol?(x) { let rn = renamed(r, x); put(r, if rn != "" { rn } else { loom::syntax_name(x) }); }
+  else if loom::syntax_keyword?(x) { put(r, ":{loom::syntax_keyword_name(x)}"); }
+  else if loom::syntax_string?(x) { put(r, "\"{loom::syntax_string(x)}\""); }
+  else if loom::syntax_cstring?(x) { put(r, "c\"{loom::syntax_cstring(x)}\""); }
+  else { put(r, loom::syntax_source(x)); }
+}
+
+// The head a list renders with.
+fn head_display(r: Renderer, x: Syntax) -> Text {
+  if loom::syntax_count(x) == 0 { return ""; }
+  let h = loom::syntax_nth(x, 0);
+  let rn = renamed(r, h);
+  if rn != "" { return rn; }
+  let v = verbatim(r, h);
+  if v != "" { return v; }
+  if loom::syntax_symbol?(h) { loom::syntax_name(h) } else { "" }
+}
+
+fn emit(r: Renderer, x: Syntax) {
+  end_comment_line(r);
+  let rn = renamed(r, x);
+  let v = if rn != "" { "" } else { verbatim(r, x) };
+  if v != "" {
+    carry_at(r, x, cur_col(r));
+    let col = cur_col(r);
+    put_reindented(r, v, col_at(src_of(r, x), x.lo), col);
+    carry_trailing(r, x, col);
+    return;
+  }
+  let col = cur_col(r);
+  if not loom::syntax_list?(x) and not loom::syntax_vector?(x) { atom(r, x); return; }
+  let vector = loom::syntax_vector?(x);
+  let items = loom::syntax_items_from(x, 0);
+  r.buf.push(if vector { '[' } else { '(' });
+  if len(items) > 0 {
+    if fits?(col, width(r, x)) {
+      for i in 0..len(items) {
+        if i > 0 { r.buf.push(' '); }
+        emit(r, items[i]);
+      }
+    } else {
+      // The head (or a vector's first element) stays on this line; the rest
+      // go under the first argument, cond and case in pairs (a cond's on
+      // lines of their own, two in).
+      let h = if vector { "" } else { head_display(r, x) };
+      let pairs = not vector and clause_style?(h);
+      let ind = continuation(col, h, vector);
+      let step = if pairs { 2 } else { 1 };
+      let hang = if vector { 2 } else { body_hang(h) };
+      let alone = not vector and head_alone?(h);
+      emit(r, items[0]);
+      var i = 1;
+      while i < len(items) {
+        if i == 1 and not alone { r.buf.push(' '); } else { newline(r, ind); }
+        var k = 0;
+        while k < step and i + k < len(items) {
+          let it = items[i + k];
+          if k > 0 {
+            // A comment between a clause's test and its body: two spaces, the
+            // comment, the body alone on the next line.
+            if gap_commented?(r, it) { put(r, "  "); carry_at(r, it, ind + hang); }
+            else if fits?(cur_col(r) + 1, width(r, it)) { r.buf.push(' '); }
+            else { newline(r, ind + hang); }
+          }
+          emit(r, it);
+          k += 1;
+        }
+        i += step;
+      }
+    }
+  }
+  end_comment_line(r);
+  r.buf.push(if vector { ']' } else { ')' });
+  closed(r, col);
+}
+
+// The text of the file X is in.
+fn src_of(r: Renderer, x: Syntax) -> Text {
+  if x.source == r.source { return r.src; }
+  match source_of(r.c.sources, x.source) { Some(s) => s.text, None => "" }
+}
+
+// Whether TEXT, spliced over LO..HI of SRC, would lose a comment: the
+// guard that withholds such a fix.
+fn drops_comment?(src: Text, lo: i64, hi: i64, text: Text) -> bool {
+  if lo < 0 or hi > len(src) or lo > hi { return false; }
+  comment_marks(loom::slice_text(src, lo, hi)) > comment_marks(text)
+}
+
+fn comment_marks(s: Text) -> i64 {
+  var i = 0;
+  var in_string = false;
+  var count = 0;
+  while i < len(s) {
+    let ch = s[i];
+    if in_string {
+      if ch == '\\' { i += 2; } else { if ch == '"' { in_string = false; } i += 1; }
+    } else {
+      if ch == '"' { in_string = true; } else if ch == ';' { count += 1; }
+      i += 1;
+    }
+  }
+  count
+}

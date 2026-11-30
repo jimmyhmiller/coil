@@ -1,0 +1,1013 @@
+// Prebuilt units (units.logic): what a unit's object holds and how its
+// symbols are bound, the forwarders its impls' methods are reached through,
+// and its interface, written as units.logic says each name it reaches is.
+use rewrite.model *;
+use rewrite.diag *;
+use rewrite.host *;
+use rewrite.load *;
+use rewrite.check *;
+use rewrite.types *;
+use rewrite.lower *;
+use rewrite.engine *;
+use rewrite.naming as naming;
+use rewrite.names as names;
+use rewrite.ownership as ownership;
+use rewrite.conversions as conversions;
+use rewrite.dispatch (ensure_impls, ensure_method_signature);
+use rewrite.traits (required_traits);
+use rewrite.units-rules as rules;
+use rewrite.jit-rules as jit_rules;
+use rewrite.artifacts as artifacts;
+use declarative.machine-a64 as backend_machine;
+
+// A method of one of the unit module's concrete impls, the forwarder (a
+// function the object defines) the interface's impl reaches it through,
+// and the form the module wrote that the impl is, or the derive that made
+// it (null for one a metaprogram generated).
+record Forwarded { imp: ImplDef, method: Func, name: Text, source: Syntax }
+
+// The module's concrete impls, written, derived or generated, their methods
+// numbered (unit-generated-forwards): carried by forwarders, so carrying
+// them never brings the module's imports into the interface. A generic one
+// the module wrote is copied, and so is a written one a forwarder cannot
+// name (units.logic: forwarding_refusal); a generated one of either is
+// refused.
+fn forwarded(c: Compiler, m: Module) -> Result[List[Forwarded]] {
+  try ensure_impls(c);
+  let out = List[Forwarded]();
+  for imp in c.impls {
+    if imp.module != m.name { continue; }
+    let source = impl_source(m, imp);
+    if len(imp.tparams) > 0 {
+      if loom::null?(source) { reject rules::generic_impl_refusal(m.name, target_leaf(imp.target)) at loom::null_syntax(); }
+      continue;
+    }
+    match rules::template_type_refusal(m.name, imp.target) { Some(why) => reject why at loom::null_syntax(), None => {} }
+    let self_text = type_text(imp.target);
+    var problem = "";
+    for method in imp.methods {
+      try ensure_signature(c, method);
+      match rules::forwarding_refusal(m.name, method.name, is_trait_impl(imp), receiver?(method, self_text), contains_text?(self_text, " ")) {
+        Some(x) => { problem = x; }
+        None => {}
+      }
+    }
+    if problem != "" {
+      if loom::null?(source) { reject problem at loom::null_syntax(); }
+      continue;
+    }
+    for method in imp.methods {
+      out.push(Forwarded { imp: imp, method: method, name: rules::forwarder_name(len(out)), source: source });
+    }
+  }
+  Ok(out)
+}
+
+fn is_trait_impl(imp: ImplDef) -> bool { match imp.trait { Some(_) => true, None => false } }
+
+// Whether METHOD takes a value of the impl's type first: the type itself, or
+// a reference or pointer to it.
+fn receiver?(method: Func, self_text: Text) -> bool {
+  if len(method.params) == 0 { return false; }
+  let t = method.params[0].ty;
+  let inner = match t { TRef(_, x) => x, TPtr(x, _) => x, _ => t };
+  type_text(inner) == self_text
+}
+
+// The form among the module's own that IMP is: the impl as written, or the
+// derive that made it, the last that does.
+fn impl_source(m: Module, imp: ImplDef) -> Syntax {
+  var found = loom::null_syntax();
+  let trait = match imp.trait { Some(tr) => tr.name, None => "" };
+  let ty = target_leaf(imp.target);
+  for f in m.forms {
+    if rules::head_is?(f, "impl") and same_form?(f, imp.form) { found = f; }
+    if rules::head_is?(f, "derive") and derive_covers?(f, trait, ty) { found = f; }
+  }
+  found
+}
+
+fn same_form?(a: Syntax, b: Syntax) -> bool {
+  loom::handle(a) == loom::handle(b) or (b.hyg == 0 and a.source == b.source and a.lo == b.lo and a.hi == b.hi)
+}
+
+// The name of the type an impl is for, its module's aside.
+fn target_leaf(t: Type) -> Text {
+  match t {
+    TStruct(d, _) => d.name,
+    TSum(d, _) => d.name,
+    _ => "",
+  }
+}
+
+// Whether (derive Trait… Type) makes an impl of TRAIT for TY.
+fn derive_covers?(f: Syntax, trait: Text, ty: Text) -> bool {
+  let items = loom::syntax_items_from(f, 0);
+  let n = len(items);
+  if trait == "" or n <= 2 or written_leaf(items[n - 1]) != ty { return false; }
+  for i in 1..(n - 1) { if written_leaf(items[i]) == trait { return true; } }
+  false
+}
+
+// The last part of a written name, after its module and alias: `Point` for
+// `geo.Point`, `g/Point` and `(g/Point T)`.
+fn written_leaf(s: Syntax) -> Text {
+  if loom::syntax_list?(s) and loom::syntax_count(s) > 0 { return written_leaf(loom::syntax_nth(s, 0)); }
+  if not loom::syntax_symbol?(s) { return ""; }
+  let n = loom::syntax_name(s);
+  var at = -1;
+  for k in 0..len(n) { if n[k] == '.' or n[k] == '/' { at = k; } }
+  loom::slice_text(n, at + 1, len(n))
+}
+
+// What the object holds whatever calls it: each function the module
+// defines that is neither generic, a macro nor compile-time code
+// (units.logic: in_object?), and each forwarded method. A function left
+// out the interface copies as source (units.logic: reached), as the
+// reference's phase split drops it from the program the unit compiles.
+fn unit_roots(c: Compiler, m: Module, fwd: List[Forwarded]) -> Result[List[Func]] {
+  let candidates = List[Func]();
+  for name in m.order {
+    match m.decls.find(name) {
+      Some(DFunc(f)) => if f.kind == "defn" and not f.declared and f.module == m.name {
+        try ensure_signature(c, f);
+        if len(f.tparams) == 0 and not try macro?(c, f) { candidates.push(f); }
+      },
+      _ => {}
+    }
+  }
+  let compile_time = compile_time_code(c, try reachable(c, candidates));
+  let roots = List[Func]();
+  for f in candidates { if rules::in_object?(compile_time.has?(f.symbol)) { roots.push(f); } }
+  for x in fwd { roots.push(x.method); }
+  Ok(roots)
+}
+
+// The functions among FUNCS, which hold every function each of them calls,
+// that exist only while compiling: each compile_time_reason names a reason
+// for, and each that calls one (units.logic: compile_time_caller?), by
+// symbol. The reference's classification (phase_split.coil:
+// code-phase-funcs) walks the calls backwards from the first, as this does.
+fn compile_time_code(c: Compiler, funcs: List[Func]) -> Map[Text, bool] {
+  let callers = Map[Text, List[Func]]();
+  let out = Map[Text, bool]();
+  let work = List[Func]();
+  for f in funcs {
+    match f.checked {
+      Some(body) => {
+        let found = List[Func]();
+        calls_in(body, found);
+        match c.drop_deps.find(f.symbol) { Some(ds) => { for d in ds { found.push(d); } } None => {} }
+        for g in found {
+          match callers.find(g.symbol) { Some(l) => l.push(f), None => callers.put(g.symbol, loom::list_of(f)) }
+        }
+      }
+      None => {}
+    }
+    if compile_time_reason(c, f) != "" and not out.has?(f.symbol) { out.put(f.symbol, true); work.push(f); }
+  }
+  var i = 0;
+  while i < len(work) {
+    match callers.find(work[i].symbol) {
+      Some(l) => {
+        for caller in l {
+          if not out.has?(caller.symbol) and rules::compile_time_caller?(caller.kind) { out.put(caller.symbol, true); work.push(caller); }
+        }
+      }
+      None => {}
+    }
+    i += 1;
+  }
+  out
+}
+
+// The object, lowered: its forwarders, the storage of every def the module
+// declares, and each symbol it defines bound (units.logic: binding). What
+// the interface declares (OFFERED) and the forwarders are the object's to
+// give; anything else is its own.
+fn finish_unit(c: Compiler, m: Module, u: Unit, fwd: List[Forwarded], offered: Map[Text, bool]) -> Result[bool] {
+  let declared = Map[Text, bool]();
+  for x in fwd {
+    let symbol = naming::function_symbol(m.name, x.name);
+    lower_entry_as(u, c, x.method, symbol, true);
+    declared.put(symbol, true);
+  }
+  for name in m.order {
+    match m.decls.find(name) {
+      Some(DFunc(f)) => if offered.has?(f.symbol) { declared.put(f.symbol, true); },
+      Some(DStatic(form, module)) => {
+        let g = try global(c, form, module);
+        let _ = global_symbol(u, g);
+        if offered.has?(g.symbol) { declared.put(g.symbol, true); }
+      }
+      _ => {}
+    }
+  }
+  let exported = Map[Text, bool]();
+  for e in c.exported { exported.put(e.symbol, true); }
+  for id in 0..len(u.names) {
+    if not u.external[id] {
+      let name = u.names[id];
+      let b = rules::binding(declared.has?(name), exported.has?(name), u.instance_statics.has?(id));
+      u.binding.put(id, b);
+      // What a consumer reaches is there however the unit's own calls of it
+      // were put in place.
+      if b == 0 { u.roots.push(id); }
+    }
+  }
+  Ok(true)
+}
+
+// ---- the interface -------------------------------------------------------------------
+
+// The module's interface (units.logic), and the symbols of the object's
+// functions and storage it declares, which the object exposes.
+record Interface { text: Text, offered: Map[Text, bool] }
+
+// An interface being written: each part's lines (units.logic: sections),
+// the modules its printed declarations name, the names reached and to be
+// reached, what it offers, the forms it copied, and the first reason the
+// unit cannot be carried.
+record Writing {
+  c: Compiler,
+  unit: Text,
+  fwd: List[Forwarded],
+  parts: Map[Text, List[Text]],
+  mods: List[Text],
+  work: List[Text],
+  offered: Map[Text, bool],
+  copied: Map[i64, bool],
+  copies: bool,
+  refusal: Text,
+}
+
+fn writing(c: Compiler, unit: Text, fwd: List[Forwarded]) -> Writing {
+  let w = Writing { c: c, unit: unit, fwd: fwd, parts: Map[Text, List[Text]](), mods: List[Text](), work: List[Text](),
+                    offered: Map[Text, bool](), copied: Map[i64, bool](), copies: false, refusal: "" };
+  for s in rules::sections() { w.parts.put(s, List[Text]()); }
+  w
+}
+
+fn interface(c: Compiler, m: Module, fwd: List[Forwarded]) -> Result[Interface] {
+  let w = writing(c, m.name, fwd);
+  let roots = own_public_names(c, m);
+  let reexported = List[Text]();
+  reexported_names(c, m, 0, reexported);
+  let is_root = Map[Text, bool]();
+  for r in roots { is_root.put(r, true); }
+  let is_reexported = Map[Text, bool]();
+  for r in reexported { is_reexported.put(r, true); }
+  // What the module wrote that every importer is given or that acts on
+  // every importer.
+  for f in m.forms {
+    if rules::copied_always?(form_head(f), forwarded_form?(fwd, f)) { copy_form(w, f); }
+  }
+  // An annotation key a metaprogram declared has no source to copy.
+  for f in expanded_forms(c, m) {
+    if rules::head_is?(f, "defannotation") and not written_annotation?(m.forms, f) {
+      refuse(w, rules::generated_annotation_refusal(m.name));
+    }
+  }
+  write_forwards(w);
+  // The functions the object defines: what it compiled, which leaves out
+  // compile-time code.
+  let compiled = Map[Text, bool]();
+  for f in c.instances { compiled.put(f.symbol, true); }
+  for r in roots { w.work.push(r); }
+  let done = Map[Text, bool]();
+  var next = 0;
+  while next < len(w.work) {
+    let leaf = w.work[next];
+    next += 1;
+    if done.has?(leaf) { continue; }
+    done.put(leaf, true);
+    let written = rules::written_form(m.forms, leaf);
+    var forwarder: Option[Forwarded] = None;
+    for x in fwd { if x.name == leaf { forwarder = Some(x); } }
+    let constant = match written { Some(_) => "", None => generated_constant(c, m, leaf) };
+    let r = rules::reached(m, written, leaf, is_root.has?(leaf), is_reexported.has?(leaf),
+                           match forwarder { Some(_) => true, None => false }, constant, compiled);
+    try write_reached(w, r, leaf, forwarder);
+  }
+  if w.refusal != "" { reject w.refusal at loom::null_syntax(); }
+  let b = loom::text_builder();
+  b.add_text(rules::interface_header(m.name));
+  // A module that declares no (module …), as a file another language's
+  // reader reads, is named as the consumer knows it.
+  b.add_text("(module {m.name})\n");
+  let imported = loom::text_builder();
+  for f in m.forms {
+    if rules::head_is?(f, "import") and rules::import_kept?(w.copies, reexport_import?(f)) {
+      imported.add_text("{source_text(c, f)}\n");
+    }
+  }
+  let imports = imported.finish_text();
+  b.add_text(imports);
+  for module in w.mods {
+    if rules::imports_named?(module, m.name, contains_text?(imports, "\"{module}\"")) { b.add_text("(import \"{module}\")\n"); }
+  }
+  // The export list keeps private what the interface declares only for its
+  // own use (a helper a copied generic calls, a forwarder). It names what
+  // the module re-exports too: a module's export list already names those
+  // it passes on; with none, it passes on all of them.
+  let public = List[Text]();
+  for r in roots { add_name(public, r); }
+  match m.exports {
+    Some(_) => {}
+    None => for r in reexported { add_name(public, r); },
+  }
+  if len(public) > 0 {
+    b.add_text("(export");
+    for p in public { b.add_text(" {p}"); }
+    b.add_text(")\n");
+  }
+  let sections = rules::sections();
+  for s in loom::map_keys(w.parts) {
+    var known = false;
+    for k in sections { if k == s { known = true; } }
+    if not known { reject "units: a line of the interface was put in '{s}', which units.logic's sections do not name" at loom::null_syntax(); }
+  }
+  for s in sections {
+    match w.parts.find(s) { Some(lines) => for line in lines { b.add_text(line); }, None => {} }
+  }
+  Ok(Interface { text: b.finish_text(), offered: w.offered })
+}
+
+fn add_name(names: List[Text], name: Text) {
+  for n in names { if n == name { return; } }
+  names.push(name);
+}
+
+fn form_head(f: Syntax) -> Text {
+  if loom::syntax_list?(f) and loom::syntax_count(f) > 0 and loom::syntax_symbol?(loom::syntax_nth(f, 0)) {
+    return loom::syntax_name(loom::syntax_nth(f, 0));
+  }
+  ""
+}
+
+fn forwarded_form?(fwd: List[Forwarded], f: Syntax) -> bool {
+  for x in fwd { if not loom::null?(x.source) and loom::handle(x.source) == loom::handle(f) { return true; } }
+  false
+}
+
+// (import "M" … :reexport).
+fn reexport_import?(f: Syntax) -> bool {
+  for o in loom::syntax_items_from(f, 2) { if loom::syntax_keyword_is?(o, "reexport") { return true; } }
+  false
+}
+
+fn refuse(w: Writing, why: Text) { if w.refusal == "" { w.refusal = why; } }
+
+// A line of the interface's PART. One units.logic's sections do not name
+// is refused when the interface is put together.
+fn put_line(w: Writing, part: Text, line: Text) {
+  match w.parts.find(part) {
+    Some(lines) => lines.push(line),
+    None => { let lines = List[Text](); lines.push(line); w.parts.put(part, lines); }
+  }
+}
+
+// A name the interface's lines name, reached in turn.
+fn reach(w: Writing, leaf: Text) { w.work.push(leaf); }
+
+// A definition MODULE.LEAF a printed declaration names: the unit's own is
+// reached; another module's is imported.
+fn names_definition(w: Writing, module: Text, leaf: Text) {
+  if module == w.unit { reach(w, leaf); }
+  else if module != "" { add_name(w.mods, module); }
+}
+
+// What a type names (unit-type-refs!).
+fn type_refs(w: Writing, t: Type) {
+  match t {
+    TStruct(d, args) => { names_definition(w, d.module, d.name); for a in args { type_refs(w, a); } }
+    TSum(d, args) => { names_definition(w, d.module, d.name); for a in args { type_refs(w, a); } }
+    TDyn(d) => names_definition(w, d.module, "{d.name}-dyn"),
+    TPtr(x, _) => type_refs(w, x),
+    TRef(_, x) => type_refs(w, x),
+    TSlice(x) => type_refs(w, x),
+    TArray(x, _) => type_refs(w, x),
+    TVec(x, _) => type_refs(w, x),
+    TFn(_, ps, r, _) => { for p in ps { type_refs(w, p); } type_refs(w, r); }
+    _ => {}
+  }
+}
+
+// FORM, as the module wrote it, once; the names it names are reached.
+fn copy_form(w: Writing, form: Syntax) {
+  let key = loom::handle(form);
+  if w.copied.has?(key) { return; }
+  w.copied.put(key, true);
+  put_line(w, "copied", "{source_text(w.c, form)}\n");
+  symbols_in(form, w.work);
+  w.copies = true;
+}
+
+fn symbols_in(form: Syntax, out: List[Text]) {
+  if loom::syntax_symbol?(form) { out.push(loom::syntax_name(form)); return; }
+  if loom::syntax_list?(form) or loom::syntax_vector?(form) {
+    for item in loom::syntax_items_from(form, 0) { symbols_in(item, out); }
+  }
+}
+
+fn write_reached(w: Writing, r: rules::Reached, leaf: Text, forwarder: Option[Forwarded]) -> Result[bool] {
+  let c = w.c;
+  let part = rules::section(r);
+  match r {
+    rules::CFunction(f) => { try ensure_signature(c, f); put_line(w, part, extern_text(w, leaf, f)); }
+    rules::Forwarder => match forwarder {
+      Some(x) => {
+        let params = List[Local]();
+        for i in 0..len(x.method.params) { params.push(renamed(x.method.params[i], "p{i}")); }
+        put_line(w, part, "{declared_function(w, x.name, x.method, params, x.method.result)}\n");
+      }
+      None => reject "units: '{leaf}' was reached as a forwarder no impl has" at loom::null_syntax(),
+    },
+    rules::Defined(f) => {
+      put_line(w, part, "{declared_function(w, leaf, f, f.params, f.result)}\n");
+      w.offered.put(f.symbol, true);
+    }
+    rules::Storage(form) => {
+      let key = storage_annotation(form);
+      if key != "" { refuse(w, rules::storage_refusal(w.unit, leaf, key)); }
+      else {
+        let g = try global(c, form, w.unit);
+        put_line(w, part, "(declare {leaf} {type_text(g.ty)})\n");
+        type_refs(w, g.ty);
+        w.offered.put(g.symbol, true);
+      }
+    }
+    rules::Written(form) => copy_form(w, form),
+    rules::Calling(conv) => { put_line(w, part, convention_text(conv)); add_name(w.mods, "coil.cc"); }
+    rules::DeclaredBy(name) => reach(w, name),
+    rules::Record(def) => { try ensure_struct(c, def); put_line(w, part, "(defstruct {leaf} {fields_text(w, def.fields)})\n"); }
+    rules::Sum(def) => { try ensure_sum(c, def); put_line(w, part, sum_text(w, leaf, def)); }
+    rules::Trait(def) => {
+      let text = try trait_text(w, def);
+      if text != "" { put_line(w, part, text); }
+    }
+    rules::Generated(text) => put_line(w, part, text),
+    rules::Refused => refuse(w, rules::export_refusal(w.unit, leaf)),
+    rules::Passed => {}
+    rules::Nothing => {}
+  }
+  Ok(true)
+}
+
+// ---- how each is printed -----------------------------------------------------------
+
+// The C convention is a declaration's when it names none; a native one is
+// its coil.cc constructor, a defcc its name in full (cc-text).
+fn convention_suffix(w: Writing, cc: Text) -> Text {
+  if cc == "C" { return ""; }
+  var dot = -1;
+  for k in 0..len(cc) { if cc[k] == '.' { dot = k; } }
+  if dot < 0 { add_name(w.mods, "coil.cc"); return " :cc (coil.cc.{cc})"; }
+  names_definition(w, loom::slice_text(cc, 0, dot), loom::slice_text(cc, dot + 1, len(cc)));
+  " :cc {cc}"
+}
+
+// A function the object defines, declared as NAME (unit-write-declare!):
+// its parameters named as F names them when each has a name of its own,
+// else p0, p1, …; each typed as a pointer to F passes it.
+fn declared_function(w: Writing, name: Text, f: Func, params: List[Local], result: Type) -> Text {
+  let cc = convention_suffix(w, f.cc);
+  let named = parameter_names_fit?(params);
+  let b = loom::text_builder();
+  b.add_text("(declare {name}{cc} [");
+  for i in 0..len(params) {
+    if i > 0 { b.add_text(" "); }
+    let ty = parameter_type(w.c, f, params[i]);
+    type_refs(w, ty);
+    b.add_text("({if named { params[i].name } else { "p{i}" }} {parameter_text(w.c, f, params[i])})");
+  }
+  type_refs(w, result);
+  b.add_text("] (-> {type_text(result)}))");
+  b.finish_text()
+}
+
+fn parameter_names_fit?(params: List[Local]) -> bool {
+  for i in 0..len(params) {
+    if params[i].name == "" { return false; }
+    for j in 0..i { if params[j].name == params[i].name { return false; } }
+  }
+  true
+}
+
+// A parameter's type as a pointer to F passes it (conversions.logic:
+// pointer_parameter): a struct, sum or array that owns nothing, (ref T).
+fn parameter_type(c: Compiler, f: Func, p: Local) -> Type {
+  match ownership::out_referent(p) {
+    Some(t) => t,
+    None => conversions::pointer_parameter(c, f, p.ty),
+  }
+}
+
+// A parameter of F's as its declaration writes it: (out T) for one that
+// fills what it is given (ownership.logic: out_param); else as the checked
+// signature, and a pointer to F, has it.
+fn parameter_text(c: Compiler, f: Func, p: Local) -> Text {
+  match ownership::out_referent(p) {
+    Some(t) => "(out {type_text(t)})",
+    None => type_text(conversions::pointer_parameter(c, f, p.ty)),
+  }
+}
+
+// F declared as NAME, its parameters PARAMS (F's, perhaps renamed), as
+// definition-declaration answers it.
+fn declare_text(c: Compiler, name: Text, f: Func, params: List[Local], result: Type) -> Text {
+  declared_function(writing(c, f.module, List[Forwarded]()), name, f, params, result)
+}
+
+// A C function from its checked signature (unit-write-extern!): its link
+// name when one is written, its parameters' types, and ... when variadic.
+fn extern_text(w: Writing, leaf: Text, f: Func) -> Text {
+  let b = loom::text_builder();
+  b.add_text("(extern {leaf}{convention_suffix(w, f.cc)}");
+  match written_link_name(f) { Some(s) => b.add_text(" :as \"{s}\""), None => {} }
+  b.add_text(" [");
+  for i in 0..len(f.params) {
+    if i > 0 { b.add_text(" "); }
+    b.add_text(type_text(f.params[i].ty));
+    type_refs(w, f.params[i].ty);
+  }
+  if f.variadic { b.add_text(" ..."); }
+  type_refs(w, f.result);
+  b.add_text("] (-> {type_text(f.result)}))\n");
+  b.finish_text()
+}
+
+// (extern NAME … :as "symbol" …): the symbol written.
+fn written_link_name(f: Func) -> Option[Text] {
+  let items = loom::syntax_items_from(f.form, 2);
+  var i = 0;
+  while i + 1 < len(items) and loom::syntax_keyword?(items[i]) {
+    if loom::syntax_keyword_name(items[i]) == "as" and loom::syntax_string?(items[i + 1]) { return Some(loom::syntax_string(items[i + 1])); }
+    i += 2;
+  }
+  None
+}
+
+// The first annotation a def carries, (def NAME :key value … VALUE), or "".
+fn storage_annotation(form: Syntax) -> Text {
+  let items = loom::syntax_items_from(form, 2);
+  if len(items) > 1 and loom::syntax_keyword?(items[0]) { return loom::syntax_keyword_name(items[0]); }
+  ""
+}
+
+fn fields_text(w: Writing, fields: List[Field]) -> Text {
+  let b = loom::text_builder();
+  b.add_text("[");
+  for i in 0..len(fields) {
+    if i > 0 { b.add_text(" "); }
+    b.add_text("({fields[i].name} {type_text(fields[i].ty)})");
+    type_refs(w, fields[i].ty);
+  }
+  b.add_text("]");
+  b.finish_text()
+}
+
+fn sum_text(w: Writing, leaf: Text, def: SumDef) -> Text {
+  let b = loom::text_builder();
+  b.add_text("(defsum {leaf}");
+  for v in def.variants {
+    b.add_text(" ({v.name}");
+    if len(v.fields) > 0 { b.add_text(" {fields_text(w, v.fields)}"); }
+    b.add_text(")");
+  }
+  b.add_text(")\n");
+  b.finish_text()
+}
+
+// A convention from its checked form (unit-write-convention!).
+fn convention_text(conv: Convention) -> Text {
+  let b = loom::text_builder();
+  b.add_text("(defcc {conv.name} :params [{joined(conv.params, " ")}]");
+  if conv.ret != "" { b.add_text(" :ret {conv.ret}"); }
+  b.add_text(" :clobber [{joined(conv.clobber, " ")}] :preserve [{joined(conv.preserve, " ")}]");
+  let lowering = written_leaf(loom::syntax_nth(conv.lower, 0));
+  b.add_text(" :lower (coil.cc.{lowering}))\n");
+  b.finish_text()
+}
+
+fn joined(xs: List[Text], sep: Text) -> Text {
+  let b = loom::text_builder();
+  for i in 0..len(xs) { if i > 0 { b.add_text(sep); } b.add_text(xs[i]); }
+  b.finish_text()
+}
+
+// A trait a metaprogram produced, from its checked signature
+// (unit-write-trait!), or "" when it carries what a unit cannot print, the
+// unit refused (units.logic: trait_annotation_refusal).
+fn trait_text(w: Writing, def: TraitDef) -> Result[Text] {
+  let b = loom::text_builder();
+  b.add_text("(deftrait {def.name} [{joined(def.params, " ")}]");
+  let requires = required_traits(w.c, def);
+  if len(requires) > 0 {
+    b.add_text(" :requires [");
+    for i in 0..len(requires) {
+      if i > 0 { b.add_text(" "); }
+      b.add_text("{requires[i].module}.{requires[i].name}");
+      names_definition(w, requires[i].module, requires[i].name);
+    }
+    b.add_text("]");
+  }
+  let m = try require_module(w.c, def.module, def.form);
+  for tm in def.methods {
+    try ensure_method_signature(w.c, tm);
+    b.add_text("\n  ({tm.name}");
+    let items = loom::syntax_items_from(tm.form, 1);
+    var i = 0;
+    while i + 1 < len(items) and loom::syntax_keyword?(items[i]) {
+      if loom::syntax_keyword_name(items[i]) != "inline" {
+        refuse(w, rules::trait_annotation_refusal(w.unit, "{def.module}.{tm.name}"));
+        return Ok("");
+      }
+      // The policy's constructor, named in full.
+      let value = items[i + 1];
+      let policy = if loom::syntax_list?(value) and loom::syntax_count(value) > 0 and loom::syntax_symbol?(loom::syntax_nth(value, 0)) {
+        match try lookup(w.c, m, loom::syntax_name(loom::syntax_nth(value, 0)), loom::syntax_nth(value, 0)) {
+          Some(DVariant(v)) => "{v.sum.module}.{v.name}",
+          _ => "",
+        }
+      } else { "" };
+      if policy == "" { refuse(w, rules::inline_value_refusal(w.unit)); return Ok(""); }
+      b.add_text(" :inline ({policy})");
+      i += 2;
+    }
+    let names = if i < len(items) { loom::syntax_items_from(items[i], 0) } else { List[Syntax]() };
+    b.add_text(" [");
+    for k in 0..len(tm.params) {
+      if k > 0 { b.add_text(" "); }
+      let pname = if k < len(names) and loom::syntax_list?(names[k]) and loom::syntax_count(names[k]) > 0 { loom::syntax_text(loom::syntax_nth(names[k], 0)) } else { "p{k}" };
+      b.add_text("({pname} {type_text(tm.params[k])})");
+      type_refs(w, tm.params[k]);
+    }
+    b.add_text("] (-> {type_text(tm.result)}))");
+    type_refs(w, tm.result);
+  }
+  b.add_text(")\n");
+  Ok(b.finish_text())
+}
+
+// A constant a metaprogram produced, when what the program checked of it is
+// an integer or bool literal (unit-write-literal-const!): (const LEAF [T] V).
+fn generated_constant(c: Compiler, m: Module, leaf: Text) -> Text {
+  match m.decls.find(leaf) {
+    Some(DConst(form, module)) => match constant(module_fx(c, m, form), form, module, None, form) {
+      Ok(e) => {
+        let value = match e.kind { EInt(n) => "{n}", EBool(x) => if x { "true" } else { "false" }, _ => "" };
+        if value == "" { return ""; }
+        if loom::syntax_count(form) == 4 { "(const {leaf} {type_text(e.ty)} {value})\n" } else { "(const {leaf} {value})\n" }
+      }
+      Err(_) => "",
+    },
+    _ => "",
+  }
+}
+
+// The forwarding impls, one per impl whose methods are forwarded
+// (unit-write-forwards!): its trait named in full, its type as resolved,
+// each method calling its forwarder. What they name is reached.
+fn write_forwards(w: Writing) {
+  let fwd = w.fwd;
+  var i = 0;
+  while i < len(fwd) {
+    let first = fwd[i];
+    let trait = forward_trait(first);
+    let ty = type_text(first.imp.target);
+    let b = loom::text_builder();
+    b.add_text("(impl ");
+    match first.imp.trait {
+      Some(tr) => { b.add_text("{trait} "); names_definition(w, tr.module, tr.name); }
+      None => {}
+    }
+    b.add_text(ty);
+    type_refs(w, first.imp.target);
+    while i < len(fwd) and forward_trait(fwd[i]) == trait and type_text(fwd[i].imp.target) == ty {
+      let x = fwd[i];
+      b.add_text("\n  ({x.method.name} [");
+      let args = loom::text_builder();
+      for k in 0..len(x.method.params) {
+        let pt = x.method.params[k].ty;
+        if k > 0 { b.add_text(" "); }
+        b.add_text("(p{k} {type_text(pt)})");
+        type_refs(w, pt);
+        match pt { TRef(mutable, _) => args.add_text(if mutable { " (mut p{k})" } else { " p{k}" }), _ => args.add_text(" p{k}") }
+      }
+      b.add_text("] (-> {type_text(x.method.result)}) ({x.name}{args.finish_text()}))");
+      type_refs(w, x.method.result);
+      reach(w, x.name);
+      i += 1;
+    }
+    b.add_text(")\n");
+    put_line(w, "forwards", b.finish_text());
+  }
+}
+
+fn forward_trait(x: Forwarded) -> Text {
+  match x.imp.trait { Some(tr) => "{tr.module}.{tr.name}", None => "" }
+}
+
+fn renamed(l: Local, name: Text) -> Local {
+  Local { id: l.id, name: name, mark: l.mark, ty: l.ty, mutable: l.mutable, addressed: l.addressed,
+          positional: l.positional, pattern: l.pattern, fills: l.fills, init: l.init, binder: l.binder, at: l.at,
+          parts: l.parts, whole: l.whole, path: l.path }
+}
+
+// ---- what the module makes public ------------------------------------------------------
+
+// The names a unit's module makes public, its re-exports aside
+// (resolve.coil: module-own-public-names): its export lists' names, or
+// with none each name it declares, by the lists of units.logic's
+// public_lists, but those a template introduced.
+fn own_public_names(c: Compiler, m: Module) -> List[Text] {
+  let out = List[Text]();
+  match m.exports {
+    Some(xs) => for x in xs { add_name(out, x); },
+    None => declared_names(c, m, out),
+  }
+  out
+}
+
+// Each name M declares, list by list, in the order its forms declare them
+// as its macros leave them.
+fn declared_names(c: Compiler, m: Module, out: List[Text]) {
+  let keys = keys_in_form_order(c, m);
+  for list in 0..rules::public_list_count() {
+    for key in keys {
+      match m.decls.find(key) {
+        Some(d) => {
+          var listed = false;
+          for k in rules::public_lists(d) { if k == list { listed = true; } }
+          if listed and rules::public_key?(key, d) {
+            match rules::public_name(key) { Some(n) => add_name(out, n), None => {} }
+          }
+        }
+        None => {}
+      }
+    }
+  }
+}
+
+// M's declarations' keys, by the place among its expanded top-level forms
+// of the form declaring each (those of one form in the order declared); one
+// no such form declares after them.
+fn keys_in_form_order(c: Compiler, m: Module) -> List[Text] {
+  let forms = expanded_forms(c, m);
+  let at = Map[i64, i64]();
+  for i in 0..len(forms) { at.put(loom::handle(forms[i]), i); }
+  let buckets = List[List[Text]]();
+  for _ in 0..(len(forms) + 1) { buckets.push(List[Text]()); }
+  for key in m.order {
+    let place = match m.decls.find(key) {
+      Some(d) => match declaring_form(d) {
+        Some(f) => match at.find(loom::handle(f)) { Some(i) => i, None => len(forms) },
+        None => len(forms),
+      },
+      None => len(forms),
+    };
+    buckets[place].push(key);
+  }
+  let out = List[Text]();
+  for b in buckets { for k in b { out.push(k); } }
+  out
+}
+
+// The top-level form that declares D.
+fn declaring_form(d: Decl) -> Option[Syntax] {
+  match d {
+    DFunc(f) => Some(f.form),
+    DStruct(s) => Some(s.form),
+    DSum(s) => Some(s.form),
+    DVariant(v) => Some(v.sum.form),
+    DTrait(t) => Some(t.form),
+    DTraitMethod(tm) => Some(tm.trait.form),
+    DTraitMethods(tms) => if len(tms) > 0 { Some(tms[0].trait.form) } else { None },
+    DConst(form, _) => Some(form),
+    DAlias(_, _, at) => Some(at),
+    DValueAlias(_, _, form) => Some(form),
+    DStatic(form, _) => Some(form),
+    DConvention(conv) => Some(conv.at),
+  }
+}
+
+// The names M's re-exporting imports pass on, each as an importer writes it
+// (resolve.coil: module-reexported-names): those its :use names; for one
+// that names none, every name its module makes public, but those excluded,
+// a renamed one under its new name; and each :rename's new name. Followed
+// 64 modules deep, as resolution follows re-exports.
+fn reexported_names(c: Compiler, m: Module, depth: i64, out: List[Text]) {
+  if depth >= 64 { return; }
+  for imp in m.imports {
+    if not imp.reexport { continue; }
+    if len(imp.uses) > 0 and not imp.all {
+      for n in imp.uses { if reexports?(imp, n) { add_name(out, n); } }
+    } else {
+      match c.modules.find(imp.module) {
+        Some(target) => {
+          let inner = List[Text]();
+          public_names(c, target, depth + 1, inner);
+          for n in inner { match local_name(imp, n) { Some(l) => add_name(out, l), None => {} } }
+        }
+        None => {}
+      }
+    }
+    for r in imp.renames { add_name(out, r.to); }
+  }
+}
+
+// Every name module M makes public (module-public-names!): its export list,
+// or with none each it declares and each it re-exports.
+fn public_names(c: Compiler, m: Module, depth: i64, out: List[Text]) {
+  match m.exports {
+    Some(xs) => for x in xs { add_name(out, x); },
+    None => { declared_names(c, m, out); reexported_names(c, m, depth, out); }
+  }
+}
+
+// What an importer of IMP writes for N, a name its module makes public:
+// nothing for one it excludes, a renamed one's new name.
+fn local_name(imp: Import, n: Text) -> Option[Text] {
+  for x in imp.excludes { if x == n { return None; } }
+  for r in imp.renames { if r.from == n { return Some(r.to); } }
+  Some(n)
+}
+
+// ---- the module's forms as expanded ------------------------------------------------------
+
+// The module's top-level forms as its macros leave them, a top-level (do …)
+// spliced.
+fn expanded_forms(c: Compiler, m: Module) -> List[Syntax] {
+  let out = List[Syntax]();
+  for f in m.forms { expanded_into(c, f, out); }
+  out
+}
+
+fn expanded_into(c: Compiler, form: Syntax, out: List[Syntax]) {
+  if not loom::syntax_list?(form) or loom::syntax_count(form) == 0 { return; }
+  match c.expansions.find(loom::handle(form)) {
+    Some(x) => { expanded_into(c, x, out); return; }
+    None => {}
+  }
+  if rules::head_is?(form, "do") {
+    for item in loom::syntax_items_from(form, 1) { expanded_into(c, item, out); }
+    return;
+  }
+  out.push(form);
+}
+
+// Whether the module wrote a (defannotation :KEY …) of F's key.
+fn written_annotation?(forms: List[Syntax], f: Syntax) -> bool {
+  let key = annotation_key(f);
+  if key == "" { return false; }
+  for g in forms { if rules::head_is?(g, "defannotation") and annotation_key(g) == key { return true; } }
+  false
+}
+
+fn annotation_key(f: Syntax) -> Text {
+  if loom::syntax_count(f) > 1 and loom::syntax_keyword?(loom::syntax_nth(f, 1)) { return loom::syntax_keyword_name(loom::syntax_nth(f, 1)); }
+  ""
+}
+
+// (definition-declaration NAME): FORM, the form defining NAME in M, as
+// another unit is told of it (units.logic: declared_as); AUTHORED, the form
+// its author wrote.
+fn declaration_text(c: Compiler, m: Module, form: Syntax, authored: Syntax) -> Result[Text] {
+  let d = defined_by(m, form);
+  let how = rules::declared_as(d);
+  let w = Writing { c: c, unit: m.name, fwd: List[Forwarded](), parts: Map[Text, List[Text]](), mods: List[Text](), work: List[Text](),
+                    offered: Map[Text, bool](), copied: Map[i64, bool](), copies: false, refusal: "" };
+  match d {
+    Some(DFunc(f)) => if how == "function" {
+      try ensure_signature(c, f);
+      return Ok("{declared_function(w, f.name, f, f.params, f.result)}\n");
+    },
+    Some(DStatic(form, module)) => if how == "storage" {
+      let g = try global(c, form, module);
+      return Ok("(declare {g.name} {type_text(g.ty)})\n");
+    },
+    Some(DStruct(def)) => if how == "record" {
+      try ensure_struct(c, def);
+      return Ok("(defstruct {def.name} {fields_text(w, def.fields)})\n");
+    },
+    Some(DSum(def)) => if how == "sum" {
+      try ensure_sum(c, def);
+      return Ok(sum_text(w, def.name, def));
+    },
+    _ => {}
+  }
+  Ok("{source_text(c, authored)}\n")
+}
+
+// What FORM, a top-level form of M, defines.
+fn defined_by(m: Module, form: Syntax) -> Option[Decl] {
+  if loom::syntax_count(form) < 2 { return None; }
+  let named = loom::syntax_nth(form, 1);
+  let name = if loom::syntax_symbol?(named) { loom::syntax_name(named) }
+    else if loom::syntax_list?(named) and loom::syntax_count(named) > 0 and loom::syntax_symbol?(loom::syntax_nth(named, 0)) { loom::syntax_name(loom::syntax_nth(named, 0)) }
+    else { return None; };
+  let head = form_head(form);
+  if head == "defstruct" or head == "defsum" { return m.decls.find("type:{name}"); }
+  if head == "defn" or head == "defn*" or head == "def" { return m.decls.find(name); }
+  None
+}
+
+// ---- what a unit was built with and from -------------------------------------------
+
+// The key a unit built by BACKEND for this compilation records
+// (units.logic: key_lines): a consumer links only one built the same way.
+fn unit_key(c: Compiler, backend: Text) -> Text {
+  let key = loom::text_builder();
+  let settings = backend_machine::settings_key(loom::heap());
+  for line in rules::key_lines(artifacts::compiler_identity(), backend, "{c.target_arch}-{c.target_os}", settings, c.jit) { key.add_text("{line}\n"); }
+  key.finish_text()
+}
+
+// The files the compilation read, each by its content's hash and its name:
+// a library file by its name in the library, which a copied toolchain keeps;
+// what no file holds is made from those that do.
+fn unit_sources(c: Compiler) -> Text {
+  let b = loom::text_builder();
+  let seen = Map[Text, bool]();
+  for src in c.sources.all {
+    if seen.has?(src.path) or not file_source?(src.path) { continue; }
+    seen.put(src.path, true);
+    b.add_text("{text_hash(src.text)} {library_name(library_root(c), src.path)}\n");
+  }
+  b.finish_text()
+}
+
+fn file_source?(path: Text) -> bool { len(path) > 0 and path[0] != '<' and path_exists?(path) }
+
+// Whether the unit in DIR was built as KEY says and every file it read
+// still holds what it held.
+fn unit_current?(c: Compiler, dir: Text, key: Text) -> bool {
+  if dir == "" or not path_exists?(join_path(dir, "unit.o")) or not path_exists?(join_path(dir, "interface.coil")) { return false; }
+  if read_file(join_path(dir, "unit.key")) != Some(key) { return false; }
+  let recorded = match read_file(join_path(dir, "unit.sources")) { Some(t) => t, None => return false };
+  let root = library_root(c);
+  for line in lines(recorded) {
+    if len(line) == 0 { continue; }
+    var space = -1;
+    for k in 0..len(line) { if space < 0 and line[k] == ' ' { space = k; } }
+    if space < 0 { return false; }
+    let name = loom::slice_text(line, space + 1, len(line));
+    match read_file(library_path(root, name)) {
+      Some(text) => if text_hash(text) != loom::slice_text(line, 0, space) { return false; },
+      None => return false,
+    }
+  }
+  true
+}
+
+// ---- the shipped coil.jit unit -------------------------------------------------------
+
+// Whether this compiler's SDK is an installed toolchain's, <prefix>/lib/coil/compiler
+// beside its library: the one a program that imports coil.jit links, whatever
+// a project it is built in holds under that name, as the reference's installed
+// layout's SDK is (frontend/loader.coil: stdlib-layout-at!).
+fn installed_sdk?(c: Compiler) -> bool {
+  let root = library_root(c);
+  root != "" and normalized(c.compiler_source) == join_path(root, "compiler")
+}
+
+// The prebuilt unit of the compiler SDK this compilation links in place of
+// its sources (units.logic: shipped_unit_dir): the one beside the library,
+// else the user's, when built for this backend and implementation from the
+// library as it is; else, for a command whose output links it, one built
+// now. None when there is none: the SDK is compiled from its sources.
+fn shipped_unit(c: Compiler) -> Option[Text] {
+  let root = library_root(c);
+  // An installed toolchain's: its SDK is the library's own.
+  if c.cross or not installed_sdk?(c) { return None; }
+  let sdk = jit_rules::sdk_namespace();
+  let key = unit_key(c, c.backend);
+  let lib_dir = rules::shipped_unit_dir(join_path(root, "units"), c.backend, c.jit, sdk);
+  let user_root = rules::user_units_root(match env("XDG_CACHE_HOME") { Some(x) => x, None => "" },
+                                         match env("HOME") { Some(h) => h, None => "" });
+  let user_dir = if user_root == "" { "" } else { rules::shipped_unit_dir(user_root, c.backend, c.jit, sdk) };
+  if unit_current?(c, lib_dir, key) { return Some(lib_dir); }
+  if unit_current?(c, user_dir, key) { return Some(user_dir); }
+  if not rules::builds_shipped_unit?(c.command) { return None; }
+  // Beside the library when it is writable (a per-user install), else the
+  // user's cache.
+  let out = if access(c_text(root), 2) == 0 or user_dir == "" { lib_dir } else { user_dir };
+  if out == "" { return None; }
+  loom::print_error(rules::shipped_unit_building(c.backend));
+  // Built into a directory of its own, then put in place, so no build reads
+  // half a unit; one another build put in place first is kept.
+  make_directories(directory_of(out));
+  let tmp = "{out}.building-{process_id()}";
+  let entry = join_path(c.compiler_source, "src/jit-api.loom");
+  let command = "cd {shell_quote(c.compiler_source)} && {shell_quote(c.exe)} build-unit {shell_quote(entry)} -o {shell_quote(tmp)} --backend {c.backend} --jit={c.jit} -O3 --quiet";
+  let built = run_command(command) == 0 and unit_current?(c, tmp, key);
+  if built and not unit_current?(c, out, key) {
+    let _ = run_command("rm -rf {shell_quote(out)}");
+    let _ = rename_file(tmp, out);
+  }
+  let _ = run_command("rm -rf {shell_quote(tmp)}");
+  if unit_current?(c, out, key) { return Some(out); }
+  loom::print_error(rules::shipped_unit_failed());
+  None
+}

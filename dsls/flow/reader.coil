@@ -1,0 +1,807 @@
+;;; The flow compiler: analyses that follow control through a tree, to Coil.
+;;;
+;;; A flow NAME becomes a walk, NAME--flow, over one node: the first rule
+;;; whose pattern matches the node's kind runs its steps, and the walk says
+;;; whether control reaches the node's end (true) or goes no further (false).
+;;; Its errors are the steps' `require`s and `forbid`s and the disagreements
+;;; of paths that join.
+;;;
+;;; What the walk carries (NAME--Walk) is the stack of tracked items, each
+;;; with its state and where it was first tracked; the loops and blocks
+;;; control is inside, each with its items as it began and the stacks the
+;;; exits to it brought; and the guards control is inside, each to be left at
+;;; every way out. Paths that join compare their stacks item by item, as far
+;;; as all reach: what a path tracked within itself it no longer tracks. An
+;;; item they differ about is the `differing` error, or, in a flow that says
+;;; how such an item settles, the settling steps run (NAME--settle) and the
+;;; item takes the state it settles in, marked with the join's tick. An
+;;; item's marks after a join are those every way brought it.
+;;;
+;;; A `start` is an entry: a fresh walk, its steps, and whether control
+;;; reaches their end, as (Result bool Diag).
+(module flow.reader)
+(import "coil.primitive" :as p)
+(import "coil.meta" :as meta)
+(import "coil.arraylist" :use [ArrayList])
+(import "langkit.peg" :as peg)
+(import "langkit.reader" :as reader)
+(import "expr.compiler" :use *)
+(import "flow.grammar" :as grammar)
+
+(reader-provider "flow.reader" read-flow)
+
+;;; A flow being compiled: its name, parameters, node, what it tracks, and
+;;; the guards' leaving steps its rules declare.
+(defstruct Fl
+  [(name (slice u8))
+   (param-names (ArrayList (slice u8)))
+   (param-types (ArrayList i64))
+   (node (slice u8))
+   (node-type i64)
+   (by i64)
+   (item (slice u8))
+   (item-type i64)
+   (key i64)
+   (states (ArrayList (slice u8)))
+   ;; The marks an item can carry, each a bit of its entry's marks.
+   (marks (ArrayList (slice u8)))
+   (why (slice u8))
+   (message i64)
+   (rules (ArrayList i64))
+   ;; Each guard's leaving steps, and the rule they belong to.
+   (leavings (ArrayList i64))
+   (leaving-rules (ArrayList i64))
+   ;; The state an item the ways differ about settles in, or -1 when the
+   ;; ways must agree; the steps that run first; and whether the steps being
+   ;; compiled are those, which see the ways.
+   (settle-state i64)
+   (settle-steps i64)
+   (in-settle bool)])
+
+(defn gen [(f (mut Fl)) (what (slice u8))] (-> Code) (sym (p/code-str (.name f) "--" what)))
+(defn walk-sym [] (-> Code) (sym "flow-walk"))
+(defn subject-sym [] (-> Code) (sym "flow-subject"))
+(defn diag-type [] (-> Code) `coil.reader.Diag)
+;;; Whether control reaches the end: the walk's answer.
+(defn reached [] (-> Code) `(Ok [bool coil.reader.Diag] true))
+(defn stopped [] (-> Code) `(Ok [bool coil.reader.Diag] false))
+
+(defn try-code [(e Code)] (-> Code)
+  (let [d (sym "flow-problem")
+        v (sym "flow-value")]
+    `(match ~e (Ok [~v] ~v) (Err [~d] (return-from :return (Err ~d))))))
+
+(defn entry-type [(f (mut Fl))] (-> Code) (gen (mut f) "Entry"))
+(defn stack-type [(f (mut Fl))] (-> Code) `(loom/List ~(entry-type (mut f))))
+
+(defn formals [(c (mut Cx)) (f (mut Fl))] (-> Code)
+  (let [(mut out) (p/code-list-new)]
+    (for i (range 0 (len (.param-names f)))
+      (push! (mut out) `(~(sym (get (.param-names f) i)) ~(compile-type (mut c) (get (.param-types f) i)))))
+    (p/code-list-done out)))
+
+(defn actuals [(f (mut Fl))] (-> Code)
+  (let [(mut out) (p/code-list-new)]
+    (for n (.param-names f) (push! (mut out) (sym n)))
+    (p/code-list-done out)))
+
+(defn walk-call [(f (mut Fl)) (x Code)] (-> Code)
+  `(~(gen (mut f) "flow") ~@(actuals (mut f)) ~(walk-sym) ~x))
+
+;;; The index of the state named by ID.
+(defn state-index [(c (mut Cx)) (f (mut Fl)) (id i64)] (-> i64)
+  (let [name (ident (mut c) id)
+        (mut found) -1]
+    (for i (range 0 (len (.states f)))
+      (when (and (< found 0) (= (get (.states f) i) name)) (set! found i)))
+    (when (< found 0)
+      (fail (mut c) id (p/code-str "'" name "' is not one of this flow's states")))
+    found))
+
+;;; The bit of the mark named by ID.
+(defn mark-bit [(c (mut Cx)) (f (mut Fl)) (id i64)] (-> i64)
+  (let [name (ident (mut c) id)
+        (mut found) -1]
+    (for i (range 0 (len (.marks f)))
+      (when (and (< found 0) (= (get (.marks f) i) name)) (set! found i)))
+    (when (< found 0)
+      (fail (mut c) id (p/code-str "'" name "' is not one of this flow's marks")))
+    (let [(mut bit) 1]
+      (for _ (range 0 found) (set! bit (* bit 2)))
+      bit)))
+
+;;; X's key: the tracked item's key with the item named as the flow names it.
+(defn key-of [(c (mut Cx)) (f (mut Fl)) (x Code)] (-> Code)
+  `(let [~(sym (.item f)) ~x] ~(compile-expr (mut c) (.key f))))
+
+(defn error-code [(c (mut Cx)) (message i64) (at i64)] (-> Code)
+  `(return-from :return (Err (loom/diag ~(compile-expr (mut c) at) ~(compile-expr (mut c) message)))))
+
+;;; A condition: an expression; `x is [not] state`, which holds of an item
+;;; tracked in that state (and `not` of any other, tracked or not); `x is
+;;; [not] settled`; `every n in xs is [not] state`; `x agrees where C`, in
+;;; settling steps; or conditions joined by `and` and `or`.
+(defn condition [(c (mut Cx)) (f (mut Fl)) (cnd i64)] (-> Code)
+  (let [t (tag (mut c) cnd)
+        cp (kids (mut c) cnd)
+        w (walk-sym)]
+    (cond (or (= t "anyof") (= t "allof"))
+            (let [(mut acc) (condition (mut c) (mut f) (get cp (- (len cp) 1)))
+                  (mut i) (- (len cp) 2)]
+              (while (>= i 0)
+                (set! acc (if (= t "anyof")
+                              `(or ~(condition (mut c) (mut f) (get cp i)) ~acc)
+                              `(and ~(condition (mut c) (mut f) (get cp i)) ~acc)))
+                (set! i (- i 1)))
+              acc)
+          (= t "state")
+            (let [is `(~(gen (mut f) "is?") ~w ~(key-of (mut c) (mut f) (compile-expr (mut c) (get cp 0)))
+                                            ~(state-index (mut c) (mut f) (get cp 2)))]
+              (if (= (text (mut c) (get cp 1)) "") is `(not ~is)))
+          (= t "marked")
+            ;; X is [not] marked M: X is tracked with the mark
+            (let [is `(~(gen (mut f) "marked?") ~w ~(key-of (mut c) (mut f) (compile-expr (mut c) (get cp 0)))
+                                                ~(mark-bit (mut c) (mut f) (get cp 2)))]
+              (if (= (text (mut c) (get cp 1)) "") is `(not ~is)))
+          (= t "settled")
+            (let [is `(~(gen (mut f) "settled?") ~w ~(key-of (mut c) (mut f) (compile-expr (mut c) (get cp 0))))]
+              (if (= (text (mut c) (get cp 1)) "") is `(not ~is)))
+          (= t "every")
+            ;; every N in XS is [not] STATE
+            (let [ok (fresh (mut c) "every")
+                  b (binder-sym (mut c) (get cp 0))
+                  is `(~(gen (mut f) "is?") ~w ~(key-of (mut c) (mut f) b) ~(state-index (mut c) (mut f) (get cp 3)))]
+              `(let [(mut ~ok) true]
+                 (for ~b ~(compile-expr (mut c) (get cp 1))
+                   (unless ~(if (= (text (mut c) (get cp 2)) "") is `(not ~is)) (set! ~ok false)))
+                 ~ok))
+          (= t "agrees")
+            ;; X agrees where C: X is in one state on every way satisfying C
+            (let [key (fresh (mut c) "key")
+                  saved (fresh (mut c) "saved")
+                  seen (fresh (mut c) "seen")
+                  same (fresh (mut c) "same")
+                  way (fresh (mut c) "way")
+                  st (fresh (mut c) "state")]
+              (unless (.in-settle f) (fail (mut c) cnd "`agrees` compares the ways that join, which settling steps see"))
+              `(let [~key ~(key-of (mut c) (mut f) (compile-expr (mut c) (get cp 0)))
+                     ~saved (.state ~w)
+                     (mut ~seen) -2
+                     (mut ~same) true]
+                 (for ~way (.ways ~w)
+                   (loom/write! (field ~w state) ~way)
+                   (when ~(condition (mut c) (mut f) (get cp 1))
+                     (let [~st (~(gen (mut f) "state-of") ~w ~key)]
+                       (cond (= ~seen -2) (set! ~seen ~st)
+                             (!= ~seen ~st) (set! ~same false)
+                             :else 0))))
+                 (loom/write! (field ~w state) ~saved)
+                 ~same))
+          :else (compile-expr (mut c) (kid (mut c) cnd 0)))))
+
+;;; ---- steps -------------------------------------------------------------------
+
+;;; The steps of the node STEPS, then K: code giving (Result bool Diag).
+(defn steps [(c (mut Cx)) (f (mut Fl)) (rule i64) (id i64) (k Code)] (-> Code)
+  (let [parts (kids (mut c) id)
+        (mut acc) k
+        (mut i) (- (len parts) 1)]
+    (while (>= i 0)
+      (set! acc (originate (mut c) (get parts i) (step (mut c) (mut f) rule (get parts i) acc)))
+      (set! i (- i 1)))
+    acc))
+
+;;; Steps that run on their own: whether control reaches their end.
+(defn inner [(c (mut Cx)) (f (mut Fl)) (rule i64) (id i64)] (-> Code)
+  (try-code (steps (mut c) (mut f) rule id (reached))))
+
+(defn step [(c (mut Cx)) (f (mut Fl)) (rule i64) (id i64) (k Code)] (-> Code)
+  (let [t (tag (mut c) id)
+        parts (kids (mut c) id)
+        w (walk-sym)]
+    (cond (= t "flowone")
+            `(if ~(try-code (walk-call (mut f) (compile-expr (mut c) (get parts 0)))) ~k ~(stopped))
+          (= t "flowall")
+            (let [go (fresh (mut c) "going")
+                  each (fresh (mut c) "each")]
+              `(let [(mut ~go) true]
+                 (for ~each ~(compile-expr (mut c) (get parts 0))
+                   (when ~go (set! ~go ~(try-code (walk-call (mut f) each)))))
+                 (if ~go ~k ~(stopped))))
+          (= t "flowowned")
+            (let [go (fresh (mut c) "going")
+                  each (fresh (mut c) "each")
+                  xs (fresh (mut c) "owned")]
+              `(let [~xs ~(compile-expr (mut c) (get parts 0))
+                     (mut ~go) true]
+                 (for ~each ~xs
+                   (when ~go (set! ~go ~(try-code (walk-call (mut f) each)))))
+                 (loom/release ~xs)
+                 (if ~go ~k ~(stopped))))
+          (= t "require")
+            `(if ~(condition (mut c) (mut f) (get parts 0)) ~k ~(error-code (mut c) (get parts 1) (get parts 2)))
+          (= t "differs")
+            ;; require C else differing: the join is refused, about the item settling
+            (do (unless (.in-settle f) (fail (mut c) id "`else differing` refuses a join, in settling steps"))
+                `(if ~(condition (mut c) (mut f) (get parts 0))
+                     ~k
+                     (return-from :return (Err (loom/diag ~(sym "flow-site") ~(compile-expr (mut c) (.message f)))))))
+          (= t "onways")
+            ;; on each way where C { steps }: on each way that joins, its items as it brought them
+            (let [saved (fresh (mut c) "saved")
+                  go (fresh (mut c) "going")
+                  way (fresh (mut c) "way")]
+              (unless (.in-settle f) (fail (mut c) id "`on each way` runs on the ways that join, in settling steps"))
+              `(let [~saved (.state ~w)
+                     (mut ~go) true]
+                 (for ~way (.ways ~w)
+                   (loom/write! (field ~w state) ~way)
+                   (when (and ~go ~(condition (mut c) (mut f) (get parts 0)))
+                     (set! ~go ~(inner (mut c) (mut f) rule (get parts 1)))))
+                 (loom/write! (field ~w state) ~saved)
+                 (if ~go ~k ~(stopped))))
+          (= t "forbid")
+            (let [v (fresh (mut c) "forbidden")
+                  guard (get parts 2)
+                  wrong (error-code (mut c) (get parts 3) (get parts 4))]
+              `(let [~v ~(compile-expr (mut c) (get parts 1))]
+                 (do ~(test-pattern (mut c) (get parts 0) v
+                                    (if (> (kid-count (mut c) guard) 0)
+                                        `(when ~(condition (mut c) (mut f) (kid (mut c) guard 0)) ~wrong)
+                                        wrong))
+                     ~k)))
+          (= t "slet")
+            `(let [~(binder-sym (mut c) (get parts 0)) ~(compile-expr (mut c) (get parts 1))] ~k)
+          (= t "sif")
+            (let [else (get parts 2)
+                  no (if (> (kid-count (mut c) else) 0) (inner (mut c) (mut f) rule (kid (mut c) else 0)) `true)]
+              `(if (if ~(condition (mut c) (mut f) (get parts 0)) ~(inner (mut c) (mut f) rule (get parts 1)) ~no) ~k ~(stopped)))
+          (= t "sfor")
+            ;; for N in XS [by change] { steps }
+            (let [go (fresh (mut c) "going")
+                  xs (compile-expr (mut c) (get parts 1))]
+              `(let [(mut ~go) true]
+                 (for ~(binder-sym (mut c) (get parts 0))
+                      ~(if (= (text (mut c) (get parts 2)) "") xs `(~(gen (mut f) "by-change") ~w ~xs))
+                   (when ~go (set! ~go ~(inner (mut c) (mut f) rule (get parts 3)))))
+                 (if ~go ~k ~(stopped))))
+          (= t "becomes")
+            `(do (~(gen (mut f) "become!") ~w ~(key-of (mut c) (mut f) (compile-expr (mut c) (get parts 0)))
+                                           ~(state-index (mut c) (mut f) (get parts 1)))
+                 ~k)
+          (= t "gains")
+            `(do (~(gen (mut f) "mark!") ~w ~(key-of (mut c) (mut f) (compile-expr (mut c) (get parts 0)))
+                                         ~(mark-bit (mut c) (mut f) (get parts 1)))
+                 ~k)
+          (= t "within")
+            ;; within X as STATE at SITE [if C] { steps }
+            (let [item (fresh (mut c) "tracked")
+                  on (fresh (mut c) "tracking")
+                  r (fresh (mut c) "reached")
+                  filter (get parts 3)]
+              `(let [~item ~(compile-expr (mut c) (get parts 0))
+                     ~on ~(if (> (kid-count (mut c) filter) 0) (compile-expr (mut c) (kid (mut c) filter 0)) `true)]
+                 (when ~on
+                   (~(gen (mut f) "track!") ~w ~item ~(key-of (mut c) (mut f) item)
+                                            ~(state-index (mut c) (mut f) (get parts 1)) ~(compile-expr (mut c) (get parts 2))))
+                 (let [~r ~(inner (mut c) (mut f) rule (get parts 4))]
+                   (when (and ~r ~on) (~(gen (mut f) "untrack!") ~w 1))
+                   (if ~r ~k ~(stopped)))))
+          (= t "witheach")
+            ;; within each N in XS as STATE at SITE [if C] { steps }
+            (let [n (fresh (mut c) "tracked")
+                  r (fresh (mut c) "reached")
+                  b (binder-sym (mut c) (get parts 0))
+                  filter (get parts 4)]
+              `(let [(mut ~n) 0]
+                 (for ~b ~(compile-expr (mut c) (get parts 1))
+                   (when ~(if (> (kid-count (mut c) filter) 0) (compile-expr (mut c) (kid (mut c) filter 0)) `true)
+                     (~(gen (mut f) "track!") ~w ~b ~(key-of (mut c) (mut f) b)
+                                              ~(state-index (mut c) (mut f) (get parts 2)) ~(compile-expr (mut c) (get parts 3)))
+                     (set! ~n (+ ~n 1))))
+                 (let [~r ~(inner (mut c) (mut f) rule (get parts 5))]
+                   (when ~r (~(gen (mut f) "untrack!") ~w ~n))
+                   (if ~r ~k ~(stopped)))))
+          (= t "either")
+            ;; either { … } or { … } … differing WHY
+            (let [start (fresh (mut c) "start")
+                  ways (fresh (mut c) "ways")
+                  why (get parts (- (len parts) 1))
+                  (mut alts) (p/code-list-new)]
+              (for i (range 0 (- (len parts) 1))
+                (push! (mut alts) (alternative (mut c) (mut f) rule (get parts i) start ways)))
+              `(let [~start (loom/copy (.state ~w))
+                     ~ways (loom/new-list [~(stack-type (mut f))])]
+                 ~@(p/code-list-done alts)
+                 ~(joined (mut c) (mut f) ways why k)))
+          (= t "eitherfor")
+            ;; either for N in XS { … } differing WHY
+            (let [start (fresh (mut c) "start")
+                  ways (fresh (mut c) "ways")]
+              `(let [~start (loom/copy (.state ~w))
+                     ~ways (loom/new-list [~(stack-type (mut f))])]
+                 (for ~(binder-sym (mut c) (get parts 0)) ~(compile-expr (mut c) (get parts 1))
+                   ~(alternative (mut c) (mut f) rule (get parts 2) start ways))
+                 ~(joined (mut c) (mut f) ways (get parts 3) k)))
+          (= t "sloop")
+            ;; loop T { … } differing AGAIN, exits differing EXITS
+            (let [fr (fresh (mut c) "frame")
+                  r (fresh (mut c) "reached")]
+              `(let [~fr (~(gen (mut f) "enter!") ~w (loom/handle ~(compile-expr (mut c) (get parts 0))) ~(compile-expr (mut c) (get parts 2)))
+                     ~r ~(inner (mut c) (mut f) rule (get parts 1))]
+                 (~(gen (mut f) "leave!") ~w)
+                 (when ~r
+                   ~(try-code `(~(gen (mut f) "agree") ~@(actuals (mut f)) (.entry ~fr) (.state ~w) (.again ~fr))))
+                 (if ~(try-code `(~(gen (mut f) "exits") ~@(actuals (mut f)) ~w ~fr ~(compile-expr (mut c) (get parts 3))))
+                     ~k
+                     ~(stopped))))
+          (= t "sblock")
+            ;; block T { … } exits differing EXITS: its end is an exit too
+            (let [fr (fresh (mut c) "frame")
+                  r (fresh (mut c) "reached")]
+              `(let [~fr (~(gen (mut f) "enter!") ~w (loom/handle ~(compile-expr (mut c) (get parts 0))) "")
+                     ~r ~(inner (mut c) (mut f) rule (get parts 1))]
+                 (~(gen (mut f) "leave!") ~w)
+                 (when ~r (~(gen (mut f) "exit!") ~w ~fr))
+                 (if ~(try-code `(~(gen (mut f) "exits") ~@(actuals (mut f)) ~w ~fr ~(compile-expr (mut c) (get parts 2))))
+                     ~k
+                     ~(stopped))))
+          (= t "exit")
+            (let [fr (fresh (mut c) "frame")]
+              `(let [~fr (~(gen (mut f) "frame") ~w (loom/handle ~(compile-expr (mut c) (get parts 0))))]
+                 ~(try-code `(~(gen (mut f) "unwind") ~@(actuals (mut f)) ~w (.guards ~fr)))
+                 (~(gen (mut f) "exit!") ~w ~fr)
+                 ~(stopped)))
+          (= t "again")
+            (let [fr (fresh (mut c) "frame")]
+              `(let [~fr (~(gen (mut f) "frame") ~w (loom/handle ~(compile-expr (mut c) (get parts 0))))]
+                 ~(try-code `(~(gen (mut f) "unwind") ~@(actuals (mut f)) ~w (.guards ~fr)))
+                 ~(try-code `(~(gen (mut f) "agree") ~@(actuals (mut f)) (.entry ~fr) (.state ~w) (.again ~fr)))
+                 ~(stopped)))
+          (= t "guard")
+            ;; guard { … } leaving { … }: the leaving steps at the end, and at
+            ;; each exit and again that leaves the guarded steps.
+            (let [which (len (.leavings f))
+                  r (fresh (mut c) "reached")]
+              (when (< rule 0) (fail (mut c) id "a guard belongs to a rule: its leaving steps see the rule's names"))
+              (push! (mut (.leavings f)) (get parts 1))
+              (push! (mut (.leaving-rules f)) rule)
+              `(do (loom/push (.guards ~w) (~(gen (mut f) "Guard") :rule ~which :node ~(sym (.node f))))
+                   (let [~r ~(inner (mut c) (mut f) rule (get parts 0))]
+                     (loom/pop (.guards ~w))
+                     (if (and ~r ~(try-code `(~(gen (mut f) "leaving") ~@(actuals (mut f)) ~w ~which ~(sym (.node f)))))
+                         ~k
+                         ~(stopped)))))
+          (= t "stop")
+            (let [cnd (get parts 0)]
+              (if (> (kid-count (mut c) cnd) 0)
+                  `(if ~(compile-expr (mut c) (kid (mut c) cnd 0)) ~(stopped) ~k)
+                  (stopped)))
+          :else (fail (mut c) id (p/code-str "unknown step " t)))))
+
+;;; One path of an either: from the stack the either began with; if control
+;;; reaches its end, its stack is one of the WAYS that join.
+(defn alternative [(c (mut Cx)) (f (mut Fl)) (rule i64) (id i64) (start Code) (ways Code)] (-> Code)
+  (let [w (walk-sym)]
+    `(do (loom/write! (field ~w state) (loom/copy ~start))
+         (when ~(inner (mut c) (mut f) rule id)
+           (loom/push ~ways (.state ~w)))
+         0)))
+
+;;; Where the WAYS of an either meet: K on the stack they join into, if any
+;;; reaches it.
+(defn joined [(c (mut Cx)) (f (mut Fl)) (ways Code) (why i64) (k Code)] (-> Code)
+  (let [w (walk-sym)
+        s (fresh (mut c) "stack")]
+    `(match ~(try-code `(~(gen (mut f) "join") ~@(actuals (mut f)) ~w ~ways ~(compile-expr (mut c) why)))
+       (Some [~s] (do (loom/write! (field ~w state) ~s) ~k))
+       (None [] ~(stopped)))))
+
+;;; ---- a flow ------------------------------------------------------------------
+
+;;; The walk's types and the operations its steps use.
+(defn support [(c (mut Cx)) (f (mut Fl))] (-> Code)
+  (let [entry (entry-type (mut f))
+        stack (stack-type (mut f))
+        frame (gen (mut f) "Frame")
+        guard (gen (mut f) "Guard")
+        walk (gen (mut f) "Walk")
+        diag (diag-type)
+        ;; Fixed names, which no name of the language can spell.
+        w (sym "flow-w")
+        a (sym "flow-a")
+        b (sym "flow-b")
+        i (sym "flow-i")
+        n (sym "flow-n")
+        en (sym "flow-entry")
+        fr (sym "flow-fr")
+        key (sym "flow-key")
+        st (sym "flow-state")
+        found (sym "flow-found")
+        answer (sym "flow-answer")
+        marks (sym "flow-marks")
+        xs (sym "flow-exits")
+        first (sym "flow-first")
+        d (sym "flow-d")
+        why (sym (.why f))
+        item (sym (.item f))
+        name (.name f)]
+    (let [entry-fields `[(item ~(compile-type (mut c) (.item-type f))) (key i64) (state i64) (site (ptr coil.reader.Sexp))
+                         (since i64) (mark i64) (marks i64)]
+          frame-fields `[(key i64) (depth i64) (guards i64) (entry ~stack) (exits (loom/List ~stack)) (again (slice u8))]
+          guard-fields `[(rule i64) (node ~(compile-type (mut c) (.node-type f)))]
+          walk-fields `[(state ~stack) (frames (loom/List (ptr ~frame))) (guards (loom/List ~guard)) (clock i64)
+                        (ways (loom/List ~stack))]]
+    `(do
+       ;; SINCE: when the item took its state, by the walk's clock. MARK: the
+       ;; tick of the join it settled at, 0 when it took its state otherwise.
+       ;; MARKS: the flow's marks it carries, a bit each.
+       ;; Each is a record, copied out of a region as any is (loom.region).
+       (defstruct ~entry ~entry-fields)
+       ~@(evacuation-forms entry `record entry-fields)
+       (defstruct ~frame ~frame-fields)
+       ~@(evacuation-forms frame `record frame-fields)
+       (defstruct ~guard ~guard-fields)
+       ~@(evacuation-forms guard `record guard-fields)
+       ;; WAYS: the stacks of the ways joining, while an item settles.
+       (defstruct ~walk ~walk-fields)
+       ~@(evacuation-forms walk `record walk-fields)
+       (defn ~(gen (mut f) "new-walk") [] (-> (ptr ~walk))
+         (loom/box (~walk :state (loom/new-list [~entry]) :frames (loom/new-list [(ptr ~frame)])
+                          :guards (loom/new-list [~guard]) :clock 0 :ways (loom/new-list [~stack]))))
+       (defn ~(gen (mut f) "tick!") [(~w (ptr ~walk))] (-> i64)
+         (loom/write! (field ~w clock) (+ (.clock ~w) 1))
+         (.clock ~w))
+       ;; The topmost item of KEY: its index, or -1.
+       (defn ~(gen (mut f) "find") [(~w (ptr ~walk)) (~key i64)] (-> i64)
+         (let [(mut ~i) (- (len (.state ~w)) 1)
+               (mut ~found) -1]
+           (while (and (>= ~i 0) (< ~found 0))
+             (when (= (.key (get (.state ~w) ~i)) ~key) (set! ~found ~i))
+             (set! ~i (- ~i 1)))
+           ~found))
+       (defn ~(gen (mut f) "is?") [(~w (ptr ~walk)) (~key i64) (~st i64)] (-> bool)
+         (let [~found (~(gen (mut f) "find") ~w ~key)]
+           (and (>= ~found 0) (= (.state (get (.state ~w) ~found)) ~st))))
+       ;; KEY's state, or -1 when it is not tracked.
+       (defn ~(gen (mut f) "state-of") [(~w (ptr ~walk)) (~key i64)] (-> i64)
+         (let [~found (~(gen (mut f) "find") ~w ~key)]
+           (if (>= ~found 0) (.state (get (.state ~w) ~found)) -1)))
+       (defn ~(gen (mut f) "settled?") [(~w (ptr ~walk)) (~key i64)] (-> bool)
+         (let [~found (~(gen (mut f) "find") ~w ~key)]
+           (and (>= ~found 0) (!= (.mark (get (.state ~w) ~found)) 0))))
+       (defn ~(gen (mut f) "become!") [(~w (ptr ~walk)) (~key i64) (~st i64)] (-> void)
+         (let [~found (~(gen (mut f) "find") ~w ~key)]
+           (when (>= ~found 0)
+             (let [~en (get (.state ~w) ~found)]
+               (unless (= (.state ~en) ~st)
+                 (loom/set-at (.state ~w) ~found (~entry :item (.item ~en) :key ~key :state ~st :site (.site ~en)
+                                                         :since (~(gen (mut f) "tick!") ~w) :mark 0 :marks (.marks ~en))))))
+           0))
+       (defn ~(gen (mut f) "marked?") [(~w (ptr ~walk)) (~key i64) (~st i64)] (-> bool)
+         (let [~found (~(gen (mut f) "find") ~w ~key)]
+           (and (>= ~found 0) (!= (& (.marks (get (.state ~w) ~found)) ~st) 0))))
+       (defn ~(gen (mut f) "mark!") [(~w (ptr ~walk)) (~key i64) (~st i64)] (-> void)
+         (let [~found (~(gen (mut f) "find") ~w ~key)]
+           (when (>= ~found 0)
+             (let [~en (get (.state ~w) ~found)]
+               (loom/set-at (.state ~w) ~found (~entry :item (.item ~en) :key ~key :state (.state ~en) :site (.site ~en)
+                                                       :since (.since ~en) :mark (.mark ~en) :marks (if (!= (& (.marks ~en) ~st) 0) (.marks ~en) (+ (.marks ~en) ~st))))))
+           0))
+       (defn ~(gen (mut f) "track!") [(~w (ptr ~walk)) (~en ~(compile-type (mut c) (.item-type f))) (~key i64) (~st i64)
+                                      (~a (ptr coil.reader.Sexp))] (-> void)
+         (loom/push (.state ~w) (~entry :item ~en :key ~key :state ~st :site ~a :since (~(gen (mut f) "tick!") ~w) :mark 0 :marks 0))
+         0)
+       ;; XS in the order they took their states, earliest first; one not
+       ;; tracked after all of them, in XS's order.
+       (defn ~(gen (mut f) "by-change") [(~w (ptr ~walk)) (~xs (loom/List ~(compile-type (mut c) (.item-type f))))]
+         (-> (loom/List ~(compile-type (mut c) (.item-type f))))
+         (let [~a (loom/new-list [i64])
+               ~b (loom/new-list [~(compile-type (mut c) (.item-type f))])]
+           (for ~item ~xs
+             (let [~found (~(gen (mut f) "find") ~w ~(key-of (mut c) (mut f) item))]
+               (loom/push ~a (if (>= ~found 0) (.since (get (.state ~w) ~found)) (+ (.clock ~w) 1)))))
+           (for ~n (range 0 (len ~xs))
+             (let [(mut ~first) -1]
+               (for ~i (range 0 (len ~xs))
+                 (when (and (>= (get ~a ~i) 0) (or (< ~first 0) (< (get ~a ~i) (get ~a ~first))))
+                   (set! ~first ~i)))
+               (loom/push ~b (get ~xs ~first))
+               (loom/set-at ~a ~first -1)))
+           ~b))
+       (defn ~(gen (mut f) "untrack!") [(~w (ptr ~walk)) (~n i64)] (-> void)
+         (loom/truncate (.state ~w) (- (len (.state ~w)) ~n))
+         0)
+       ;; Two entries for an item agree: the same state, settled at the same
+       ;; join or neither.
+       (defn ~(gen (mut f) "same?") [(~a ~entry) (~b ~entry)] (-> bool)
+         (and (= (.state ~a) (.state ~b)) (= (.mark ~a) (.mark ~b))))
+       ;; Two stacks agree, item by item as far as both reach.
+       (defn ~(gen (mut f) "agree") [~@(formals (mut c) (mut f)) (~a ~stack) (~b ~stack) (~why (slice u8))]
+         (-> (Result bool ~diag))
+         (block :return
+           (let [~n (if (< (len ~a) (len ~b)) (len ~a) (len ~b))]
+             (for ~i (range 0 ~n)
+               (let [~en (get ~a ~i)]
+                 (unless (~(gen (mut f) "same?") ~en (get ~b ~i))
+                   (let [~item (.item ~en)]
+                     (return-from :return (Err (loom/diag (.site ~en) ~(compile-expr (mut c) (.message f)))))))))
+             ~(reached))))
+       ;; The stack the ways XS join into, as far as all of them reach, or None
+       ;; when there are none: the first's, with each item they differ about
+       ;; settled, or the join refused.
+       (defn ~(gen (mut f) "join") [~@(formals (mut c) (mut f)) (~w (ptr ~walk)) (~xs (loom/List ~stack)) (~why (slice u8))]
+         (-> (Result (Option ~stack) ~diag))
+         (block :return
+           (if (= (len ~xs) 0)
+               (Ok (None))
+               (let [~first (get ~xs 0)
+                     ~a (loom/copy ~first)
+                     (mut ~n) (len ~first)]
+                 (for ~b ~xs (when (< (len ~b) ~n) (set! ~n (len ~b))))
+                 (for ~i (range 0 ~n)
+                   (let [~en (get ~first ~i)
+                         (mut ~found) false
+                         (mut ~marks) (.marks ~en)]
+                     ;; a mark holds after the join only if every way brought it
+                     (for ~b ~xs (set! ~marks (& ~marks (.marks (get ~b ~i)))))
+                     (unless (= ~marks (.marks ~en))
+                       (loom/set-at ~a ~i (~entry :item (.item ~en) :key (.key ~en) :state (.state ~en) :site (.site ~en)
+                                                  :since (.since ~en) :mark (.mark ~en) :marks ~marks)))
+                     (for ~b ~xs (unless (~(gen (mut f) "same?") ~en (get ~b ~i)) (set! ~found true)))
+                     (when ~found ~(settle-code (mut c) (mut f)))))
+                 (Ok (Some ~a))))))
+       (defn ~(gen (mut f) "enter!") [(~w (ptr ~walk)) (~key i64) (~why (slice u8))] (-> (ptr ~frame))
+         (let [~fr (loom/box (~frame :key ~key :depth (len (.state ~w)) :guards (len (.guards ~w))
+                                     :entry (loom/copy (.state ~w)) :exits (loom/new-list [~stack]) :again ~why))]
+           (loom/push (.frames ~w) ~fr)
+           ~fr))
+       (defn ~(gen (mut f) "leave!") [(~w (ptr ~walk))] (-> void)
+         (loom/pop (.frames ~w))
+         0)
+       (defn ~(gen (mut f) "frame") [(~w (ptr ~walk)) (~key i64)] (-> (ptr ~frame))
+         (let [(mut ~i) (- (len (.frames ~w)) 1)
+               (mut ~found) -1]
+           (while (and (>= ~i 0) (< ~found 0))
+             (when (= (.key (get (.frames ~w) ~i)) ~key) (set! ~found ~i))
+             (set! ~i (- ~i 1)))
+           (when (< ~found 0)
+             (panic "flow {}: an exit to a target no loop or block around it names" ~name))
+           (get (.frames ~w) ~found)))
+       ;; The stack as it leaves to FR: the items from outside FR.
+       (defn ~(gen (mut f) "exit!") [(~w (ptr ~walk)) (~fr (ptr ~frame))] (-> void)
+         (let [~a (loom/new-list [~entry])
+               ~n (if (< (len (.state ~w)) (.depth ~fr)) (len (.state ~w)) (.depth ~fr))]
+           (for ~i (range 0 ~n) (loom/push ~a (get (.state ~w) ~i)))
+           (loom/push (.exits ~fr) ~a))
+         0)
+       ;; After FR: as every exit to it left the items, joined.
+       (defn ~(gen (mut f) "exits") [~@(formals (mut c) (mut f)) (~w (ptr ~walk)) (~fr (ptr ~frame)) (~why (slice u8))]
+         (-> (Result bool ~diag))
+         (block :return
+           (let [~xs (.exits ~fr)]
+             (match (~(gen (mut f) "join") ~@(actuals (mut f)) ~w ~xs ~why)
+               (Ok [~found] (match ~found
+                              (Some [~a] (do (loom/write! (field ~w state) ~a) ~(reached)))
+                              (None [] ~(stopped))))
+               (Err [~d] (Err ~d))))))
+       ;; The guards from FROM up are left, the innermost first.
+       (defn ~(gen (mut f) "unwind") [~@(formals (mut c) (mut f)) (~w (ptr ~walk)) (~n i64)] (-> (Result bool ~diag))
+         (block :return
+           (let [(mut ~i) (- (len (.guards ~w)) 1)]
+             (while (>= ~i ~n)
+               (let [~en (get (.guards ~w) ~i)]
+                 (match (~(gen (mut f) "leaving") ~@(actuals (mut f)) ~w (.rule ~en) (.node ~en))
+                   (Ok [_] 0)
+                   (Err [~d] (return-from :return (Err ~d)))))
+               (set! ~i (- ~i 1)))
+             ~(reached))))))))
+
+;;; In a join, the item at I of the first way, EN, that the ways XS differ
+;;; about: the `differing` error; or, in a flow that says how such an item
+;;; settles, the settling steps, then the item in that state in the stack A
+;;; the ways join into, marked with this join's tick. Since: when it took
+;;; that state on the first way it is in it on.
+(defn settle-code [(c (mut Cx)) (f (mut Fl))] (-> Code)
+  (let [w (sym "flow-w")
+        en (sym "flow-entry")
+        other (sym "flow-other")
+        a (sym "flow-a")
+        b (sym "flow-b")
+        i (sym "flow-i")
+        d (sym "flow-d")
+        xs (sym "flow-exits")
+        since (sym "flow-since")
+        reaches (sym "flow-reaches")
+        saved (sym "flow-saved")
+        saved-ways (sym "flow-saved-ways")
+        why (sym (.why f))
+        item (sym (.item f))
+        target (.settle-state f)
+        refuse `(let [~item (.item ~en)]
+                  (return-from :return (Err (loom/diag (.site ~en) ~(compile-expr (mut c) (.message f))))))]
+    (if (< target 0)
+        refuse
+        `(let [(mut ~reaches) false
+               (mut ~since) -1]
+           (for ~b ~xs
+             (let [~other (get ~b ~i)]
+               (when (= (.state ~other) ~target)
+                 (set! ~reaches true)
+                 (when (< ~since 0) (set! ~since (.since ~other))))))
+           (unless ~reaches ~refuse)
+           (let [~saved (.state ~w)
+                 ~saved-ways (.ways ~w)]
+             (loom/write! (field ~w state) ~a)
+             (loom/write! (field ~w ways) ~xs)
+             (match (~(gen (mut f) "settle") ~@(actuals (mut f)) ~w (.item ~en) (.site ~en) ~why)
+               (Ok [_] 0)
+               (Err [~d] (return-from :return (Err ~d))))
+             (loom/write! (field ~w state) ~saved)
+             (loom/write! (field ~w ways) ~saved-ways))
+           (loom/set-at ~a ~i (~(entry-type (mut f)) :item (.item ~en) :key (.key ~en) :state ~target :site (.site ~en)
+                                                     :since ~since :mark (~(gen (mut f) "tick!") ~w) :marks (.marks (get ~a ~i))))))))
+
+;;; The settling steps, as a function of the item settling, where it was
+;;; first tracked (what `else differing` says), and why the ways join.
+(defn settling [(c (mut Cx)) (f (mut Fl))] (-> Code)
+  (set! (.in-settle f) true)
+  (let [body (steps (mut c) (mut f) -1 (.settle-steps f) (reached))]
+    (set! (.in-settle f) false)
+    `(defn ~(gen (mut f) "settle") [~@(formals (mut c) (mut f)) (~(walk-sym) (ptr ~(gen (mut f) "Walk")))
+                                    (~(sym (.item f)) ~(compile-type (mut c) (.item-type f)))
+                                    (~(sym "flow-site") (ptr coil.reader.Sexp)) (~(sym (.why f)) (slice u8))]
+       (-> (Result bool ~(diag-type)))
+       (block :return ~body))))
+
+;;; NODE's rule, by its patterns: K when one matches, the rule's names bound.
+(defn match-rule [(c (mut Cx)) (rule i64) (k Code)] (-> Code)
+  (let [(mut out) (p/code-list-new)]
+    (for pat (kids (mut c) (kid (mut c) rule 0))
+      (push! (mut out) (test-pattern (mut c) pat (subject-sym) k)))
+    `(do ~@(p/code-list-done out))))
+
+(defn walker-params [(c (mut Cx)) (f (mut Fl))] (-> Code)
+  `[~@(formals (mut c) (mut f)) (~(walk-sym) (ptr ~(gen (mut f) "Walk")))
+    (~(sym (.node f)) ~(compile-type (mut c) (.node-type f)))])
+
+;;; The walk: which rule a node's kind matches, and that rule's own function,
+;;; so a deep tree's walk holds one small frame per level, not every rule's.
+(defn walker [(c (mut Cx)) (f (mut Fl))] (-> Code)
+  (let [(mut rules) (p/code-list-new)
+        (mut dispatch) (p/code-list-new)
+        (mut k) 0]
+    (for rule (.rules f)
+      (let [name (gen (mut f) (p/code-str "rule-" k))]
+        (push! (mut rules)
+               (originate (mut c) rule
+                          `(defn ~name ~(walker-params (mut c) (mut f)) (-> (Result bool ~(diag-type)))
+                             (block :return
+                               (let [~(subject-sym) ~(compile-expr (mut c) (.by f))]
+                                 ~(match-rule (mut c) rule `(return-from :return ~(steps (mut c) (mut f) rule (kid (mut c) rule 1) (reached))))
+                                 (panic "flow {}: a rule's pattern no longer matches its node" ~(.name f)))))))
+        (push! (mut dispatch)
+               (match-rule (mut c) rule `(return-from :return (~name ~@(actuals (mut f)) ~(walk-sym) ~(sym (.node f)))))))
+      (set! k (+ k 1)))
+    `(do
+       ~@(p/code-list-done rules)
+       (defn ~(gen (mut f) "flow") ~(walker-params (mut c) (mut f)) (-> (Result bool ~(diag-type)))
+         (block :return
+           (let [~(subject-sym) ~(compile-expr (mut c) (.by f))]
+             ~@(p/code-list-done dispatch)
+             (panic "flow {}: no rule matches this node" ~(.name f))))))))
+
+;;; Each guard's leaving steps, by its number, with its rule's names bound
+;;; again from the node it guards.
+(defn leaving [(c (mut Cx)) (f (mut Fl))] (-> Code)
+  (let [(mut cases) (p/code-list-new)
+        which (sym "flow-which")]
+    ;; Compiling leaving steps can declare more guards: the list grows as it is read.
+    (let [(mut i) 0]
+      (while (< i (len (.leavings f)))
+        (let [rule (get (.leaving-rules f) i)
+              body (steps (mut c) (mut f) -1 (get (.leavings f) i) (reached))]
+          (push! (mut cases) `(when (= ~which ~i) ~(match-rule (mut c) rule `(return-from :return ~body)))))
+        (set! i (+ i 1))))
+    `(defn ~(gen (mut f) "leaving") [~@(formals (mut c) (mut f)) (~(walk-sym) (ptr ~(gen (mut f) "Walk"))) (~which i64)
+                                     (~(sym (.node f)) ~(compile-type (mut c) (.node-type f)))]
+       (-> (Result bool ~(diag-type)))
+       (block :return
+         (let [~(subject-sym) ~(compile-expr (mut c) (.by f))]
+           ~@(p/code-list-done cases)
+           (panic "flow {}: a guard's rule does not match the node it guards" ~(.name f)))))))
+
+;;; flow NAME(params) over N: T by E tracking O: T keyed K states S | … [marks M | …] differing WHY: MESSAGE
+;;;   [settling S { steps }] { rules }
+(defn read-flow-header [(c (mut Cx)) (id i64)] (-> Fl)
+  (let [parts (kids (mut c) id)
+        a (meta/expansion-allocator)
+        (mut names) (ArrayList::new [(slice u8)] a)
+        (mut types) (ArrayList::new [i64] a)
+        (mut states) (ArrayList::new [(slice u8)] a)
+        (mut marks) (ArrayList::new [(slice u8)] a)
+        (mut rules) (ArrayList::new [i64] a)]
+    (for prm (kids (mut c) (get parts 1))
+      (push! (mut names) (ident (mut c) (kid (mut c) prm 0)))
+      (push! (mut types) (kid (mut c) prm 1)))
+    (for s (kids (mut c) (get parts 8)) (push! (mut states) (ident (mut c) s)))
+    (for s (kids (mut c) (get parts 9)) (push! (mut marks) (ident (mut c) s)))
+    (when (> (len marks) 62) (fail (mut c) (get parts 9) "a flow's items carry at most 62 marks"))
+    (for i (range 13 (len parts)) (push! (mut rules) (get parts i)))
+    (let [settling (get parts 12)
+          (mut f) (Fl :name (ident (mut c) (get parts 0))
+                      :param-names names :param-types types
+                      :node (ident (mut c) (get parts 2)) :node-type (get parts 3) :by (get parts 4)
+                      :item (ident (mut c) (get parts 5)) :item-type (get parts 6) :key (get parts 7)
+                      :states states :marks marks
+                      :why (ident (mut c) (get parts 10)) :message (get parts 11)
+                      :rules rules
+                      :leavings (ArrayList::new [i64] a)
+                      :leaving-rules (ArrayList::new [i64] a)
+                      :settle-state -1 :settle-steps -1 :in-settle false)]
+      (when (> (kid-count (mut c) settling) 0)
+        (set! (.settle-state f) (state-index (mut c) (mut f) (kid (mut c) settling 0)))
+        (set! (.settle-steps f) (kid (mut c) settling 1)))
+      f)))
+
+(defn compile-flow [(c (mut Cx)) (f (mut Fl))] (-> Code)
+  (let [sup (support (mut c) (mut f))
+        walk (walker (mut c) (mut f))
+        leave (leaving (mut c) (mut f))]
+    (if (< (.settle-state f) 0)
+        `(do ~sup ~walk ~leave)
+        `(do ~sup ~walk ~leave ~(settling (mut c) (mut f))))))
+
+;;; start NAME(params) { steps }: the flow's parameters must be among its own.
+(defn compile-start [(c (mut Cx)) (f (mut Fl)) (id i64)] (-> Code)
+  (let [parts (kids (mut c) id)
+        (mut params) (p/code-list-new)
+        (mut have) (ArrayList::new [(slice u8)] (meta/expansion-allocator))]
+    (for prm (kids (mut c) (get parts 1))
+      (push! (mut have) (ident (mut c) (kid (mut c) prm 0)))
+      (push! (mut params) `(~(ident-sym (mut c) (kid (mut c) prm 0)) ~(compile-type (mut c) (kid (mut c) prm 1)))))
+    (for n (.param-names f)
+      (let [(mut found) false]
+        (for h have (when (= h n) (set! found true)))
+        (unless found
+          (fail (mut c) id (p/code-str "a start of flow " (.name f) " takes its parameter '" n "' too")))))
+    `(defn ~(ident-sym (mut c) (get parts 0)) [~@(p/code-list-done params)] (-> (Result bool ~(diag-type)))
+       (block :return
+         (let [~(walk-sym) (~(gen (mut f) "new-walk"))]
+           ~(steps (mut c) (mut f) -1 (get parts 2) (reached)))))))
+
+(defn read-flow [(context Code)] (-> Code)
+  (let [input (reader/context context)
+        tree (reader/parse input (grammar/grammar (meta/expansion-allocator)))
+        (mut c) (new-cx input tree)
+        (mut forms) (p/code-list-new)
+        (mut flows) 0
+        (mut flow-id) -1]
+    (prelude-imports (mut forms))
+    (for item (kids (mut c) 0)
+      (when (is? (mut c) item "flow")
+        (set! flows (+ flows 1))
+        (set! flow-id item)))
+    (when (> flows 1) (fail (mut c) flow-id "a file declares one flow, which its starts walk"))
+    (let [(mut f) (if (< flow-id 0)
+                      (Fl :name "" :param-names (ArrayList::new [(slice u8)] (meta/expansion-allocator))
+                          :param-types (ArrayList::new [i64] (meta/expansion-allocator))
+                          :node "" :node-type -1 :by -1 :item "" :item-type -1 :key -1
+                          :states (ArrayList::new [(slice u8)] (meta/expansion-allocator))
+                          :marks (ArrayList::new [(slice u8)] (meta/expansion-allocator))
+                          :why "" :message -1
+                          :rules (ArrayList::new [i64] (meta/expansion-allocator))
+                          :leavings (ArrayList::new [i64] (meta/expansion-allocator))
+                          :leaving-rules (ArrayList::new [i64] (meta/expansion-allocator))
+                          :settle-state -1 :settle-steps -1 :in-settle false)
+                      (read-flow-header (mut c) flow-id))]
+      (for item (kids (mut c) 0)
+        (let [t (tag (mut c) item)]
+          (cond (= t "use") (push! (mut forms) (originate (mut c) item (compile-use (mut c) item)))
+                (or (= t "data") (= t "record")) (push! (mut forms) (originate (mut c) item (compile-type-item (mut c) item)))
+                (= t "flow") (push! (mut forms) (originate (mut c) item (compile-flow (mut c) (mut f))))
+                (= t "start")
+                  (do (when (< flow-id 0) (fail (mut c) item "a start walks the file's flow, and it declares none"))
+                      (push! (mut forms) (originate (mut c) item (compile-start (mut c) (mut f) item))))
+                :else (fail (mut c) item "unknown declaration")))))
+    (place-forms (mut c) (p/code-list-done forms))))
