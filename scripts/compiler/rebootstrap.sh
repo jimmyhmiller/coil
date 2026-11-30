@@ -2,8 +2,9 @@
 # Build the compiler from a stage zero and prove it reproduces itself, then
 # install it.
 #
-# The compiler is the workspace's member package, src/compiler (its Coil.toml,
-# src/ and dsls/, with src/declarative beside it). Stage zero is any compiler that builds it:
+# The compiler is the package src/compiler (its Coil.toml, src/ and dsls/,
+# with src/declarative beside it), a package of its own beside the workspace.
+# Stage zero is any compiler that builds it:
 #   1. $STAGE0, when set;
 #   2. bootstrap/seeds/native/coil-seed (coil-seed-linux-x86_64 on Linux), the
 #      committed prebuilt compiler, when it builds this tree
