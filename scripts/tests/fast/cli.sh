@@ -1483,6 +1483,23 @@ EOF
 
 # ---------------------------------------------------------------------------
 section_cross() {
+  # Every function keeps a frame record where the target's profilers walk them:
+  # all of them on x86_64 (`perf record -g` on Linux), non-leaf ones on aarch64.
+  printf '(module xframes)\n(defn leaf [(n i64)] (-> i64) (+ n 1))\n(defn main [] (-> i32) (cast i32 (leaf 41)))\n' > "$T/xframes.coil"
+  local ftarget fwant fir
+  for ftarget in x86_64-unknown-linux-gnu:all x86_64-apple-macosx11.0.0:all aarch64-unknown-linux-gnu:non-leaf; do
+    fwant=${ftarget##*:}; ftarget=${ftarget%:*}
+    fir=$("$COIL" emit-ir --backend llvm --target "$ftarget" "$T/xframes.coil" 2>&1)
+    case "$fir" in
+      *"target datalayout"*) ;;
+      *) bad "$ftarget keeps frame records" "no IR: $fir"; continue ;;
+    esac
+    if [[ "$fir" == *"\"frame-pointer\"=\"$fwant\""* ]] && [[ "$fir" != *'"frame-pointer"="none"'* ]]; then
+      ok "$ftarget keeps frame records (\"frame-pointer\"=\"$fwant\")"
+    else
+      bad "$ftarget keeps frame records" "want \"frame-pointer\"=\"$fwant\" on every function"
+    fi
+  done
   # A module's own definition shadows a core macro of the same name under any
   # target: a cross build expands the program's runtime definitions as written.
   printf '(module xshadow)\n(defn scope [(n i64)] (-> i64) (+ n 1))\n(defn main [] (-> i32) (cast i32 (scope 41)))\n' > "$T/xshadow.coil"
