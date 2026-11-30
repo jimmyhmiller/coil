@@ -5,7 +5,7 @@
 
 Copies this working tree's tracked files to the host, then there: bootstraps the
 LLVM Linux compiler from the committed seed (no install), runs the runtime corpus
-on it with the LLVM backend, installs it into a private prefix there and runs the
+on it with the LLVM backend and the command line's `check` section, installs it into a private prefix there and runs the
 coil.jit sessions and the REPL with that toolchain, through LLVM ORC and through
 the native backend alone (`--jit=native`), the C ABI checks and the SIMD tests, self-hosts
 through the native backend (fixpoint, the corpus on `--backend native`, the SysV C ABI against
@@ -39,6 +39,8 @@ echo "== bootstrap the LLVM Linux compiler (no install)"
 COIL_SKIP_INSTALL=1 python3 scripts/dev.py build linux
 echo "== runtime corpus on Linux, LLVM backend"
 python3 scripts/oracle.py corpus llvm --compiler build/bin/coil
+echo "== the command line's check section on Linux: compile-time failures on the ELF loader and a --wrap-linked dylib"
+COIL=build/bin/coil scripts/tests/fast/cli.sh check
 echo "== install into a private prefix: a coil.jit program's source graph reads the toolchain's coil.jit unit"
 python3 scripts/dev.py install --source build/bin/coil --dest "$HOME/{dir}/prefix/bin/coil"
 echo "== coil.jit sessions and the REPL, through LLVM ORC and through the native backend alone (--jit=native)"
