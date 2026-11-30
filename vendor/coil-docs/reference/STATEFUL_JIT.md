@@ -494,7 +494,8 @@ loaded state with `jit-env-check`.
 A compiler state records, for each definition it checked, every declaration the
 checker looked up while checking it: the functions and methods it calls, the
 types it names, the variants it builds or matches, the constants it reads, the
-traits it goes through, and the struct fields it reads or writes. These are its
+traits it goes through, and the struct fields it reads or writes. It also
+records the macros whose expansions made the definition's code. These are its
 dependencies, and the compiler keeps them both ways round, so asking what
 depends on a declaration is a lookup. The compiler only records and answers.
 What to do when something a definition depends on changes (check it again,
@@ -534,7 +535,13 @@ count is read by  ()
 ```
 
 A dependency is `(KIND NAME WHERE…)`: KIND is `function`, `struct`, `sum`,
-`variant`, `const` or `trait`, and a field is `(field STRUCT FIELD WHERE…)`.
+`variant`, `const`, `trait` or `macro`, and a field is
+`(field STRUCT FIELD WHERE…)`. A `macro` is one that ran on the definition's
+code, or on a call that the code came from: when the macro changes, the
+definition has to be expanded again, not only checked. `(const S (comptime
+(f 6)))` depends on `coil.core.comptime` and on the macro `comptime` hoisted
+its body into, and that macro depends on `f`, so the hoisted macro's dependents
+are the way from `f` to `S`.
 WHERE says where the definition names it: `declaration` (its signature, a
 struct's fields, a constant's type), `body`, or both. A dependent is
 `(OWNER KIND WHERE…)`. A method is named as the function the checker makes of it
@@ -556,9 +563,9 @@ What the facts cover, and what they do not:
 
 - **Direct dependencies only.** What depends on a dependent is another question
   to ask.
-- **What the checker looked up.** A name the resolver settles before checking
-  leaves no fact: an alias, a macro that expanded, or a name that would resolve
-  to something else if a new definition appeared.
+- **What the checker looked up, and the macros that made the code.** A name
+  the resolver settles before checking leaves no fact: an alias, or a name
+  that would resolve to something else if a new definition appeared.
 - **By name.** After `(retire-defn f)` and a new `f`, the callers of the old `f`
   still answer as dependents of `f`: they were checked against the one that is
   gone, and they are what to check again. Retiring a definition forgets what
