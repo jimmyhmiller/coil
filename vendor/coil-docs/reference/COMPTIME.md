@@ -59,7 +59,10 @@ this:
 compiler reuses it when the same syntax comes round again. `primitive/code-lift` makes syntax for a
 value. The rest is what any macro gets: `E` is compiled and run by the metaprogram
 engine, with the whole language at hand (allocation, collections, FFI), and division
-by zero is an error located at the divisor.
+by zero is an error located at the divisor. A panic, a failed check or an `abort` in
+`E`, or in any macro, writes its report to stderr as it would at run time, and then
+fails the compile with an error at the form being expanded. The compiler carries on,
+and so does a program that embeds it through `coil.jit`, where the submission fails.
 
 ### What it can make
 

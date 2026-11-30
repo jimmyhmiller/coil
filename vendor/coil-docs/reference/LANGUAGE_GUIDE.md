@@ -1707,7 +1707,8 @@ can't hold a pointer. `E` can use what has a value while the program compiles: t
 names, a `let` around it that a `const` could hold, and generic parameters, for which it
 runs once per instance. A parameter or a `(mut x)` has no value yet, and reading one is an
 error. `E` is compiled for the machine running the compiler: ask about the target with a
-`const`. [COMPTIME.md](COMPTIME.md) has the details.
+`const`. A panic or failed check in `E` is a compile error at the `comptime`, after
+its report. [COMPTIME.md](COMPTIME.md) has the details.
 
 ### Macros
 
