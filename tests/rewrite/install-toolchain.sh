@@ -4,13 +4,13 @@
 # PREFIX/lib/coil with the standard library it is built against, the prelude,
 # and the compiler SDK a program that imports coil.jit links (this package,
 # with the declarative backend it depends on, at the path its Coil.toml names).
-# Usage: tests/install-toolchain.sh PREFIX [BUILD]
+# Usage: tests/rewrite/install-toolchain.sh PREFIX [BUILD]
 # BUILD holds the compiler to install: build/release (coil build --release,
 # the optimized compiler, as the reference installs its own) by default, else
 # build/debug. Its tools are the package's artifacts, in build/debug.
 set -euo pipefail
-here=$(cd "$(dirname "$0")/.." && pwd)
-prefix=${1:?usage: tests/install-toolchain.sh PREFIX [BUILD]}
+here=$(cd "$(dirname "$0")/../.." && pwd)
+prefix=${1:?usage: tests/rewrite/install-toolchain.sh PREFIX [BUILD]}
 if [ -n "${2:-}" ]; then build=$2
 elif [ -f "$here/build/release/rewrite" ]; then build=$here/build/release
 else build=$here/build/debug; fi
@@ -44,16 +44,19 @@ if [ -d "$here/build/bin/native" ]; then
   rm -rf "$prefix/bin/native"
   cp -R "$here/build/bin/native" "$prefix/bin/native"
 fi
-# The library and the prelude this package carries (vendor/PROVENANCE.md).
+# The library and the prelude.
 rm -rf "$prefix/lib/coil/stdlib" "$prefix/lib/coil/compiler" "$prefix/lib/coil/coil"
-cp -R "$here/lib/coil/stdlib" "$prefix/lib/coil/stdlib"
-cp "$here/lib/coil/prelude.coil" "$prefix/lib/coil/prelude.coil"
+cp -R "$here/src/stdlib" "$prefix/lib/coil/stdlib"
+cp "$here/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
 # coil guide's text is embedded in the compiler (library.loom: reference_text).
 rm -rf "$prefix/lib/coil/docs"
-# The SDK: this package's sources and the backend it carries, at the path
-# its Coil.toml names (vendor/declarative).
-mkdir -p "$prefix/lib/coil/compiler"
-cp -R "$here/Coil.toml" "$here/src" "$here/dsls" "$here/vendor" "$prefix/lib/coil/compiler/"
+# The SDK: the compiler's sources (src's files, dsls) and the backend, at
+# the path its Coil.toml names (src/declarative); not the library, the
+# examples or the tools src holds beside them.
+mkdir -p "$prefix/lib/coil/compiler/src"
+cp -R "$here/Coil.toml" "$here/dsls" "$prefix/lib/coil/compiler/"
+find "$here/src" -maxdepth 1 -type f -exec cp {} "$prefix/lib/coil/compiler/src/" \;
+cp -R "$here/src/declarative" "$prefix/lib/coil/compiler/src/declarative"
 # The compiler SDK prebuilt as a unit (units.loom: shipped_unit), so a
 # program that imports coil.jit links it instead of compiling the compiler:
 # a release build's (LLVM) and, where the native backend writes for this

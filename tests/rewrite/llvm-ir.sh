@@ -2,9 +2,9 @@
 # What the LLVM IR this compiler writes for tests/ir/*.coil holds: each
 # `;; ir: TEXT` line of a program is in its `emit-llvm` output (`%{p}` stands
 # for any value name), and the program runs alike through LLVM and natively.
-here=$(cd "$(dirname "$0")/.." && pwd)
+here=$(cd "$(dirname "$0")/../.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
-cap="$here/tests/capped.sh"
+cap="$here/tests/rewrite/capped.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 pass=0; fail=0

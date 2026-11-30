@@ -5,10 +5,10 @@
 # file provider (MODULE FUNCTION) is also run through the reader artifact
 # each compiler builds of that provider (build-provider, --reader-artifact);
 # one with a file emit-state is also built with --emit-state and run.
-here=$(cd "$(dirname "$0")/.." && pwd)
+here=$(cd "$(dirname "$0")/../.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
-cap="$here/tests/capped.sh"
+cap="$here/tests/rewrite/capped.sh"
 tmp=$(mktemp -d)
 pass=0; fail=0
 for dir in "$here"/tests/projects/*/; do

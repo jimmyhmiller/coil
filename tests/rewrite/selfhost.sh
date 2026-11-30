@@ -3,9 +3,9 @@
 # the compiler as built by build/debug/rewrite, stage 3 as built by stage 2.
 # Their objects must be the same bytes (a fixpoint); then stage 2 runs the
 # differential tests and the corpus.
-here=$(cd "$(dirname "$0")/.." && pwd)
+here=$(cd "$(dirname "$0")/../.." && pwd)
 tmp=$(mktemp -d)
-export COIL_STDLIB="${COIL_STDLIB:-$here/lib/coil/stdlib}"
+export COIL_STDLIB="${COIL_STDLIB:-$here/src/stdlib}"
 cd "$here"
 echo "stage 2: build/debug/rewrite builds the compiler"
 build/debug/rewrite build . -o "$tmp/stage2" || exit 1
@@ -20,6 +20,6 @@ else
   echo "FAIL: stage 2 and stage 3 objects differ"; exit 1
 fi
 [ "$1" = "--quick" ] && exit 0
-REWRITE="$tmp/stage2" tests/run.sh -q || exit 1
-REWRITE="$tmp/stage2" tests/corpus.sh | tail -1
+REWRITE="$tmp/stage2" tests/rewrite/run.sh -q || exit 1
+REWRITE="$tmp/stage2" tests/rewrite/corpus.sh | tail -1
 rm -rf "$tmp"

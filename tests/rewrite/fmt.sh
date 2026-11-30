@@ -3,11 +3,11 @@
 # layouts, then every .coil file under DIRS (default: the reference's
 # library; a checkout's .worktrees left out), whose formatted text (or
 # refusal) must be the reference's byte for byte.
-# Usage: tests/fmt.sh [DIR...]
-here=$(cd "$(dirname "$0")/.." && pwd)
+# Usage: tests/rewrite/fmt.sh [DIR...]
+here=$(cd "$(dirname "$0")/../.." && pwd)
 fmt="${COIL_FMT:-$here/build/debug/coil-fmt}"
-cap="$here/tests/capped.sh"
-ref="$here/../coil"
+cap="$here/tests/rewrite/capped.sh"
+ref="$here"
 same=0; differ=0
 for base in layout vertical_spacing; do
   if cmp -s <(CAP_SECONDS=30 "$cap" "$fmt" "$ref/tests/cli/fmt/${base}_input.coil.in") "$ref/tests/cli/fmt/${base}_expected.coil"; then

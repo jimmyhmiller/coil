@@ -5,10 +5,10 @@
 # byte for byte, and the programs' exit status and output must agree. A
 # directory with a file unit-beside is copied and its unit built inside the
 # copy, where the program's index finds the unit's interface beside ua.coil.
-here=$(cd "$(dirname "$0")/.." && pwd)
+here=$(cd "$(dirname "$0")/../.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
 case "$rewrite" in /*) ;; *) rewrite="$PWD/$rewrite" ;; esac
-cap="$here/tests/capped.sh"
+cap="$here/tests/rewrite/capped.sh"
 tmp=$(mktemp -d)
 pass=0; fail=0
 for dir in "$here"/tests/units/*/; do
@@ -46,7 +46,7 @@ done
 # reference loads them in the order given and refuses this (coil-bugs:
 # unit-load-order), so it is the rewrite's alone, its output the one the
 # reference gives with the order put right.
-order="$here/tests/unit-order"
+order="$here/tests/rewrite/unit-order"
 rm -rf "$tmp/order"; mkdir -p "$tmp/order"
 if (cd "$order" && "$cap" "$rewrite" build-unit ua.coil -o "$tmp/order/ua" \
       && "$cap" "$rewrite" build-unit ub.coil --unit "$tmp/order/ua" -o "$tmp/order/ub" \

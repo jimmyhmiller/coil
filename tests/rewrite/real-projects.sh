@@ -3,12 +3,12 @@
 # build`) and by the rewrite, and run where running them only prints:
 # their outputs must be the same; and the projects' own test suites, run by
 # `coil test` and by `rewrite test`. GUI apps and daemons are built, not run.
-# Usage: tests/real-projects.sh [NAME-SUBSTRING]
-here=$(cd "$(dirname "$0")/.." && pwd)
+# Usage: tests/rewrite/real-projects.sh [NAME-SUBSTRING]
+here=$(cd "$(dirname "$0")/../.." && pwd)
 projects=$(cd "$here/.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
-cap="$here/tests/capped.sh"
+cap="$here/tests/rewrite/capped.sh"
 # A whole project builds in more than a test program.
 export CAP_MB=${CAP_MB:-6144}
 filter=${1:-}

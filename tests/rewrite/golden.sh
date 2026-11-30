@@ -1,28 +1,28 @@
 #!/bin/bash
-# The reference's diagnostic goldens (../coil/tests/diag) checked against this
+# The reference's diagnostic goldens (tests/diag) checked against this
 # compiler by the reference's own oracle, one input or a set at a time; and
 # this repository's own diagnostic cases (tests/parity/*.coil), each checked
 # by the reference (`coil`) and by this compiler, whose output and exit
 # status must be the same, byte for byte.
-# Usage: tests/golden.sh [compile|link|no-hang|parity|all] [STEM...]
-here=$(cd "$(dirname "$0")/.." && pwd)
+# Usage: tests/rewrite/golden.sh [compile|link|no-hang|parity|all] [STEM...]
+here=$(cd "$(dirname "$0")/../.." && pwd)
 set_name=${1:-all}; shift
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cat > "$work/coil" <<WRAP
 #!/bin/bash
-CAP_ARGV0="\$0" exec "$here/tests/capped.sh" "${REWRITE:-$here/build/debug/rewrite}" "\$@"
+CAP_ARGV0="\$0" exec "$here/tests/rewrite/capped.sh" "${REWRITE:-$here/build/debug/rewrite}" "\$@"
 WRAP
 chmod +x "$work/coil"
 status=0
 if [ "$set_name" != parity ]; then
   only=()
   for stem in "$@"; do only+=(--only "$stem"); done
-  (cd "$here/../coil" && COIL="$work/coil" python3 scripts/oracle.py diag gate "$set_name" --compiler "$work/coil" "${only[@]}") || status=1
+  (cd "$here" && COIL="$work/coil" python3 scripts/oracle.py diag gate "$set_name" --compiler "$work/coil" "${only[@]}") || status=1
 fi
 if [ "$set_name" = parity ] || [ "$set_name" = all ]; then
   # Each case is checked from its directory, so both name it alike.
-  cd "$here/tests/parity" || exit 1
+  cd "$here/tests/rewrite/parity" || exit 1
   passed=0; failed=0
   for f in *.coil; do
     stem=${f%.coil}

@@ -1,14 +1,14 @@
 #!/bin/sh
-# Run the reference compiler's runtime corpus (../coil/tests/corpus) through the
+# Run the reference compiler's runtime corpus (tests/corpus) through the
 # rewrite, natively and through LLVM (as one module, and optimized in
 # partitions, src/partitions.logic), comparing stdout and exit status with
 # the reference outputs recorded there.
-# Usage: tests/corpus.sh [NAME-SUBSTRING]
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-corpus="$root/../coil/tests/corpus"
+# Usage: tests/rewrite/corpus.sh [NAME-SUBSTRING]
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+corpus="$root/tests/rewrite/corpus"
 rewrite="${REWRITE:-$root/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
-cap="$root/tests/capped.sh"
+cap="$root/tests/rewrite/capped.sh"
 filter=${1:-}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

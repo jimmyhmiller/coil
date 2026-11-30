@@ -1,4 +1,9 @@
-# Vendored from the reference compiler's repository
+# Where the rewrite's copies came from (before the merge)
+
+Since the merge nothing is copied: the backend, library, prelude and docs the
+compiler reads are the files at coil's own paths (`src/declarative`,
+`src/stdlib`, `src/compiler/prelude.coil`, `docs/reference`). What follows is
+how the rewrite carried copies of them while it was a repository of its own.
 
 Each copy is the reference repository's (`../coil`, github.com/jimmyhmiller/coil)
 at commit c4a680e9a60b8af4b7f749f0e517eeb5d38d31d1 (2026-11-29, "A program

@@ -1,4 +1,4 @@
-# Test tooling for tests/diag-all.sh: remove the top-level (defn NAME ...)
+# Test tooling for tests/rewrite/diag-all.sh: remove the top-level (defn NAME ...)
 # form from a Coil file, in place. Exits 1 when there is none.
 import sys
 

@@ -1,15 +1,15 @@
 #!/bin/bash
-# The reference's own diagnostic tests (../coil/tests/diag/compile): each
+# The reference's own diagnostic tests (tests/diag/compile): each
 # file is a program the reference rejects, checked by both compilers. The
 # reference reports every mistake and this compiler the first, so the first
 # error each gives is compared. A program this compiler accepts is listed.
-# Usage: tests/diag.sh [-q]
-here=$(cd "$(dirname "$0")/.." && pwd)
+# Usage: tests/rewrite/diag.sh [-q]
+here=$(cd "$(dirname "$0")/../.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
-cap="$here/tests/capped.sh"
+cap="$here/tests/rewrite/capped.sh"
 quiet=${1:-}
-cd "$here/../coil/tests/diag" || exit 1
+cd "$here/tests/rewrite/diag" || exit 1
 same=0; differ=0; accepted=0
 for f in compile/*.coil; do
   r=$(timeout 120 coil check "$f" 2>&1 | grep -m1 "^error" | sed 's/^error: //')

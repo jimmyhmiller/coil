@@ -1,9 +1,9 @@
 #!/bin/bash
-# The reference's standard-library test suites (../coil/tests/stdlib), each
+# The reference's standard-library test suites (tests/stdlib), each
 # run by this compiler's `coil test` as the reference's fast tier runs them.
-# Usage: tests/stdlib-suites.sh [-j N] [NAME...]   (NAME: the suite without _test.coil)
-here=$(cd "$(dirname "$0")/.." && pwd)
-coil_root=$(cd "$here/../coil" && pwd)
+# Usage: tests/rewrite/stdlib-suites.sh [-j N] [NAME...]   (NAME: the suite without _test.coil)
+here=$(cd "$(dirname "$0")/../.." && pwd)
+coil_root=$here
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
 jobs=4
 if [ "$1" = "-j" ]; then jobs=$2; shift 2; fi
@@ -12,7 +12,7 @@ trap 'rm -rf "$work"' EXIT
 names=${*:-$(ls "$coil_root"/tests/stdlib/*_test.coil | xargs -n1 basename | sed 's/_test\.coil$//')}
 run_suite() {
   local name=$1 log=$work/$1.log
-  if (cd "$coil_root" && CAP_SECONDS=900 "$here/tests/capped.sh" "$rewrite" test "tests/stdlib/${name}_test.coil") > "$log" 2>&1; then
+  if (cd "$coil_root" && CAP_SECONDS=900 "$here/tests/rewrite/capped.sh" "$rewrite" test "tests/stdlib/${name}_test.coil") > "$log" 2>&1; then
     echo "ok   $name"
   else
     echo "FAIL $name: $(grep -m1 -i 'error\|FAIL\|panic' "$log" | cut -c1-200)"

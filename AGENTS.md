@@ -16,6 +16,34 @@ It's an example-first language reference, and its `Gotchas` section lists what
 trips agents up (float `=` is IEEE, so NaN ≠ NaN; no unary minus; `if` branches
 must share a type; `primitive/` needs an import). Read it before writing Coil.
 
+## The compiler: where a change goes
+
+The compiler is written in languages of its own (the rewrite, merged into this
+repository; [docs/rewrite/README.md](docs/rewrite/README.md) says how to build,
+install and test it, [docs/rewrite/DESIGN.md](docs/rewrite/DESIGN.md) why it
+is shaped as it is, [docs/rewrite/handoff.md](docs/rewrite/handoff.md) what
+has been measured). Its files are those directly in `src/` (`.loom`,
+`.logic`, `.judge`, `.prims`, `.syntax`, `.pretty`, `.object`, `.dwarf`, ...)
+and the languages' compilers in `dsls/`; `src/stdlib`, `src/declarative`,
+`src/compiler/prelude.coil` and the rest of `src/`'s directories are the
+library, the backend, the prelude, examples and tools, as before.
+
+- Put every decision about the behavior of Coil in `src/`, expressed in one of
+  those languages: the entry point, command behavior, package loading, reader
+  dispatch, scope, macro expansion, type checking, specialization,
+  diagnostics, lowering, backend selection and phase order. A contributor
+  reading `src/` should be able to explain why the compiler accepts, rejects
+  or emits something. A rule a language cannot express is a reason to extend
+  the language (in `dsls/`), not to hardcode it in Loom or in a reader.
+- `.loom` is the glue between rules; a judgment, a relation or a rewrite goes
+  in the language for it.
+- `coil build` builds the compiler through Coil's readers and metaprograms
+  (Coil.toml's `[readers]` and `[modules]`): no generator, no generated
+  checkout, no Python in the build.
+- Check a change through the built compiler on real Coil input, accepted and
+  refused, against the reference (the compiler before the merge, installed),
+  with source locations: `tests/rewrite/*.sh` are the suites that compare.
+
 ## Live code: the JIT produces code, nothing else
 
 The compiler and the JIT never replace code. They compile forms against what is

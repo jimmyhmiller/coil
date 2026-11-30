@@ -1,14 +1,14 @@
 #!/bin/bash
-# The reference repository's example programs (../coil/src/examples), built
+# The reference repository's example programs (src/examples), built
 # by the reference and by the rewrite, run with no input: exit status and
 # output must agree. Each binary has the same name in its own directory, so
 # a program that prints its argv[0] prints the same thing.
-#   tests/examples.sh [name-substring] [--backend native|llvm]
-here=$(cd "$(dirname "$0")/.." && pwd)
+#   tests/rewrite/examples.sh [name-substring] [--backend native|llvm]
+here=$(cd "$(dirname "$0")/../.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
-cap="$here/tests/capped.sh"
-examples="$here/../coil/src/examples"
+cap="$here/tests/rewrite/capped.sh"
+examples="$here/src/examples"
 filter=""
 backend=native
 while [ $# -gt 0 ]; do

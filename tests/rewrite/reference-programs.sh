@@ -1,19 +1,19 @@
 #!/bin/bash
-# The reference's own test programs (../coil/tests): each program with a main
+# The reference's own test programs (tests): each program with a main
 # is built by both compilers and run, and must exit and print the same, or
 # both must reject it with the same first error; each test file runs under
 # `coil test` and `rewrite test`, whose summaries must be the same.
-# Usage: tests/reference-programs.sh [-q] [PATH-SUBSTRING]
-here=$(cd "$(dirname "$0")/.." && pwd)
+# Usage: tests/rewrite/reference-programs.sh [-q] [PATH-SUBSTRING]
+here=$(cd "$(dirname "$0")/../.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
-cap="$here/tests/capped.sh"
+cap="$here/tests/rewrite/capped.sh"
 quiet=
 if [ "${1:-}" = -q ]; then quiet=1; shift; fi
 filter=${1:-}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cd "$here/../coil/tests" || exit 1
+cd "$here/tests" || exit 1
 pass=0; fail=0
 ok() { pass=$((pass+1)); [ -n "$quiet" ] || echo "ok   $1"; }
 bad() { fail=$((fail+1)); echo "FAIL $1: $2"; }

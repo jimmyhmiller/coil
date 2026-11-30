@@ -15,11 +15,11 @@
 # `expect`, the LLVM backend,
 # both as one module and optimized in partitions (src/partitions.logic), each
 # program split however few functions it has.
-# Usage: tests/run.sh [-q] [NAME-SUBSTRING]
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+# Usage: tests/rewrite/run.sh [-q] [NAME-SUBSTRING]
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 rewrite="${REWRITE:-$root/build/debug/rewrite}"
 # Every run of this compiler, and of what it built, under a memory and time ceiling.
-cap="$root/tests/capped.sh"
+cap="$root/tests/rewrite/capped.sh"
 quiet=0
 if [ "${1:-}" = "-q" ]; then quiet=1; shift; fi
 filter=${1:-}

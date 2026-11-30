@@ -5,10 +5,10 @@
 # output and exit status must be the same, byte for byte. Each command runs
 # on a fresh copy at the same path, so what it writes is gone after and the
 # paths it says are the same.
-# Usage: tests/commands.sh [NAME-SUBSTRING]
-here=$(cd "$(dirname "$0")/.." && pwd)
+# Usage: tests/rewrite/commands.sh [NAME-SUBSTRING]
+here=$(cd "$(dirname "$0")/../.." && pwd)
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
-cap="$here/tests/capped.sh"
+cap="$here/tests/rewrite/capped.sh"
 filter=${1:-}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

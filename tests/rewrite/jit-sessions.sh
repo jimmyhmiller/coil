@@ -1,5 +1,5 @@
 #!/bin/bash
-# The reference's coil.jit fixtures (../coil/tests/jit), each built by this
+# The reference's coil.jit fixtures (tests/jit), each built by this
 # compiler into a host program of its own and run, as the reference's
 # scripts/tests/jit-static-session.py runs them: the groups' working
 # directories, namespace roots and arguments are that script's; then this
@@ -12,12 +12,12 @@
 # JIT_BUILD_FLAGS: flags each host and saved-state build adds, so the
 # hosts may be optimized builds through LLVM (with
 # COIL_PARALLEL_CODEGEN_MIN_FUNCTIONS=1, split into partitions).
-# Usage: tests/jit-sessions.sh [-j N] [FIXTURE...]
-here=$(cd "$(dirname "$0")/.." && pwd)
-coil_root=$(cd "$here/../coil" && pwd)
+# Usage: tests/rewrite/jit-sessions.sh [-j N] [FIXTURE...]
+here=$(cd "$(dirname "$0")/../.." && pwd)
+coil_root=$here
 fixtures="$coil_root/tests/jit"
 rewrite="${REWRITE:-$here/build/debug/rewrite}"
-cap="$here/tests/capped.sh"
+cap="$here/tests/rewrite/capped.sh"
 jobs=3
 if [ "$1" = "-j" ]; then jobs=$2; shift 2; fi
 work=$(mktemp -d)
@@ -172,7 +172,7 @@ export -f namespace_file
 held_files() {
   local out=$work/results/held_files proj=$work/held-project status=0
   mkdir -p "$proj"
-  cp "$here/tests/jit/held_files.coil" "$proj/app.coil"
+  cp "$here/tests/rewrite/jit/held_files.coil" "$proj/app.coil"
   printf '(module held.helper)\n(const LIMIT 5)\n' > "$proj/helper.coil"
   if ! COIL_NAMESPACE_ROOTS=$proj CAP_SECONDS=900 "$cap" "$rewrite" build "$proj/app.coil" -o "$work/held-app" --emit-state "$work/held-app.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
     echo "FAIL held_files: the program does not build: $(grep -m1 error "$out.log")"; return
@@ -196,7 +196,7 @@ export -f held_files
 # library sum, whose lowered catch-all the checker reads (Jim's editor).
 own_one() {
   local name=$1 out=$work/results/$1
-  if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/tests/jit/$name.coil" -o "$work/own-$name" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+  if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/tests/rewrite/jit/$name.coil" -o "$work/own-$name" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
     echo "FAIL $name: the host does not build: $(grep -m1 error "$out.log")"; return
   fi
   (cd / && CAP_SECONDS=600 "$cap" "$work/own-$name") >> "$out.log" 2>&1

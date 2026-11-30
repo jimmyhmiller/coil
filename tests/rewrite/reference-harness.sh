@@ -1,12 +1,12 @@
 #!/bin/bash
-# The reference compiler's own conformance scripts (../coil/scripts/tests),
+# The reference compiler's own conformance scripts (scripts/tests),
 # run against this compiler: each passes the compiler as COIL, here a
-# wrapper that runs build/debug/rewrite under tests/capped.sh. Prints each
+# wrapper that runs build/debug/rewrite under tests/rewrite/capped.sh. Prints each
 # suite's passing and failing checks; the full output is kept in OUT_DIR.
-# Usage: tests/reference-harness.sh [SUITE...]   (meta readers projects cli:SECTION
+# Usage: tests/rewrite/reference-harness.sh [SUITE...]   (meta readers projects cli:SECTION
 #        oracle:diag:SET oracle:corpus:LANE ...)
-here=$(cd "$(dirname "$0")/.." && pwd)
-coil_root=$(cd "$here/../coil" && pwd)
+here=$(cd "$(dirname "$0")/../.." && pwd)
+coil_root=$here
 out_dir=${OUT_DIR:-$(mktemp -d)}
 mkdir -p "$out_dir"
 export COIL_STDLIB="${COIL_STDLIB:-$coil_root/src/stdlib}"
@@ -15,12 +15,12 @@ wrapper="$out_dir/coil"
 # it runs beside the wrapper, as it would beside itself.
 cat > "$wrapper" <<EOF
 #!/bin/bash
-CAP_ARGV0="\$0" exec "$here/tests/capped.sh" "${REWRITE:-$here/build/debug/rewrite}" "\$@"
+CAP_ARGV0="\$0" exec "$here/tests/rewrite/capped.sh" "${REWRITE:-$here/build/debug/rewrite}" "\$@"
 EOF
 chmod +x "$wrapper"
 # The tools `coil NAME` runs beside the compiler, beside the wrapper too.
 for tool in coil-fmt coil-balance; do
-  printf '#!/bin/bash\nexec "%s" "%s" "$@"\n' "$here/tests/capped.sh" \
+  printf '#!/bin/bash\nexec "%s" "%s" "$@"\n' "$here/tests/rewrite/capped.sh" \
     "$(dirname "${REWRITE:-$here/build/debug/rewrite}")/$tool" > "$out_dir/$tool"
   chmod +x "$out_dir/$tool"
 done
