@@ -188,6 +188,20 @@ namespace_file() {
 }
 export -f namespace_file
 
+# given_back_sources: a program whose module a transform before expansion
+# gave back, built with --emit-state: the state's session lists that
+# module's file (compiler-tests/jit/given_back_sources).
+given_back_sources() {
+  local out=$work/results/given_back_sources proj=$work/gb-project status=0
+  rm -rf "$proj"; cp -R "$here/compiler-tests/jit/given_back_sources" "$proj"
+  if ! (cd "$proj" && COIL_NAMESPACE_ROOTS=. CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build app.coil -o "$work/gb-app" --emit-state "$work/gb-app.state" --quiet $JIT_BUILD_FLAGS) > "$out.log" 2>&1; then
+    echo "FAIL given_back_sources: the program does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  (cd "$proj" && CAP_SECONDS=600 "$cap" "$work/gb-app" "$work/gb-app.state") >> "$out.log" 2>&1 || status=$?
+  if [ $status -eq 0 ]; then echo "ok   given_back_sources"; else echo "FAIL given_back_sources: exit $status"; fi
+}
+export -f given_back_sources
+
 # held_files: a program's state holds the files its build read. After the
 # build, the module it imports is changed, then removed; a session adopting
 # the state reads it as the build did (tests/jit/held_files.coil).
@@ -284,12 +298,12 @@ shipped_unit() {
 }
 export -f shipped_unit
 
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
-    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip) $1 ;;
+    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources) $1 ;;
     safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow) own_one $1 ;;
     *) run_one $1 ;;
   esac
