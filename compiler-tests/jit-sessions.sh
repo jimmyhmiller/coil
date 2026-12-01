@@ -236,7 +236,9 @@ shipped_unit() {
   ln -s "$coil_root/src/declarative" "$prefix/lib/coil/declarative"
   cp "$coil_root/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
   cp "$fixtures/repl_const_eval.coil" "$prefix/host.coil"
-  (cd "$prefix" && CAP_MB=6144 CAP_SECONDS=900 "$cap" bin/coil build host.coil -o host $JIT_BUILD_FLAGS) > "$out.log" 2>&1 || status=1
+  # The library the prefix's own: a COIL_STDLIB the suite runs with would
+  # make it another's, whose SDK is not this compiler's.
+  (cd "$prefix" && env -u COIL_STDLIB CAP_MB=6144 CAP_SECONDS=900 "$cap" bin/coil build host.coil -o host $JIT_BUILD_FLAGS) > "$out.log" 2>&1 || status=1
   grep -q "could not build the coil.jit unit" "$out.log" && status=2
   ls "$prefix"/lib/coil/units/*/*/*/interface.coil > /dev/null 2>&1 || status=3
   [ $status = 0 ] && { (cd / && CAP_SECONDS=600 "$cap" "$prefix/host") >> "$out.log" 2>&1 || status=4; }
