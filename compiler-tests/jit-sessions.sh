@@ -194,6 +194,8 @@ export -f held_files
 # what a submission's checkers say is its diagnostic as the reference's.
 # refutable_default: after that prelude, a match with a refutable arm on a
 # library sum, whose lowered catch-all the checker reads (Jim's editor).
+# comptime_resend: a submission whose comptime failed, sent again, runs it
+# again.
 own_one() {
   local name=$1 out=$work/results/$1
   if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/compiler-tests/jit/$name.coil" -o "$work/own-$name" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
@@ -246,13 +248,13 @@ shipped_unit() {
 }
 export -f shipped_unit
 
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
     source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit) $1 ;;
-    safety_prelude|checker_reports|refutable_default) own_one $1 ;;
+    safety_prelude|checker_reports|refutable_default|comptime_resend) own_one $1 ;;
     *) run_one $1 ;;
   esac
 }
