@@ -215,6 +215,19 @@ adopted_panic() {
 }
 export -f adopted_panic
 
+# adopted_reading: a program built with --emit-state adopts its state, and
+# a whole-program transform its session registers reads the program
+# (compiler-tests/jit/adopted_reading.coil).
+adopted_reading() {
+  local out=$work/results/adopted_reading status=0
+  if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/compiler-tests/jit/adopted_reading.coil" -o "$work/ar-app" --emit-state "$work/ar-app.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL adopted_reading: the program does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  CAP_SECONDS=600 "$cap" "$work/ar-app" "$work/ar-app.state" >> "$out.log" 2>&1 || status=$?
+  if [ $status -eq 0 ]; then echo "ok   adopted_reading"; else echo "FAIL adopted_reading: exit $status: $(grep -m1 -A1 step "$out.log" | tail -1 | cut -c1-160)"; fi
+}
+export -f adopted_reading
+
 # held_files: a program's state holds the files its build read. After the
 # build, the module it imports is changed, then removed; a session adopting
 # the state reads it as the build did (tests/jit/held_files.coil).
@@ -321,12 +334,12 @@ export -f shipped_unit
 # reference's harness runs it.
 macos_only=
 [ "$(uname)" = Darwin ] || macos_only='^scratch_footprint$'
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic env_texts_allocated}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic env_texts_allocated adopted_reading}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
-    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic) $1 ;;
+    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_reading) $1 ;;
     safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|trait_given_back|accepted_kept|env_texts_allocated) own_one $1 ;;
     *) run_one $1 ;;
   esac
