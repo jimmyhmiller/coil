@@ -321,13 +321,13 @@ export -f shipped_unit
 # reference's harness runs it.
 macos_only=
 [ "$(uname)" = Darwin ] || macos_only='^scratch_footprint$'
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic env_texts_allocated}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
     source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic) $1 ;;
-    safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|trait_given_back|accepted_kept) own_one $1 ;;
+    safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|trait_given_back|accepted_kept|env_texts_allocated) own_one $1 ;;
     *) run_one $1 ;;
   esac
 }
