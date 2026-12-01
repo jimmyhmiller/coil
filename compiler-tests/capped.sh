@@ -15,24 +15,38 @@
 cap_mb=${CAP_MB:-4096}
 cap_seconds=${CAP_SECONDS:-300}
 pid=$$
-# Whether the command still runs. Once it has exited it is a zombie until
-# its parent reaps it, and a parent reading the command's output (Python's
-# communicate) reaps it only at end of file, which this watcher, holding
-# stderr, would hold off: a zombie counts as gone.
-running() {
-  local state
-  state=$(ps -o stat= -p "$1" 2>/dev/null) && [ -n "$state" ] && [ "${state#Z}" = "$state" ]
+# One look at the process table: whether the command still runs (once it
+# has exited it is a zombie until its parent reaps it, and a parent reading
+# the command's output, as Python's communicate does, reaps it only at end
+# of file, which this watcher, holding stderr, would hold off: a zombie
+# counts as gone), and the memory of it and every process it started, in
+# KB: "RUNNING RSS". One `ps` a look, where a walk of the tree took a pgrep
+# and a ps for each process in it, which many watchers on a busy machine
+# turned into a storm of them.
+look() {
+  ps -A -o pid= -o ppid= -o rss= -o stat= 2>/dev/null | awk -v root="$1" '
+    { parent[$1] = $2; rss[$1] = $3; state[$1] = $4; pids[NR] = $1 }
+    END {
+      alive = (root in state) && substr(state[root], 1, 1) != "Z"
+      if (!alive) { print 0, 0; exit }
+      inside[root] = 1; total = rss[root]; grew = 1
+      while (grew) {
+        grew = 0
+        for (i in pids) { p = pids[i]; if (!(p in inside) && (parent[p] in inside)) { inside[p] = 1; total += rss[p]; grew = 1 } }
+      }
+      print 1, total
+    }'
 }
-# The memory of the command and every process it started, in KB.
-tree_rss() {
-  local total=0 p
-  for p in $(pgrep -P "$1") ; do total=$((total + $(tree_rss "$p"))); done
-  echo $((total + $(ps -o rss= -p "$1" 2>/dev/null || echo 0)))
-}
+# When the command started: a pid the system gave another process once the
+# command is gone is not the command's.
+started() { ps -o lstart= -p "$1" 2>/dev/null; }
 (
   start=$SECONDS
-  while running $pid; do
-    rss=$(tree_rss $pid)
+  born=$(started $pid)
+  while :; do
+    read -r alive rss <<< "$(look $pid)"
+    [ "$alive" = 1 ] || break
+    [ "$(started $pid)" = "$born" ] || break
     if [ "$rss" -gt $((cap_mb * 1024)) ]; then
       echo "capped.sh: stopped at $((rss / 1024)) MB (limit $cap_mb MB): $*" >&2
       pkill -9 -P $pid 2>/dev/null; kill -9 $pid 2>/dev/null
@@ -43,7 +57,7 @@ tree_rss() {
       pkill -9 -P $pid 2>/dev/null; kill -9 $pid 2>/dev/null
       exit 0
     fi
-    sleep 0.2
+    sleep 0.5
   done
 ) < /dev/null > /dev/null &
 if [ -n "$CAP_ARGV0" ]; then
