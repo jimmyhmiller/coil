@@ -10,6 +10,10 @@
 #   ;; refused: TEXT      a reference bug (filed in coil-bugs) not copied: the
 #                         reference accepts it, the rewrite refuses it saying TEXT
 #   ;; refused-at: L:C    ... at line L, column C
+#   ;; reference-dies: TEXT  a reference bug (filed in coil-bugs) not copied:
+#                         the reference's check dies of a signal, and the
+#                         rewrite's refuses the program saying TEXT, at
+#                         refused-at when given
 # The reference compiler (`coil`) must agree with the expectation (but for
 # `refused`); the rewrite must match it with the native backend and, for
 # `expect`, the LLVM backend,
@@ -36,6 +40,7 @@ for t in "$root"/compiler-tests/programs/*.coil; do
   flags=$(sed -n 's/^;; flags: //p' "$t" | head -1)
   refused=$(sed -n 's/^;; refused: //p' "$t" | head -1)
   refused_at=$(sed -n 's/^;; refused-at: //p' "$t" | head -1)
+  reference_dies=$(sed -n 's/^;; reference-dies: //p' "$t" | head -1)
   build_same=$(grep -c '^;; build-same' "$t")
   ok=1; why=""
   if [ -n "$expect" ]; then
@@ -73,6 +78,15 @@ for t in "$root"/compiler-tests/programs/*.coil; do
     if ! coil check "$t" >"$tmp/ref.log" 2>&1; then ok=0; why="reference refused it too: $(head -1 "$tmp/ref.log")"; fi
     if "$cap" $rewrite check "$t" $flags >"$tmp/rw.log" 2>&1; then ok=0; why="rewrite accepted it";
     elif ! grep -qF -- "$refused" "$tmp/rw.log"; then ok=0; why="rewrite said: $(head -1 "$tmp/rw.log")";
+    elif [ -n "$refused_at" ] && ! grep -qF -- "$name.coil:$refused_at" "$tmp/rw.log"; then ok=0; why="rewrite said it at: $(grep -- '-->' "$tmp/rw.log" | head -1)"; fi
+  elif [ -n "$reference_dies" ]; then
+    # (its shell's report of the signal is not the test's)
+    ref_status=$( (timeout 300 coil check "$t" >"$tmp/ref.log" 2>&1; echo $?) 2>/dev/null )
+    if [ $ref_status -le 128 ] || [ $ref_status = 137 ]; then ok=0; why="reference exited $ref_status, not of a signal"; fi
+    "$cap" $rewrite check "$t" $flags >"$tmp/rw.log" 2>&1; rw_status=$?
+    if [ $rw_status = 0 ]; then ok=0; why="rewrite accepted it";
+    elif [ $rw_status != 1 ]; then ok=0; why="rewrite exited $rw_status: $(head -1 "$tmp/rw.log")";
+    elif ! grep -qF -- "$reference_dies" "$tmp/rw.log"; then ok=0; why="rewrite said: $(head -1 "$tmp/rw.log")";
     elif [ -n "$refused_at" ] && ! grep -qF -- "$name.coil:$refused_at" "$tmp/rw.log"; then ok=0; why="rewrite said it at: $(grep -- '-->' "$tmp/rw.log" | head -1)"; fi
   elif [ -n "$error" ]; then
     if coil check "$t" >"$tmp/ref.log" 2>&1; then ok=0; why="reference accepted it"; fi

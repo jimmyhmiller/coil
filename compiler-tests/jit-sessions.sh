@@ -284,13 +284,13 @@ shipped_unit() {
 }
 export -f shipped_unit
 
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
     source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip) $1 ;;
-    safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined) own_one $1 ;;
+    safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow) own_one $1 ;;
     *) run_one $1 ;;
   esac
 }
