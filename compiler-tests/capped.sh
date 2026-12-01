@@ -15,6 +15,14 @@
 cap_mb=${CAP_MB:-4096}
 cap_seconds=${CAP_SECONDS:-300}
 pid=$$
+# Whether the command still runs. Once it has exited it is a zombie until
+# its parent reaps it, and a parent reading the command's output (Python's
+# communicate) reaps it only at end of file, which this watcher, holding
+# stderr, would hold off: a zombie counts as gone.
+running() {
+  local state
+  state=$(ps -o stat= -p "$1" 2>/dev/null) && [ -n "$state" ] && [ "${state#Z}" = "$state" ]
+}
 # The memory of the command and every process it started, in KB.
 tree_rss() {
   local total=0 p
@@ -23,7 +31,7 @@ tree_rss() {
 }
 (
   start=$SECONDS
-  while kill -0 $pid 2>/dev/null; do
+  while running $pid; do
     rss=$(tree_rss $pid)
     if [ "$rss" -gt $((cap_mb * 1024)) ]; then
       echo "capped.sh: stopped at $((rss / 1024)) MB (limit $cap_mb MB): $*" >&2
