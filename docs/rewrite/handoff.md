@@ -507,6 +507,30 @@ Jimmy asked for the switch. coil's main was fast-forwarded to rewrite-cutover (9
 - **Installed:** `CI=true python3 scripts/dev.py install --build` from coil's checkout: ~/.cargo/bin/coil is this compiler (d7dadf15), its library, SDK, and warmed coil.jit units and lint profile in ~/.cargo/lib/coil. The old compiler is kept as ~/.cargo/bin/coil-reference (with coil-fmt-reference, coil-balance-reference); it reads the same library, identical to the one it was built with.
 - **Found by installing, fixed (d7dadf15):** a program that imports coil.jit could not be built by the installed toolchain, which no suite reached, since only an installed layout has a shipped unit: the unit build ran `bin/coil` from the SDK's directory (load.loom: own_program); the interface wrote a Loom data type's impls both as written and as forwarders (model.loom: ImplDef.source_form; units.loom: impl_source); a forwarder's full trait name loom.region.Headed was refused as alias-dotted (names.logic: names_as_written?). compiler-tests/jit-sessions.sh shipped_unit covers it.
 - **The reference, from now on:** the suites that compare with the reference run the `coil` on PATH, which is now this compiler. For the old compiler's answers put a directory holding `coil -> ~/.cargo/bin/coil-reference` first on PATH (as units.sh was run for d7dadf15: 12/12).
+- **Second round, found by live-coil building live with the installed compiler (main bb69d1b1, installed):**
+  - A program that imports coil.jit holds the whole SDK, so its C externs must agree with the SDK's.
+    - The Loom runtime's pthread-key externs now carry their C signatures (dsls/loom/region.coil: thread-key-forms; rt.coil uses region's wrappers), where they were i64 and clashed with live's pthread_getspecific.
+    - meta.loom asks coil.thread for the thread's id instead of declaring pthread_self, which the Linux seed refused against the library's Ptr declaration.
+  - live programs:
+    - A JIT session's module that a transform hands back unchanged is read as it was ("as-read", jit.logic: given_back_as), not submitted twice ("defined twice"). One the transform changes is submitted as it gives it; coil.repl's print transform relies on this (FAST cli/run).
+    - Bodies first checked at compile time stay compile-time code when specialized later (Compiler.compile_time_bodies; live's code-nth expansion).
+    - A construction's written type arguments with no holes are used as written. A bounded blanket impl's bound is solved, as is an unbounded one's (traits.logic: bounded_within).
+    - A call giving a value of no bytes gives it at an address (lower.loom: emit_call).
+    - definition-kind in a session answers from the program before the submission.
+    - A field the construction does not write takes its initializer (check.loom: fields_in_written_order; live.nrepl --emit-state's "local field has no storage").
+  - Test harness:
+    - compiler-tests/capped.sh is the command it caps (exec), so cli.sh's SIGINT reaches the compiler.
+    - Its watcher counts a zombie as gone; without that, a Python caller waited out the 300 s cap.
+    - jit-sessions shipped_unit builds without the suite's COIL_STDLIB.
+  - **Suites at bb69d1b1:**
+    - golden 722, run.sh 185, corpus 27, projects 13, examples 45, debuginfo 12, units 12, commands 50, jit 63, test-command 6, stdlib-suites 8, timings 8;
+    - harness: all but the three internal traces;
+    - c-abi, self-host fixpoint (14419280 bytes);
+    - coil's FAST 49/49 on macOS;
+    - Linux `build full` fixed point and FAST 49/49.
+  - **Open:**
+    - The rewrite accepts a trait call dispatched through an (Of Self) parameter that the reference refuses (no blanket impl).
+    - The C-symbol agreement check does not run on the --emit-state path.
 - **Told and asked to report:** the coil session (main is its again; jit-cancel-poll!), live-coil (its suite builds live programs with --emit-state and adopts them), lith-4c (Lith's release build and its 39 tests, against its baseline on the old compiler), live-research (records which compiler each result came from). Running Jim editors keep their embedded compiler; the library they read did not change.
 
 ## Switch-over status (2026-11-29, late; main ef1b76d)
