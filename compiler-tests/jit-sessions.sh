@@ -298,7 +298,12 @@ shipped_unit() {
 }
 export -f shipped_unit
 
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources}
+# scratch_footprint reads macOS's process footprint (proc_pid_rusage) to
+# see malloc's large-block cache given back: it runs on macOS only, as the
+# reference's harness runs it.
+macos_only=
+[ "$(uname)" = Darwin ] || macos_only='^scratch_footprint$'
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
