@@ -177,6 +177,9 @@ Linux x86-64 (as ELF); on any other target a `--jit=native` build has no backend
 | `(jit-diagnostic-count s)`, `(jit-diagnostic-text s I)`, `(jit-diagnostic-error? s I)` | | The same diagnostics one by one, each as `jit-diagnostic` prints it, error or warning |
 | `(jit-diagnostic-offset s I)` | `i64` | The byte of the raw submission diagnostic I points at, whatever its origins say; -1 when it points at nothing the submission wrote |
 | `(jit-session-set-quiet! s true)` | 0 | Stop also writing diagnostics to stderr; `jit-diagnostic` still has them |
+| `(jit-next-ticket s)` | `i64` | The ticket of the session's next compilation, for `jit-cancel!` (below) |
+| `(jit-cancel! s TICKET)` | 0 | From any thread, stop the compilation TICKET names where its code run at compile time next checks (below) |
+| `(jit-cancelled? s)` | `bool` | Whether a cancel ended the last compilation |
 | `(jit-session-set-source-name! s NAME)` | 0 | Name submitted source `NAME` in diagnostics instead of `<jit>` |
 | `(jit-session-add-source-origin! s NAME LINE COLUMN START END)` | 0 | Say bytes `[START, END)` of each submission are file `NAME` from `LINE`:`COLUMN` (1-based) on, so each form a client puts in text of its own is reported where it sits in its file; `END` -1 is the submission's end; text in no origin keeps the submission's name; origins are added in order and do not overlap |
 | `(jit-session-set-source-origin! s NAME LINE COLUMN OFFSET)` | 0 | The origins cleared, then one from `OFFSET` to the end |
@@ -211,6 +214,23 @@ imported by name like one on disk.
   submission from any other thread fails with a diagnostic saying so.
 - The session does not keep the source it was given. If you need a journal,
   keep one yourself.
+- Nothing limits how long a macro or `comptime` may run; cancel it instead. Each
+  compile, prepare, evaluation, environment check and source provider setup is
+  one compilation with its own ticket. Read `(jit-next-ticket s)` on the
+  submitting thread just before submitting, and hand it to the thread that may
+  cancel. `(jit-cancel! s TICKET)` is safe from any thread. Code run at compile
+  time, the library code it calls included, checks for a cancel on every loop
+  iteration and on entering any function a recursion can come back to. The first check after the cancel stops it: the error
+  "compile-time evaluation cancelled" is at the macro use or `comptime` in the
+  submission, and a second error says where it was running (that loop, or the
+  function a recursion entered), wherever that is. The submission is rejected like
+  any other: the accepted state is unchanged.
+  `jit-cancelled?` tells this rejection from others. Tickets only grow, process
+  wide: a cancel for a compilation that has ended affects no later one, and one
+  for a compilation not yet started takes effect when it runs. A cancel waits for a
+  C call in progress to return, and a compilation that runs no more code at
+  compile time completes. Under `COIL_META_INTERP=1` the interpreter checks before
+  every instruction, and its error has no location.
 
 ### Backends and optimization
 

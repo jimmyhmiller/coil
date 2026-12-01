@@ -525,6 +525,35 @@ section_check() {
   printf '(module ct-oob)\n(defn pick [(i i64)] (-> i64) (let [xs [1 2 3]] (get xs i)))\n(const T (comptime (pick 9)))\n(defn main [] (-> i64) T)\n' > "$T/ct-oob.coil"
   expect_rc_out 1 "code run at compile time aborted" "check --debug-checks: a failed check at compile time is a compile error" \
     "$COIL" check --debug-checks "$T/ct-oob.coil"
+  # Nothing limits how long code run at compile time may take. A SIGINT cancels it
+  # instead: the compile fails with "compile-time evaluation cancelled" at the
+  # comptime, plus an error where it was running when the engine locates its polls
+  # (the interpreter does not). A SIGINT sent before the comptime starts takes effect
+  # when it does, so the sleep only has to outlast startup.
+  printf '(module ct-spin)\n(defn spin [] (-> i64) (let [(mut i) 0] (loop (set! i (+ (load i) 1))) 0))\n(const T (comptime (spin)))\n(defn main [] (-> i64) T)\n' > "$T/ct-spin.coil"
+  for engine in compiled interpreted; do
+    if [ "$engine" = interpreted ]; then
+      env COIL_META_INTERP=1 "$COIL" check "$T/ct-spin.coil" > "$T/ct-spin.out" 2>&1 &
+    else
+      "$COIL" check "$T/ct-spin.coil" > "$T/ct-spin.out" 2>&1 &
+    fi
+    spin_pid=$!
+    sleep 2
+    kill -INT "$spin_pid"
+    ( sleep 60; kill -KILL "$spin_pid" 2>/dev/null ) &
+    spin_watchdog=$!
+    wait "$spin_pid"; spin_rc=$?
+    kill "$spin_watchdog" 2>/dev/null; wait "$spin_watchdog" 2>/dev/null
+    spin_out=$(cat "$T/ct-spin.out")
+    spin_want="compile-time evaluation cancelled"
+    [ "$engine" = compiled ] && spin_want="was running here when it was cancelled"
+    if [ "$spin_rc" = 1 ] && grep -q -- "compile-time evaluation cancelled" <<<"$spin_out" \
+       && grep -q -- "$spin_want" <<<"$spin_out"; then
+      ok "check: a SIGINT cancels a comptime that never ends ($engine engine)"
+    else
+      bad "check: a SIGINT cancels a comptime that never ends ($engine engine)" "exit $spin_rc: $spin_out"
+    fi
+  done
   # A generic body that copies an element out of a slice is refused at the
   # instance whose element type owns something, at the read.
   printf '(module element-copy)\n(defstruct Owner [(value i64)])\n(impl Drop Owner (drop [(self (mut Owner))] (-> void) 0))\n(defn count-all [T] [(xs (slice T))] (-> i64) (let [(mut n) 0] (for x xs (set! n (+ n 1))) n))\n(defn main [] (-> i64) (let [os [(Owner :value 1)]] (count-all os)))\n' > "$T/element-copy.coil"
