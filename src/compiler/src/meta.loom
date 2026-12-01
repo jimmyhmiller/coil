@@ -24,6 +24,7 @@ use rewrite.reflect as reflect;
 use rewrite.diag *;
 use coil.reader as rd;
 use coil.str as str;
+use coil.atomic as atomic;
 use rewrite.load as load;
 use rewrite.names as name_rules;
 use rewrite.dispatch as dispatch;
@@ -577,6 +578,103 @@ fn host_str_bytes_built(part: Syntax) -> Syntax {
 // program a session compiles in, goes on.
 fn host_abort() -> never { host_fail(engine_rules::compile_time_abort()) }
 
+// ---- cancelling code run at compile time (engine.logic) ---------------------------------
+// The state a cancel and its polls share, process wide, in the process's
+// words (loom.rt), which are there before any thread reads them: the
+// request (the cancel word every poll reads), the compilation running (0:
+// none), the last ticket given out, and the ticket a poll stopped.
+const request_word: i64 = 9;
+const running_word: i64 = 10;
+const next_word: i64 = 11;
+const fired_word: i64 = 12;
+// Whether a SIGINT came (cancel_on_interrupt!).
+const interrupt_word: i64 = 13;
+
+fn cancel_cell(word: i64) -> Ptr[i64] { ((loom::words() as i64) + 8 * word) as Ptr[i64] }
+
+// The cancel word's address, which compile-time code polls (lower.loom:
+// cancel_poll) as the host operation cancel-word.
+fn cancel_word_address() -> i64 { cancel_cell(request_word) as i64 }
+
+// A ticket no compilation has had, above every earlier one.
+fn cancel_ticket!() -> i64 { atomic::add(cancel_cell(next_word), 1) + 1 }
+
+// Ask for TICKET's compilation to stop: now if it is running, at its first
+// poll if it has not begun, never if it has ended. From any thread.
+fn cancel!(ticket: i64) -> i64 {
+  let w = cancel_cell(request_word);
+  var asking = true;
+  while asking {
+    let seen = atomic::read(w);
+    if not engine_rules::cancel_supersedes?(ticket, seen) or atomic::cas(w, seen, ticket) == seen { asking = false; }
+  }
+  0
+}
+
+// The ticket of the compilation running, 0 for none.
+fn cancel_running() -> i64 { atomic::read(cancel_cell(running_word)) }
+
+// TICKET's compilation begins.
+fn cancel_begin!(ticket: i64) {
+  let _ = atomic::store(cancel_cell(fired_word), 0);
+  let _ = atomic::store(cancel_cell(running_word), ticket);
+}
+
+// TICKET's compilation has ended: whether a poll stopped it. A request for
+// it that no poll saw goes with it.
+fn cancel_end!(ticket: i64) -> bool {
+  let w = atomic::read(cancel_cell(request_word));
+  let _ = atomic::store(cancel_cell(running_word), 0);
+  if engine_rules::cancel_dropped_at_end?(w, ticket) { let _ = atomic::cas(cancel_cell(request_word), w, 0); }
+  atomic::read(cancel_cell(fired_word)) == ticket
+}
+
+// The compilation this process runs, a build's or a check's, under a
+// ticket of its own, which the first SIGINT cancels (interrupted); a second
+// ends the process.
+fn cancel_on_interrupt!() {
+  cancel_begin!(cancel_ticket!());
+  let _ = signal(2 as i32, `fnptr-of`(interrupted));
+}
+
+// SIGINT, on whatever thread it lands: async-signal-safe, so a word, the
+// cancel's atomics and write(2) alone. Its result is not read, as the
+// reference's handler's is not.
+fn interrupted(signal_number: i32) -> i64 {
+  if atomic::xchg(cancel_cell(interrupt_word), 1) == 0 {
+    let _ = cancel!(cancel_running());
+    let note = engine_rules::interrupt_note();
+    let _ = write_fd(2 as i32, `data`(note) as Ptr[i8], len(note));
+    0
+  } else {
+    exit_now(engine_rules::interrupted_again_status() as i32)
+  }
+}
+
+extern fn signal(signal_number: i32, handler: fn(i32) -> i64) -> Ptr[i8] as "signal";
+extern fn write_fd(fd: i32, bytes: Ptr[i8], count: i64) -> i64 as "write";
+extern fn exit_now(status: i32) -> never as "_exit";
+
+// A poll that found the cancel word set, at AT in compile-time code: when
+// the request is the running compilation's, the code run fails, said where
+// it was running and then as any failure of compile-time code is said; a
+// request for one that has ended is cleared, and one for a later
+// compilation is left for it.
+fn host_cancel_poll(at: Syntax) {
+  let w = atomic::read(cancel_cell(request_word));
+  let r = atomic::read(cancel_cell(running_word));
+  match engine_rules::cancel_poll_outcome(w, r) {
+    "fire" => {
+      let _ = atomic::store(cancel_cell(fired_word), r);
+      let c = meta_state().compiler;
+      c.warnings.push(Warning { source: at.source, lo: at.lo, hi: at.hi, message: engine_rules::cancelled_running_here(), help: "", error: true });
+      host_fail(engine_rules::compile_time_cancelled())
+    }
+    "clear" => { let _ = atomic::cas(cancel_cell(request_word), w, 0); }
+    _ => {}
+  }
+}
+
 // A division by zero in code run while compiling, at the division.
 fn host_comptime_division_by_zero(at: Syntax) {
   let s = meta_state();
@@ -931,29 +1029,39 @@ fn host_error(message: Text) -> never { host_fail(message) }
 // it, and settle_escape puts the expansion machinery back as it was.
 const escape_word: i64 = 7;
 
-record Escape { escaped: bool, text: Text, diag: Diag }
+// A compile that compile-time code ended: what it said (TEXT, saying DIAG),
+// and what the code reported before it (meta.loom: compile_ends), each with
+// where it is.
+record Escape { escaped: bool, text: Text, diag: Diag, reports: List[EscapedReport] }
+record EscapedReport { text: Text, error: bool, source: i64, lo: i64 }
 
 extern fn pthread_exit(value: Ptr[i8]) as "pthread_exit";
 
-fn escape_new() -> Escape { Escape { escaped: false, text: "", diag: error_in(-1, -1, -1, "") } }
+fn escape_new() -> Escape { Escape { escaped: false, text: "", diag: error_in(-1, -1, -1, ""), reports: List[EscapedReport]() } }
 
 // TEXT, saying D, ends the compile.
+// What metaprograms reported before it, and nothing has said yet, is said
+// first, as the reference drains its warnings before an error (diag.coil:
+// report-diag): a macro's warning, or where cancelled code was running.
 fn compile_ends(text: Text, d: Diag) -> never {
+  let c = meta_state().compiler;
   let w = loom::word(escape_word);
   if w != 0 {
     let e = w as Escape;
     e.escaped = true;
     e.text = text;
     e.diag = d;
+    let reports = List[EscapedReport]();
+    for said in facts::said_warnings(c.warnings) {
+      reports.push(EscapedReport { text: facts::said_text(c, said), error: said.error, source: said.source, lo: said.lo });
+    }
+    e.reports = reports;
     // The thread ends inside the regions it began: they end first, what
     // was just said copied out of them.
     loom::regions_unwind!();
     pthread_exit(0 as Ptr[i8]);
   }
-  // A checker that fails after saying something has it said first, as
-  // the reference prints what its checkers said.
-  let c = meta_state().compiler;
-  if c.checkers_running { facts::say_warnings(c); }
+  facts::say_warnings(c);
   loom::print_error(text);
   loom::exit(1)
 }
@@ -1031,7 +1139,8 @@ fn host_fail(message: Text) -> never {
 
 fn address(p: Ptr[i8]) -> i64 { p as i64 }
 
-// Where the host function a metaprogram names as coil.host.NAME is.
+// Where the host function a metaprogram names as coil.host.NAME is; for
+// cancel-word, the word it polls.
 fn host_address(name: Text) -> i64 {
   match name {
     "code-count" => address(`fnptr-of`(host_code_count) as Ptr[i8]),
@@ -1070,6 +1179,8 @@ fn host_address(name: Text) -> i64 {
     "int->str" => address(`fnptr-of`(host_int_to_str) as Ptr[i8]),
     "comptime-division-by-zero" => address(`fnptr-of`(host_comptime_division_by_zero) as Ptr[i8]),
     "abort" => address(`fnptr-of`(host_abort) as Ptr[i8]),
+    "cancel-poll" => address(`fnptr-of`(host_cancel_poll) as Ptr[i8]),
+    "cancel-word" => cancel_word_address(),
     "code-symbol" => address(`fnptr-of`(host_code_symbol) as Ptr[i8]),
     "code-str" => address(`fnptr-of`(host_code_str) as Ptr[i8]),
     "meta-template" => address(`fnptr-of`(host_meta_template) as Ptr[i8]),
