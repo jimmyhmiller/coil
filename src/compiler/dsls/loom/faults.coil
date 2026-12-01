@@ -6,8 +6,10 @@
 ;;; stack (thread-guard!), a memory fault on the thread running compile-time
 ;;; code (THREAD-CELL holds its id), at an instruction of code the JIT loaded
 ;;; (code-range!), next to the stack pointer, calls ON-OVERFLOW, which ends
-;;; the compile (meta.loom). Any other fault goes to what had the signal
-;;; before.
+;;; the compile (meta.loom). An abort on that thread (SIGABRT) calls ON-ABORT,
+;;; which ends the compile as compile-time code's own abort does: a panic in
+;;; code compile-time code calls (aborted). Any other fault or abort goes to
+;;; what had the signal before.
 ;;;
 ;;; The instruction is checked to be the JIT's: the fault is then in code
 ;;; that holds none of the C library's locks, which the compile's ending
@@ -27,14 +29,13 @@
 (import "coil.thread" :as thread)
 (import "coil.atomic" :as atomic)
 
-(export install! thread-guard-new thread-guard! thread-guard-free! code-range! code-range-gone! session-abort)
+(export install! thread-guard-new thread-guard! thread-guard-free! code-range! code-range-gone!)
 
 (extern sigaction :cc (cc/C) [i32 (ptr i8) (ptr i8)] (-> i32))
 (extern sigemptyset :cc (cc/C) [(ptr i8)] (-> i32))
 (extern sigaltstack :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
 (extern mmap :as "mmap" :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
 (extern munmap :as "munmap" :cc (cc/C) [(ptr u8) i64] (-> i32))
-(extern c-abort :as "abort" :cc (cc/C) [] (-> never))
 
 (defn arch-pick [(x64 Code) (a64 Code)] (-> Code)
   (match (target-arch)
@@ -57,6 +58,7 @@
      (const ~(explicit-public-name `STACK_T_FLAGS_OFFSET) ~(os/os-pick `8 `16 `16))
      (const ~(explicit-public-name `SIGSEGV_NUMBER) 11)
      (const ~(explicit-public-name `SIGBUS_NUMBER) ~(os/os-pick `7 `10 `10))
+     (const ~(explicit-public-name `SIGABRT_NUMBER) 6)
      ;; Darwin's context holds its machine context through a pointer; Linux's in place
      (const ~(explicit-public-name `CONTEXT_INDIRECT) ~(os/os-pick `false `true `false))
      (const ~(explicit-public-name `CONTEXT_PC) ~(os/os-pick (arch-pick `168 `440) (arch-pick `144 `272) `0))
@@ -124,6 +126,7 @@
 (defn installed [] (-> (ptr Installed)) (primitive/alloc-static Installed))
 (defn before-segv [] (-> (ptr (array i8 256))) (primitive/alloc-static (array i8 256)))
 (defn before-bus [] (-> (ptr (array i8 256))) (primitive/alloc-static (array i8 256)))
+(defn before-abort [] (-> (ptr (array i8 256))) (primitive/alloc-static (array i8 256)))
 
 (defn context-word [(context (ptr i8)) (offset i64)] (-> i64)
   (let [base (if CONTEXT_INDIRECT
@@ -132,6 +135,26 @@
     (load (primitive/cast (ptr i64) (+ base offset)))))
 
 (defn handler [(number i32) (info (ptr i8)) (context (ptr i8))] (-> void)
+  (if (= number (primitive/cast i32 SIGABRT_NUMBER)) (aborted number info context) (faulted number info context))
+  (do))
+
+;;; An abort on the thread running compile-time code: a panic or a failed
+;;; check in code it called that the JIT session published or the program
+;;; was built with (a REPL's or live's function, through the cell its
+;;; redefinition sets, and the program's own panic runtime), whose report
+;;; is written. Compile-time code's own abort is the host's already
+;;; (engine.logic: host_substitute). The C library raises the signal holding
+;;; none of its locks (glibc's abort lets go of its lock first; Darwin's
+;;; takes none).
+(defn aborted [(number i32) (info (ptr i8)) (context (ptr i8))] (-> void)
+  (let [i (load (installed))
+        running (atomic/read (primitive/cast (ptr i64) (.thread-cell i)))]
+    (if (and (!= running 0) (and (= running (thread/current-id)) (!= (.on-abort i) 0)))
+        (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] void) (primitive/cast (ptr i8) (.on-abort i))))
+        (pass-on number info context)))
+  (do))
+
+(defn faulted [(number i32) (info (ptr i8)) (context (ptr i8))] (-> void)
   (let [i (load (installed))
         fault (load (primitive/cast (ptr i64) (+ (primitive/cast i64 info) SIGINFO_ADDR_OFFSET)))
         pc (context-word context CONTEXT_PC)
@@ -149,7 +172,9 @@
 ;;; before handles it. A default or ignored disposition is put back, and the
 ;;; fault, taken again, is the system's.
 (defn pass-on [(number i32) (info (ptr i8)) (context (ptr i8))] (-> void)
-  (let [before (primitive/cast i64 (if (= number (primitive/cast i32 SIGSEGV_NUMBER)) (before-segv) (before-bus)))
+  (let [before (primitive/cast i64 (cond (= number (primitive/cast i32 SIGSEGV_NUMBER)) (before-segv)
+                                         (= number (primitive/cast i32 SIGBUS_NUMBER)) (before-bus)
+                                         :else (before-abort)))
         f (load (primitive/cast (ptr i64) before))
         flags (load (primitive/cast (ptr i32) (+ before SA_FLAGS_OFFSET)))]
     (if (or (= f 0) (= f 1))
@@ -173,13 +198,14 @@
 ;;; The handler, once in the process: THREAD-CELL holds the id of the thread
 ;;; running compile-time code (0 when none does), and ON-OVERFLOW is called,
 ;;; on that thread, when that code overflows its stack; ON-ABORT, when code
-;;; a session published aborts there (session-abort). Neither returns.
+;;; it calls aborts there (aborted). Neither returns.
 (defn install! [(thread-cell i64) (on-overflow i64) (on-abort i64)] (-> void)
   (let [i (installed)]
     (when (not (.done (load i)))
       (store! i (Installed :thread-cell thread-cell :on-overflow on-overflow :on-abort on-abort :done true))
       (install-one (primitive/cast i32 SIGSEGV_NUMBER) (primitive/cast (ptr i8) (before-segv)))
-      (install-one (primitive/cast i32 SIGBUS_NUMBER) (primitive/cast (ptr i8) (before-bus)))))
+      (install-one (primitive/cast i32 SIGBUS_NUMBER) (primitive/cast (ptr i8) (before-bus)))
+      (install-one (primitive/cast i32 SIGABRT_NUMBER) (primitive/cast (ptr i8) (before-abort)))))
   (do))
 
 ;;; ---- a thread's alternate stack ------------------------------------------------------
@@ -204,20 +230,3 @@
 (defn thread-guard-free! [(at i64)] (-> void)
   (munmap (primitive/cast (ptr u8) at) (guard-bytes))
   (do))
-
-;;; ---- an abort of code a session published --------------------------------------------
-;;; Code a JIT session publishes calls this where it would call the C library's
-;;; abort, where a panic and a failed check end (engine.logic:
-;;; session_substitute). Code run at compile time calls such code (a REPL's or
-;;; live's function, through the cell its redefinition sets): an abort there,
-;;; on the thread running compile-time code, fails the compile, as compile-time
-;;; code's own abort does. Anywhere else it is the C library's abort.
-(defn session-abort [] (-> void)
-  (let [i (load (installed))
-        running (if (.done i) (atomic/read (primitive/cast (ptr i64) (.thread-cell i))) 0)]
-    (when (and (!= running 0) (and (= running (thread/current-id)) (!= (.on-abort i) 0)))
-      (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] void) (primitive/cast (ptr i8) (.on-abort i))))
-      0)
-    (c-abort)))
-
-(export-c [session-abort :as "coil_jit_session_abort"])
