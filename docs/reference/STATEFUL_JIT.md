@@ -180,6 +180,7 @@ Linux x86-64 (as ELF); on any other target a `--jit=native` build has no backend
 | `(jit-next-ticket s)` | `i64` | The ticket of the session's next compilation, for `jit-cancel!` (below) |
 | `(jit-cancel! s TICKET)` | 0 | From any thread, stop the compilation TICKET names where its code run at compile time next checks (below) |
 | `(jit-cancelled? s)` | `bool` | Whether a cancel ended the last compilation |
+| `(jit-cancel-poll! WHERE)` | 0 | A cancel check for native code that compile-time code may call (below) |
 | `(jit-session-set-source-name! s NAME)` | 0 | Name submitted source `NAME` in diagnostics instead of `<jit>` |
 | `(jit-session-add-source-origin! s NAME LINE COLUMN START END)` | 0 | Say bytes `[START, END)` of each submission are file `NAME` from `LINE`:`COLUMN` (1-based) on, so each form a client puts in text of its own is reported where it sits in its file; `END` -1 is the submission's end; text in no origin keeps the submission's name; origins are added in order and do not overlap |
 | `(jit-session-set-source-origin! s NAME LINE COLUMN OFFSET)` | 0 | The origins cleared, then one from `OFFSET` to the end |
@@ -231,6 +232,14 @@ imported by name like one on disk.
   C call in progress to return, and a compilation that runs no more code at
   compile time completes. Under `COIL_META_INTERP=1` the interpreter checks before
   every instruction, and its error has no location.
+- Code built for a program has no such checks, and compile-time code can call it:
+  a function pointer, or a live runtime's stub calling into the program. Such code
+  checks with `(jit-cancel-poll! WHERE)`, WHERE its own text for its place
+  (`"app.coil:9:5"`). On the thread running a compilation's compile-time code, when
+  a cancel names that compilation, it stops it as compile-time code's own check
+  does: the error at the macro use or `comptime`, after one saying it was running
+  at WHERE. It does not return then. On any other thread, or with no such cancel,
+  it returns 0, at the cost of a load while nothing is cancelled.
 
 ### Backends and optimization
 
