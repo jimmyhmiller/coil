@@ -228,7 +228,9 @@ export -f jit_expose
 # makes the shipped coil.jit unit and links it, and the unit's interface
 # must read back. The interface of a Loom module's several impls at one place
 # was written twice, and its full names refused as dotted; the unit's build
-# ran bin/coil from the SDK's directory.
+# ran bin/coil from the SDK's directory. A session in such a program checks
+# a submission that imports coil.jit against the unit (step 7: it checked the
+# SDK's sources, keying the unit by the program's bytes).
 shipped_unit() {
   local out=$work/results/shipped_unit prefix=$work/shipped status=0
   mkdir -p "$prefix/bin" "$prefix/lib/coil"
@@ -244,6 +246,17 @@ shipped_unit() {
   grep -q "could not build the coil.jit unit" "$out.log" && status=2
   ls "$prefix"/lib/coil/units/*/*/*/interface.coil > /dev/null 2>&1 || status=3
   [ $status = 0 ] && { (cd / && CAP_SECONDS=600 "$cap" "$prefix/host") >> "$out.log" 2>&1 || status=4; }
+  # A session in the program, its toolchain the prefix's coil, checks a
+  # submission that imports coil.jit against the prefix's unit: none of the
+  # SDK's functions is checked (REWRITE_TRACE says each it checks), as one
+  # its unit's interface declares is not.
+  # Built in a directory of its own: one in the prefix would read the
+  # prefix's library as modules of its own.
+  mkdir -p "$work/sdk_host"
+  cp "$here/compiler-tests/jit/session_sdk_unit.coil" "$work/sdk_host/host.coil"
+  [ $status = 0 ] && { (cd "$work/sdk_host" && env -u COIL_STDLIB CAP_MB=6144 CAP_SECONDS=900 "$cap" "$prefix/bin/coil" build host.coil -o host $JIT_BUILD_FLAGS) >> "$out.log" 2>&1 || status=5; }
+  [ $status = 0 ] && { (cd / && env -u COIL_STDLIB PATH="$prefix/bin:$PATH" REWRITE_TRACE=1 CAP_SECONDS=600 "$cap" "$work/sdk_host/host") > "$out.trace" 2>&1 || status=6; }
+  [ $status = 0 ] && grep -q "^checking coil\.compiler\.jit_api/" "$out.trace" && status=7
   if [ $status -eq 0 ]; then echo "ok   shipped_unit"; else echo "FAIL shipped_unit: step $status: $(grep -m1 -e error -e 'could not' "$out.log")"; fi
 }
 export -f shipped_unit
