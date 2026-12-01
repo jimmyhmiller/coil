@@ -52,9 +52,10 @@
 (import "coil.compiler.ctval" :use *)  ; CtVal / EnvBind / CtCtx (was reached via comptime.coil)
 
 (import "coil.compiler.metastate" :use *)
-(import "coil.compiler.codeop_host" :use [code-op])
+(import "coil.compiler.codeop_host" :use [code-op warn-push diag-err-bump])
 (import "coil.compiler.ffi" :use *)
 (import "coil.cc" :as cc)
+(import "coil.atomic" :as atomic)
 
 ; ---- per-call context ---------------------------------------------------------
 ; Set by the engine immediately before invoking a compiled metaprogram entry, read
@@ -107,8 +108,17 @@
 (defn meta-host-interp! [(v i64)] (-> i64)
   (let [b (meta-host-box)] (set! (.interp b) v) (set! (.halt b) 0) 0))
 
+;;; The interpreter's poll, before each instruction: whether the metaprogram it
+;;; runs has failed, or has just been cancelled (`mh-cancel-poll`). The
+;;; interpreter runs the metaprogram without metalower's polls, so a cancel it
+;;; sees is located at no place.
 (defn mh-interp-halted? [] (-> i64)
-  (.halt (meta-host-box)))
+  (let [b (meta-host-box)]
+    (when (and (= (.halt b) 0)
+               (!= (.interp b) 0)
+               (!= (atomic/read (field (meta-cancel) word)) 0))
+      (mh-cancel-poll -1 -1 -1))
+    (.halt b)))
 
 (defn meta-host-err [] (-> (Option Diag))
   (let [b (meta-host-box)]
@@ -1000,6 +1010,86 @@
   (when (mh-in-metaprogram?) (mh-fail 7 -1 -1 -1))
   (abort))
 
+;;; ---- cancelling code run at compile time ------------------------------------
+;;; Nothing limits how long code run at compile time may take. A client may
+;;; cancel it instead: a JIT session numbers each of its compilations with a
+;;; ticket (`meta-cancel-ticket!`), and `meta-cancel!` asks for that ticket's
+;;; compilation to stop. Every loop back edge of a metaprogram, and the entry of
+;;; every function a recursion can come back to, reads WORD (metalower.coil,
+;;; `ml-cancel-poll`); while it is zero that is all the poll costs. When it names
+;;; the compilation that is RUNNING, the poll fails the metaprogram as any
+;;; metaprogram failure does (`mh-cancel-poll`), and the compilation is rejected
+;;; with that diagnostic. Tickets only grow, process
+;;; wide, so a cancel that arrives after its compilation ended names a ticket
+;;; below every later one and is cleared, never applied to another compilation.
+;;; FIRED is the ticket a poll cancelled.
+(defstruct MetaCancel [(word i64) (running i64) (next i64) (fired i64)])
+
+;;; One per process: the address every metaprogram image polls.
+(defn meta-cancel [] (-> (ptr MetaCancel))
+  (primitive/alloc-static MetaCancel))
+
+;;; A ticket no compilation has had, above every earlier one.
+(defn meta-cancel-ticket! [] (-> i64)
+  (+ (atomic/add (field (meta-cancel) next) 1) 1))
+
+;;; Ask for TICKET's compilation to stop: now if it is running, at its first poll
+;;; if it has not started, never if it has ended. Safe from any thread. A later
+;;; ticket's request supersedes an earlier one's.
+(defn meta-cancel! [(ticket i64)] (-> i64)
+  (let [w (field (meta-cancel) word)]
+    (loop
+      (let [seen (atomic/read w)]
+        (when (or (<= ticket seen) (= (atomic/cas w seen ticket) seen))
+          (break))))
+    0))
+
+;;; The ticket of the compilation running, 0 for none.
+(defn meta-cancel-running [] (-> i64)
+  (atomic/read (field (meta-cancel) running)))
+
+;;; TICKET's compilation starts on this thread.
+(defn meta-cancel-begin! [(ticket i64)] (-> i64)
+  (let [c (meta-cancel)]
+    (atomic/store (field c fired) 0)
+    (atomic/store (field c running) ticket)))
+
+;;; TICKET's compilation has ended: whether a poll cancelled it. A request for it
+;;; that no poll saw is dropped with it.
+(defn meta-cancel-end! [(ticket i64)] (-> bool)
+  (let [c (meta-cancel)
+        w (atomic/read (field c word))]
+    (atomic/store (field c running) 0)
+    (when (and (!= w 0) (<= w ticket)) (atomic/cas (field c word) w 0))
+    (= (atomic/read (field c fired)) ticket)))
+
+;;; The poll's slow path, reached when WORD is set; SOURCE, LO and HI locate the
+;;; poll (LO -1: no place). Fails the running metaprogram when WORD names the
+;;; running compilation, and does not return then. A request for an ended
+;;; compilation is cleared; one for a later compilation waits for it.
+;;;
+;;; The failure has no place of its own, so it is reported at the macro use or
+;;; `comptime` that started the metaprogram, in the code being compiled, as any
+;;; unlocated metaprogram failure is. The poll's place, often a library function or
+;;; a definition accepted earlier, is a second error.
+(defn mh-cancel-poll [(source i64) (lo i64) (hi i64)] (-> i64)
+  (let [c (meta-cancel)
+        w (atomic/read (field c word))
+        r (atomic/read (field c running))]
+    (cond (or (= w 0) (= r 0) (> w r)) 0
+          (< w r) (do (atomic/cas (field c word) w 0) 0)
+          :else
+            (do
+              (atomic/store (field c fired) r)
+              (when (>= lo 0)
+                (warn-push (derr-at-src source
+                                        lo
+                                        hi
+                                        "error: compile-time evaluation was running here when it was cancelled")
+                           true)
+                (diag-err-bump))
+              (mh-halt (derr "compile-time evaluation cancelled"))))))
+
 ; ---- expansion-scoped allocator callbacks -----------------------------------
 ; Raw scalar ABI keeps the same proxy usable from native, JIT, interpreted, and
 ; wasm metaprograms. Requests are deliberately byte-oriented: the caller's type
@@ -1126,7 +1216,9 @@
    (meta_resize (fnptr (cc/C) [(ptr i8) i64 i64 i64 i64] i64))
    (meta_remap (fnptr (cc/C) [(ptr i8) i64 i64 i64 i64] (ptr i8)))
    (meta_deallocate (fnptr (cc/C) [(ptr i8) i64 i64] i64))
-   (generated_unit (fnptr (cc/C) [(ptr u8) i64 (ptr u8) i64 (ptr u8) i64] i64))])
+   (generated_unit (fnptr (cc/C) [(ptr u8) i64 (ptr u8) i64 (ptr u8) i64] i64))
+   (cancel_word (ptr i64))
+   (cancel_poll (fnptr (cc/C) [i64 i64 i64] i64))])
 
 ; ---- WASM export surface (piece 1) --------------------------------------------
 ; When this compiler is itself built to wasm, a metaprogram compiles to a wasm
@@ -1533,4 +1625,6 @@
     (set! (.meta_remap v) (primitive/fnptr-of mh-meta-remap))
     (set! (.meta_deallocate v) (primitive/fnptr-of mh-meta-deallocate))
     (set! (.generated_unit v) (primitive/fnptr-of mh-generated-unit))
+    (set! (.cancel_word v) (field (meta-cancel) word))
+    (set! (.cancel_poll v) (primitive/fnptr-of mh-cancel-poll))
     (primitive/cast (ptr i8) v)))

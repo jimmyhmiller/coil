@@ -64,6 +64,15 @@ by zero is an error located at the divisor. A panic, a failed check or an `abort
 fails the compile with an error at the form being expanded. The compiler carries on,
 and so does a program that embeds it through `coil.jit`, where the submission fails.
 
+Nothing limits how long `E` may run: no step count, no time limit. A program that
+embeds the compiler can cancel a submission instead (`jit-cancel!`, in
+[STATEFUL_JIT.md](STATEFUL_JIT.md)). Code run at compile time checks for a cancel on
+every loop iteration and on entering any function a recursion can come back to. A cancelled run is the error
+"compile-time evaluation cancelled" at the form being expanded, plus an error at the
+loop or function it was in. The first SIGINT of a `coil build` or `coil check` cancels
+it the same way, and a second ends the compiler. A recursion that never ends
+overflows the compiler's stack unless it is cancelled first.
+
 ### What it can make
 
 The result becomes syntax, so it has to have some:

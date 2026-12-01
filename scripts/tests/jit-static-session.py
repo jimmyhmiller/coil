@@ -58,7 +58,7 @@ GROUPS: dict[str, list[str]] = {
                  "qualified_names", "session_imports", "session_import_meta",
                  "import_tolerant_helper"],
     "replacement": ["repl_policy", "repl_reclaim", "repl_second_submission", "repl_inline_edit",
-                    "repl_impl_replace", "const_across_submissions", "repl_const_eval",
+                    "repl_impl_replace", "const_across_submissions", "repl_const_eval", "compile_cancel",
                     "const_generic_trait_method", "generic_replacement", "defalias_rebind",
                     "before_expand_const_replacement", "before_expand_sum_replacement",
                     "entry_compile_time_code"],

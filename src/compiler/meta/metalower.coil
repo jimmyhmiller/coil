@@ -42,6 +42,7 @@
 (import "coil.compiler.ffi" :use *)
 (import "coil.io" :use [stderr])
 (import "coil.hashmap" :use *)
+(import "coil.compiler.expr_children" :use [ChildVisitor any-child?])
 
 ; ---- pass state ----------------------------------------------------------------
 (defstruct MLS
@@ -58,7 +59,12 @@
    (answers (ptr (ArrayList Func)))
    ; For lifting a value into Code (ml-lift-operand).
    (structs (ptr (ArrayList StructDef)))
-   (origins (ptr (ArrayList MonoOrigin)))])
+   (origins (ptr (ArrayList MonoOrigin)))
+   ; Whether the shim this program carries can be cancelled (`ml-cancel-poll`),
+   ; and by the index of each function of the program, whether its entry polls
+   ; (`ml-entry-pollers`).
+   (polls bool)
+   (entry_polls (ptr (ArrayList bool)))])
 
 (defstruct MLRestricted [(name (slice u8)) (target (slice u8)) (diag Diag)])
 
@@ -206,6 +212,237 @@
              (.hi proto)
              (.source proto)
              (.ctxt proto))))
+
+;;; ---- cancellation ---------------------------------------------------------------
+;;; K as a node located at AT.
+(defn ml-node-at [(a (dyn Allocator)) (at (ptr Expr)) (k ExprKind)] (-> (ptr Expr))
+  (box-expr a (mk-expr k (.lo at) (.hi at) (.source at) (.ctxt at))))
+
+;;; The poll a client's cancel (metahost.coil, `meta-cancel!`) stops a metaprogram
+;;; at, located at AT:
+;;;   (if (!= (volatile-load i64 (load (cast (ptr (ptr i64))
+;;;                                          (linker-address "coil_mp_cancel_word"))))
+;;;           0)
+;;;       (mp-cancel-poll SOURCE LO HI)
+;;;       0)
+;;; The named cell, which only mp-init's site defines (metashim.coil), holds the
+;;; address of the host's cancel word, so while nothing is cancelled a poll is two
+;;; loads and a branch. Every loop back edge has one, and so does the entry of
+;;; every function a recursion can come round to (`ml-entry-pollers`), so neither
+;;; a loop nor a recursion runs on without reading the word. Only the native shim
+;;; has the poll; the interpreter polls between instructions instead.
+(defn ml-cancel-poll [(st (ptr MLS)) (at (ptr Expr))] (-> Expr)
+  (let [a (.a st)
+        (mut args) (ArrayList::new [Expr] a)
+        (mut word-args) (ArrayList::new [Expr] a)
+        i64-type (TInt 64 true)]
+    (push! (mut args) (ml-int st (.source at) at))
+    (push! (mut args) (ml-int st (.lo at) at))
+    (push! (mut args) (ml-int st (.hi at) at))
+    (push! (mut word-args)
+           (load (ml-node-at a
+                             at
+                             (ELoad (ml-node-at a
+                                                at
+                                                (ECast (TPtr (box-type a
+                                                                       (TPtr (box-type a
+                                                                                       i64-type)
+                                                                             false))
+                                                             false)
+                                                       (ml-node-at a
+                                                                   at
+                                                                   (EIntrinsic
+                                                                     :op (ILinkerAddress "coil_mp_cancel_word")
+                                                                     :result
+                                                                       (TPtr (box-type a
+                                                                                       (TInt 8 false))
+                                                                             false)
+                                                                     :args
+                                                                       (box-al [Expr]
+                                                                               a
+                                                                               (ArrayList::new [Expr]
+                                                                                               a))))))))))
+    (mk-expr (EIf
+               :cnd
+                 (ml-node-at a at (ECmp 5
+                                (ml-node-at a at (EIntrinsic
+                                           :op (IVolatileLoad)
+                                           :result i64-type
+                                           :args (box-al [Expr] a (load word-args))))
+                                (box-expr a (ml-int st 0 at))))
+               :thn
+                 (box-expr a
+                           (mk-expr (ECall
+                                      :func "coil.compiler.metashim.mp-cancel-poll"
+                                      :type_args
+                                        (box-al [Type] a (ArrayList::new [Type] a))
+                                      :args (box-al [Expr] a (load args)))
+                                    (.lo at)
+                                    (.hi at)
+                                    (.source at)
+                                    (.ctxt at)))
+               :els (box-expr a (ml-int st 0 at)))
+             (.lo at)
+             (.hi at)
+             (.source at)
+             (.ctxt at))))
+
+;;; BODY with the cancel poll at AT ahead of it, when the program polls.
+(defn ml-polled [(st (ptr MLS)) (at (ptr Expr)) (body (ptr (ArrayList Expr)))]
+  (-> (ptr (ArrayList Expr)))
+  (if (not (.polls st))
+      body
+      (let [a (.a st)
+            (mut out) (ArrayList::new [Expr] a)]
+        (push! (mut out) (ml-cancel-poll st at))
+        (for [i 0 (len (load body))]
+          (push! (mut out) (load (elem body i))))
+        (box-al [Expr] a (load out)))))
+
+;;; The functions E calls by name, anywhere in it, onto OUT. INDIRECT is set when
+;;; it calls through a function pointer or a dyn value.
+(defstruct MlCallCollector
+  [(out (ptr (ArrayList (slice u8)))) (indirect (ptr bool))])
+
+(impl ChildVisitor MlCallCollector
+  (visit-child! [(v (mut MlCallCollector)) (child (ptr Expr))] (-> bool)
+    (ml-collect-calls! child (.out v) (.indirect v))
+    false))
+
+(defn ml-collect-calls! [(e (ptr Expr))
+                         (out (ptr (ArrayList (slice u8))))
+                         (indirect (ptr bool))] (-> i64)
+  (match (.kind e)
+    (ECall [func _ _] (do (push! out func) 0))
+    (ENamedCall [func _ _ _] (do (push! out func) 0))
+    (ETraitCall [_ _ _ _] (do (store! indirect true) 0))
+    (ECallPtr [_ _] (do (store! indirect true) 0))
+    (EDynDispatch [_] (do (store! indirect true) 0))
+    (_ 0))
+  (let [(mut collector) (MlCallCollector :out out :indirect indirect)]
+    (any-child? (mut collector) e))
+  0)
+
+;;; Tarjan's strongly connected components of the call graph EDGES: a function
+;;; in a component of more than one, or that calls itself, is CYCLIC.
+(defstruct MlScc
+  [(a (dyn Allocator))
+   (edges (ptr (ArrayList (ArrayList i64))))
+   (index (ArrayList i64))
+   (low (ArrayList i64))
+   (on (ArrayList bool))
+   (stack (ArrayList i64))
+   (next i64)
+   (cyclic (ArrayList bool))])
+
+(defn ml-scc-visit! [(t (ptr MlScc)) (v i64)] (-> i64)
+  (set! (field t index) v (.next t))
+  (set! (field t low) v (.next t))
+  (set! (.next t) (+ (.next t) 1))
+  (push! (field t stack) v)
+  (set! (field t on) v true)
+  (let [out (elem (.edges t) v)]
+    (for [k 0 (len (load out))]
+      (let [w (get (load out) k)]
+        (when (= w v) (set! (field t cyclic) v true))
+        (cond (< (get (.index t) w) 0)
+                (do
+                  (ml-scc-visit! t w)
+                  (when (< (get (.low t) w) (get (.low t) v))
+                    (set! (field t low) v (get (.low t) w)))
+                  0)
+              (get (.on t) w)
+                (do
+                  (when (< (get (.index t) w) (get (.low t) v))
+                    (set! (field t low) v (get (.index t) w)))
+                  0)
+              :else 0))
+      0))
+  (when (= (get (.low t) v) (get (.index t) v))
+    (let [(mut members) (ArrayList::new [i64] (.a t))]
+      (loop
+        (let [w (match (pop! (field t stack)) (Some [w] w) (None [] v))]
+          (set! (field t on) w false)
+          (push! (mut members) w)
+          (when (= w v) (break))))
+      (when (> (len members) 1)
+        (for [k 0 (len members)]
+          (set! (field t cyclic) (get members k) true)
+          0))))
+  0)
+
+;;; By the index of each function of P, whether its entry polls (`ml-cancel-poll`).
+;;; A function's loops poll; a call can only run on forever by coming round to the
+;;; caller again. So an entry polls when the function is in a cycle of calls (it
+;;; calls itself, or calls what calls it), when it calls through a function
+;;; pointer or a dyn value (any cycle through such a call passes through it), and
+;;; when it is one of the program's entries QUALS (a code operation can expand a
+;;; macro again, a cycle through the host). Never the shim's own functions, which
+;;; the poll calls and which run before the shim knows the cancel word.
+(defn ml-entry-pollers [(a (dyn Allocator))
+                        (p (ptr Program))
+                        (quals (ptr (ArrayList (slice u8))))]
+  (-> (ptr (ArrayList bool)))
+  (let [funcs (.funcs p)
+        n (len (load funcs))
+        (mut by-name) (HashMap::new [(slice u8) i64] a (keyops-borrowed))
+        (mut edges) (ArrayList::new [(ArrayList i64)] a)
+        (mut indirect) (ArrayList::new [bool] a)
+        (mut entry) (ArrayList::new [bool] a)
+        t (primitive/alloc-stack MlScc)]
+    (for [i 0 n]
+      (set! (mut by-name) (.name (elem funcs i)) i)
+      0)
+    (for [i 0 n]
+      (let [(mut called) (ArrayList::new [(slice u8)] a)
+            (mut through) false
+            (mut targets) (ArrayList::new [i64] a)
+            f (elem funcs i)]
+        (unless (.declared f)
+          (for [k 0 (len (load (.body f)))]
+            (ml-collect-calls! (elem (.body f) k) (mut called) (mut through))
+            0)
+          0)
+        (for [k 0 (len called)]
+          (match (get by-name (get called k))
+            (Some [j] (do (push! (mut targets) j) 0))
+            (None [] 0)))
+        (push! (mut edges) (load targets))
+        (push! (mut indirect) (load through))
+        (push! (mut entry) false)
+        0))
+    (for [k 0 (len (load quals))]
+      (match (get by-name (get (load quals) k))
+        (Some [j] (do (set! (mut entry) j true) 0))
+        (None [] 0)))
+    (store! t
+            (MlScc
+              :a a
+              :edges (box-al [(ArrayList i64)] a (load edges))
+              :index (ArrayList::new [i64] a)
+              :low (ArrayList::new [i64] a)
+              :on (ArrayList::new [bool] a)
+              :stack (ArrayList::new [i64] a)
+              :next 0
+              :cyclic (ArrayList::new [bool] a)))
+    (for [i 0 n]
+      (push! (field t index) -1)
+      (push! (field t low) -1)
+      (push! (field t on) false)
+      (push! (field t cyclic) false)
+      0)
+    (for [i 0 n]
+      (when (< (get (.index t) i) 0) (ml-scc-visit! t i))
+      0)
+    (let [(mut polls) (ArrayList::new [bool] a)]
+      (for [i 0 n]
+        (let [f (elem funcs i)]
+          (push! (mut polls)
+                 (and (not (.declared f))
+                      (not (starts-with (.name f) "coil.compiler.metashim."))
+                      (or (get (.cyclic t) i) (get indirect i) (get entry i)))))
+        0)
+      (box-al [bool] a (load polls)))))
 
 ; ---- argument classification ------------------------------------------------------
 ; kinds: 1=Code 2=int 3=str 4=bool 5=float 6=never 0=cannot-cross
@@ -1864,7 +2101,10 @@
              (ELoop [label body]
                     (Ok [Expr Diag]
                         (ml-rewrap e
-                                   (ELoop label (try! (ml-expr-list st body))))))
+                                   (ELoop label
+                                          (ml-polled st
+                                                     e
+                                                     (try! (ml-expr-list st body)))))))
              (EBreak [label value]
                      (Ok [Expr Diag]
                          (ml-rewrap e
@@ -2032,10 +2272,21 @@
            (loop (if (>= (load i) n)
                      (break)
                      (do
-                       (push! (mut out)
-                              (match (ml-func st (elem fs (load i)))
-                                (Ok [temporary] temporary)
-                                (Err [temporary] (break :try (Err temporary)))))
+                       (let [f (elem fs (load i))
+                             (mut lowered)
+                               (match (ml-func st f)
+                                 (Ok [temporary] temporary)
+                                 (Err [temporary] (break :try (Err temporary))))]
+                         (when (and (.polls st) (get (load (.entry_polls st)) (load i)))
+                           (let [at (primitive/alloc-stack Expr)]
+                             (store! at
+                                     (mk-expr (EInt 0)
+                                              (.lo f)
+                                              (.hi f)
+                                              (.source f)
+                                              (.ctxt f)))
+                             (set! (.body lowered) (ml-polled st at (.body lowered)))))
+                         (push! (mut out) (load lowered)))
                        (store! i (primitive/iadd (load i) 1)))))
            (Ok [(ptr (ArrayList Func)) Diag] (box-al [Func] a (load out)))))))
 
@@ -2288,6 +2539,15 @@
            (store! (field st origins) (load (field checked mono_origins)))
            (store! (field st answers)
                    (box-al [Func] a (ArrayList::new [Func] a)))
+           (store! (field st polls)
+                   (!= (primitive/cast i64
+                                       (prog-fn-find checked
+                                                     "coil.compiler.metashim.mp-cancel-poll"))
+                       0))
+           (store! (field st entry_polls)
+                   (if (.polls st)
+                       (ml-entry-pollers a checked quals)
+                       (box-al [bool] a (ArrayList::new [bool] a))))
            (let [out (box! a Program (primitive/zeroed Program))]
              (store! (field out annotation_defs)
                      (load (field checked annotation_defs)))
