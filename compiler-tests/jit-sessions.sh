@@ -194,7 +194,7 @@ export -f namespace_file
 given_back_sources() {
   local out=$work/results/given_back_sources proj=$work/gb-project status=0
   rm -rf "$proj"; cp -R "$here/compiler-tests/jit/given_back_sources" "$proj"
-  if ! (cd "$proj" && COIL_NAMESPACE_ROOTS=. CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build app.coil -o "$work/gb-app" --emit-state "$work/gb-app.state" --quiet $JIT_BUILD_FLAGS) > "$out.log" 2>&1; then
+  if ! COIL_NAMESPACE_ROOTS=$proj CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$proj/app.coil" -o "$work/gb-app" --emit-state "$work/gb-app.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
     echo "FAIL given_back_sources: the program does not build: $(grep -m1 error "$out.log")"; return
   fi
   (cd "$proj" && CAP_SECONDS=600 "$cap" "$work/gb-app" "$work/gb-app.state") >> "$out.log" 2>&1 || status=$?
