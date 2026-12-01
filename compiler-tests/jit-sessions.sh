@@ -80,19 +80,23 @@ group() {
   esac
 }
 
+# MODE image: the session writes each state it accepts as an image and
+# reads it back (session.loom: image_roundtrip), its results apart.
 run_one() {
-  local name=$1 g mod host out=$work/results/$1
+  local name=$1 mode=${2:-} tag="" g mod host out
+  [ "$mode" = image ] && tag=.image
+  out=$work/results/$1$tag
   g=$(group "$name")
   mod=$(sed -n 's/^(module \([^)]*\)).*/\1/p' "$fixtures/$name.coil" | head -1)
-  host="$work/host_$name.coil"
+  host="$work/host_$name$tag.coil"
   # A fixture's main may take the host's arguments, and give any integer.
   if grep -q "^(defn main \[(argc" "$fixtures/$name.coil"; then
     printf '(module jit-host.%s)\n(import "%s" :as f0)\n(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64) (cast i64 (f0/main argc argv)))\n' "$name" "$mod" > "$host"
   else
     printf '(module jit-host.%s)\n(import "%s" :as f0)\n(defn main [] (-> i64) (cast i64 (f0/main)))\n' "$name" "$mod" > "$host"
   fi
-  if ! COIL_NAMESPACE_ROOTS="$fixtures" CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$host" -o "$work/host-$name" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
-    echo "FAIL $name: the host does not build: $(grep -m1 error "$out.log")"; return
+  if ! COIL_NAMESPACE_ROOTS="$fixtures" CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$host" -o "$work/host-$name$tag" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL $name$tag: the host does not build: $(grep -m1 error "$out.log")"; return
   fi
   local dir=$coil_root roots="" args=""
   case "$g" in
@@ -103,10 +107,24 @@ run_one() {
   esac
   ( cd "$dir" && if [ -n "$roots" ]; then export COIL_NAMESPACE_ROOTS=$roots; fi
     if [ "$g" = meta-main ]; then export COIL_META_MAIN=1; fi
-    CAP_SECONDS=600 "$cap" "$work/host-$name" $args ) >> "$out.log" 2>&1
+    if [ "$mode" = image ]; then export REWRITE_IMAGE_ROUNDTRIP=1; fi
+    CAP_SECONDS=600 "$cap" "$work/host-$name$tag" $args ) >> "$out.log" 2>&1
   local status=$?
-  if [ $status -eq 0 ]; then echo "ok   $name"; else echo "FAIL $name: exit $status: $(grep -m1 -i 'error\|panic\|assert' "$out.log" | cut -c1-160)"; fi
+  if [ $status -eq 0 ]; then echo "ok   $name$tag"; else echo "FAIL $name$tag: exit $status: $(grep -m1 -i 'error\|panic\|assert' "$out.log" | cut -c1-160)"; fi
 }
+
+# image_roundtrip: sessions whose states are each written as the image a
+# built program's state holds and read back before the next submission:
+# what a session goes on with from a loaded image is what it had.
+image_roundtrip() {
+  local n r failed=""
+  for n in retained_code_state generic_replacement repl_policy retire_definitions const_across_submissions; do
+    r=$(run_one "$n" image)
+    case $r in ok*) ;; *) failed="$failed; $r" ;; esac
+  done
+  if [ -z "$failed" ]; then echo "ok   image_roundtrip"; else echo "FAIL image_roundtrip:${failed#;}"; fi
+}
+export -f image_roundtrip
 export -f run_one group
 export work fixtures rewrite cap coil_root project broken providers here
 
@@ -131,6 +149,10 @@ source_graph() {
 }
 export -f source_graph
 
+# A program that makes a session is built with the compiler's SDK; a
+# compiler run from its build, which has no units of it, checks the SDK
+# with the program, and the state it saves holds the whole compiler's
+# checked program: such a build is given 6 GB.
 # adopted_state is built with --emit-state and run with its state: as it is,
 # with freed memory scribbled over; with the LLVM session; and with the state
 # of another build of the same source, which it must refuse.
@@ -155,7 +177,7 @@ namespace_file() {
   local out=$work/results/namespace_file proj=$work/ns-project status=0
   mkdir -p "$proj"
   cp "$fixtures/namespace_file.coil" "$proj/app.coil"
-  if ! COIL_NAMESPACE_ROOTS=$proj CAP_SECONDS=900 "$cap" "$rewrite" build "$proj/app.coil" -o "$work/ns-app" --emit-state "$work/ns-app.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+  if ! COIL_NAMESPACE_ROOTS=$proj CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$proj/app.coil" -o "$work/ns-app" --emit-state "$work/ns-app.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
     echo "FAIL namespace_file: the program does not build: $(grep -m1 error "$out.log")"; return
   fi
   printf '(module ns.helper)\n(defn value [] (-> i64) 1)\n' > "$proj/helper.coil"
@@ -174,7 +196,7 @@ held_files() {
   mkdir -p "$proj"
   cp "$here/compiler-tests/jit/held_files.coil" "$proj/app.coil"
   printf '(module held.helper)\n(const LIMIT 5)\n' > "$proj/helper.coil"
-  if ! COIL_NAMESPACE_ROOTS=$proj CAP_SECONDS=900 "$cap" "$rewrite" build "$proj/app.coil" -o "$work/held-app" --emit-state "$work/held-app.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+  if ! COIL_NAMESPACE_ROOTS=$proj CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$proj/app.coil" -o "$work/held-app" --emit-state "$work/held-app.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
     echo "FAIL held_files: the program does not build: $(grep -m1 error "$out.log")"; return
   fi
   printf '(module held.helper)\n(const LIMIT 9)\n' > "$proj/helper.coil"
@@ -262,12 +284,12 @@ shipped_unit() {
 }
 export -f shipped_unit
 
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
-    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit) $1 ;;
+    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip) $1 ;;
     safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top) own_one $1 ;;
     *) run_one $1 ;;
   esac

@@ -1,0 +1,812 @@
+;;; Images: a Loom value and all it reaches, written as bytes another process
+;;; reads back as the value, for a state a program built with its state
+;;; (coil build --emit-state) adopts without checking it again.
+;;;
+;;; Writing goes through what loom.region copies values out of a region by:
+;;; each record's evacuator, each list's and map's body, each slot's type's
+;;; evacuator (Kept), with the target image-target, which hands cells and
+;;; slots to this module (region/image-hooks). Everything the value reaches
+;;; is copied into one space, each value once (a forwarding table), whatever
+;;; region or heap it is in, and the copy holds image addresses. What the
+;;; copy holds that is no plain data is listed, by where it is in the image:
+;;; each slot holding an image address (relocated by where the image is
+;;; loaded), each holding one of the runtime's evacuators or an option's or
+;;; result's descriptor (by what it is), each list whose storage's allocator
+;;; is the loading process's, each map whose keys' table is made again (a
+;;; map is written flat, its layers read through: a layer's copier is no
+;;; other process's), each syntax node's hygiene module (interned again).
+;;; Syntax (coil.reader's nodes, which no region holds) is copied by a walk
+;;; of its own. A record's cell has, in place of its evacuator, one that
+;;; says it is the image's: loaded, it is the process's, which no region's
+;;; end copies. Anything else a value holds by pointer is no value of the
+;;; image's, and writing refuses it (region/check-unheld).
+(module loom.image)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+(import "coil.alloc" :as alloc :use [Allocator AllocRequest malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap Entry for-entries scalar-keyops])
+(import "coil.str" :as str)
+(import "coil.reader" :as rd :use [Sexp SexpKind HygModule Diag])
+(import "loom.region" :as region :use [Kept ListBody MapBody Composite])
+
+(extern loom.image.mmap :as "mmap" :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
+(extern loom.image.munmap :as "munmap" :cc (cc/C) [(ptr u8) i64] (-> i32))
+(extern loom.image.memcpy :as "memcpy" :cc (cc/C) [(ptr u8) (ptr u8) i64] (-> (ptr u8)))
+(extern loom.image.memset :as "memset" :cc (cc/C) [(ptr u8) i32 i64] (-> (ptr u8)))
+(extern loom.image.c-free :as "free" :cc (cc/C) [(ptr i8)] (-> void))
+(extern loom.image.getenv :as "getenv" :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(defn ld [(a i64)] (-> i64) (load (primitive/cast (ptr i64) a)))
+(defn st! [(a i64) (v i64)] (-> void) (store! (primitive/cast (ptr i64) a) v))
+
+;;; ---- the runtime's evacuators, by what they are -----------------------------------
+;;; An evacuator word in an image: 0, one of these, or a descriptor's offset
+;;; in the image, shifted, with the descriptor tag.
+(defn ev-pointer [] (-> i64) 1)
+(defn ev-text [] (-> i64) 2)
+(defn ev-list [] (-> i64) 3)
+(defn ev-map [] (-> i64) 4)
+(defn ev-diag [] (-> i64) 5)
+(defn ev-unheld [] (-> i64) 6)
+(defn ev-syntax [] (-> i64) 9)
+(defn descriptor-tag [] (-> i64) 8)
+;;; A keys' table's operations: text's (coil.str) or an integer's.
+(defn ops-text [] (-> i64) 11)
+(defn ops-int [] (-> i64) 12)
+;;; A record's or data type's cell evacuator: its name's offset, shifted,
+;;; with this tag (the Loom compiler exports each under its type's name).
+(defn named-tag [] (-> i64) 10)
+
+(defn text-evacuator [] (-> i64) (region/address-of-fn (primitive/fnptr-of region/evacuate-text)))
+(defn diag-evacuator [] (-> i64) (region/address-of-fn (primitive/fnptr-of region/evacuate-diag)))
+(defn unheld-evacuator [] (-> i64) (region/address-of-fn (primitive/fnptr-of region/check-unheld)))
+(defn syntax-evacuator [] (-> i64) (region/unheld-evacuator [Sexp] (primitive/alloc-static i64)))
+
+;;; ---- writing ----------------------------------------------------------------------
+(defstruct Writer
+  ;; MAPPING the space reserved; BASE where the image starts in it, after
+  ;; its header's words; what is written goes at TOP
+  [(mapping i64) (base i64) (top i64) (limit i64)
+   ;; what each value without a header written was copied to: a syntax
+   ;; node, a list of syntax, a hygiene module, a descriptor (a cell, a
+   ;; list's or map's body, has its copy in its header's forward word)
+   (forward (HashMap i64 i64))
+   ;; the cells whose forward word holds their copy, cleared when the image
+   ;; is written: the process goes on with them
+   (headed (ArrayList i64))
+   ;; texts by where their bytes start, and how many of them were copied
+   (texts (HashMap i64 i64))
+   (text-lens (HashMap i64 i64))
+   ;; which words of the image hold an image address: a bit for each word,
+   ;; in a space of their own (BITS), and how many were marked
+   (bits i64) (data-count i64)
+   ;; where, in the image, each slot of each other kind is
+   (fixed (ArrayList i64))
+   (lists (ArrayList i64))
+   (maps (ArrayList i64))
+   (hmods (ArrayList i64))
+   (max-identity i64) (max-node i64) (max-hyg i64)
+   ;; LOOM_IMAGE_STATS: bytes by what they are
+   (text-bytes i64) (syntax-bytes i64) (cell-bytes i64) (element-bytes i64) (map-bytes i64)
+   (cell-types (HashMap i64 i64))])
+
+(defn writer [] (-> (ptr Writer)) (primitive/alloc-static Writer))
+
+;;; The image's space: one range reserved, used from its start, so what is
+;;; in it keeps its address while it grows.
+(defn reserve-bytes [] (-> i64) 17179869184)
+;;; The space of the bits marking the image's words that hold addresses: a
+;;; bit for each word the image's space has.
+(defn bits-bytes [] (-> i64) (/ (reserve-bytes) 64))
+
+(defn begin! [] (-> void)
+  (let [w (writer)
+        mapping (primitive/cast i64 (loom.image.mmap (primitive/cast (ptr u8) 0) (reserve-bytes) 3 (os/os-pick 0x4022 0x1002 0) -1 0))
+        base (+ mapping (* (header-words) 8))]
+    (when (= mapping -1) (panic "state image: the system refused the image's space"))
+    (store! w (Writer :mapping mapping :base base :top base :limit (+ mapping (reserve-bytes))
+                      :forward (HashMap::new-scalar [i64 i64] (malloc-allocator))
+                      :headed (ArrayList::new [i64] (malloc-allocator))
+                      :bits (primitive/cast i64 (loom.image.mmap (primitive/cast (ptr u8) 0) (bits-bytes) 3 (os/os-pick 0x4022 0x1002 0) -1 0))
+                      :data-count 0
+                      :texts (HashMap::new-scalar [i64 i64] (malloc-allocator))
+                      :text-lens (HashMap::new-scalar [i64 i64] (malloc-allocator))
+                      :fixed (ArrayList::new [i64] (malloc-allocator))
+                      :lists (ArrayList::new [i64] (malloc-allocator))
+                      :maps (ArrayList::new [i64] (malloc-allocator))
+                      :hmods (ArrayList::new [i64] (malloc-allocator))
+                      :max-identity 0 :max-node 0 :max-hyg 0
+                      :text-bytes 0 :syntax-bytes 0 :cell-bytes 0 :element-bytes 0 :map-bytes 0
+                      :cell-types (HashMap::new-scalar [i64 i64] (malloc-allocator))))
+    (store! (region/image-hooks)
+            (region/ImageHooks :cell (region/address-of-fn (primitive/fnptr-of image-cell))
+                               :slot (region/address-of-fn (primitive/fnptr-of image-slot))))
+    (do)))
+
+(defn end! [] (-> void)
+  (let [w (writer)]
+    (store! (region/image-hooks) (region/ImageHooks :cell 0 :slot 0))
+    (HashMap::free! (field w forward))
+    (let [headed (field w headed)
+          n (len (load headed))]
+      (for i (range 0 n) (st! (- (get (load headed) i) 24) 0))
+      (ArrayList::free! headed))
+    (HashMap::free! (field w texts))
+    (HashMap::free! (field w text-lens))
+    (loom.image.munmap (primitive/cast (ptr u8) (.bits (load w))) (bits-bytes))
+    (ArrayList::free! (field w fixed))
+    (ArrayList::free! (field w lists))
+    (ArrayList::free! (field w maps))
+    (ArrayList::free! (field w hmods))
+    (do)))
+
+;;; BYTES of the image's space, aligned to ALIGN, zeroed.
+(defn take! [(bytes i64) (align i64)] (-> i64)
+  (let [w (writer)
+        at (& (+ (.top (load w)) (- align 1)) (- 0 align))
+        end (+ at (if (= bytes 0) 1 bytes))]
+    (when (> end (.limit (load w))) (panic "state image: the state is larger than an image holds"))
+    (store! (field w top) end)
+    at))
+
+(defn in-image? [(address i64)] (-> bool)
+  (let [w (load (writer))] (and (>= address (.base w)) (< address (.top w)))))
+
+(defn offset-of [(address i64)] (-> i64) (- address (.base (load (writer)))))
+
+;;; SLOT, in the image, holds an image address.
+(defn data-slot! [(slot i64)] (-> void)
+  (when (in-image? slot)
+    (let [w (writer)
+          word (/ (offset-of slot) 8)
+          at (+ (.bits (load w)) (* (/ word 64) 8))]
+      (when (!= (& slot 7) 0) (panic "state image: an address is held in a slot not on a word"))
+      (st! at (| (ld at) (<< 1 (& word 63))))
+      (store! (field w data-count) (+ (.data-count (load w)) 1))))
+  (do))
+
+;;; SLOT, in the image, holds the evacuator EV, written as what it is.
+(defn fixed-slot! [(slot i64) (ev i64)] (-> void)
+  (st! slot (evacuator-word ev))
+  (push! (field (writer) fixed) (offset-of slot))
+  (do))
+
+(defn forwarded [(p i64)] (-> i64)
+  (match (get (load (field (writer) forward)) p) (Some [q] q) (None [] 0)))
+
+(defn forward! [(p i64) (q i64)] (-> void)
+  (set! (field (writer) forward) p q)
+  (do))
+
+;;; A cell's copy, kept where a region's end keeps it: its header's forward
+;;; word (no region is ended while an image is written).
+(defn cell-forwarded [(p i64)] (-> i64) (ld (- p 24)))
+
+(defn cell-forward! [(p i64) (q i64)] (-> void)
+  (st! (- p 24) q)
+  (push! (field (writer) headed) p)
+  (do))
+
+(defn note-identity! [(id i64)] (-> void)
+  (let [w (writer)] (when (> id (.max-identity (load w))) (store! (field w max-identity) id)))
+  (do))
+
+;;; The evacuator EV, as the image writes it.
+(defn evacuator-word [(ev i64)] (-> i64)
+  (cond (= ev 0) 0
+        (= (& ev 1) 1) (descriptor-word (- ev 1))
+        (= ev (region/pointer-evacuator)) (ev-pointer)
+        (= ev (text-evacuator)) (ev-text)
+        (= ev (region/list-evacuator)) (ev-list)
+        (= ev (region/map-evacuator)) (ev-map)
+        (= ev (diag-evacuator)) (ev-diag)
+        (= ev (syntax-evacuator)) (ev-syntax)
+        (or (= ev (unheld-evacuator)) (region/unheld-evacuator? ev)) (ev-unheld)
+        :else (panic "state image: a list holds values by value whose type copies them itself, which an image does not carry")))
+
+;;; An option's or result's descriptor at D, copied once, as its offset.
+(defn descriptor-word [(d i64)] (-> i64)
+  (let [known (forwarded d)
+        q (if (!= known 0)
+              known
+              (let [q (take! (primitive/sizeof Composite) 8)
+                    x (load (primitive/cast (ptr Composite) d))]
+                (forward! d q)
+                (store! (primitive/cast (ptr Composite) q) x)
+                (st! (+ q 8) (evacuator-word (.a x)))
+                (st! (+ q 16) (evacuator-word (.b x)))
+                q))]
+    (+ (* (offset-of q) 16) (descriptor-tag))))
+
+;;; A record's cell P of BYTES, copied (loom.region: copy-cell), its
+;;; evacuator written by its type's name.
+(defn image-cell [(p i64) (bytes i64)] (-> i64)
+  (let [q (+ (take! (+ bytes (region/header-bytes)) 8) (region/header-bytes))]
+    (loom.image.memcpy (primitive/cast (ptr u8) (- q 24)) (primitive/cast (ptr u8) (- p 24)) (+ bytes (region/header-bytes)))
+    (st! (- q 24) 0)
+    (note-identity! (region/identity-of p))
+    (cell-forward! p q)
+    (st! (- q 8) (named-word (region/evacuator-of p)))
+    (store! (field (writer) cell-bytes) (+ (.cell-bytes (load (writer))) bytes 24))
+    (let [ev (region/evacuator-of p)
+          had (match (get (load (field (writer) cell-types)) ev) (Some [n] n) (None [] 0))]
+      (set! (field (writer) cell-types) ev (+ had bytes 24)))
+    (push! (field (writer) fixed) (offset-of (- q 8)))
+    q))
+
+;;; The cell evacuator EV, by its type's name (it answers the name asked
+;;; with region/name-query), the name copied once.
+(defn named-word [(ev i64)] (-> i64)
+  (let [known (forwarded ev)
+        q (if (!= known 0)
+              known
+              (let [name (load (primitive/cast (ptr (slice u8)) (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64 i64] i64) (primitive/cast (ptr i8) ev)) 0 (region/name-query))))
+                    q (take! (primitive/sizeof (slice u8)) 8)]
+                (register! name ev)
+                (forward! ev q)
+                (store! (primitive/cast (ptr (slice u8)) q) name)
+                (text-slot q)
+                q))]
+    (+ (* (offset-of q) 16) (named-tag))))
+
+;;; ---- evacuators by name ------------------------------------------------------------
+;;; The cell evacuators this process named, by name: a process that wrote an
+;;; image reads it back without looking them up (a program's own may not be
+;;; exported); another finds each by the name it is exported under.
+(defstruct Registry [(ready bool) (by-name (HashMap (slice u8) i64))])
+(defn registry [] (-> (ptr Registry)) (primitive/alloc-static Registry))
+
+(defn register! [(name (slice u8)) (ev i64)] (-> void)
+  (let [r (registry)]
+    (when (not (.ready (load r)))
+      (store! r (Registry :ready true :by-name (HashMap::new [(slice u8) i64] (malloc-allocator) (str/keyops)))))
+    (set! (field r by-name) name ev))
+  (do))
+
+(extern loom.image.dlsym :as "dlsym" :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+;;; The cell evacuator of the type NAME in this process: one named here, or
+;;; the one exported under the name.
+(defn evacuator-named [(name (slice u8))] (-> i64)
+  (let [r (registry)
+        known (if (.ready (load r)) (match (get (load (field r by-name)) name) (Some [a] a) (None [] 0)) 0)]
+    (if (!= known 0)
+        known
+        (let [prefix (region/evacuator-export-prefix)
+              n (+ (len prefix) (len name))
+              buf (primitive/cast (ptr u8) (alloc/malloc (+ n 1)))]
+          (loom.image.memcpy buf (data prefix) (len prefix))
+          (loom.image.memcpy (primitive/index buf (len prefix)) (data name) (len name))
+          (store! (primitive/index buf n) (primitive/cast u8 0))
+          (let [at (primitive/cast i64 (loom.image.dlsym (primitive/cast (ptr i8) (os/os-pick 0 -2 0)) (primitive/cast (ptr i8) buf)))]
+            (loom.image.c-free (primitive/cast (ptr i8) buf))
+            (when (= at 0) (panic "state image: the state holds a value of a type this program does not have"))
+            (register! name at)
+            at)))))
+
+;;; The slot SLOT, of evacuator EV, copied into the image.
+(defn image-slot [(ev i64) (slot i64)] (-> i64)
+  (cond (= ev 0) 0
+        (= ev (syntax-evacuator)) (do (syntax-slot slot) 0)
+        (= ev (region/pointer-evacuator)) (do (pointer-slot slot) 0)
+        (= ev (text-evacuator)) (do (text-slot slot) 0)
+        (= ev (diag-evacuator)) (do (text-slot (primitive/cast i64 (field (primitive/cast (ptr Diag) slot) msg))) 0)
+        (= (& ev 1) 1)
+          (let [d (load (primitive/cast (ptr Composite) (- ev 1)))]
+            (if (= (.kind d) (region/composite-option))
+                (if (region/some? slot) (image-slot (.a d) (+ slot (.oa d))) 0)
+                (if (region/ok? slot) (image-slot (.a d) (+ slot (.oa d))) (image-slot (.b d) (+ slot (.ob d))))))
+        ;; a value held by value whose type copies its own fields, or a raw
+        ;; pointer's check: its own function, into the image
+        :else (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64 i64] i64) (primitive/cast (ptr i8) ev))
+                                  slot (region/image-target))))
+
+;;; A pointer to a record's cell, a list's body or a map's.
+(defn pointer-slot [(slot i64)] (-> void)
+  (let [p (ld slot)]
+    (when (!= p 0)
+      (let [known (cell-forwarded p)
+            q (if (!= known 0)
+                  known
+                  (let [ev (region/evacuator-of p)]
+                    (cond (= ev (region/list-evacuator)) (list-body p)
+                          (= ev (region/map-evacuator)) (map-body p)
+                          :else (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64 i64] i64) (primitive/cast (ptr i8) ev))
+                                                    p (region/image-target)))))]
+        (st! slot q)
+        (data-slot! slot)))
+    (do)))
+
+;;; Text: its bytes, copied once for each place they start.
+(defn text-slot [(slot i64)] (-> void)
+  (let [p (ld slot)
+        n (ld (+ slot 8))]
+    (if (or (= n 0) (= p 0))
+        (do (st! slot 0) (st! (+ slot 8) 0))
+        (let [w (writer)
+              seen (match (get (load (field w texts)) p) (Some [q] q) (None [] 0))
+              had (match (get (load (field w text-lens)) p) (Some [k] k) (None [] 0))
+              q (if (and (!= seen 0) (>= had n))
+                    seen
+                    (let [q (take! n 1)]
+                      (store! (field w text-bytes) (+ (.text-bytes (load w)) n))
+                      (loom.image.memcpy (primitive/cast (ptr u8) q) (primitive/cast (ptr u8) p) n)
+                      (when (> n had)
+                        (set! (field w texts) p q)
+                        (set! (field w text-lens) p n))
+                      q))]
+          (st! slot q)
+          (data-slot! slot)))
+    (do)))
+
+;;; A list's body at P: its cell, and its elements' storage, its elements
+;;; each copied by the list's element evacuator.
+(defn list-body [(p i64)] (-> i64)
+  (let [q (+ (take! (+ (region/list-body-bytes) (region/header-bytes)) 8) (region/header-bytes))]
+    (loom.image.memcpy (primitive/cast (ptr u8) (- q 24)) (primitive/cast (ptr u8) (- p 24)) (+ (region/list-body-bytes) (region/header-bytes)))
+    (st! (- q 24) 0)
+    (note-identity! (region/identity-of p))
+    (cell-forward! p q)
+    (fixed-slot! (- q 8) (region/list-evacuator))
+    (let [b (primitive/cast (ptr (ListBody u8)) q)
+          ev (.element (load b))
+          size (.size (load b))
+          n (.len (load (field b items)))]
+      (copy-elements! (field b items) n size)
+      (fixed-slot! (primitive/cast i64 (field b element)) ev)
+      (when (!= ev 0)
+        (let [data (primitive/cast i64 (.data (load (field b items))))]
+          (for i (range 0 n) (image-slot ev (+ data (* i size))))))
+      q)))
+
+;;; The storage of the list A (N elements of SIZE bytes, the list's own),
+;;; copied, the list's allocator the loading process's.
+(defn copy-elements! [(a (ptr (ArrayList u8))) (n i64) (size i64)] (-> void)
+  (let [old (primitive/cast i64 (.data (load a)))
+        buf (if (= n 0) 0 (take! (* n size) 8))]
+    (store! (field (writer) element-bytes) (+ (.element-bytes (load (writer))) (* n size)))
+    (when (> n 0) (loom.image.memcpy (primitive/cast (ptr u8) buf) (primitive/cast (ptr u8) old) (* n size)))
+    (store! (field a data) (primitive/cast (ptr u8) buf))
+    (store! (field a cap) n)
+    (loom.image.memset (primitive/cast (ptr u8) (field a alc)) 0 (primitive/sizeof (dyn Allocator)))
+    (when (> n 0) (data-slot! (primitive/cast i64 (field a data))))
+    (push! (field (writer) lists) (offset-of (primitive/cast i64 (field a alc))))
+    (do)))
+
+;;; ---- maps --------------------------------------------------------------------------
+;;; A map's body at P, written flat: every key it reads through its layers,
+;;; each to its value, in a values list of its own; the keys as a table of
+;;; (key, index) entries (text keys copied), made a table again when loaded.
+(defstruct KeyEntry [(key i64) (len i64) (index i64)])
+
+(defn map-body [(p i64)] (-> i64)
+  (let [q (+ (take! (+ (region/map-body-bytes) (region/header-bytes)) 8) (region/header-bytes))]
+    (loom.image.memcpy (primitive/cast (ptr u8) (- q 24)) (primitive/cast (ptr u8) (- p 24)) (+ (region/map-body-bytes) (region/header-bytes)))
+    (st! (- q 24) 0)
+    (note-identity! (region/identity-of p))
+    (cell-forward! p q)
+    (fixed-slot! (- q 8) (region/map-evacuator))
+    (let [text-keys (.text-keys (load (primitive/cast (ptr (MapBody i64 u8)) p)))
+          syntax-keys (.syntax-keys (load (primitive/cast (ptr (MapBody i64 u8)) p)))
+          (mut keys) (ArrayList::new [KeyEntry] (malloc-allocator))
+          (mut values) (ArrayList::new [i64] (malloc-allocator))]
+      ;; every key the map reads, each once, with where its value is
+      (if text-keys
+          (gather-text! p (mut keys) (mut values))
+          (gather-int! p (mut keys) (mut values)))
+      (let [top-values (.values (load (primitive/cast (ptr (MapBody i64 u8)) p)))
+            ev (.element (load top-values))
+            size (.size (load top-values))
+            n (len keys)
+            ;; the values, in a list body of their own
+            vq (+ (take! (+ (region/list-body-bytes) (region/header-bytes)) 8) (region/header-bytes))
+            vb (primitive/cast (ptr (ListBody u8)) vq)
+            buf (if (= n 0) 0 (take! (* n size) 8))]
+        (loom.image.memcpy (primitive/cast (ptr u8) (- vq 24)) (primitive/cast (ptr u8) (- (primitive/cast i64 top-values) 24)) (+ (region/list-body-bytes) (region/header-bytes)))
+        (st! (- vq 24) 0)
+        (fixed-slot! (- vq 8) (region/list-evacuator))
+        (for i (range 0 n)
+          (loom.image.memcpy (primitive/cast (ptr u8) (+ buf (* i size))) (primitive/cast (ptr u8) (get values i)) size))
+        (store! (field (field vb items) data) (primitive/cast (ptr u8) buf))
+        (store! (field (field vb items) len) n)
+        (store! (field (field vb items) cap) n)
+        (loom.image.memset (primitive/cast (ptr u8) (field (field vb items) alc)) 0 (primitive/sizeof (dyn Allocator)))
+        (when (> n 0) (data-slot! (primitive/cast i64 (field (field vb items) data))))
+        (push! (field (writer) lists) (offset-of (primitive/cast i64 (field (field vb items) alc))))
+        (fixed-slot! (primitive/cast i64 (field vb element)) ev)
+        (when (!= ev 0) (for i (range 0 n) (image-slot ev (+ buf (* i size)))))
+        ;; the body: its values that list, no layer under it, nothing to copy
+        (let [b (primitive/cast (ptr (MapBody i64 u8)) q)
+              table (take! (* (if (= n 0) 1 n) (primitive/sizeof KeyEntry)) 8)]
+          (store! (field b values) (primitive/cast (ptr (ListBody u8)) vq))
+          (data-slot! (primitive/cast i64 (field b values)))
+          (store! (field b parent) 0)
+          (store! (field b copier) 0)
+          (cond
+            ;; text keys hash by their bytes and integers by theirs: the table,
+            ;; laid out as the map's own code lays it out, is the loaded map's
+            text-keys (text-table! b keys)
+            (not syntax-keys) (int-table! b keys)
+            ;; a node's key is its address, which the loading process changes:
+            ;; the entries, and the table made again (rebuild-keys!)
+            :else
+              (do
+                (loom.image.memset (primitive/cast (ptr u8) (field b keys)) 0 (primitive/sizeof (HashMap i64 i64)))
+                (for i (range 0 n)
+                  (let [e (primitive/cast (ptr KeyEntry) (+ table (* i (primitive/sizeof KeyEntry))))
+                        k (get keys i)]
+                    (store! e (KeyEntry :key (.key k) :len (.len k) :index i))
+                    (syntax-slot (primitive/cast i64 (field e key)))))
+                (st! (primitive/cast i64 (field b keys)) table)
+                (st! (+ (primitive/cast i64 (field b keys)) 8) n)
+                (data-slot! (primitive/cast i64 (field b keys)))
+                (push! (field (writer) maps) (offset-of q))))))
+      (ArrayList::free! (mut keys))
+      (ArrayList::free! (mut values))
+      q)))
+
+;;; The keys' table of the map body B, of text KEYS (each to its index):
+;;; made by the map's own code, its slots copied, each key's text with them.
+(defn text-table! [(b (ptr (MapBody i64 u8))) (keys (ptr (ArrayList KeyEntry)))] (-> void)
+  (let [(mut t) (HashMap::new [(slice u8) i64] (malloc-allocator) (str/keyops))
+        n (len (load keys))]
+    (for i (range 0 n)
+      (let [k (get (load keys) i)]
+        (set! (mut t) (slice::new (primitive/cast (ptr u8) (.key k)) (.len k)) i)))
+    (let [cap (.cap t)
+          size (primitive/sizeof (Entry (slice u8) i64))
+          slots (if (= cap 0) 0 (take! (* cap size) 8))
+          h (primitive/cast (ptr (HashMap (slice u8) i64)) (field b keys))]
+      (when (> cap 0) (loom.image.memcpy (primitive/cast (ptr u8) slots) (primitive/cast (ptr u8) (.slots t)) (* cap size)))
+      (for i (range 0 cap)
+        (let [e (primitive/cast (ptr (Entry (slice u8) i64)) (+ slots (* i size)))]
+          ;; the table's key is its own copy, let go with it: the source
+          ;; map's key (the entry's value is its index) is the one copied,
+          ;; as every text is, once for each place it starts
+          (if (= (.state (load e)) 1)
+              (let [k (get (load keys) (.val (load e)))]
+                (store! (field e key) (slice::new (primitive/cast (ptr u8) (.key k)) (.len k)))
+                (text-slot (primitive/cast i64 (field e key))))
+              (store! (field e key) (slice::new (primitive/cast (ptr u8) 0) 0)))))
+      (table-header! (primitive/cast i64 h) slots cap (.len t) (ops-text))
+      (HashMap::free! (mut t))))
+  (do))
+
+;;; As text-table!, for integer keys.
+(defn int-table! [(b (ptr (MapBody i64 u8))) (keys (ptr (ArrayList KeyEntry)))] (-> void)
+  (let [(mut t) (HashMap::new-scalar [i64 i64] (malloc-allocator))
+        n (len (load keys))]
+    (for i (range 0 n) (set! (mut t) (.key (get (load keys) i)) i))
+    (let [cap (.cap t)
+          size (primitive/sizeof (Entry i64 i64))
+          slots (if (= cap 0) 0 (take! (* cap size) 8))]
+      (when (> cap 0) (loom.image.memcpy (primitive/cast (ptr u8) slots) (primitive/cast (ptr u8) (.slots t)) (* cap size)))
+      (table-header! (primitive/cast i64 (field b keys)) slots cap (.len t) (ops-int))
+      (HashMap::free! (mut t))))
+  (do))
+
+;;; The keys' table H: its slots at SLOTS (the image's), CAP of them, LEN keys,
+;;; no tombstones, its allocator and key operations the loading process's.
+(defn table-header! [(h i64) (slots i64) (cap i64) (count i64) (ops i64)] (-> void)
+  (let [m (primitive/cast (ptr (HashMap i64 i64)) h)]
+    (loom.image.memset (primitive/cast (ptr u8) h) 0 (primitive/sizeof (HashMap i64 i64)))
+    (store! (field m slots) (primitive/cast (ptr (Entry i64 i64)) slots))
+    (store! (field m cap) cap)
+    (store! (field m len) count)
+    (store! (field m tombs) 0)
+    (when (!= slots 0) (data-slot! (primitive/cast i64 (field m slots))))
+    (push! (field (writer) lists) (offset-of (primitive/cast i64 (field m alc))))
+    (st! (primitive/cast i64 (field m ops)) ops)
+    (push! (field (writer) fixed) (offset-of (primitive/cast i64 (field m ops)))))
+  (do))
+
+;;; The text keys map body P reads through its layers, each once, the
+;;; topmost's value (by where it is); one a layer removed is none.
+(defn gather-text! [(p i64) (keys (ptr (ArrayList KeyEntry))) (values (ptr (ArrayList i64)))] (-> void)
+  (let [(mut seen) (HashMap::new [(slice u8) i64] (malloc-allocator) (str/keyops))
+        (mut at) p]
+    (while (!= (load at) 0)
+      (let [b (primitive/cast (ptr (MapBody (slice u8) u8)) (load at))
+            vals (.values (load b))]
+        (for-entries [k v (field b keys)]
+          (when (not (contains? (load (mut seen)) (load k)))
+            (set! (mut seen) (load k) 1)
+            (when (>= (load v) 0)
+              (push! keys (KeyEntry :key (primitive/cast i64 (data (load k))) :len (len (load k)) :index 0))
+              (push! values (+ (primitive/cast i64 (.data (load (field vals items)))) (* (load v) (.size (load vals))))))))
+        (set! at (.parent (load b)))))
+    (HashMap::free! (mut seen))
+    (do)))
+
+(defn gather-int! [(p i64) (keys (ptr (ArrayList KeyEntry))) (values (ptr (ArrayList i64)))] (-> void)
+  (let [(mut seen) (HashMap::new-scalar [i64 i64] (malloc-allocator))
+        (mut at) p]
+    (while (!= (load at) 0)
+      (let [b (primitive/cast (ptr (MapBody i64 u8)) (load at))
+            vals (.values (load b))]
+        (for-entries [k v (field b keys)]
+          (when (not (contains? (load (mut seen)) (load k)))
+            (set! (mut seen) (load k) 1)
+            (when (>= (load v) 0)
+              (push! keys (KeyEntry :key (load k) :len 0 :index 0))
+              (push! values (+ (primitive/cast i64 (.data (load (field vals items)))) (* (load v) (.size (load vals))))))))
+        (set! at (.parent (load b)))))
+    (HashMap::free! (mut seen))
+    (do)))
+
+;;; ---- syntax -------------------------------------------------------------------------
+;;; A pointer to a syntax node: the node copied once, and what it holds.
+(defn syntax-slot [(slot i64)] (-> void)
+  (let [p (ld slot)]
+    (when (!= p 0)
+      (let [known (forwarded p)
+            q (if (!= known 0)
+                  known
+                  (let [q (take! (primitive/sizeof Sexp) 8)]
+                    (store! (field (writer) syntax-bytes) (+ (.syntax-bytes (load (writer))) (primitive/sizeof Sexp)))
+                    (loom.image.memcpy (primitive/cast (ptr u8) q) (primitive/cast (ptr u8) p) (primitive/sizeof Sexp))
+                    (forward! p q)
+                    (syntax-node! q)
+                    q))]
+        (st! slot q)
+        (data-slot! slot)))
+    (do)))
+
+;;; The node copied to Q (one of its own, or an item of a list's storage):
+;;; its text or items, and its hygiene module.
+(defn syntax-node! [(q i64)] (-> void)
+  (let [s (primitive/cast (ptr Sexp) q)
+        w (writer)]
+    (when (> (.node-id (load s)) (.max-node (load w))) (store! (field w max-node) (.node-id (load s))))
+    (when (> (.hyg (load s)) (.max-hyg (load w))) (store! (field w max-hyg) (.hyg (load s))))
+    (hmod-slot (primitive/cast i64 (field s hmod)))
+    (match (.kind (load s))
+      (rd/KSym [_] (text-slot (payload s)))
+      (rd/KKw [_] (text-slot (payload s)))
+      (rd/KStr [_] (text-slot (payload s)))
+      (rd/KCStr [_] (text-slot (payload s)))
+      (rd/KList [_] (items-slot (payload s)))
+      (rd/KVec [_] (items-slot (payload s)))
+      (rd/KView [_] (panic "state image: syntax holds a view of a list, which only a running metaprogram has"))
+      (rd/KSeg [_] (panic "state image: syntax holds a joined list, which only a running metaprogram has"))
+      (_ 0))
+    (do)))
+
+;;; Where a node's kind's payload is: after its tag's word.
+(defn payload [(s (ptr Sexp))] (-> i64) (+ (primitive/cast i64 (field s kind)) 8))
+
+;;; A pointer to a node's list of items: the list copied once, its storage
+;;; with it, each item a node there.
+(defn items-slot [(slot i64)] (-> void)
+  (let [p (ld slot)]
+    (when (!= p 0)
+      (let [known (forwarded p)
+            q (if (!= known 0)
+                  known
+                  (let [q (take! (primitive/sizeof (ArrayList Sexp)) 8)
+                        a (primitive/cast (ptr (ArrayList u8)) q)
+                        n (.len (load (primitive/cast (ptr (ArrayList Sexp)) p)))]
+                    (loom.image.memcpy (primitive/cast (ptr u8) q) (primitive/cast (ptr u8) p) (primitive/sizeof (ArrayList Sexp)))
+                    (forward! p q)
+                    (copy-elements! a n (primitive/sizeof Sexp))
+                    (let [data (primitive/cast i64 (.data (load a)))]
+                      (for i (range 0 n) (syntax-node! (+ data (* i (primitive/sizeof Sexp))))))
+                    q))]
+        (st! slot q)
+        (data-slot! slot)))
+    (do)))
+
+;;; A node's hygiene module: copied with its name, interned again when
+;;; loaded.
+(defn hmod-slot [(slot i64)] (-> void)
+  (let [p (ld slot)]
+    (when (!= p 0)
+      (let [known (forwarded p)
+            q (if (!= known 0)
+                  known
+                  (let [q (take! (primitive/sizeof HygModule) 8)]
+                    (loom.image.memcpy (primitive/cast (ptr u8) q) (primitive/cast (ptr u8) p) (primitive/sizeof HygModule))
+                    (forward! p q)
+                    (text-slot (primitive/cast i64 (field (primitive/cast (ptr HygModule) q) name)))
+                    q))]
+        (st! slot q)
+        (data-slot! slot)
+        (push! (field (writer) hmods) (offset-of slot))))
+    (do)))
+
+;;; ---- the image's bytes -----------------------------------------------------------------
+;;; A header of words: the magic number, the version, the image's size and
+;;; the root's offset, the four counters, then the count of each table;
+;;; the image; each table's offsets.
+(defn magic [] (-> i64) 0x31474d494c494f43)
+(defn version [] (-> i64) 2)
+(defn header-words [] (-> i64) 13)
+
+;;; V, and what it reaches, as an image's bytes: the space it was written
+;;; in, its header before it and its tables after (the caller lets it go
+;;; with free-bytes).
+(defn save [(T Kept)] [(v T)] (-> (slice u8))
+  (begin!)
+  (let [w (writer)
+        root (take! (primitive/sizeof T) 8)]
+    (store! (primitive/cast (ptr T) root) v)
+    (image-slot (region/evacuator-for [T]) root)
+    (when (!= (primitive/cast i64 (loom.image.getenv c"LOOM_IMAGE_STATS")) 0)
+      (let [x (load w)]
+        (eprintln "image: {} bytes: texts {} syntax nodes {} cells {} list storage {}; {} data relocations, {} lists, {} maps"
+                  (- (.top x) (.base x)) (.text-bytes x) (.syntax-bytes x) (.cell-bytes x) (.element-bytes x)
+                  (.data-count x) (len (.lists x)) (len (.maps x)))
+        (for-entries [ev n (field w cell-types)]
+          (when (> (load n) 1000000)
+            (let [name (load (primitive/cast (ptr (slice u8)) (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64 i64] i64) (primitive/cast (ptr i8) (load ev))) 0 (region/name-query))))]
+              (eprintln "  cells of {}: {} bytes" name (load n)))))))
+    (let [x (load w)
+          ;; the image's size, a whole number of words, and the words of the
+          ;; bits marking those that hold addresses
+          size (- (& (+ (.top x) 7) -8) (.base x))
+          bit-words (/ (+ (/ size 8) 63) 64)
+          tables (+ bit-words (len (.fixed x)) (len (.lists x)) (len (.maps x)) (len (.hmods x)))
+          ;; the tables after the image, a word each, where its space goes on
+          at (take! (* tables 8) 8)
+          total (- (+ at (* tables 8)) (.mapping x))
+          out (.mapping x)]
+      (when (!= at (+ (.base x) size)) (panic "state image: the image's tables are not where its size ends"))
+      ;; every image address in the image as its offset
+      (relocate-marked! (.base x) (.bits x) bit-words (- 0 (.base x)))
+      (st! out (magic))
+      (st! (+ out 8) (version))
+      (st! (+ out 16) size)
+      (st! (+ out 24) (- root (.base x)))
+      (st! (+ out 32) (.max-identity x))
+      (st! (+ out 40) (.max-node x))
+      (st! (+ out 48) (.max-hyg x))
+      (st! (+ out 56) bit-words)
+      (st! (+ out 64) (len (.fixed x)))
+      (st! (+ out 72) (len (.lists x)))
+      (st! (+ out 80) (len (.maps x)))
+      (st! (+ out 88) (len (.hmods x)))
+      (st! (+ out 96) 0)
+      (loom.image.memcpy (primitive/cast (ptr u8) at) (primitive/cast (ptr u8) (.bits x)) (* bit-words 8))
+      (let [at (+ at (* bit-words 8))
+            at (put-offsets! at (field w fixed))
+            at (put-offsets! at (field w lists))
+            at (put-offsets! at (field w maps))]
+        (put-offsets! at (field w hmods)))
+      (end!)
+      (slice::new (primitive/cast (ptr u8) out) total))))
+
+;;; The image at BASE, each word BITS marks (N words of bits) holding an
+;;; image address, BY added to each: made offsets when it is written, the
+;;; addresses they are where it is loaded.
+(defn relocate-marked! [(base i64) (bits i64) (n i64) (by i64)] (-> void)
+  (for i (range 0 n)
+    (let [(mut m) (ld (+ bits (* i 8)))]
+      (while (!= (load m) 0)
+        (let [slot (+ base (* (+ (* i 64) (primitive/ctz (load m))) 8))]
+          (st! slot (+ (ld slot) by))
+          (set! m (& (load m) (- (load m) 1)))))))
+  (do))
+
+;;; The offsets XS at AT, each a word; where the next words go.
+(defn put-offsets! [(at i64) (xs (ptr (ArrayList i64)))] (-> i64)
+  (let [n (len (load xs))]
+    (for i (range 0 n) (st! (+ at (* i 8)) (get (load xs) i)))
+    (+ at (* n 8))))
+
+(defn free-bytes [(bytes (slice u8))] (-> void)
+  (loom.image.munmap (data bytes) (reserve-bytes))
+  (do))
+
+;;; ---- loading ---------------------------------------------------------------------------
+;;; What the last image loaded held of the hygiene marks: the largest, which
+;;; a mark made after it must pass.
+(defn loaded-hyg-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+
+;;; Whether BYTES are an image this runtime reads.
+(defn image? [(bytes (slice u8))] (-> bool)
+  (and (>= (len bytes) (* (header-words) 8))
+       (= (ld (primitive/cast i64 (data bytes))) (magic))
+       (= (ld (+ (primitive/cast i64 (data bytes)) 8)) (version))))
+
+;;; The value of type T the image BYTES holds, its memory the process's
+;;; for good (region/image-range!).
+(defn load-image [(T Kept)] [(bytes (slice u8))] (-> T)
+  (when (not (image? bytes)) (panic "state image: the bytes are no image this runtime reads"))
+  (let [in (primitive/cast i64 (data bytes))
+        size (ld (+ in 16))
+        root (ld (+ in 24))
+        n-data (ld (+ in 56))
+        n-fixed (ld (+ in 64))
+        n-lists (ld (+ in 72))
+        n-maps (ld (+ in 80))
+        n-hmods (ld (+ in 88))
+        base (primitive/cast i64 (alloc/malloc (if (= size 0) 8 size)))
+        tables (+ in (* (header-words) 8) size)]
+    (loom.image.memcpy (primitive/cast (ptr u8) base) (primitive/cast (ptr u8) (+ in (* (header-words) 8))) size)
+    (region/image-range! base (+ base size))
+    (let [(mut at) tables]
+      ;; image addresses where the image is now
+      (relocate-marked! base (load at) n-data base)
+      (set! at (+ (load at) (* n-data 8)))
+      ;; the runtime's evacuators, and descriptors made again
+      (for i (range 0 n-fixed) (let [off (ld (load at))] (st! (+ base off) (loaded-evacuator base (ld (+ base off))))) (set! at (+ (load at) 8)))
+      ;; each list's and table's storage the process's: the image's, kept,
+      ;; until it grows
+      (for i (range 0 n-lists)
+        (let [off (ld (load at))]
+          (store! (primitive/cast (ptr (dyn Allocator)) (+ base off)) (image-allocator))
+          (set! at (+ (load at) 8))))
+      ;; each map's keys made a table again
+      (for i (range 0 n-maps) (let [off (ld (load at))] (rebuild-keys! (+ base off)) (set! at (+ (load at) 8))))
+      ;; each node's hygiene module interned again
+      (for i (range 0 n-hmods)
+        (let [slot (+ base (ld (load at)))
+              m (primitive/cast (ptr HygModule) (ld slot))]
+          (st! slot (primitive/cast i64 (rd/hmod-intern (.name (load m)))))
+          (set! at (+ (load at) 8)))))
+    ;; what is made from now on is past what the image holds
+    (region/identities-past! (ld (+ in 32)))
+    (let [c (rd/node-id-cell)] (when (< (.n (load c)) (ld (+ in 40))) (store! (field c n) (ld (+ in 40)))))
+    (store! (loaded-hyg-cell) (ld (+ in 48)))
+    (load (primitive/cast (ptr T) (+ base root)))))
+
+;;; The evacuator WORD, as the image wrote it, in this process.
+(defn loaded-evacuator [(base i64) (word i64)] (-> i64)
+  (cond (= word 0) 0
+        (= (& word 15) (descriptor-tag))
+          (let [d (+ base (/ word 16))
+                x (load (primitive/cast (ptr Composite) d))]
+            (region/composite (.kind x) (loaded-evacuator base (.a x)) (loaded-evacuator base (.b x)) (.oa x) (.ob x)))
+        (= word (ev-pointer)) (region/pointer-evacuator)
+        (= word (ev-text)) (text-evacuator)
+        (= word (ev-list)) (region/list-evacuator)
+        (= word (ev-map)) (region/map-evacuator)
+        (= word (ev-diag)) (diag-evacuator)
+        (= word (ev-unheld)) (unheld-evacuator)
+        (= word (ev-syntax)) (syntax-evacuator)
+        (= word (ops-text)) (primitive/cast i64 (str/keyops))
+        (= word (ops-int)) (primitive/cast i64 (scalar-keyops [i64]))
+        (= (& word 15) (named-tag)) (evacuator-named (load (primitive/cast (ptr (slice u8)) (+ base (/ word 16)))))
+        :else (panic "state image: an evacuator this runtime does not have")))
+
+;;; The keys of the syntax-keyed map body at Q, written as entries (each a
+;;; node's copy, by address, and its value's index), made its table: a
+;;; node's address is the loading process's.
+(defn rebuild-keys! [(q i64)] (-> void)
+  (let [slot (primitive/cast i64 (field (primitive/cast (ptr (MapBody i64 u8)) q) keys))
+        table (ld slot)
+        n (ld (+ slot 8))
+        (mut keys) (HashMap::new-scalar [i64 i64] (malloc-allocator))]
+    (for i (range 0 n)
+      (let [e (load (primitive/cast (ptr KeyEntry) (+ table (* i (primitive/sizeof KeyEntry)))))]
+        (set! (mut keys) (.key e) (.index e))))
+    (store! (field (primitive/cast (ptr (MapBody i64 u8)) q) keys) keys))
+  (do))
+
+;;; ---- the image's storage as a list's --------------------------------------------------
+;;; A list loaded from an image keeps its storage there until it grows, when
+;;; it moves to the process heap; storage in the image is never given back.
+(defstruct ImageAllocator [])
+(defn image-allocator-state [] (-> (ptr ImageAllocator)) (primitive/alloc-static ImageAllocator))
+(defn image-allocator [] (-> (dyn Allocator)) (primitive/make-dyn Allocator (image-allocator-state)))
+
+(impl Allocator ImageAllocator
+  (allocate [(self (ptr ImageAllocator)) (request (ref AllocRequest))] (-> (Option (ptr i8)))
+    (alloc/allocate (malloc-allocator) request))
+  (resize [(self (ptr ImageAllocator)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> bool)
+    false)
+  (remap [(self (ptr ImageAllocator)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))]
+         (-> (Option (ptr i8)))
+    (match (alloc/allocate (malloc-allocator) new)
+      (Some [p]
+            (let [o (load (field old bytes))
+                  n (load (field new bytes))]
+              (loom.image.memcpy (primitive/cast (ptr u8) p) (primitive/cast (ptr u8) memory) (if (< o n) o n))
+              (when (not (region/in-image? (primitive/cast i64 memory))) (loom.image.c-free memory))
+              (Some p)))
+      (None [] (None))))
+  (deallocate [(self (ptr ImageAllocator)) (memory (ptr i8)) (request (ref AllocRequest))] (-> i64)
+    (when (not (region/in-image? (primitive/cast i64 memory))) (loom.image.c-free memory))
+    0))
