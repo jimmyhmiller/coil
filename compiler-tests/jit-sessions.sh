@@ -220,12 +220,36 @@ jit_expose() {
 }
 export -f jit_expose
 
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files safety_prelude checker_reports refutable_default}
+# A program that imports coil.jit, built by this compiler installed as a
+# toolchain is (<prefix>/bin/coil beside <prefix>/lib/coil: stdlib, the SDK
+# and the prelude), and invoked as bin/coil from the prefix: its first build
+# makes the shipped coil.jit unit and links it, and the unit's interface
+# must read back. The interface of a Loom module's several impls at one place
+# was written twice, and its full names refused as dotted; the unit's build
+# ran bin/coil from the SDK's directory.
+shipped_unit() {
+  local out=$work/results/shipped_unit prefix=$work/shipped status=0
+  mkdir -p "$prefix/bin" "$prefix/lib/coil"
+  cp "$rewrite" "$prefix/bin/coil"
+  ln -s "$coil_root/src/stdlib" "$prefix/lib/coil/stdlib"
+  ln -s "$coil_root/src/compiler" "$prefix/lib/coil/compiler"
+  ln -s "$coil_root/src/declarative" "$prefix/lib/coil/declarative"
+  cp "$coil_root/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
+  cp "$fixtures/repl_const_eval.coil" "$prefix/host.coil"
+  (cd "$prefix" && CAP_MB=6144 CAP_SECONDS=900 "$cap" bin/coil build host.coil -o host $JIT_BUILD_FLAGS) > "$out.log" 2>&1 || status=1
+  grep -q "could not build the coil.jit unit" "$out.log" && status=2
+  ls "$prefix"/lib/coil/units/*/*/*/interface.coil > /dev/null 2>&1 || status=3
+  [ $status = 0 ] && { (cd / && CAP_SECONDS=600 "$cap" "$prefix/host") >> "$out.log" 2>&1 || status=4; }
+  if [ $status -eq 0 ]; then echo "ok   shipped_unit"; else echo "FAIL shipped_unit: step $status: $(grep -m1 -e error -e 'could not' "$out.log")"; fi
+}
+export -f shipped_unit
+
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_') jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
-    source_graph|adopted_state|namespace_file|jit_expose|held_files) $1 ;;
+    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit) $1 ;;
     safety_prelude|checker_reports|refutable_default) own_one $1 ;;
     *) run_one $1 ;;
   esac
