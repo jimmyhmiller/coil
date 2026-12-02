@@ -18,6 +18,8 @@ COIL and run:
   - variadic, results, passing: calls, several results, arguments;
   - cir-interp, direct: CIR's reference interpreter (made from cir.ops), and
     hand-built functions compiled straight from CIR;
+  - optimized: hand-built functions through the optimizer (level 2), each run
+    and, on AArch64, its code checked for what the optimizer must leave out;
   - cir-fuzz: COUNT random CIR functions, compiled straight from CIR, against
     that interpreter;
   - fuzz: COUNT random graphs through the whole pipeline, in chunks under a
@@ -43,7 +45,7 @@ import project_config  # noqa: E402
 
 SOURCES = ROOT / "src" / "declarative"
 CHUNK = 250
-SINGLES = ["rules", "toy", "variadic", "results", "passing", "cir-interp", "direct"]
+SINGLES = ["rules", "toy", "variadic", "results", "passing", "cir-interp", "direct", "optimized"]
 
 
 def fail(message: str) -> None:
