@@ -277,7 +277,10 @@ export -f held_files
 # reference answers them (generics, defs, consts, parameters, written types).
 # trait_given_back: a trait declared again in a submission whose module the
 # transforms give back has its new methods alone (live-coil's
-# trait-obj-list-signature).
+# trait-obj-list-signature). edits_kept: what a session keeps of a
+# function defined again and of a struct laid out anew, over and over, in a
+# program with live's transform, within live's soak budgets (on macOS,
+# which it reads the process's resident size from).
 own_one() {
   local name=$1 out=$work/results/$1
   if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/compiler-tests/jit/$name.coil" -o "$work/own-$name" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
@@ -345,16 +348,18 @@ export -f shipped_unit
 
 # scratch_footprint reads macOS's process footprint (proc_pid_rusage) to
 # see malloc's large-block cache given back: it runs on macOS only, as the
-# reference's harness runs it.
+# reference's harness runs it. So does edits_kept, which reads the resident
+# size the same way.
 macos_only=
-[ "$(uname)" = Darwin ] || macos_only='^scratch_footprint$'
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called}
+macos_own=edits_kept
+[ "$(uname)" = Darwin ] || { macos_only='^scratch_footprint$'; macos_own=; }
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called $macos_own}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
     source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_reading|host_called) $1 ;;
-    safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|trait_given_back|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again) own_one $1 ;;
+    safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|trait_given_back|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept) own_one $1 ;;
     *) run_one $1 ;;
   esac
 }
