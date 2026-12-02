@@ -188,6 +188,25 @@ namespace_file() {
 }
 export -f namespace_file
 
+# project_namespace_file: the same program built as a package is, from its
+# Coil.toml: the module written into its source root after the build is
+# found, and one written where the package excludes (ns.missing) is not.
+project_namespace_file() {
+  local out=$work/results/project_namespace_file proj=$work/nsp-project status=0
+  mkdir -p "$proj/src/old"
+  proj=$(cd "$proj" && pwd -P)
+  printf '[package]\nname = "nsp"\nentry = "src/app.coil"\nexclude = ["src/old"]\n' > "$proj/Coil.toml"
+  cp "$fixtures/namespace_file.coil" "$proj/src/app.coil"
+  if ! (cd "$proj" && CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build -o "$work/nsp-app" --emit-state "$work/nsp-app.state" --quiet $JIT_BUILD_FLAGS) > "$out.log" 2>&1; then
+    echo "FAIL project_namespace_file: the program does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  printf '(module ns.helper)\n(defn value [] (-> i64) 1)\n' > "$proj/src/helper.coil"
+  printf '(module ns.missing)\n(defn value [] (-> i64) 1)\n' > "$proj/src/old/missing.coil"
+  (cd / && CAP_SECONDS=600 "$cap" "$work/nsp-app" "$work/nsp-app.state" "$proj/src/helper.coil") >> "$out.log" 2>&1 || status=$?
+  if [ $status -eq 0 ]; then echo "ok   project_namespace_file"; else echo "FAIL project_namespace_file: exit $status"; fi
+}
+export -f project_namespace_file
+
 # given_back_sources: a program whose module a transform before expansion
 # gave back, built with --emit-state: the state's session lists that
 # module's file (compiler-tests/jit/given_back_sources).
@@ -366,12 +385,12 @@ export -f shipped_unit
 macos_only=
 macos_own=edits_kept
 [ "$(uname)" = Darwin ] || { macos_only='^scratch_footprint$'; macos_own=; }
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell $macos_own}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file $macos_own}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
-    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_reading|host_called|loom_maps) $1 ;;
+    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_reading|host_called|loom_maps|project_namespace_file) $1 ;;
     safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|trait_given_back|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept|reclaimed_names|given_back_dotted|impl_methods_modeled|monomorphs_reported|hoisted_again|hoisted_let_go|comptime_cell) own_one $1 ;;
     *) run_one $1 ;;
   esac
