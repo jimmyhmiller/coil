@@ -1,9 +1,14 @@
-;;; Machine code made runnable in this process: mapped writable, filled, then
-;;; made executable. Never writable and executable at once.
+;;; Machine code made runnable in this process. No address is ever writable and
+;;; executable at once: code is written through one mapping and run through
+;;; another, or, where the system has no second mapping to give, written and
+;;; then made executable.
 (module declarative.rt.jit)
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (import "coil.os" :as os)
+(import "coil.atomic" :as atomic)
+(import "coil.math" :use [max])
+(import "coil.alloc" :as alloc)
 (import "coil.arraylist" :use [ArrayList])
 (import "declarative.rt.image" :as image)
 
@@ -11,6 +16,15 @@
 (extern declarative.rt.jit.mprotect :as "mprotect" :cc (cc/C) [(ptr u8) i64 i32] (-> i32))
 (extern declarative.rt.jit.munmap :as "munmap" :cc (cc/C) [(ptr u8) i64] (-> i32))
 (extern declarative.rt.jit.pagesize :as "getpagesize" :cc (cc/C) [] (-> i32))
+(extern declarative.rt.jit.process :as "getpid" :cc (cc/C) [] (-> i32))
+(extern declarative.rt.jit.release :as "free" :cc (cc/C) [(ptr i8)] (-> void))
+(extern declarative.rt.jit.yield :as "sched_yield" :cc (cc/C) [] (-> i32))
+(os/os-pick
+  (do)
+  (do (extern declarative.rt.jit.task :as "mach_task_self" :cc (cc/C) [] (-> u32))
+      (extern declarative.rt.jit.remap :as "mach_vm_remap" :cc (cc/C)
+              [u32 (ptr i64) i64 i64 i32 u32 i64 i32 (ptr i32) (ptr i32) i32] (-> i32)))
+  (do))
 
 (os/os-pick
   (extern declarative.rt.jit.clear-cache :as "__clear_cache" :cc (cc/C) [(ptr u8) (ptr u8)] (-> void))
@@ -37,13 +51,186 @@
   (declarative.rt.jit.munmap (.base code) (.size code))
   (do))
 
-;;; An image linked into this process. Its code is followed by a table with one
-;;; address per symbol, for code that reaches a symbol through the table.
-(defstruct Loaded [(base (ptr u8)) (size i64) (im image/Image) (data-at i64)])
+;;; ---- where code is put -------------------------------------------------------------
+;;;
+;;; Images are put one after another in chunks of memory, each a run of pages
+;;; for code and, after it, one for what stays writable: a session loads a few
+;;; hundred bytes at a time, and pages of their own for each took 64 KB an
+;;; evaluation on a machine whose pages are 16 KB. The code's pages are mapped
+;;; twice: code is run where it is, and written through the other mapping, so
+;;; an image can be put on a page whose code other threads are running.
+;;;
+;;; Space in a chunk is given out once, in order, and no address in it is given
+;;; out again: code left behind by mistake is never other code, and a process
+;;; forked from this one, whose code is these same pages, never sees them
+;;; change. A page goes back to the system when nothing on it is loaded and
+;;; nothing more will be put on it.
+;;;
+;;; Three spaces, for code that stays, code that goes, and code that stays until
+;;; something says otherwise, so that none holds a page of another's.
 
-;;; Give back the memory a loaded image was put in.
+(defstruct Chunk
+  [(base (ptr u8))        ; where its code runs; its data is `data-at` after
+   (writable (ptr u8))    ; where its code is written: another mapping of it, or `base` until the code is made executable
+   (twice bool)           ; whether `writable` is another mapping
+   (data-at i64)          ; as many bytes of code as it has room for
+   (size i64)             ; code and data together
+   (code-used i64)
+   (data-used i64)
+   (loaded (ptr i32))     ; how many images are on each page, code's then data's; -1 for a page given back
+   (mapped i64)           ; how many pages are not given back
+   (closed bool)          ; nothing more is put in it
+   (process i32)])        ; the process that may write in it
+
+(defstruct Space [(now (ptr Chunk))])
+
+(defn staying [] (-> i64) 0)
+(defn going [] (-> i64) 1)
+(defn lingering [] (-> i64) 2)
+(defn space-of [(which i64)] (-> (ptr Space))
+  (primitive/index (primitive/alloc-static (array Space 3)) which))
+
+(defn lock [] (-> (ptr i64)) (primitive/alloc-static i64))
+(defn lock! [] (-> void)
+  (loop (if (= (atomic/cas (lock) 0 1) 0) (break) (do (declarative.rt.jit.yield) 0)))
+  (do))
+(defn unlock! [] (-> void) (atomic/store (lock) 0) (do))
+
+(defn chunk-room [] (-> i64) 262144)
+(defn up-to [(n i64) (unit i64)] (-> i64) (* (/ (+ n (- unit 1)) unit) unit))
+(defn page [] (-> i64) (cast i64 (declarative.rt.jit.pagesize)))
+
+(defn no-address [] (-> (ptr u8)) (primitive/cast (ptr u8) 0))
+(defn anonymous [] (-> i32) (os/os-pick 0x22 0x1002 0))
+(defn refused? [(p (ptr u8))] (-> bool) (= (primitive/cast i64 p) -1))
+
+;;; A chunk with room for `code` and `data` bytes at least: one for many images,
+;;; or, where the system does not map code twice, the image's own.
+(defn new-chunk [(code i64) (data i64)] (-> (ptr Chunk))
+  (let [shared (shared-chunk (up-to (max code (chunk-room)) (page)) (up-to (max data (chunk-room)) (page)))]
+    (if (= (primitive/cast i64 shared) 0) (own-chunk code data) shared)))
+
+;;; A chunk of `code` and `data` bytes whose code is mapped twice; null where the
+;;; system does not: Linux, whose way of it (a file in memory) is not tried here.
+(defn shared-chunk [(code i64) (data i64)] (-> (ptr Chunk))
+  (os/os-pick
+    (primitive/cast (ptr Chunk) 0)
+    (let [base (declarative.rt.jit.mmap (no-address) (+ code data) 0 (anonymous) -1 0)
+          ; shared: a forked process's code is this same memory
+          other (declarative.rt.jit.mmap (no-address) code 3 0x1001 -1 0)
+          place (primitive/alloc-stack i64)
+          now (primitive/alloc-stack i32)
+          most (primitive/alloc-stack i32)
+          here (declarative.rt.jit.task)]
+      (when (or (refused? base) (refused? other)) (panic "cannot map memory for code"))
+      (store! place (primitive/cast i64 base))
+      ; over what is reserved there (VM_FLAGS_FIXED and VM_FLAGS_OVERWRITE),
+      ; the same memory and no copy, and a forked process's as well
+      (if (and (= (declarative.rt.jit.remap here place code 0 0x4000 here (primitive/cast i64 other) 0 now most 0) 0)
+               (and (= (declarative.rt.jit.mprotect base code 5) 0)
+                    (= (declarative.rt.jit.mprotect (primitive/index base code) data 3) 0)))
+          (chunk-of base other true code (+ code data))
+          (do
+            (declarative.rt.jit.munmap base (+ code data))
+            (declarative.rt.jit.munmap other code)
+            (primitive/cast (ptr Chunk) 0))))
+    (primitive/cast (ptr Chunk) 0)))
+
+;;; A chunk of just these, written and then made executable.
+(defn own-chunk [(code i64) (data i64)] (-> (ptr Chunk))
+  (let [room (up-to (max code 1) (page))
+        size (+ room (up-to data (page)))
+        base (declarative.rt.jit.mmap (no-address) size 3 (anonymous) -1 0)]
+    (when (refused? base) (panic "cannot map memory for code"))
+    (chunk-of base base false room size)))
+
+(defn chunk-of [(base (ptr u8)) (writable (ptr u8)) (twice bool) (data-at i64) (size i64)] (-> (ptr Chunk))
+  (let [pages (/ size (page))
+        loaded (cast (ptr i32) (alloc/malloc (primitive/cast isize (* pages 4))))
+        c (cast (ptr Chunk) (alloc/malloc (primitive/cast isize (primitive/sizeof Chunk))))]
+    (for i (range 0 pages) (store! (primitive/index loaded i) (: 0 i32)))
+    (store! c (Chunk :base base :writable writable :twice twice :data-at data-at :size size
+                     :code-used 0 :data-used 0 :loaded loaded :mapped pages :closed false
+                     :process (declarative.rt.jit.process)))
+    c))
+
+;;; Add `by` to the count of what is loaded on each page from byte `from` of the
+;;; chunk for `length` bytes.
+(defn count! [(c (ptr Chunk)) (from i64) (length i64) (by i32)] (-> void)
+  (when (> length 0)
+    (for k (range (/ from (page)) (+ (/ (- (+ from length) 1) (page)) 1))
+      (let [at (primitive/index (.loaded c) k)] (store! at (+ (load at) by)))))
+  (do))
+
+;;; Give back the pages of the chunk that nothing is on and nothing more will be
+;;; put on: those before the one its next image goes on, or all once it is
+;;; closed. The chunk itself goes with its last page.
+(defn sweep! [(c (ptr Chunk))] (-> void)
+  (let [p (page)
+        code-done (if (.closed c) (.data-at c) (* (/ (.code-used c) p) p))
+        data-done (if (.closed c) (.size c) (+ (.data-at c) (* (/ (.data-used c) p) p)))]
+    (for k (range 0 (/ (.size c) p))
+      (let [at (* k p)
+            code (< at (.data-at c))
+            done (if code (< at code-done) (< at data-done))
+            on (primitive/index (.loaded c) k)]
+        (when (and done (= (load on) (: 0 i32)))
+          (declarative.rt.jit.munmap (primitive/index (.base c) at) p)
+          (when (and code (.twice c)) (declarative.rt.jit.munmap (primitive/index (.writable c) at) p))
+          (store! on (: -1 i32))
+          (set! (.mapped c) (- (.mapped c) 1)))))
+    (when (and (.closed c) (= (.mapped c) 0))
+      (declarative.rt.jit.release (primitive/cast (ptr i8) (.loaded c)))
+      (declarative.rt.jit.release (primitive/cast (ptr i8) c))))
+  (do))
+
+;;; Where an image was put: its chunk, and the bytes of it that are the image's.
+(defstruct Place [(chunk (ptr Chunk)) (code-at i64) (code i64) (data-at i64) (data i64)])
+
+;;; Room for `code` and `data` bytes in a space, at addresses no image had.
+(defn place! [(which i64) (code i64) (data i64)] (-> Place)
+  (let [s (space-of which)
+        (mut c) (.now s)]
+    (when (or (= (primitive/cast i64 (load c)) 0)
+              (!= (.process (load c)) (declarative.rt.jit.process))
+              (> (+ (.code-used (load c)) code) (.data-at (load c)))
+              (> (+ (.data-used (load c)) data) (- (.size (load c)) (.data-at (load c)))))
+      (let [before (load c)]
+        (set! c (new-chunk code data))
+        (set! (.now s) (if (.twice (load c)) (load c) (primitive/cast (ptr Chunk) 0)))
+        ; a chunk another process writes in is that one's to sweep
+        (when (and (!= (primitive/cast i64 before) 0) (= (.process before) (declarative.rt.jit.process)))
+          (set! (.closed before) true)
+          (sweep! before))))
+    (let [chunk (load c)
+          code-at (.code-used chunk)
+          data-at (+ (.data-at chunk) (.data-used chunk))]
+      (count! chunk code-at code (: 1 i32))
+      (count! chunk data-at data (: 1 i32))
+      (set! (.code-used chunk) (up-to (+ code-at code) 64))
+      (set! (.data-used chunk) (+ (.data-used chunk) (up-to data 64)))
+      (if (.twice chunk) (sweep! chunk) (do (set! (.closed chunk) true) (do)))
+      (Place :chunk chunk :code-at code-at :code code :data-at data-at :data data))))
+
+;;; ---- images ------------------------------------------------------------------------
+
+;;; An image linked into this process. Its code is followed by a table with one
+;;; address per symbol its code names, for code that reaches a symbol through
+;;; the table: `size` bytes from `base`, which nothing writes again. Its data,
+;;; if it has any, is at `data`, and stays writable.
+(defstruct Loaded [(base (ptr u8)) (size i64) (data (ptr u8)) (im image/Image) (place Place)])
+
+;;; Give back the memory a loaded image was put in. In a process forked since,
+;;; its pages are the other process's too: they are left as they are.
 (defn unload! [(loaded Loaded)] (-> void)
-  (declarative.rt.jit.munmap (.base loaded) (.size loaded))
+  (let [at (.place loaded)
+        c (.chunk at)]
+    (lock!)
+    (when (= (.process c) (declarative.rt.jit.process))
+      (count! c (.code-at at) (.code at) (: -1 i32))
+      (count! c (.data-at at) (.data at) (: -1 i32))
+      (sweep! c))
+    (unlock!))
   (do))
 
 (defn read32 [(base (ptr u8)) (at i64)] (-> u32)
@@ -58,59 +245,82 @@
   (set! (index base (+ at 2)) (primitive/cast u8 (& (>> w 16) 255)))
   (set! (index base (+ at 3)) (primitive/cast u8 (& (>> w 24) 255))))
 
-;;; Give an image addresses and make it runnable: its code, then on pages of
-;;; their own its data and the table of addresses, which stay writable.
-;;; `outside` has the address of each symbol the image does not define, by
-;;; symbol number. `patch` is the target's: the four bytes at a relocation
-;;; finished with its symbol's address, the address of the symbol's table slot
-;;; and the relocation's own address.
-(defn load-image [(im image/Image) (outside (ArrayList u64))
-                  (patch (fnptr (cc/C) [i64 u32 i64 i64 i64] u32))] (-> Loaded)
-  (let [page (cast i64 (declarative.rt.jit.pagesize))
-        bytes (len (.code im))
-        code-size (* (/ (+ (if (= bytes 0) 1 bytes) (- page 1)) page) page)
-        data-at code-size
-        table (+ data-at (* 8 (/ (+ (len (.data im)) 7) 8)))
-        length (+ table (* 8 (len (.names im))))
-        size (* (/ (+ length (- page 1)) page) page)
-        base (declarative.rt.jit.mmap (primitive/cast (ptr u8) 0) size 3 (os/os-pick 0x22 0x1002 0) -1 0)
-        here (primitive/cast i64 base)]
-    (when (= here -1) (panic "cannot map memory for code"))
-    (for i (range 0 bytes) (set! (index base i) (get (.code im) i)))
-    (for i (range 0 (len (.data im))) (set! (index base (+ data-at i)) (get (.data im) i)))
-    (for s (range 0 (len (.names im)))
-      (let [address (address-in im outside here data-at s)]
-        (when (= address 0) (panic "undefined symbol {}" (get (.names im) s)))
-        (write64! base (+ table (* s 8)) (primitive/cast u64 address))))
-    (for i (range 0 (len (.pointer-at im)))
-      (write64! base (+ data-at (get (.pointer-at im) i))
-                (primitive/cast u64 (address-in im outside here data-at (get (.pointer-symbol im) i)))))
-    (for i (range 0 (len (.reloc-at im)))
-      (let [at (get (.reloc-at im) i)
-            s (get (.reloc-symbol im) i)]
-        (write32! base at
-                  (patch (get (.reloc-op im) i) (read32 base at) (address-in im outside here data-at s)
-                         (+ here (+ table (* s 8))) (+ here at)))))
-    (when (!= (declarative.rt.jit.mprotect base code-size 5) 0) (panic "cannot make code executable"))
-    (os/os-pick (declarative.rt.jit.clear-cache base (primitive/index base bytes))
-                (declarative.rt.jit.invalidate base bytes)
-                (do))
-    (Loaded :base base :size size :im im :data-at data-at)))
-
-;;; Where symbol `s` is, once the image's code is at `here` and its data
-;;; `data-at` bytes after; 0 if it is from outside and no one said where.
-(defn address-in [(im image/Image) (outside (ArrayList u64)) (here i64) (data-at i64) (s i64)] (-> i64)
-  (let [at (get (.defined im) s)]
-    (cond (< at 0) (if (< s (len outside)) (primitive/cast i64 (get outside s)) 0)
-          (get (.in-data im) s) (+ here (+ data-at at))
-          :else (+ here at))))
-
 (defn write64! [(base (ptr u8)) (at i64) (v u64)] (-> void)
   (for b (range 0 8)
     (set! (index base (+ at b)) (primitive/cast u8 (& (>> v (cast u64 (* b 8))) 255)))))
+
+;;; Give an image addresses and make it runnable, among the code that stays.
+(defn load-image [(im image/Image) (outside (ArrayList u64))
+                  (patch (fnptr (cc/C) [i64 u32 i64 i64 i64] u32))] (-> Loaded)
+  (load-image-in (staying) im outside patch))
+
+;;; Give an image addresses and make it runnable, in the space `which`: its code
+;;; with its table of addresses, and its data. `outside` has the address of each
+;;; symbol the image names and does not define, by symbol number. `patch` is the target's:
+;;; the four bytes at a relocation finished with its symbol's address, the
+;;; address of the symbol's table slot and the relocation's own address.
+(defn load-image-in [(which i64) (im image/Image) (outside (ArrayList u64))
+                     (patch (fnptr (cc/C) [i64 u32 i64 i64 i64] u32))] (-> Loaded)
+  (let [bytes (len (.code im))
+        names (len (.names im))
+        table (up-to bytes 8)
+        (mut slots) (ArrayList::new [i64] (alloc/malloc-allocator))
+        (mut used) 0]
+    (for _ (range 0 names) (push! (mut slots) -1))
+    (for i (range 0 (len (.reloc-at im)))
+      (let [s (get (.reloc-symbol im) i)]
+        (when (< (get slots s) 0)
+          (set! (mut slots) s (load used))
+          (set! used (+ (load used) 1)))))
+    (lock!)
+    (let [size (+ table (* 8 (load used)))
+          at (place! which size (len (.data im)))
+          c (.chunk at)
+          base (primitive/index (.base c) (.code-at at))
+          written (primitive/index (.writable c) (.code-at at))
+          data (primitive/index (.base c) (.data-at at))
+          here (primitive/cast i64 base)
+          there (primitive/cast i64 data)]
+      (for i (range 0 bytes) (set! (index written i) (get (.code im) i)))
+      (for i (range 0 (len (.data im))) (set! (index data i) (get (.data im) i)))
+      (for s (range 0 names)
+        (when (>= (get slots s) 0)
+          (write64! written (+ table (* (get slots s) 8))
+                    (primitive/cast u64 (named-in im outside here there s)))))
+      (for i (range 0 (len (.pointer-at im)))
+        (write64! data (get (.pointer-at im) i)
+                  (primitive/cast u64 (named-in im outside here there (get (.pointer-symbol im) i)))))
+      (for i (range 0 (len (.reloc-at im)))
+        (let [spot (get (.reloc-at im) i)
+              s (get (.reloc-symbol im) i)]
+          (write32! written spot
+                    (patch (get (.reloc-op im) i) (read32 written spot) (address-in im outside here there s)
+                           (+ here (+ table (* (get slots s) 8))) (+ here spot)))))
+      (when (and (not (.twice c)) (!= (declarative.rt.jit.mprotect (.base c) (.data-at c) 5) 0))
+        (panic "cannot make code executable"))
+      (os/os-pick (declarative.rt.jit.clear-cache base (primitive/index base bytes))
+                  (declarative.rt.jit.invalidate base bytes)
+                  (do))
+      (unlock!)
+      (free! (mut slots))
+      (Loaded :base base :size size :data data :im im :place at))))
+
+;;; Where symbol `s` is, which the image's code or data names.
+(defn named-in [(im image/Image) (outside (ArrayList u64)) (here i64) (there i64) (s i64)] (-> i64)
+  (let [address (address-in im outside here there s)]
+    (when (= address 0) (panic "undefined symbol {}" (get (.names im) s)))
+    address))
+
+;;; Where symbol `s` is, once the image's code is at `here` and its data at
+;;; `there`; 0 if it is from outside and no one said where.
+(defn address-in [(im image/Image) (outside (ArrayList u64)) (here i64) (there i64) (s i64)] (-> i64)
+  (let [at (get (.defined im) s)]
+    (cond (< at 0) (if (< s (len outside)) (primitive/cast i64 (get outside s)) 0)
+          (get (.in-data im) s) (+ there at)
+          :else (+ here at))))
 
 ;;; Where a symbol the image defines was put.
 (defn address-of [(loaded Loaded) (symbol i64)] (-> (ptr u8))
   (let [im (.im loaded)
         at (get (.defined im) symbol)]
-    (primitive/index (.base loaded) (if (get (.in-data im) symbol) (+ (.data-at loaded) at) at))))
+    (primitive/index (if (get (.in-data im) symbol) (.data loaded) (.base loaded)) at)))
