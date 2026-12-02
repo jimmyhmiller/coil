@@ -29,7 +29,7 @@
 (import "coil.thread" :as thread)
 (import "coil.atomic" :as atomic)
 
-(export install! thread-guard-new thread-guard! thread-guard-free! code-range! code-range-gone! compiler-failing!)
+(export install! thread-guard-new thread-guard! thread-guard-free! code-range! code-range-gone! loaded-code? compiler-failing!)
 
 (extern sigaction :cc (cc/C) [i32 (ptr i8) (ptr i8)] (-> i32))
 (extern sigemptyset :cc (cc/C) [(ptr i8)] (-> i32))
@@ -79,48 +79,88 @@
 (defn near-bytes [] (-> i64) 1048576)
 
 ;;; ---- the code the JIT loaded --------------------------------------------------------
-;;; Its ranges, [lo, hi) a pair of words each, appended; one given back is
-;;; zeroed. Written by the threads that load code and read by the handler,
-;;; which reads up to the count and never what is being written.
+;;; The ranges of addresses, [lo, hi), that hold it, each in an entry of a
+;;; table; an entry whose code is given back is the next range's.
+;;;
+;;; The handler reads the table on any thread, whatever another thread, or the
+;;; one it interrupted, is writing in it. So it waits for nothing, and takes an
+;;; entry as it is or not at all: TURN is odd while the entry is written, and
+;;; another number each time it has been, and an entry whose turn is odd, or is
+;;; not the same once its range is read, is passed over. It is never the one
+;;; asked for: code that runs was loaded before, and is given back after.
+;;; Writers are one at a time (writing).
+(defstruct Range [(turn i64) (lo i64) (hi i64) (next i64)])
 (defn range-capacity [] (-> i64) 1048576)
-(defstruct Ranges [(words i64) (count i64)])
+
+;;; The table, how many of its entries have been used, and the first given back
+;;; (by its place and one; 0 for none), which says the NEXT.
+(defstruct Ranges [(entries i64) (count i64) (free i64)])
 (defn ranges [] (-> (ptr Ranges)) (primitive/alloc-static Ranges))
+(defn range-at [(i i64)] (-> (ptr Range))
+  (primitive/cast (ptr Range) (+ (.entries (load (ranges))) (* i (primitive/cast i64 (primitive/sizeof Range))))))
 
+(extern sched_yield :as "sched_yield" :cc (cc/C) [] (-> i32))
+(defn writing [] (-> (ptr i64)) (primitive/alloc-static i64))
+(defn write-begin! [] (-> void)
+  (loop (if (= (atomic/cas (writing) 0 1) 0) (break) (do (sched_yield) 0)))
+  (do))
+(defn write-end! [] (-> void) (atomic/store (writing) 0) (do))
+
+(defn write-range! [(e (ptr Range)) (lo i64) (hi i64)] (-> void)
+  (let [turn (load (field e turn))]
+    (atomic/store (field e turn) (+ turn 1))
+    (atomic/store (field e lo) lo)
+    (atomic/store (field e hi) hi)
+    (atomic/store (field e turn) (+ turn 2)))
+  (do))
+
+;;; Code was loaded at [LO, HI): the place of its entry.
 (defn code-range! [(lo i64) (hi i64)] (-> i64)
+  (write-begin!)
   (let [r (ranges)]
-    (when (= (.words (load r)) 0)
-      (let [m (primitive/cast i64 (mmap (primitive/cast (ptr u8) 0) (* (range-capacity) 16) 3 (primitive/cast i32 MAP_ANONYMOUS_PRIVATE) -1 0))]
+    (when (= (.entries (load r)) 0)
+      (let [size (* (range-capacity) (primitive/cast i64 (primitive/sizeof Range)))
+            m (primitive/cast i64 (mmap (primitive/cast (ptr u8) 0) size 3 (primitive/cast i32 MAP_ANONYMOUS_PRIVATE) -1 0))]
         (when (= m -1) (panic "loom.faults: the system refused the table of loaded code"))
-        (store! (field r words) m)))
-    (let [at (.count (load r))]
-      (when (>= at (range-capacity)) (panic "loom.faults: more code was loaded than the table of loaded code holds"))
-      (let [slot (+ (.words (load r)) (* at 16))]
-        (store! (primitive/cast (ptr i64) slot) lo)
-        (store! (primitive/cast (ptr i64) (+ slot 8)) hi)
-        (atomic/store (primitive/cast (ptr i64) (field r count)) (+ at 1))
-        at))))
+        (store! (field r entries) m)))
+    (let [free (.free (load r))
+          at (if (= free 0) (.count (load r)) (- free 1))]
+      (when (>= at (range-capacity)) (panic "loom.faults: more code is loaded than the table of loaded code holds"))
+      (when (!= free 0) (store! (field r free) (load (field (range-at at) next))))
+      (write-range! (range-at at) lo hi)
+      (when (= free 0) (atomic/store (field r count) (+ at 1)))
+      (write-end!)
+      at)))
 
-;;; The range that starts at LO given back: its code is unmapped.
+;;; The code loaded at LO is given back.
 (defn code-range-gone! [(lo i64)] (-> void)
+  (write-begin!)
   (let [r (ranges)
-        n (.count (load r))]
+        n (.count (load r))
+        (mut found) -1]
     (for i (range 0 n)
-      (let [slot (+ (.words (load r)) (* i 16))]
-        (when (= (load (primitive/cast (ptr i64) slot)) lo)
-          (store! (primitive/cast (ptr i64) slot) 0)
-          (store! (primitive/cast (ptr i64) (+ slot 8)) 0)))))
+      (let [e (range-at i)]
+        (when (and (= (load (field e lo)) lo) (!= (load (field e hi)) 0))
+          (set! found i)
+          (break))))
+    (when (< found 0) (panic "loom.faults: code given back that was not loaded"))
+    (write-range! (range-at found) 0 0)
+    (store! (field (range-at found) next) (.free (load r)))
+    (store! (field r free) (+ found 1)))
+  (write-end!)
   (do))
 
 (defn loaded-code? [(pc i64)] (-> bool)
-  (let [r (ranges)
-        n (atomic/read (primitive/cast (ptr i64) (field r count)))
-        words (.words (load r))
+  (let [n (atomic/read (field (ranges) count))
         (mut found) false]
     (for i (range 0 n)
-      (let [slot (+ words (* i 16))
-            lo (load (primitive/cast (ptr i64) slot))
-            hi (load (primitive/cast (ptr i64) (+ slot 8)))]
-        (when (and (>= pc lo) (< pc hi)) (set! found true))))
+      (let [e (range-at i)
+            turn (atomic/read (field e turn))
+            lo (atomic/read (field e lo))
+            hi (atomic/read (field e hi))]
+        (when (and (and (= (& turn 1) 0) (= (atomic/read (field e turn)) turn))
+                   (and (>= pc lo) (< pc hi)))
+          (set! found true))))
     (load found)))
 
 ;;; ---- the handler -------------------------------------------------------------------
