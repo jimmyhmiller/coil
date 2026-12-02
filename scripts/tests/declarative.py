@@ -20,6 +20,7 @@ COIL and run:
     hand-built functions compiled straight from CIR;
   - optimized: hand-built functions through the optimizer (level 2), each run
     and, on AArch64, its code checked for what the optimizer must leave out;
+  - kept: the store for data that outlives code (rt/kept.coil);
   - cir-fuzz: COUNT random CIR functions, compiled straight from CIR, against
     that interpreter;
   - fuzz: COUNT random graphs through the whole pipeline, in chunks under a
@@ -45,7 +46,7 @@ import project_config  # noqa: E402
 
 SOURCES = ROOT / "src" / "declarative"
 CHUNK = 250
-SINGLES = ["rules", "toy", "variadic", "results", "passing", "cir-interp", "direct", "optimized"]
+SINGLES = ["rules", "toy", "variadic", "results", "passing", "cir-interp", "direct", "optimized", "kept"]
 
 
 def fail(message: str) -> None:
