@@ -202,6 +202,19 @@ given_back_sources() {
 }
 export -f given_back_sources
 
+# loom_maps: Loom's maps, with no compiler over them: the places a key put
+# and removed over and over takes, and a layer over a map of text read whole,
+# with what is freed written over (compiler-tests/loom-maps).
+loom_maps() {
+  local out=$work/results/loom_maps status=0
+  if ! (cd "$here/compiler-tests/loom-maps" && CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build -o "$work/loom-maps" --quiet) > "$out.log" 2>&1; then
+    echo "FAIL loom_maps: it does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  MallocScribble=1 CAP_SECONDS=600 "$cap" "$work/loom-maps" >> "$out.log" 2>&1 || status=$?
+  if [ $status -eq 0 ]; then echo "ok   loom_maps"; else echo "FAIL loom_maps: step $status"; fi
+}
+export -f loom_maps
+
 # host_called: a module a submission loads declares a function with its
 # calling convention written, which nothing the program runs calls; the
 # host finds it by its symbol and calls it (compiler-tests/jit/host_called).
@@ -353,12 +366,12 @@ export -f shipped_unit
 macos_only=
 macos_own=edits_kept
 [ "$(uname)" = Darwin ] || { macos_only='^scratch_footprint$'; macos_own=; }
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported $macos_own}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps $macos_own}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
-    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_reading|host_called) $1 ;;
+    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_reading|host_called|loom_maps) $1 ;;
     safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|trait_given_back|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept|reclaimed_names|given_back_dotted|impl_methods_modeled|monomorphs_reported) own_one $1 ;;
     *) run_one $1 ;;
   esac
