@@ -431,7 +431,7 @@ export -f other_compiler
 
 # adopted_anywhere: a program built with --emit-state by a toolchain of its own
 # adopts its state with no coil on PATH, with another first on it, and with that
-# toolchain's compiler replaced, then gone (compiler-tests/jit/adopted_anywhere.coil).
+# toolchain's compiler replaced as it runs and before, then gone (compiler-tests/jit/adopted_anywhere.coil).
 adopted_anywhere() {
   local out=$work/results/adopted_anywhere prefix=$work/anywhere host=$work/anywhere_host bare=/usr/bin:/bin:/usr/sbin:/sbin how
   mkdir -p "$prefix/bin" "$prefix/lib/coil/compiler" "$host/other"
@@ -445,11 +445,12 @@ adopted_anywhere() {
   if ! (cd "$host" && env -u COIL_STDLIB CAP_MB=6144 CAP_SECONDS=900 "$cap" "$prefix/bin/coil" build app.coil -o app --emit-state app.state --quiet $JIT_BUILD_FLAGS) > "$out.log" 2>&1; then
     echo "FAIL adopted_anywhere: the program does not build: $(grep -m1 error "$out.log")"; return
   fi
-  for how in "its own:$prefix/bin:there" "none::there" "another:$host/other:there" "replaced:$prefix/bin:moved" "gone::moved"; do
-    local name=${how%%:*} rest=${how#*:}
+  for how in "its own:$prefix/bin:there" "none::there" "another:$host/other:there" "replaced under it:$prefix/bin:moved" "replaced:$prefix/bin:moved" "gone::moved"; do
+    local name=${how%%:*} rest=${how#*:} under=
+    [ "$name" = "replaced under it" ] && under=$prefix/bin/coil
     [ "$name" = replaced ] && { rm "$prefix/bin/coil"; cp "$host/other/coil" "$prefix/bin/coil"; }
     [ "$name" = gone ] && rm "$prefix/bin/coil"
-    if ! (cd "$host" && env -u COIL_STDLIB PATH="${rest%:*}:$bare" CAP_SECONDS=600 "$cap" ./app app.state "${rest##*:}") >> "$out.log" 2>&1; then
+    if ! (cd "$host" && env -u COIL_STDLIB PATH="${rest%:*}:$bare" CAP_SECONDS=600 "$cap" ./app app.state "${rest##*:}" $under) >> "$out.log" 2>&1; then
       echo "FAIL adopted_anywhere: with the coil found $name: $(grep -A1 step "$out.log" | tail -2 | tr '\n' ' ' | cut -c1-260)"; return
     fi
   done
