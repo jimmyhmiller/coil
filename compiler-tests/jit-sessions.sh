@@ -342,7 +342,7 @@ export -f held_files
 # trait-obj-list-signature). edits_kept: what a session keeps of a
 # function defined again and of a struct laid out anew, over and over, in a
 # program with live's transform, within live's soak budgets (on macOS,
-# which it reads the process's resident size from).
+# which it reads the process's footprint from).
 own_one() {
   local name=$1 out=$work/results/$1
   if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/compiler-tests/jit/$name.coil" -o "$work/own-$name" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
@@ -463,8 +463,7 @@ export -f adopted_anywhere
 
 # scratch_footprint reads macOS's process footprint (proc_pid_rusage) to
 # see malloc's large-block cache given back: it runs on macOS only, as the
-# reference's harness runs it. So does edits_kept, which reads the resident
-# size the same way.
+# reference's harness runs it. So does edits_kept, which reads the same.
 macos_only=
 macos_own=edits_kept
 [ "$(uname)" = Darwin ] || { macos_only='^scratch_footprint$'; macos_own=; }
