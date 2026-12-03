@@ -581,6 +581,28 @@ memory_kept() {
 }
 export -f memory_kept
 
+# without_unit: a program with the compiler in it from its source and not as the
+# prebuilt unit, which a library beside no toolchain's own makes of it: what a build
+# left unoptimized reads, and an optimized unit does not. Submissions are taken, refused
+# and given up (compiler-tests/jit/rejected_instances.coil), and what is given back is
+# written over and kept. Two lists of code it had published were read as they were freed,
+# after the region they were in: 64 of these tests crashed so, and none with the unit.
+without_unit() {
+  local out=$work/results/without_unit lib=$work/apart/lib/coil status=0
+  mkdir -p "$lib"
+  cp -R "$coil_root/src/stdlib" "$lib/stdlib"
+  ln -s "$coil_root/src/declarative" "$lib/declarative"
+  cp "$coil_root/src/compiler/prelude.coil" "$lib/prelude.coil"
+  ln -s "$coil_root/src/compiler" "$lib/compiler"
+  if ! COIL_STDLIB=$lib/stdlib CAP_MB=6144 CAP_SECONDS=1200 "$cap" "$rewrite" build "$here/compiler-tests/jit/rejected_instances.coil" -o "$work/without-unit" $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL without_unit: the host does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  if grep -q "building coil.jit for" "$out.log"; then echo "FAIL without_unit: it was built with the unit, which is what it is to be without"; return; fi
+  COIL_STDLIB=$lib/stdlib MallocScribble=1 LOOM_REGION_DEBUG=1 CAP_MB=8192 CAP_SECONDS=600 "$cap" "$work/without-unit" >> "$out.log" 2>&1 || status=$?
+  if [ $status -eq 0 ]; then echo "ok   without_unit"; else echo "FAIL without_unit: exit $status: $(grep -m1 -e '^panic' -e '^FAIL' "$out.log" | cut -c1-200)"; fi
+}
+export -f without_unit
+
 # adopted_anywhere: a program built with --emit-state by a toolchain of its own
 # adopts its state with no coil on PATH, with another first on it, and with that
 # toolchain's compiler replaced as it runs and before, then gone (compiler-tests/jit/adopted_anywhere.coil).
@@ -617,12 +639,12 @@ export -f adopted_anywhere
 macos_only=
 macos_own="edits_kept memory_kept"
 [ "$(uname)" = Darwin ] || { macos_only='^scratch_footprint$'; macos_own=; }
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed other_compiler cancelled_place relayout_given_back modules_in_text static_storage instances_listed type_ids settled_layers rejected_instances adopted_anywhere forms_doubled state_elf edited_while_running edits_flat adopted_rings loom_counts operands_edited monomorphs_listed $macos_own}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed other_compiler cancelled_place relayout_given_back modules_in_text static_storage instances_listed type_ids settled_layers rejected_instances adopted_anywhere forms_doubled state_elf edited_while_running without_unit edits_flat adopted_rings loom_counts operands_edited monomorphs_listed $macos_own}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
-    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler|adopted_anywhere|state_elf|edits_flat|adopted_rings|loom_counts|operands_edited|memory_kept) $1 ;;
+    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler|adopted_anywhere|state_elf|edits_flat|without_unit|adopted_rings|loom_counts|operands_edited|memory_kept) $1 ;;
     safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|trait_given_back|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept|reclaimed_names|given_back_dotted|impl_methods_modeled|monomorphs_reported|hoisted_again|hoisted_let_go|comptime_cell|variant_moved|outlives_code|code_given_back|compiles_ended|exit_list_kept|reclaim_chain|host_text_freed|cancelled_place|relayout_given_back|modules_in_text|static_storage|instances_listed|type_ids|settled_layers|rejected_instances|forms_doubled|edited_while_running|monomorphs_listed) own_one $1 ;;
     *) run_one $1 ;;
   esac
