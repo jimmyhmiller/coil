@@ -1,0 +1,121 @@
+(module compiles-ended.host)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.atomic" :as atomic)
+(import "coil.cc" :as cc)
+(import "coil.io" :use *)
+(import "coil.jit" :as jit)
+(import "coil.primitive" :as primitive)
+(import "coil.str" :use *)
+(import "coil.thread" :use *)
+(import "coil.time" :as time)
+
+; Thousands of compiles ended by the code they ran, in a process that goes
+; on. A compile ended from the signal handler, by compile-time code that
+; overflows its stack or aborts in the program's own code, leaves its thread
+; while it is on the stack the handler runs on. That stack was memory of its
+; own, unmapped as soon as the thread was joined; and on macOS pthread_join
+; returns while the thread is still on its way out, so now and then, one
+; compile in some thousands, the thread faulted with no stack for the fault,
+; and the system killed the process (live-research's r51; loom.faults:
+; with-signal-stack). So there are several processes at once, each with threads
+; that only count: the thread is late when the machine is busy, and any one of
+; them that dies is the fault.
+; A panic of compile-time code's own and a cancel end a compile from where
+; they are, on the thread's own stack.
+;
+; ROUNDS: the compiles a process ends by an abort in its own code. One in ten
+; is a panic of compile-time code as well; cancels, which wait, are fewer, and
+; so are overflows, which fill a gigabyte of stack: the first process's alone.
+
+(defn rounds [] (-> i64) 2000)
+(defn processes [] (-> i64) 8)
+
+(extern fork :cc (cc/C) [] (-> i32))
+(extern waitpid :cc (cc/C) [i32 (ptr i32) i32] (-> i32))
+(extern leave :as "_exit" :cc (cc/C) [i32] (-> never))
+
+; This host panics too (never), so the session's code calls its panic runtime
+; and the abort is the C library's.
+(defn refuse [(n i64)] (-> i64) (if (= n 12345) (panic "never") n))
+
+(defstruct Work [(failed i64) (overflows bool)])
+(defstruct Cancel [(session (ptr jit/JitSession)) (ticket i64)])
+
+(defn stop [] (-> (ptr i64)) (primitive/alloc-static i64))
+(defn busy [(arg (ptr i8))] (-> (ptr i8))
+  (while (= (atomic/read (stop)) 0) (do))
+  arg)
+
+(defn cancel-soon [(arg (ptr i8))] (-> (ptr i8))
+  (let [c (cast (ptr Cancel) arg)]
+    (match (time/Duration::millis 20) (Ok [d] (do (time/sleep d) 0)) (Err [_] 0))
+    (jit/jit-cancel! (.session c) (.ticket c))
+    arg))
+
+;;; Whether SOURCE is refused, and what is said of it has PART.
+(defn refused? [(s (ptr jit/JitSession)) (source (slice u8)) (part (slice u8))] (-> bool)
+  (and (!= (jit/jit-compile! s source) 0)
+       (match (find (jit/jit-diagnostic s) part) (Some [_] true) (None [] false))))
+
+(defn cancelled? [(s (ptr jit/JitSession))] (-> bool)
+  (let [(mut c) (Cancel :session s :ticket (jit/jit-next-ticket s))
+        (mut t) (Thread :handle (cast (ptr i8) 0))]
+    (Thread::spawn (cast (ptr Thread) (mut t)) (fnptr-of cancel-soon) (cast (ptr i8) (mut c)))
+    (let [ended (refused? s "(const L (comptime (do (loop 0) 1)))" "cancelled")]
+      (join (cast (ptr Thread) (mut t)))
+      ended)))
+
+(defn ends! [(w (ptr Work)) (s (ptr jit/JitSession))] (-> i64)
+  (cond
+    (!= (jit/jit-compile-with-entry! s
+          "(module app) (import \"coil.repl\")
+           (defn g [] (-> i64) 1)
+           (defn rec [(n i64)] (-> i64) (+ 1 (rec (+ n 1))))" "(coil.repl/publish)") 0) 1
+    (!= (jit/jit-compile-with-entry! s "(module app) (defn g [] (-> i64) (if (> 1 0) (panic \"no\") 0))" "(coil.repl/publish)") 0) 2
+    :else
+      (let [(mut failed) 0]
+        (for [i 0 (rounds)]
+          (when (= failed 0)
+            (cond
+              (not (refused? s "(const A (comptime (g)))" "code run at compile time aborted")) (set! failed 3)
+              (and (= (% i 10) 5) (not (refused? s "(const P (comptime (if (> 2 1) (panic \"its own\") 0)))" "code run at compile time aborted"))) (set! failed 4)
+              (and (and (.overflows w) (= (% i 200) 100)) (not (refused? s "(const R (comptime (rec 0)))" "overflowed its stack"))) (set! failed 5)
+              (and (= (% i 100) 99) (not (cancelled? s))) (set! failed 6)
+              ; and the session goes on
+              (and (= (% i 20) 0) (!= (jit/jit-compile-with-entry! s "" "(if (= (+ 1 2) 3) 0 1)") 0)) (set! failed 7)
+              :else 0)
+            0)
+          0)
+        failed)))
+
+(defn ended-all [(first bool)] (-> i64)
+  (let [(mut s) (jit/jit-session-new (malloc-allocator))
+        (mut w) (Work :failed 0 :overflows first)
+        load (primitive/alloc-stack (array Thread 3))]
+    (jit/jit-session-set-quiet! (mut s) true)
+    (refuse 0)
+    (for [k 0 3] (Thread::spawn (primitive/index load k) (fnptr-of busy) (cast (ptr i8) 0)))
+    (set! (.failed w) (ends! (mut w) (mut s)))
+    (atomic/store (stop) 1)
+    (for [k 0 3] (join (primitive/index load k)))
+    (when (!= (.failed w) 0) (println "step {}; said:\n{}" (.failed w) (jit/jit-diagnostic (mut s))))
+    (.failed w)))
+
+(defn main [] (-> i64)
+  (let [children (primitive/alloc-stack (array i32 8))
+        status (primitive/alloc-stack i32)
+        (mut failed) 0]
+    (for [k 0 (processes)]
+      (let [child (fork)]
+        (when (= child 0) (leave (cast i32 (ended-all (= k 0)))))
+        (primitive/store! (primitive/index children k) child)))
+    (for [k 0 (processes)]
+      (waitpid (load (primitive/index children k)) status 0)
+      (let [how (cast i64 (load status))]
+        (when (!= how 0)
+          (if (= (& how 127) 0)
+              (println "process {} failed at step {}" k (>> how 8))
+              (println "process {} was killed by signal {}" k (& how 127)))
+          (set! failed (+ failed 1)))))
+    (println "{} of {} processes failed" failed (processes))
+    (if (= failed 0) 0 1)))
