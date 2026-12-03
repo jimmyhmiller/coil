@@ -22,6 +22,8 @@ COIL and run:
     and, on AArch64, its code checked for what the optimizer must leave out;
   - narrow: values of 8 and 16 bits compared with constants, every comparison,
     as a value, a choice and a branch;
+  - scale: functions of thousands of ways into one block, compiled with 1000
+    and with 4000 of them: the instructions that took grow as the ways do;
   - far: a function longer than its branches reach, from both compiles, and a
     call further than a call reaches;
   - loaded: images put in memory: sharing pages, beside code that runs, given
@@ -54,7 +56,7 @@ import project_config  # noqa: E402
 
 SOURCES = ROOT / "src" / "declarative"
 CHUNK = 250
-SINGLES = ["rules", "toy", "variadic", "results", "passing", "cir-interp", "direct", "optimized", "kept", "loaded", "narrow", "far"]
+SINGLES = ["rules", "toy", "variadic", "results", "passing", "cir-interp", "direct", "optimized", "kept", "loaded", "narrow", "far", "scale"]
 
 
 def fail(message: str) -> None:
