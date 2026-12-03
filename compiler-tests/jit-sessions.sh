@@ -554,6 +554,33 @@ export -f edits_flat
 poisoned() { [ -n "${LOOM_REGION_DEBUG:-}" ]; }
 export -f poisoned
 
+# memory_kept: what each edit of live's own program leaves behind, against
+# live's budgets (scripts/dev.py memory --check; docs/rewrite/memory-tool.md):
+# one that fails names the field of the compiler that holds the most. live's
+# budget for a struct laid out anew, 200 KB, is of what an edit leaves after a
+# warm-up of 30 (tests/running/soak.py: WARM), so it is measured so, over the 60
+# after. Five runs of a relayout so said 181 to 191 KB an edit (live 9952afb),
+# where shorter runs of one build said 207 to 232 and 357 to 388: the first
+# edits double the tables, and leave more besides. They are memory too, so what
+# they left is said, and not judged. field is the same edit as a person makes it
+# in a program of another shape, 162 to 174; sum and trait are the two ordinary
+# edits found to leave the most, some 1180 each, where soak's one struct was
+# within the budget (docs/rewrite/memory-tool.md).
+# It is live's program, and needs a checkout of live: without one it is
+# neither passed nor failed.
+memory_kept() {
+  local out=$work/results/memory_kept live=${LIVE_CHECKOUT:-$HOME/Documents/Code/projects/live-coil-2} status=0
+  if poisoned; then echo "skip memory_kept: nothing given back is ever freed with LOOM_REGION_DEBUG"; return; fi
+  if [ ! -f "$live/tests/running/soak.py" ]; then echo "skip memory_kept: no checkout of live at $live (LIVE_CHECKOUT says where)"; return; fi
+  # what stops a program that runs away, before one is run
+  python3 "$here/scripts/memory/guard_test.py" > "$out.log" 2>&1 || { echo "FAIL memory_kept: the stop on memory: $(grep -m1 '^FAIL' "$out.log")"; return; }
+  local check=("$cap" python3 "$here/scripts/dev.py" memory --check --compiler "$rewrite" --live "$live")
+  CAP_MB=6144 CAP_SECONDS=900 "${check[@]}" --warm 8 --edits 18 eval function >> "$out.log" 2>&1 || status=1
+  CAP_MB=6144 CAP_SECONDS=2400 "${check[@]}" --warm 30 --edits 60 relayout field sum trait >> "$out.log" 2>&1 || status=1
+  if [ $status -eq 0 ]; then echo "ok   memory_kept$(sed -n 's/^ *\(relayout: edits .*\)/ (\1)/p' "$out.log")"; else echo "FAIL memory_kept: $(grep -e '^FAIL' -e '^memory:' "$out.log" | tr '\n' ' ')"; fi
+}
+export -f memory_kept
+
 # adopted_anywhere: a program built with --emit-state by a toolchain of its own
 # adopts its state with no coil on PATH, with another first on it, and with that
 # toolchain's compiler replaced as it runs and before, then gone (compiler-tests/jit/adopted_anywhere.coil).
@@ -586,9 +613,9 @@ export -f adopted_anywhere
 # scratch_footprint reads macOS's process footprint (proc_pid_rusage) to
 # see malloc's large-block cache given back: it runs on macOS only, as the
 # reference's harness runs it. So does edits_kept, which reads the resident
-# size the same way.
+# size the same way, and memory_kept, whose blocks macOS alone says.
 macos_only=
-macos_own=edits_kept
+macos_own="edits_kept memory_kept"
 [ "$(uname)" = Darwin ] || { macos_only='^scratch_footprint$'; macos_own=; }
 names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed other_compiler cancelled_place relayout_given_back modules_in_text static_storage instances_listed type_ids settled_layers adopted_anywhere forms_doubled state_elf edited_while_running edits_flat adopted_rings loom_counts operands_edited monomorphs_listed $macos_own}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at

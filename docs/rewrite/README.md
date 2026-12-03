@@ -6,7 +6,7 @@ the rewrite, the reference). It compiles itself, builds the same programs the
 reference builds, and says the same things about the programs it refuses.
 
 Read [AGENTS.md](../../AGENTS.md) for where a change belongs,
-[DESIGN.md](DESIGN.md) for the design, and [handoff.md](handoff.md) for the
+[DESIGN.md](DESIGN.md) for the design, [memory-tool.md](memory-tool.md) for a program that grows, and [handoff.md](handoff.md) for the
 state of the work, what has been measured and what is left. The handoff was
 written before the merge, from a repository of the rewrite's own: its
 `tests/X.sh` are `compiler-tests/X.sh` here, its root (Coil.toml, `src/`,

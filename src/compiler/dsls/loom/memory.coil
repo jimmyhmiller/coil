@@ -1,0 +1,988 @@
+;;; The heap of a running program, asked for from outside it
+;;; (scripts/dev.py memory; docs/rewrite/memory-tool.md).
+;;;
+;;; A program started with LOOM_MEMORY, the path of a folder, has a thread
+;;; that answers what the tool asks it through two pipes there. Asked for a
+;;; reading, it says how many pages of each kind the process has. Asked for
+;;; the heap, the process forks, and the copy writes it out: every object
+;;; there is, what refers to each and by which field, and what nothing does.
+;;; The process itself is as it was: what the writing needs is the copy's, and
+;;; goes with it. Nothing is asked of a program started without it, but once,
+;;; when its first session is made, whether it was.
+;;;
+;;; An object is a block of malloc's or of loom.blocks', or a cell in a loaded
+;;; image. A cell, a list and a map are gone through by their evacuators
+;;; (loom.region: op-visit), which know each field. What no evacuator knows,
+;;; the program's own memory and the process's static words, is read word by
+;;; word, each that is an object's address referring to it. So an object nothing
+;;; was found to refer to is one nothing refers to.
+;;;
+;;; What it writes are words, as they lie: NAME.objects, NAME.edges,
+;;; NAME.texts, NAME.words, and text in NAME.types and NAME.roots. scripts/memory reads
+;;; them. macOS only: it alone says which blocks malloc has.
+(module loom.memory)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap Entry for-entries])
+(import "coil.reader" :as reader :use [Sexp])
+(import "coil.atomic" :as atomic)
+(import "coil.str" :as str)
+(import "coil.thread" :as thread)
+(import "loom.blocks" :as blocks)
+(import "loom.region" :as region :use [ListBody MapBody])
+
+(extern loom.memory.getenv :as "getenv" :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+(extern loom.memory.mmap :as "mmap" :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
+(extern loom.memory.munmap :as "munmap" :cc (cc/C) [(ptr u8) i64] (-> i32))
+(extern loom.memory.read :as "read" :cc (cc/C) [i32 (ptr i8) i64] (-> i64))
+(extern loom.memory.write :as "write" :cc (cc/C) [i32 (ptr i8) i64] (-> i64))
+(extern loom.memory.qsort :as "qsort" :cc (cc/C) [(ptr i8) i64 i64 (fnptr (cc/C) [(ptr i64) (ptr i64)] i32)] (-> void))
+(extern loom.memory.dladdr :as "dladdr" :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+(extern loom.memory.sched-yield :as "sched_yield" :cc (cc/C) [] (-> i32))
+
+;;; A function macOS alone has, CNAME; elsewhere one that says so. listen!
+;;; refuses there, so none is called.
+(defn macos-function [(name Code) (cname Code) (types Code) (result Code)] (-> Code)
+  (match (target-os)
+    (Darwin [] `(extern ~name :as ~cname :cc (cc/C) ~types ~result))
+    (_ (let [(mut params) (primitive/code-list-new)]
+         (for i (range 0 (primitive/code-count types)) (push! (mut params) `(~(primitive/code-symbol "_") ~(primitive/code-nth types i))))
+         `(defn ~name [~@(primitive/code-list-done params)] ~result (panic "loom: LOOM_MEMORY: {} is macOS's alone" ~cname))))))
+(macos-function loom.memory.page-range-query "mach_vm_page_range_query" [u32 i64 i64 i64 (ptr i64)] (-> i32))
+(macos-function loom.memory.task "mach_task_self" [] (-> u32))
+(macos-function loom.memory.region-recurse "mach_vm_region_recurse" [u32 (ptr i64) (ptr i64) (ptr i32) (ptr i32) (ptr i32)] (-> i32))
+(macos-function loom.memory.get-zones "malloc_get_all_zones" [u32 (ptr i8) (ptr i64) (ptr i32)] (-> i32))
+(macos-function loom.memory.zone-statistics "malloc_zone_statistics" [(ptr u8) (ptr i64)] (-> void))
+(macos-function loom.memory.image-header "_dyld_get_image_header" [u32] (-> (ptr i8)))
+(macos-function loom.memory.segment-data "getsegmentdata" [(ptr i8) (ptr i8) (ptr i64)] (-> (ptr i8)))
+
+(defn ld [(a i64)] (-> i64) (load (primitive/cast (ptr i64) a)))
+(defn st! [(a i64) (v i64)] (-> void) (store! (primitive/cast (ptr i64) a) v))
+
+;;; ---- what is asked ---------------------------------------------------------------
+(defstruct Asked [(folder (slice u8)) (thread thread/Thread) (names (array i64 8)) (said (array (slice u8) 8)) (named i64)])
+(defn asked [] (-> (ptr Asked)) (primitive/alloc-static Asked))
+
+;;; A session is made: the thread that answers is, if the program was started
+;;; to be asked. Whether it was made now.
+(defn listen! [] (-> bool)
+  (let [w (loom.memory.getenv c"LOOM_MEMORY") a (asked) now (and (!= (primitive/cast i64 w) 0) (= (len (load (field a folder))) 0))]
+    (when now
+      (when (!= (os/os-pick 0 1 0) 1) (panic "loom: LOOM_MEMORY: a program's heap is written out on macOS alone"))
+      (store! (field a folder) (str/from-cstr w))
+      (when (!= (primitive/cast i64 (thread/Thread::spawn-configured (field a thread) (primitive/fnptr-of answer!) (primitive/cast (ptr i8) 0)
+                                       (thread/ThreadConfig::new 8388608 0))) 0)
+        (panic "loom: LOOM_MEMORY: no thread to answer with")))
+    now))
+
+;;; The static word at ADDRESS is NAME, which the program's symbols do not say.
+(defn name-word! [(address i64) (name (slice u8))] (-> void)
+  (let [a (asked) n (.named (load a))]
+    (store! (primitive/index (field a names) n) address)
+    (store! (primitive/index (field a said) n) name)
+    (store! (field a named) (+ n 1)))
+  (do))
+
+;;; The path of NAME and SUFFIX in the folder, as C reads it.
+(defn path-of [(name (slice u8)) (suffix (slice u8))] (-> (ptr i8))
+  (let [(mut b) (str/StrBuf::new (malloc-allocator))]
+    (push-str! (mut b) (.folder (load (asked))))
+    (push-str! (mut b) "/")
+    (push-str! (mut b) name)
+    (push-str! (mut b) suffix)
+    (push! (mut (.bytes b)) (primitive/cast u8 0))
+    (primitive/cast (ptr i8) (.data (.bytes b)))))
+
+(defn opened [(path (ptr i8)) (flags i64)] (-> i32)
+  (let [f (os/open path (primitive/cast i32 flags) (primitive/cast i32 420))]
+    (when (< f (primitive/cast i32 0)) (panic "loom: LOOM_MEMORY: {} could not be opened" (str/from-cstr path)))
+    f))
+
+(defn write-all! [(f i32) (at i64) (bytes i64)] (-> void)
+  (let [(mut from) at (mut left) bytes]
+    (while (> left 0)
+      ;; a write takes less than 2 GB at a time
+      (let [n (loom.memory.write f (primitive/cast (ptr i8) from) (if (> left 1073741824) 1073741824 left))]
+        (when (<= n 0) (panic "loom: LOOM_MEMORY: a heap could not be written"))
+        (set! from (+ from n))
+        (set! left (- left n))))
+    (do)))
+
+;;; What the thread does: a line read from the pipe `ask`, what it asks for
+;;; done while no call is in the compiler, and a line written to `answer`.
+(defn answer! [(_ (ptr i8))] (-> (ptr i8))
+  (let [ask (path-of "ask" "") say (path-of "answer" "") room (primitive/cast i64 (alloc/malloc 4096))
+        (mut out) (str/StrBuf::new (malloc-allocator))]
+    (loop
+      (let [f (opened ask 0) (mut n) 0 (mut going) true]
+        ;; to the line's end, and not until who wrote it has closed the pipe: macOS
+        ;; left one waiting for that for good
+        (while going
+          (let [got (loom.memory.read f (primitive/cast (ptr i8) (+ room n)) (- 4000 n))]
+            (if (<= got 0)
+                (set! going false)
+                (do (set! n (+ n got))
+                    (when (= (load (primitive/cast (ptr u8) (+ room (- n 1)))) (primitive/cast u8 10)) (set! going false))))))
+        (os/close f)
+        (while (and (> n 0) (= (load (primitive/cast (ptr u8) (+ room (- n 1)))) (primitive/cast u8 10))) (set! n (- n 1)))
+        (let [line (slice::new (primitive/cast (ptr u8) room) n)]
+          (set! (.len (.bytes out)) 0)
+          (when (> n 0)
+            (region/compiler-closed!)
+            (cond (= line "reading") (reading! (mut out))
+                  (starts? line "own ") (own! line (mut out))
+                  :else (write-heap! line (mut out)))
+            (region/compiler-open!)
+            (push-str! (mut out) "\n")
+            (let [t (opened say 1)]
+              (write-all! t (primitive/cast i64 (.data (.bytes out))) (len (.bytes out)))
+              (os/close t)
+              0)))))))
+
+(defn push-number! [(b (ptr str/StrBuf)) (n i64)] (-> void)
+  (if (< n 0)
+      (do (push-str! b "-") (push-number! b (- 0 n)))
+      (do (when (> n 9) (push-number! b (/ n 10)))
+          (push! (primitive/field b bytes) (primitive/cast u8 (+ 48 (% n 10))))))
+  (do))
+(defn say-number! [(b (ptr str/StrBuf)) (what (slice u8)) (n i64)] (-> void)
+  (push-str! b what) (push-str! b " ") (push-number! b n) (push-str! b " ")
+  (do))
+
+;;; ---- the pages there are ------------------------------------------------------------
+;;; F of each of the process's regions of memory: where it starts, its size,
+;;; its tag, its protection, and how many bytes of it are the process's own
+;;; (written and not given back, in memory or compressed).
+(defn each-region! [(f (fnptr (cc/C) [i64 i64 i64 i64 i64] i64))] (-> void)
+  (let [at (primitive/alloc-stack i64) size (primitive/alloc-stack i64) depth (primitive/alloc-stack i32)
+        count (primitive/alloc-stack i32) info (primitive/alloc-stack (array i32 32)) words (primitive/cast i64 info)
+        (mut going) true]
+    (store! at 0)
+    (store! depth (primitive/cast i32 0))
+    (while going
+      (store! count (primitive/cast i32 19))
+      (if (!= (loom.memory.region-recurse (loom.memory.task) at size depth (primitive/cast (ptr i32) info) count) (primitive/cast i32 0))
+          (set! going false)
+          (if (!= (load (primitive/cast (ptr i32) (+ words 48))) (primitive/cast i32 0))
+              (store! depth (+ (load depth) (primitive/cast i32 1)))
+              (do
+                (primitive/call-ptr f (load at) (load size)
+                  (& (primitive/cast i64 (load (primitive/cast (ptr u32) (+ words 20)))) 255)
+                  (primitive/cast i64 (load (primitive/cast (ptr i32) words)))
+                  (* 16384 (+ (primitive/cast i64 (load (primitive/cast (ptr u32) (+ words 36)))) (primitive/cast i64 (load (primitive/cast (ptr u32) (+ words 32)))))))
+                (store! at (+ (load at) (load size)))))))
+    (do)))
+
+(defn pages-by-tag [] (-> (ptr (array i64 512))) (primitive/alloc-static (array i64 512)))
+(defn count-pages [(at i64) (size i64) (tag i64) (protection i64) (own i64)] (-> i64)
+  (let [cell (primitive/index (pages-by-tag) (+ tag (if (!= (& protection 4) 0) 256 0)))]
+    (store! cell (+ (load cell) own))
+    0))
+
+(defn said-to [] (-> (ptr i64)) (primitive/alloc-static i64))
+(defn table-said [(w i64)] (-> i64)
+  (when (= (& (ld w) (blocks/kind-mask)) (blocks/kind-table))
+    (let [out (primitive/cast (ptr str/StrBuf) (load (said-to)))]
+      (push-str! out "table@") (push-number! out (blocks/block-at w)) (push-str! out " ")
+      (push-number! out (blocks/block-size w)) (push-str! out " ")))
+  0)
+
+;;; A reading: how far identities and node numbers have come, what malloc and
+;;; loom.blocks have handed out, and the pages of each tag, code's apart.
+(defn reading! [(out (ptr str/StrBuf))] (-> void)
+  (for i (range 0 512) (store! (primitive/index (pages-by-tag) i) 0))
+  (each-region! (primitive/fnptr-of count-pages))
+  (let [stats (primitive/alloc-stack (array i64 4)) at (primitive/cast (ptr i64) stats) b (blocks/blocks)]
+    (loom.memory.zone-statistics (primitive/cast (ptr u8) 0) at)
+    (say-number! out "identity" (load (region/identities)))
+    (say-number! out "node" (load (field (reader/node-id-cell) n)))
+    (say-number! out "malloc" (load (primitive/index at 1)))
+    (say-number! out "blocks" (- (.held-bytes (load b)) (.table-bytes (load b))))
+    (say-number! out "tables" (.table-bytes (load b)))
+    ;; how many declarations their states dropped and something has still, how
+    ;; many trials were made, and how many things they went through
+    (let [l (load (region/loose))]
+      (say-number! out "dropped" (.dropped l)) (say-number! out "trials" (.trials l)) (say-number! out "through" (.through l)))
+    ;; and each large table, by where it is: one that doubles is another, twice
+    ;; the size
+    (when (blocks/on?)
+      (store! (said-to) (primitive/cast i64 out))
+      (blocks/each-held! (primitive/fnptr-of table-said)))
+    (for i (range 0 512)
+      (let [n (load (primitive/index (pages-by-tag) i))]
+        (when (> n 0)
+          (push-str! out (if (< i 256) "pages:" "code:"))
+          (push-number! out (& i 255))
+          (push-str! out " ")
+          (push-number! out n)
+          (push-str! out " ")))))
+  (do))
+
+;;; How many of the BYTES at AT are in pages the process wrote in and has.
+(defn own-bytes [(at i64) (bytes i64)] (-> i64)
+  (let [from (& at -16384) n (/ (+ (- (+ at bytes) from) 16383) 16384) count (primitive/alloc-stack i64)
+        room (primitive/cast i64 (loom.memory.mmap (primitive/cast (ptr u8) 0) (* n 4) 3 (primitive/cast i32 0x1002) (region/memory-tag 239) 0))
+        (mut own) 0]
+    (store! count n)
+    (when (!= (loom.memory.page-range-query (loom.memory.task) from (* n 16384) room count) (primitive/cast i32 0))
+      (panic "loom: LOOM_MEMORY: the pages at {} could not be asked of" at))
+    (for i (range 0 (load count))
+      ;; dirty, or compressed (VM_PAGE_QUERY_PAGE_DIRTY, _PAGED_OUT)
+      (when (!= (& (primitive/cast i64 (load (primitive/cast (ptr i32) (+ room (* 4 i))))) 24) 0) (set! own (+ own 16384))))
+    (loom.memory.munmap (primitive/cast (ptr u8) room) (* n 4))
+    own))
+
+;;; LINE, `own` and then where blocks are and how big, two numbers each: how
+;;; much of each is the process's own.
+(defn own! [(line (slice u8)) (out (ptr str/StrBuf))] (-> void)
+  (let [(mut n) 0 (mut at) -1]
+    (for i (range 4 (+ (len line) 1))
+      (let [c (if (< i (len line)) (primitive/cast i64 (get line i)) 32)]
+        (if (!= c 32)
+            (set! n (+ (* n 10) (- c 48)))
+            (if (< at 0)
+                (do (set! at n) (set! n 0))
+                (do (push-number! out (own-bytes at n)) (push-str! out " ") (set! at -1) (set! n 0)))))))
+  (do))
+
+;;; ---- an object -----------------------------------------------------------------------
+;;; Ten words for each: where it is, its bytes, its kind (below; the round it
+;;; was reached in above it), its type (of a cell, by its number in types),
+;;; its identity (of a cell, and of syntax its first node's number), its count word, the object it was first reached
+;;; from (-1: a root, -2: not reached, -3: a cell nothing refers to), by which field (a label), the bytes
+;;; of it that are room for more, and, of a data value, its tag; of a list,
+;;; its elements' evacuator; of a map that is a table of facts, its keys' kind; of what a list or a map keeps its elements or
+;;; keys in, whose it is, by its number and one.
+(defn object-words [] (-> i64) 10)
+(defn o-at [] (-> i64) 0)
+(defn o-bytes [] (-> i64) 8)
+(defn o-kind [] (-> i64) 16)
+(defn o-type [] (-> i64) 24)
+(defn o-identity [] (-> i64) 32)
+(defn o-count [] (-> i64) 40)
+(defn o-parent [] (-> i64) 48)
+(defn o-label [] (-> i64) 56)
+(defn o-spare [] (-> i64) 64)
+(defn o-aux [] (-> i64) 72)
+
+(defn k-bytes [] (-> i64) 0)       ; a block of malloc's nothing knows more of
+(defn k-record [] (-> i64) 1)
+(defn k-list [] (-> i64) 2)
+(defn k-map [] (-> i64) 3)
+(defn k-text [] (-> i64) 4)
+(defn k-nodes [] (-> i64) 5)       ; syntax: a node, or a list's nodes
+(defn k-header [] (-> i64) 6)      ; syntax: a list's header
+(defn k-elements [] (-> i64) 7)    ; a list's elements
+(defn k-keys [] (-> i64) 8)        ; a map's keys
+(defn k-image [] (-> i64) 9)       ; what a loaded image lies in
+(defn k-notes [] (-> i64) 11)      ; what the runtime keeps of the heap, which holds none of it
+(defn k-table [] (-> i64) 10)      ; spans of loom.blocks': elements or keys
+(defn in-image-bit [] (-> i64) 256)
+(defn round-shift [] (-> i64) 16)
+
+;;; How an object is referred to: what kind of slot, above what says which.
+(defn label [(kind i64) (n i64)] (-> i64) (| (<< kind 56) n))
+(defn l-field [] (-> i64) 0)       ; a record's field, by its offset
+(defn l-element [] (-> i64) 1)     ; a list's element: its index by 65536, and where in it
+(defn l-storage [] (-> i64) 2)     ; what a list or a map keeps its elements or keys in
+(defn l-values [] (-> i64) 3)      ; a map's values
+(defn l-under [] (-> i64) 4)       ; the map a map is a layer over
+(defn l-key [] (-> i64) 5)         ; a map's key, by the index of its value
+(defn l-word [] (-> i64) 6)        ; a word of what no evacuator knows, by its offset
+(defn l-root [] (-> i64) 7)        ; a static word or a stack's, by its address
+(defn l-fact [] (-> i64) 8)        ; what a session knows of a node, held by the node: by the table it is in
+(defn l-form [] (-> i64) 10)       ; said of syntax alone: what it is as text
+(defn l-raw [] (-> i64) 9)         ; a word of a cell that is no slot: an address kept as a number
+
+(defstruct Heap
+  [(objects i64) (count i64)
+   ;; the blocks of malloc's, sorted: the objects before BLOCKS
+   (mallocs i64) (lo i64) (hi i64)
+   (edges i64) (edge-count i64)
+   (texts i64) (text-words i64)
+   (words i64) (word-count i64)
+   ;; each record type's fields that are numbers: where the last is in
+   ;; NUMBER-FIELDS, each the one before it, its offset and its bytes
+   (numbers (HashMap i64 i64)) (number-fields (ArrayList i64))
+   ;; what was reached and is to be gone through: first QUEUE, then LATER
+   (queue i64) (head i64) (tail i64)
+   (later i64) (later-head i64) (later-tail i64)
+   (round i64)
+   ;; the cells of images, and loom.blocks' blocks by their words
+   (by-address (HashMap i64 i64))
+   ;; whose slots are being gone through: what an object is reached from, the
+   ;; address labels count from, the size of an element (0: a record's fields),
+   ;; and, not -1, the one label for all of them
+   (from i64) (base i64) (stride i64) (fixed i64)
+   ;; where the program's own code is: no evacuator is anywhere else
+   (code-lo i64) (code-hi i64)
+   ;; what is filed of nodes and marks
+   (facts (HashMap i64 i64)) (carried (HashMap i64 i64)) (entries (ArrayList i64)) (fact-values (HashMap i64 i64))
+   ;; the types
+   (types (HashMap i64 i64)) (type-count i64) (names (HashMap i64 i64)) (pending (ArrayList i64)) (said str/StrBuf) (form str/StrBuf)
+   (symbols str/StrBuf) 
+   (regions i64) (region-count i64)])
+(defn heap [] (-> (ptr Heap)) (primitive/alloc-static Heap))
+
+;;; Room in addresses, not in memory, until it is used; tagged 239, which is
+;;; never read for what it refers to.
+(defn room-for [(bytes i64)] (-> i64)
+  (let [at (primitive/cast i64 (loom.memory.mmap (primitive/cast (ptr u8) 0) bytes 3 (primitive/cast i32 0x1042) (region/memory-tag 239) 0))]
+    (when (= at -1) (panic "loom: LOOM_MEMORY: no room for {} bytes" bytes))
+    at))
+
+(defn object [(i i64)] (-> i64) (+ (.objects (load (heap))) (* i (* 8 (object-words)))))
+(defn new-object! [(at i64) (bytes i64) (kind i64)] (-> i64)
+  (let [h (heap) i (.count (load h)) o (object i)]
+    (st! (+ o (o-at)) at) (st! (+ o (o-bytes)) bytes) (st! (+ o (o-kind)) kind)
+    (st! (+ o (o-type)) -1) (st! (+ o (o-parent)) -2)
+    (store! (field h count) (+ i 1))
+    i))
+(defn kind-of [(i i64)] (-> i64) (& (ld (+ (object i) (o-kind))) 255))
+(defn image-cell? [(i i64)] (-> bool) (!= (& (ld (+ (object i) (o-kind))) (in-image-bit)) 0))
+(defn set-kind! [(i i64) (k i64)] (-> void)
+  (let [at (+ (object i) (o-kind))] (st! at (| (& (ld at) -256) k))))
+
+;;; ---- malloc's blocks ----------------------------------------------------------------
+(defn reads-itself [(task u32) (at i64) (bytes i64) (out (ptr i64))] (-> i32) (store! out at) (primitive/cast i32 0))
+(defn block-there [(task u32) (context (ptr i8)) (kind u32) (ranges (ptr i64)) (n u32)] (-> void)
+  (for i (range 0 (primitive/cast i64 n))
+    (new-object! (load (primitive/index ranges (* 2 i))) (load (primitive/index ranges (+ (* 2 i) 1))) (k-bytes)))
+  (do))
+(defn by-place [(a (ptr i64)) (b (ptr i64))] (-> i32)
+  (cond (< (load a) (load b)) (primitive/cast i32 -1) (> (load a) (load b)) (primitive/cast i32 1) :else (primitive/cast i32 0)))
+
+(defn malloc-blocks! [] (-> void)
+  (let [h (heap) zones (primitive/alloc-stack i64) n (primitive/alloc-stack i32)
+        reader (primitive/cast (ptr i8) (primitive/fnptr-of reads-itself))]
+    (when (!= (loom.memory.get-zones (loom.memory.task) reader zones n) (primitive/cast i32 0)) (panic "loom: LOOM_MEMORY: malloc's zones could not be read"))
+    (for i (range 0 (primitive/cast i64 (load n)))
+      ;; malloc_zone_t's introspect, and its first function, enumerator
+      (let [zone (ld (+ (load zones) (* 8 i))) introspect (ld (+ zone 96)) enumerator (if (= introspect 0) 0 (ld introspect))]
+        (when (!= enumerator 0)
+          (primitive/call-ptr (primitive/cast (fnptr (cc/C) [u32 (ptr i8) u32 i64 (ptr i8) (ptr i8)] i32) (primitive/cast (ptr i8) enumerator))
+                              (loom.memory.task) (primitive/cast (ptr i8) 0) (primitive/cast u32 1) zone reader
+                              (primitive/cast (ptr i8) (primitive/fnptr-of block-there)))
+          0)))
+    (let [count (.count (load h))]
+      (when (= count 0) (panic "loom: LOOM_MEMORY: malloc said it has no blocks"))
+      (loom.memory.qsort (primitive/cast (ptr i8) (.objects (load h))) count (* 8 (object-words)) (primitive/fnptr-of by-place))
+      (store! (field h mallocs) count)
+      (store! (field h lo) (ld (object 0)))
+      (store! (field h hi) (+ (ld (object (- count 1))) (ld (+ (object (- count 1)) (o-bytes)))))))
+  (do))
+
+;;; The block of malloc's ADDRESS is in, -1 for none.
+(defn malloc-at [(address i64)] (-> i64)
+  (let [h (heap)]
+    (if (or (< address (.lo (load h))) (>= address (.hi (load h))))
+        -1
+        (let [(mut a) 0 (mut b) (.mallocs (load h))]
+          ;; the last that starts at ADDRESS or before
+          (while (< (+ a 1) b)
+            (let [m (/ (+ a b) 2)] (if (<= (ld (object m)) address) (set! a m) (set! b m))))
+          (if (< address (+ (ld (object a)) (ld (+ (object a) (o-bytes))))) a -1)))))
+
+;;; ---- types --------------------------------------------------------------------------
+;;; What the symbol at ADDRESS is called, "" for none.
+(defn symbol-at [(address i64)] (-> (slice u8))
+  (let [info (primitive/alloc-stack (array i64 4)) at (primitive/cast i64 info)]
+    (st! (+ at 16) 0)
+    (if (or (= (loom.memory.dladdr (primitive/cast (ptr i8) address) (primitive/cast (ptr i8) at)) (primitive/cast i32 0)) (= (ld (+ at 16)) 0))
+        ""
+        (if (!= (ld (+ at 24)) address) "" (str/from-cstr (primitive/cast (ptr i8) (ld (+ at 16))))))))
+(defn ends? [(s (slice u8)) (end (slice u8))] (-> bool)
+  (and (>= (len s) (len end)) (= (slice::new (primitive/index (data s) (- (len s) (len end))) (len end)) end)))
+(defn starts? [(s (slice u8)) (start (slice u8))] (-> bool)
+  (and (>= (len s) (len start)) (= (slice::new (data s) (len start)) start)))
+
+;;; The number of the type whose cells EV evacuates, or whose fields, -1 when
+;;; it is no such function. Each is asked once for its name and its fields.
+(defn type-of-evacuator [(ev i64)] (-> i64)
+  (let [h (heap)]
+    (if (or (< ev (.code-lo (load h))) (>= ev (.code-hi (load h)))) -1 (type-of-code ev))))
+(defn type-of-code [(ev i64)] (-> i64)
+  (let [h (heap)]
+    (match (get (load (field h types)) ev)
+      (Some [t] t)
+      (None []
+        (let [name (symbol-at ev)
+              list (= ev (region/list-evacuator)) map (= ev (region/map-evacuator))
+              cell (or (starts? name (region/evacuator-export-prefix)) (ends? name "--evacuate"))
+              t (if (or (or list map) (or cell (ends? name "--fields"))) (.type-count (load h)) -1)]
+          (set! (field h types) ev t)
+          (when (>= t 0)
+            (store! (field h type-count) (+ t 1))
+            (let [out (field h said)]
+              (push-str! out "type ") (push-number! out t) (push-str! out " ") (push-number! out ev) (push-str! out " ")
+              (push-str! out (cond list "list" map "map" cell (load (primitive/cast (ptr (slice u8)) (region/call-evacuator ev 0 (region/name-query)))) :else name))
+              (push-str! out "\n")
+              (when (and (not list) (not map)) (region/call-evacuator ev 0 (region/parts-query)) 0)))
+          t)))))
+
+;;; A field of the type being asked: the variant it is of (-1: a record's),
+;;; the variant's name and its own, its offset, and its evacuator.
+(defn name-field? [(name (slice u8))] (-> bool)
+  (or (or (or (= name "name") (= name "path")) (or (= name "module") (= name "symbol"))) (or (= name "kind") (or (= name "target") (= name "owner")))
+      ;; and lists of names
+      (or (or (= name "names") (= name "defines")) (or (= name "requires") (= name "imported")))))
+(defn field-key [(t i64) (variant i64) (offset i64)] (-> i64) (+ (* (+ (* t 4096) (+ variant 1)) 1048576) offset))
+;;; Whether the text at OFFSET of cell I is a name.
+(defn name-there? [(i i64) (offset i64)] (-> bool)
+  (let [h (heap) o (object i) t (ld (+ o (o-type))) tag (ld (+ o (o-aux)))]
+    (and (= (kind-of i) (k-record))
+         (or (contains? (load (field h names)) (field-key t -1 offset))
+             (and (and (>= tag 0) (< tag 4000)) (contains? (load (field h names)) (field-key t tag offset)))))))
+
+;;; Whether element K of list I is one of the first of a list of names.
+(defn names-there? [(i i64) (k i64)] (-> bool)
+  (let [o (object i) p (ld (+ o (o-parent))) l (ld (+ o (o-label)))]
+    (and (and (< k 12) (= (kind-of i) (k-list))) (and (>= p 0) (and (= (>> l 56) (l-field)) (name-there? p (& l 0xffffffff)))))))
+
+(defn part-said [(variant i64) (names (ptr (slice u8))) (offset i64) (ev i64) (size i64)] (-> i64)
+  (let [h (heap) out (field h said)]
+    (push-str! out "part ") (push-number! out variant) (push-str! out " ")
+    (push-str! out (if (= (len (load names)) 0) "-" (load names))) (push-str! out " ")
+    (push-str! out (load (primitive/index names 1))) (push-str! out " ")
+    (push-number! out offset) (push-str! out " ") (push-number! out ev) (push-str! out "\n")
+    (when (and (= ev 0) (and (= variant -1) (or (= size 8) (= size 1))))
+      (let [t (- (.type-count (load h)) 1) e (len (load (field h number-fields)))]
+        (push! (field h number-fields) (match (get (load (field h numbers)) t) (Some [was] was) (None [] -1)))
+        (push! (field h number-fields) offset) (push! (field h number-fields) size)
+        (set! (field h numbers) t e)
+        0))
+    (when (name-field? (load (primitive/index names 1))) (set! (field h names) (field-key (- (.type-count (load h)) 1) variant offset) 1))
+    ;; held by value: its type's fields are wanted too
+    (when (and (!= ev 0) (= (& ev 1) 0)) (push! (field h pending) ev) 0)
+    0))
+
+;;; ---- going through it ------------------------------------------------------------------
+(defn s-cell [] (-> i64) (region/slot-cell))
+(defn s-text [] (-> i64) (region/slot-text))
+(defn s-syntax [] (-> i64) (region/slot-syntax))
+(defn s-raw [] (-> i64) (region/slot-raw))
+
+;;; The object at ADDRESS, as a slot of kind HOW holds it, -1 for none. A cell
+;;; in an image is an object once something refers to it.
+(defn object-at [(address i64) (how i64)] (-> i64)
+  (let [h (heap) w (blocks/word-of address)]
+    (cond (= address 0) -1
+          (!= w 0) (match (get (load (field h by-address)) w) (Some [i] i) (None [] -1))
+          :else
+            (let [i (malloc-at address)]
+              (if (or (< i 0) (!= (kind-of i) (k-image)))
+                  i
+                  (if (and (or (= how (s-cell)) (cell-like? address)) (>= (- address (region/header-bytes)) (ld (object i)))) (image-cell-at address) -1))))))
+;;; A cell has its type's evacuator before it, and before that an identity,
+;;; which is one that was given out: a block of no type may have the one by
+;;; chance, a table of functions' addresses has.
+(defn cell-like? [(p i64)] (-> bool)
+  (and (and (= (& p 7) 0) (>= (type-of-evacuator (ld (- p 8))) 0))
+       (and (> (ld (- p 16)) 0) (<= (ld (- p 16)) (load (region/identities))))))
+(defn image-cell-at [(p i64)] (-> i64)
+  (let [h (heap)]
+    (match (get (load (field h by-address)) p)
+      (Some [i] i)
+      (None []
+        (let [i (new-object! (- p (region/header-bytes)) 0 (| (k-record) (in-image-bit)))]
+          (set! (field h by-address) p i)
+          (cell-found! i)
+          i)))))
+
+;;; Object I is a cell: its kind, type and header.
+(defn cell-found! [(i i64)] (-> void)
+  (let [o (object i) p (+ (ld o) (region/header-bytes)) ev (ld (- p 8)) t (type-of-evacuator ev)]
+    (when (< t 0) (panic "loom: LOOM_MEMORY: a cell of no type is referred to (evacuator {})" ev))
+    (set-kind! i (cond (= ev (region/list-evacuator)) (k-list) (= ev (region/map-evacuator)) (k-map) :else (k-record)))
+    (st! (+ o (o-type)) t)
+    (st! (+ o (o-identity)) (ld (- p 16)))
+    (st! (+ o (o-count)) (region/count-word p))
+    (if (= (kind-of i) (k-record))
+        (st! (+ o (o-aux)) (ld p))
+        ;; a list's elements and a map's keys are its, whatever else has their
+        ;; address: said of them by its number and one
+        (let [s (object-at (if (= (kind-of i) (k-list)) (primitive/cast i64 (.data (.items (load (primitive/cast (ptr (ListBody u8)) p)))))
+                               (primitive/cast i64 (.slots (.keys (load (primitive/cast (ptr (MapBody i64 u8)) p))))))
+                           (s-raw))]
+          (when (and (>= s 0) (or (= (kind-of s) (k-bytes)) (= (kind-of s) (k-table))))
+            (when (= (kind-of s) (k-bytes)) (set-kind! s (if (= (kind-of i) (k-list)) (k-elements) (k-keys))))
+            (st! (+ (object s) (o-aux)) (+ i 1))))))
+  (do))
+
+(defn edge! [(from i64) (to i64) (l i64)] (-> void)
+  ;; what only an image's cells are told of is there for good
+  (when (not (image-cell? to))
+    (let [h (heap) e (+ (.edges (load h)) (* 24 (.edge-count (load h))))]
+      (st! e from) (st! (+ e 8) to) (st! (+ e 16) l)
+      (store! (field h edge-count) (+ (.edge-count (load h)) 1))))
+  (do))
+
+;;; The object at ADDRESS referred to from FROM by L: to be gone through, if
+;;; it was not reached before. Which it is, -1 for none.
+(defn reach! [(from i64) (address i64) (l i64) (how i64)] (-> i64)
+  (let [h (heap) i (object-at address how)]
+    (when (>= i 0)
+      (edge! from i l)
+      (let [o (object i)]
+        (when (= (ld (+ o (o-parent))) -2)
+          (st! (+ o (o-parent)) from)
+          (st! (+ o (o-label)) l)
+          (st! (+ o (o-kind)) (| (ld (+ o (o-kind))) (<< (.round (load h)) (round-shift))))
+          (when (= (kind-of i) (k-bytes))
+            (cond (= how (s-text)) (set-kind! i (k-text)) (= how (s-syntax)) (set-kind! i (k-nodes)) :else (do)))
+          (when (= from -1) (root-named! l))
+          ;; a block of no type is read when everything typed was gone through:
+          ;; a word of one is an address or only looks like one, and a thing is
+          ;; said to be where a field has it, when one does
+          (if (= (kind-of i) (k-bytes))
+              (do (st! (+ (.later (load h)) (* 8 (.later-tail (load h)))) i)
+                  (store! (field h later-tail) (+ (.later-tail (load h)) 1)))
+              (do (st! (+ (.queue (load h)) (* 8 (.tail (load h)))) i)
+                  (store! (field h tail) (+ (.tail (load h)) 1)))))))
+    i))
+
+;;; The word at L's address, a root, by the symbol it is in.
+(defn root-named! [(l i64)] (-> void)
+  (let [h (heap) address (& l 0xffffffffffffff) info (primitive/alloc-stack (array i64 4)) at (primitive/cast i64 info) out (field h symbols) a (asked)]
+    (for i (range 0 (.named (load a)))
+      (when (= address (load (primitive/index (field a names) i)))
+        (push-number! out address) (push-str! out " 0 ") (push-str! out (load (primitive/index (field a said) i))) (push-str! out "\n")
+        0))
+    (st! (+ at 16) 0)
+    (when (and (!= (loom.memory.dladdr (primitive/cast (ptr i8) address) (primitive/cast (ptr i8) at)) (primitive/cast i32 0)) (!= (ld (+ at 16)) 0))
+      (push-number! out address) (push-str! out " ") (push-number! out (- address (ld (+ at 24)))) (push-str! out " ")
+      (push-str! out (str/from-cstr (primitive/cast (ptr i8) (ld (+ at 16))))) (push-str! out "\n")
+      0))
+  (do))
+
+;;; The text of N bytes at AT, which OF refers to by L, its first 120 bytes:
+;;; what a cell is, in the source's terms, is read from its texts. Only what
+;;; the compiler itself made is written so, its cells' texts, its maps' keys
+;;; and syntax, and of a cell's texts only its names: a compiler keeps what it
+;;; read too, the environment's values with it. What is in a block of no type
+;;; is the program's own, which may be anything, and none of it is written.
+(defn text-said! [(of i64) (l i64) (at i64) (n i64)] (-> void)
+  (when (> n 0)
+    (let [h (heap) out (+ (.texts (load h)) (* 8 (.text-words (load h)))) m (if (> n 120) 120 n)]
+      (st! out of) (st! (+ out 8) l) (st! (+ out 16) m)
+      (for i (range 0 m) (store! (primitive/cast (ptr u8) (+ out 24 i)) (load (primitive/cast (ptr u8) (+ at i)))))
+      (store! (field h text-words) (+ (.text-words (load h)) (+ 3 (/ (+ m 7) 8))))))
+  (do))
+
+;;; The form at NODE as text, as much of it as fits in LIMIT, at the end of B.
+(defn push-form! [(b (ptr str/StrBuf)) (node (ptr Sexp)) (limit i64)] (-> void)
+  (when (< (len (load (field b bytes))) limit)
+    (match (.kind node)
+      (reader/KSym [t] (do (push-str! b t) (do)))
+      (reader/KKw [t] (do (push-str! b t) (do)))
+      (reader/KStr [t] (do (push-str! b "\"") (push-str! b t) (push-str! b "\"") (do)))
+      (reader/KInt [n] (push-number! b n))
+      (reader/KList [xs] (push-forms! b xs "(" ")" limit))
+      (reader/KVec [xs] (push-forms! b xs "[" "]" limit))
+      (_ (do (push-str! b "?") (do)))))
+  (do))
+(defn push-forms! [(b (ptr str/StrBuf)) (xs (ptr (ArrayList Sexp))) (open (slice u8)) (close (slice u8)) (limit i64)] (-> void)
+  (push-str! b open)
+  (for i (range 0 (len (load xs)))
+    (when (< (len (load (field b bytes))) limit)
+      (when (> i 0) (push-str! b " ") 0)
+      (push-form! b (primitive/index (.data (load xs)) i) limit)))
+  (push-str! b close)
+  (do))
+
+;;; The syntax at ADDRESS, in object I, which a cell refers to: where it was
+;;; read, and what it is.
+(defn form-said! [(i i64) (address i64)] (-> void)
+  (when (not (image-cell? i))
+    (let [h (heap) b (field h form) node (primitive/cast (ptr Sexp) address)]
+      (store! (field (field b bytes) len) 0)
+      (push-number! b (.source node)) (push-str! b " ") (push-number! b (.lo node)) (push-str! b " ")
+      (push-form! b node 110)
+      (text-said! i (label (l-form) (- address (ld (object i)))) (primitive/cast i64 (.data (.bytes (load b)))) (len (load (field b bytes))))))
+  (do))
+
+;;; A slot of the cell being gone through (loom.region: op-visit).
+(defn slot-there [(slot i64) (how i64)] (-> i64)
+  (let [h (load (heap)) off (- slot (.base h))
+        l (cond (!= (.fixed h) -1) (.fixed h)
+                (= (.stride h) 0) (label (l-field) off)
+                :else (label (l-element) (+ (* 65536 (/ off (.stride h))) (% off (.stride h)))))
+        ;; no text at all holds nothing, wherever it says it is
+        nothing (and (= how (s-text)) (= (ld (+ slot 8)) 0))]
+    (let [i (if nothing -1 (reach! (.from h) (ld slot) l how))]
+      (when (and (= how (s-syntax)) (and (>= i 0) (= (kind-of i) (k-nodes)))) (form-said! i (ld slot))))
+    (when (and (= how (s-text)) (and (not (image-cell? (.from h))) (if (= (.stride h) 0) (name-there? (.from h) off) (and (= (.fixed h) -1) (names-there? (.from h) (/ off (.stride h)))))))
+      (text-said! (.from h) l (ld slot) (ld (+ slot 8))))
+    0))
+
+(defn going-through! [(from i64) (base i64) (stride i64) (fixed i64)] (-> void)
+  (let [h (heap)]
+    (store! (field h from) from) (store! (field h base) base) (store! (field h stride) stride) (store! (field h fixed) fixed))
+  (do))
+
+;;; Every word from LO to HI that is an object's address, referred to from
+;;; FROM; UNREACHED: only those nothing was found to refer to.
+(defn scan! [(from i64) (lo i64) (hi i64) (kind i64) (unreached bool)] (-> void)
+  (let [h (heap) blocks-lo (.base (load (blocks/blocks))) blocks-hi (+ blocks-lo (* (blocks/span-count) (blocks/span-bytes))) (mut at) (& (+ lo 7) -8)]
+    (while (<= (+ at 8) hi)
+      (let [v (ld at)]
+        (when (or (and (>= v (.lo (load h))) (< v (.hi (load h)))) (and (!= blocks-lo 0) (and (>= v blocks-lo) (< v blocks-hi))))
+          (when (or (not unreached) (let [i (object-at v (s-raw))] (and (>= i 0) (= (ld (+ (object i) (o-parent))) -2))))
+            (reach! from v (label kind (if (= kind (l-root)) at (- at lo))) (s-raw))
+            0)))
+      (set! at (+ at 8)))
+    (do)))
+
+;;; What a session knows of a node or a mark is held by the node that has it
+;;; (loom.blocks: what nodes carry), while a session counts: what table has
+;;; it is no holder of it.
+(defn fact-key [(kind i64) (k i64)] (-> i64) (+ (* k 8) kind))
+;;; Whether the node or mark may be one no count sees, so that the table is.
+(defn uncounted-key? [(kind i64) (k i64)] (-> bool)
+  (let [c (load (blocks/carried))]
+    (cond (= kind 1) (<= k (.id-floor c)) (= kind 2) (= (blocks/word-of k) 0) :else (<= k (.mark-floor c)))))
+
+;;; The value at INDEX of VALUES, a list's body: reached from FROM by L (-1:
+;;; as the element it is).
+(defn value-reached! [(values i64) (index i64) (from i64) (l i64)] (-> void)
+  (let [b (load (primitive/cast (ptr (ListBody u8)) (+ (ld (object values)) (region/header-bytes)))) data (primitive/cast i64 (.data (.items b)))]
+    (when (!= (.element b) 0)
+      (going-through! from data (.size b) l)
+      (region/call-evacuator (.element b) (+ data (* index (.size b))) (region/op-visit))
+      0))
+  (do))
+
+(defn carried! [(kind i64) (k i64) (from i64)] (-> void)
+  (let [h (heap) key (fact-key kind k)]
+    (when (and (> k 0) (not (contains? (load (field h carried)) key)))
+      (set! (field h carried) key from)
+      (let [(mut e) (match (get (load (field h facts)) key) (Some [e] e) (None [] -1))]
+        (while (>= e 0)
+          (let [xs (load (field h entries)) values (get xs (+ e 1)) index (get xs (+ e 2))]
+            (value-reached! values index from (label (l-fact) values))
+            (when (= kind 5) (mark-within! values index from))
+            (set! e (get xs e)))))))
+  (do))
+(defn mark-within! [(values i64) (index i64) (from i64)] (-> void)
+  (let [b (load (primitive/cast (ptr (ListBody i64)) (+ (ld (object values)) (region/header-bytes))))] (mark-carried! (load (primitive/index (.data (.items b)) index)) from))
+  (do))
+(defn mark-carried! [(m i64) (from i64)] (-> void) (carried! 3 m from) (carried! 5 m from) (do))
+
+;;; What is known of K, a key of the facts VALUES are: once K is carried.
+(defn fact! [(kind i64) (k i64) (values i64) (index i64)] (-> void)
+  (let [h (heap) key (fact-key kind k)]
+    (match (get (load (field h carried)) key)
+      (Some [from] (do (value-reached! values index from (label (l-fact) values)) (when (= kind 5) (mark-within! values index from))))
+      (None []
+        (if (uncounted-key? kind k)
+            (value-reached! values index values -1)
+            (let [e (len (load (field h entries)))]
+              (push! (field h entries) (match (get (load (field h facts)) key) (Some [was] was) (None [] -1)))
+              (push! (field h entries) values) (push! (field h entries) index)
+              (set! (field h facts) key e)
+              0)))))
+  (do))
+
+;;; N, at AT of object I; at -1, of a list or a map, how many it has.
+(defn number-said! [(i i64) (at i64) (n i64)] (-> void)
+  (let [h (heap) out (+ (.words (load h)) (* 24 (.word-count (load h))))]
+    (st! out i) (st! (+ out 8) at) (st! (+ out 16) n)
+    (store! (field h word-count) (+ (.word-count (load h)) 1)))
+  (do))
+;;; The words of record I's fields that are no text and no reference: how many
+;;; hold it, its token, whether it is finished. Where each is, and what it is.
+(defn numbers-said! [(i i64)] (-> void)
+  (let [h (heap) o (object i) p (+ (ld o) (region/header-bytes)) t (ld (+ o (o-type)))]
+    (match (get (load (field h numbers)) t)
+      (None [] (do))
+      (Some [from]
+        (let [(mut e) from xs (load (field h number-fields))]
+          (while (>= e 0)
+            (let [offset (get xs (+ e 1)) size (get xs (+ e 2))]
+              (number-said! i offset (if (= size 1) (primitive/cast i64 (load (primitive/cast (ptr u8) (+ p offset)))) (ld (+ p offset))))
+              (set! e (get xs e))))
+          (do)))))
+  (do))
+
+(defn list-through! [(i i64)] (-> void)
+  (let [h (heap) b (load (primitive/cast (ptr (ListBody u8)) (+ (ld (object i)) (region/header-bytes))))
+        data (primitive/cast i64 (.data (.items b))) n (.len (.items b)) s (reach! i data (label (l-storage) 0) (s-raw))]
+    (st! (+ (object i) (o-aux)) (.element b))
+    ;; how many it has, of one large enough to ask about: where an image keeps
+    ;; them they are no object, and have no size
+    (when (>= n 512) (number-said! i -1 n))
+    ;; the first of a record's list of numbers, as its other numbers are said
+    (when (and (and (= (.element b) 0) (= (.size b) 8)) (and (not (image-cell? i)) (= (>> (ld (+ (object i) (o-label))) 56) (l-field))))
+      (for k (range 0 (if (> n 8) 8 n)) (number-said! i k (ld (+ data (* 8 k))))))
+    (when (and (!= (.element b) 0) (= (& (.element b) 1) 0)) (push! (field h pending) (.element b)) 0)
+    (when (and (>= s 0) (= (ld (+ (object s) (o-aux))) (+ i 1)))
+      (st! (+ (object s) (o-spare)) (- (ld (+ (object s) (o-bytes))) (* n (.size b)))))
+    (when (and (!= (.element b) 0) (not (contains? (load (field h fact-values)) i)))
+      (for k (range 0 n)
+        (going-through! i data (.size b) -1)
+        (region/call-evacuator (.element b) (+ data (* k (.size b))) (region/op-visit)))))
+  (do))
+
+(defn map-through! [(i i64)] (-> void)
+  (let [h (heap) p (+ (ld (object i)) (region/header-bytes)) b (load (primitive/cast (ptr (MapBody i64 u8)) p))
+        s (reach! i (primitive/cast i64 (.slots (.keys b))) (label (l-storage) 0) (s-raw))
+        size (if (.text-keys b) (primitive/sizeof (Entry (slice u8) i64)) (primitive/sizeof (Entry i64 i64)))
+        values (object-at (primitive/cast i64 (.values b)) (s-cell))
+        of-nodes (and (blocks/on?) (> (.facts b) 0))
+        ;; its keys are said, but for one still as an image has it, and for nodes' numbers
+        says (or (not (image-cell? i)) (>= s 0))]
+    (when (and (>= s 0) (= (ld (+ (object s) (o-aux))) (+ i 1)))
+      (st! (+ (object s) (o-spare)) (- (ld (+ (object s) (o-bytes))) (* (.len (.keys b)) size))))
+    (number-said! i -1 (.len (.keys b)))
+    ;; of a table of facts, what its keys are: it holds none of them
+    (when of-nodes (st! (+ (object i) (o-aux)) (.facts b)))
+    (when (and (>= values 0) of-nodes) (set! (field h fact-values) values 1))
+    (reach! i (primitive/cast i64 (.values b)) (label (l-values) 0) (s-cell))
+    (reach! i (.parent b) (label (l-under) 0) (s-cell))
+    (if (.text-keys b)
+        (for-entries [k v (field (primitive/cast (ptr (MapBody (slice u8) u8)) p) keys)]
+          (let [l (label (l-key) (& (load v) 0xffffffff)) t (load k)]
+            (reach! i (primitive/cast i64 (data t)) l (s-text))
+            (when says (text-said! i l (primitive/cast i64 (data t)) (len t)))))
+        (for-entries [k v (field (primitive/cast (ptr (MapBody i64 u8)) p) keys)]
+          (when (and (.syntax-keys b) (!= (.facts b) 2)) (reach! i (load k) (label (l-key) (& (load v) 0xffffffff)) (s-syntax)) 0)
+          (when (and (and says (= (.facts b) 0)) (and (not (.syntax-keys b)) (>= (load v) 0)))
+            (let [f (field h form)]
+              (store! (field (field f bytes) len) 0)
+              (push-number! f (load k))
+              (text-said! i (label (l-key) (& (load v) 0xffffffff)) (primitive/cast i64 (.data (.bytes (load f)))) (len (load (field f bytes))))))
+          (when (and of-nodes (>= (load v) 0))
+            ;; of every one, the loaded state's too: what it has is as likely new
+            (number-said! i (load v) (load k))
+            (fact! (.facts b) (load k) values (load v))))))
+  (do))
+
+(defn nodes-through! [(i i64)] (-> void)
+  (let [o (object i) at (ld o) n (/ (ld (+ o (o-bytes))) (primitive/sizeof Sexp))]
+    (for k (range 0 n)
+      (let [node (primitive/index (primitive/cast (ptr Sexp) at) k)]
+        (reach! i (blocks/node-ref node) (label (l-word) (- (primitive/cast i64 node) at)) (s-syntax))
+        (when (> (.node-id node) 0)
+          (carried! 1 (.node-id node) i)
+          (carried! 2 (primitive/cast i64 node) i)
+          (mark-carried! (.hyg node) i)
+          (mark-carried! (.ctxt node) i)))))
+  (do))
+
+(defn through! [(i i64)] (-> void)
+  (let [o (object i) k (kind-of i) at (ld o) bytes (ld (+ o (o-bytes))) spans (!= (blocks/word-of at) 0)]
+    (cond (= k (k-record))
+            (do (when (not (image-cell? i)) (numbers-said! i))
+                (going-through! i (+ at (region/header-bytes)) 0 -1)
+                (region/call-evacuator (ld (+ at (- (region/header-bytes) 8))) (+ at (region/header-bytes)) (region/op-visit))
+                (do))
+          (= k (k-list)) (list-through! i)
+          (= k (k-map)) (map-through! i)
+          (and (= k (k-nodes)) spans) (nodes-through! i)
+          (and (= k (k-header)) spans) (do (reach! i (primitive/cast i64 (.data (load (primitive/cast (ptr (ArrayList Sexp)) at)))) (label (l-word) 0) (s-syntax)) (do))
+          (or (= k (k-bytes)) (= k (k-nodes))) (scan! i at (+ at bytes) (l-word) false)
+          :else (do)))
+  (do))
+
+(defn go-through! [] (-> void)
+  (let [h (heap)]
+    (while (or (< (.head (load h)) (.tail (load h))) (< (.later-head (load h)) (.later-tail (load h))))
+      (if (< (.head (load h)) (.tail (load h)))
+          (let [i (ld (+ (.queue (load h)) (* 8 (.head (load h)))))]
+            (store! (field h head) (+ (.head (load h)) 1))
+            (through! i))
+          (let [i (ld (+ (.later (load h)) (* 8 (.later-head (load h)))))]
+            (store! (field h later-head) (+ (.later-head (load h)) 1))
+            (through! i)))))
+  (do))
+
+;;; ---- where it starts -----------------------------------------------------------------
+(defn region-there [(at i64) (size i64) (tag i64) (protection i64) (own i64)] (-> i64)
+  (let [h (heap) r (+ (.regions (load h)) (* 40 (.region-count (load h))))]
+    (st! r at) (st! (+ r 8) size) (st! (+ r 16) tag) (st! (+ r 24) protection) (st! (+ r 32) own)
+    (store! (field h region-count) (+ (.region-count (load h)) 1))
+    0))
+
+;;; The program's own static words.
+(defn static-words! [] (-> void)
+  (let [header (loom.memory.image-header (primitive/cast u32 0)) size (primitive/alloc-stack i64)]
+    (for i (range 0 3)
+      (store! size 0)
+      (let [at (primitive/cast i64 (loom.memory.segment-data header (cond (= i 0) c"__DATA" (= i 1) c"__DATA_CONST" :else c"__DATA_DIRTY") size))]
+        (when (!= at 0) (scan! -1 at (+ at (load size)) (l-root) false)))))
+  (do))
+
+;;; What the runtime keeps of the heap for itself, lists and tables of
+;;; addresses that hold nothing: theirs, and not gone through. Their lists are
+;;; emptied and not cleared, and would seem to hold what was there.
+(defn notes! [(at i64) (bytes i64)] (-> void)
+  (for k (range 0 (/ bytes 8))
+    (let [a (+ at (* 8 k)) i (object-at (ld a) (s-raw))]
+      (when (and (>= i 0) (and (= (ld (object i)) (ld a)) (or (= (kind-of i) (k-bytes)) (= (kind-of i) (k-table)))))
+        (set-kind! i (k-notes))
+        (reach! -1 (ld a) (label (l-root) a) (s-raw))
+        0)))
+  (do))
+(defn runtime-notes! [] (-> void)
+  (notes! (primitive/cast i64 (region/zeroes)) (primitive/sizeof region/Zeroes))
+  (notes! (primitive/cast i64 (region/loose)) (primitive/sizeof region/Loose))
+  (notes! (primitive/cast i64 (region/space)) (primitive/sizeof region/Space))
+  (notes! (primitive/cast i64 (region/spare)) (primitive/sizeof region/Spare))
+  (notes! (primitive/cast i64 (blocks/blocks)) (primitive/sizeof blocks/Blocks))
+  (notes! (primitive/cast i64 (blocks/carried)) (primitive/sizeof blocks/Carried))
+  (do))
+;;; What every other region the process wrote in has: libraries' statics, the
+;;; data of code a session published. malloc's blocks are objects, a region
+;;; that ended holds nothing, and a thread's stack is not read: no call is in
+;;; the compiler, so what lies on one is what calls that returned left there,
+;;; and a word of it seemed to hold 268 MB that nothing did.
+(defn written-words! [] (-> void)
+  (let [h (heap)]
+    (for i (range 0 (.region-count (load h)))
+      (let [r (+ (.regions (load h)) (* 40 i)) at (ld r) size (ld (+ r 8)) tag (ld (+ r 16)) protection (ld (+ r 24)) own (ld (+ r 32))]
+        (when (and (and (= (& protection 3) 3) (> own 0))
+                   (and (!= tag 30) (or (> tag 13) (= tag 0)))
+                   (or (< tag 239) (= tag (region/published-tag))))
+          (scan! -1 at (+ at size) (l-root) false)))))
+  (do))
+
+(defn next-round! [] (-> void) (go-through! ) (let [h (heap)] (store! (field h round) (+ (.round (load h)) 1))) (do))
+
+;;; An address kept as a number, in a field that is no slot: what nothing else
+;;; refers to may be held so.
+(defn numbers-read! [] (-> void)
+  (let [h (heap) (mut at) 0]
+    ;; an image may hold one, its cells' sizes not known: all of it
+    (for i (range 0 (.mallocs (load h)))
+      (when (= (kind-of i) (k-image)) (scan! i (ld (object i)) (+ (ld (object i)) (ld (+ (object i) (o-bytes)))) (l-raw) true)))
+    (go-through!)
+    (while (< at (.tail (load h)))
+      (let [i (ld (+ (.queue (load h)) (* 8 at))) o (object i) k (kind-of i)]
+        (set! at (+ at 1))
+        (when (and (not (image-cell? i)) (or (or (= k (k-record)) (= k (k-list))) (or (= k (k-map)) (or (= k (k-elements)) (= k (k-keys))))))
+          (scan! i (ld o) (+ (ld o) (ld (+ o (o-bytes)))) (l-raw) true)
+          (go-through!)))))
+  (do))
+
+;;; The cells nothing refers to, and what they refer to: its parent is -3, if
+;;; none of them refers to it. Those made last are gone through first, since
+;;; what refers to a cell is mostly made after it.
+(defn latest-first [(a (ptr i64)) (b (ptr i64))] (-> i32)
+  (let [x (ld (+ (object (load a)) (o-identity))) y (ld (+ (object (load b)) (o-identity)))]
+    (cond (> x y) (primitive/cast i32 -1) (< x y) (primitive/cast i32 1) :else (primitive/cast i32 0))))
+(defn garbage! [] (-> void)
+  (let [h (heap) (mut xs) (ArrayList::new [i64] (malloc-allocator))]
+    (for i (range 0 (.mallocs (load h)))
+      (when (and (= (ld (+ (object i) (o-parent))) -2) (and (> (kind-of i) (k-bytes)) (< (kind-of i) (k-text)))) (push! (mut xs) i) 0))
+    (loom.memory.qsort (primitive/cast (ptr i8) (.data xs)) (len xs) 8 (primitive/fnptr-of latest-first))
+    (for k (range 0 (len xs))
+      (let [i (get xs k) o (object i)]
+        (when (= (ld (+ o (o-parent))) -2)
+          (st! (+ o (o-parent)) -3)
+          (st! (+ (.queue (load h)) (* 8 (.tail (load h)))) i)
+          (store! (field h tail) (+ (.tail (load h)) 1))
+          (go-through!)))))
+  (do))
+
+;;; What is known of nodes and marks nothing was found to have.
+(defn facts-of-nothing! [] (-> void)
+  (let [h (heap)]
+    (for-entries [key head (field h facts)]
+      (when (not (contains? (load (field h carried)) (load key)))
+        (let [(mut e) (load head)]
+          (while (>= e 0)
+            (let [xs (load (field h entries)) values (get xs (+ e 1)) index (get xs (+ e 2))]
+              (value-reached! values index values -1)
+              (set! e (get xs e))))))))
+  (do))
+
+(defn span-block [(w i64)] (-> i64)
+  (let [h (heap) kind (& (ld w) (blocks/kind-mask))
+        i (new-object! (blocks/block-at w) (blocks/block-size w)
+            (cond (= kind (blocks/kind-nodes)) (k-nodes) (= kind (blocks/kind-header)) (k-header) (= kind (blocks/kind-table)) (k-table) :else (k-text)))]
+    (st! (+ (object i) (o-count)) (& (ld w) (blocks/count-mask)))
+    (set! (field h by-address) w i)
+    0))
+
+(defn file-of! [(name (slice u8)) (suffix (slice u8)) (at i64) (bytes i64)] (-> void)
+  (let [f (opened (path-of name suffix) 0x601)]
+    (write-all! f at bytes)
+    (os/close f))
+  (do))
+
+;;; The heap written, in the copy of the process that is for it.
+(defn write-it! [(name (slice u8))] (-> void)
+  (let [h (heap) a (malloc-allocator)]
+    (store! (field h regions) (room-for 67108864))
+    (each-region! (primitive/fnptr-of region-there))
+    (store! (field h objects) (room-for 17179869184))
+    (store! (field h edges) (room-for 34359738368))
+    (store! (field h texts) (room-for 17179869184))
+    (store! (field h words) (room-for 17179869184))
+    (store! (field h queue) (room-for 2147483648))
+    (store! (field h later) (room-for 2147483648))
+    (malloc-blocks!)
+    ;; from here on this copy's own malloc may be used: what it makes is in no list
+    (store! (field h by-address) (HashMap::new-scalar [i64 i64] a))
+    (store! (field h facts) (HashMap::new-scalar [i64 i64] a))
+    (store! (field h carried) (HashMap::new-scalar [i64 i64] a))
+    (store! (field h fact-values) (HashMap::new-scalar [i64 i64] a))
+    (store! (field h entries) (ArrayList::new [i64] a))
+    (store! (field h types) (HashMap::new-scalar [i64 i64] a))
+    (store! (field h names) (HashMap::new-scalar [i64 i64] a))
+    (store! (field h numbers) (HashMap::new-scalar [i64 i64] a))
+    (store! (field h number-fields) (ArrayList::new [i64] a))
+    (store! (field h pending) (ArrayList::new [i64] a))
+    (store! (field h type-count) 0)
+    (store! (field h said) (str/StrBuf::new a))
+    (store! (field h symbols) (str/StrBuf::new a))
+    (store! (field h form) (str/StrBuf::new a))
+    (let [size (primitive/alloc-stack i64) at (primitive/cast i64 (loom.memory.segment-data (loom.memory.image-header (primitive/cast u32 0)) c"__TEXT" size))]
+      (store! (field h code-lo) at) (store! (field h code-hi) (+ at (load size))))
+    (region/visit-with! (primitive/fnptr-of slot-there) (primitive/fnptr-of part-said))
+    (let [xs (load (field (region/image-ranges) ranges))]
+      (for k (range 0 (/ (len xs) 2)) (let [i (malloc-at (get xs (* 2 k)))] (when (>= i 0) (set-kind! i (k-image))))))
+    (when (blocks/on?) (blocks/each-held! (primitive/fnptr-of span-block)))
+    ;; each block that is a cell, whatever refers to it
+    (for i (range 0 (.mallocs (load h)))
+      (let [o (object i)]
+        (when (and (= (kind-of i) (k-bytes)) (and (>= (ld (+ o (o-bytes))) (+ (region/header-bytes) 8)) (cell-like? (+ (ld o) (region/header-bytes)))))
+          (cell-found! i))))
+    (runtime-notes!) (static-words!) (next-round!)
+    (written-words!) (next-round!)
+    (next-round!)
+    (facts-of-nothing!) (next-round!)
+    (numbers-read!) (next-round!)
+    (garbage!)
+    ;; what those nothing refers to refer to: they are there too
+    (let [(mut at) 0]
+      (while (< at (len (load (field h pending)))) (type-of-evacuator (get (load (field h pending)) at)) (set! at (+ at 1))))
+    ;; when syntax was made, its first node's number says
+    (for i (range 0 (.count (load h)))
+      (when (= (kind-of i) (k-nodes)) (st! (+ (object i) (o-identity)) (.node-id (primitive/cast (ptr Sexp) (ld (object i)))))))
+    ;; up to where a node's number and a mark may be the loaded state's, which
+    ;; no count sees
+    (when (blocks/on?)
+      (let [out (field h said) c (load (blocks/carried))]
+        (push-str! out "floors ") (push-number! out (.id-floor c)) (push-str! out " ") (push-number! out (.mark-floor c)) (push-str! out "\n")))
+    (file-of! name ".objects" (.objects (load h)) (* 8 (* (object-words) (.count (load h)))))
+    (file-of! name ".edges" (.edges (load h)) (* 24 (.edge-count (load h))))
+    (file-of! name ".texts" (.texts (load h)) (* 8 (.text-words (load h))))
+    (file-of! name ".words" (.words (load h)) (* 24 (.word-count (load h))))
+    (file-of! name ".types" (primitive/cast i64 (.data (.bytes (load (field h said))))) (len (load (field (field h said) bytes))))
+    (file-of! name ".roots" (primitive/cast i64 (.data (.bytes (load (field h symbols))))) (len (load (field (field h symbols) bytes))))
+    (file-of! name ".regions" (.regions (load h)) (* 40 (.region-count (load h)))))
+  (do))
+
+(defn write-heap! [(name (slice u8)) (out (ptr str/StrBuf))] (-> void)
+  (let [child (os/fork) status (primitive/alloc-stack i32)]
+    (cond (< child (primitive/cast i32 0)) (do (push-str! out "refused: no copy of the process could be made") (do))
+          (= child (primitive/cast i32 0)) (do (write-it! name) (os/_exit (primitive/cast i32 0)) (do))
+          :else
+            (do (os/waitpid child status (primitive/cast i32 0))
+                (if (= (load status) (primitive/cast i32 0)) (push-str! out "written") (say-number! out "refused: the copy ended with" (primitive/cast i64 (load status))))
+                (do))))
+  (do))

@@ -636,6 +636,12 @@ def example(args: argparse.Namespace) -> None:
                 raise SystemExit("ESP32-C3 emulator did not reach the Coil success sentinel")
 
 
+def memory(args: argparse.Namespace) -> None:
+    sys.path.insert(0, str(ROOT / "scripts" / "memory"))
+    import tool
+    raise SystemExit(tool.run(args))
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
@@ -685,6 +691,22 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("kind", choices=("runtime", "compile-scale", "frontend"), nargs="?", default="runtime")
     command.add_argument("names", nargs=argparse.REMAINDER)
     command.set_defaults(func=benchmark)
+
+    command = commands.add_parser(
+        "memory", help="what each edit of a running program leaves behind, and what holds it",
+        description="Runs a live program, edits it, and says what each edit leaves behind, of what kind, and which field of the compiler "
+                    "holds it (docs/rewrite/memory-tool.md).")
+    command.add_argument("what", nargs="+", help="eval, function, relayout, trait-object, field, field-plain, variant, sum, trait, game (live's, written in the session), or one of live's scenarios (FILE.scn or FILE.scn:NAME); "
+                              "or `why` and what its page names, a place or a type")
+    command.add_argument("--edits", type=int, default=60)
+    command.add_argument("--warm", type=int, default=30, help="edits made first, which are not looked at")
+    command.add_argument("--compiler", default="build/bin/coil-candidate")
+    command.add_argument("--live", default=str(Path.home() / "Documents/Code/projects/live-coil-2"), help="live's checkout")
+    command.add_argument("--written", action="store_true", help="the program written in the session and not built: what a build made is never given back")
+    command.add_argument("--steps", type=int, help="of game: how many files of its steps are sent (all)")
+    command.add_argument("--no-exports", action="store_true", help="of game: without its modules' lists of exports, for a live that refuses a relayout beside one")
+    command.add_argument("--check", action="store_true", help="say only whether each is within live's budget, and fail if not, naming what holds the most")
+    command.set_defaults(func=memory)
 
     command = commands.add_parser("example", help="build an example application")
     command.add_argument("name", choices=("freestanding", "freestanding-riscv32", "esp32c3"))
