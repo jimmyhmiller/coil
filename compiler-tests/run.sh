@@ -7,6 +7,8 @@
 #   ;; run-error: TEXT    `run` fails so (both compilers; the rewrite's says TEXT)
 #   ;; build-same         building fails, and both compilers say the same, byte for byte
 #   ;; flags: ...         extra flags for the rewrite compiler
+#   ;; reference-flags: ...  extra flags for the reference's build, of a program
+#                         its default backend does not build
 #   ;; refused: TEXT      a reference bug (filed in coil-bugs) not copied: the
 #                         reference accepts it, the rewrite refuses it saying TEXT
 #   ;; refused-at: L:C    ... at line L, column C
@@ -38,13 +40,14 @@ for t in "$root"/compiler-tests/programs/*.coil; do
   build_error=$(sed -n 's/^;; build-error: //p' "$t" | head -1)
   run_error=$(sed -n 's/^;; run-error: //p' "$t" | head -1)
   flags=$(sed -n 's/^;; flags: //p' "$t" | head -1)
+  ref_flags=$(sed -n 's/^;; reference-flags: //p' "$t" | head -1)
   refused=$(sed -n 's/^;; refused: //p' "$t" | head -1)
   refused_at=$(sed -n 's/^;; refused-at: //p' "$t" | head -1)
   reference_dies=$(sed -n 's/^;; reference-dies: //p' "$t" | head -1)
   build_same=$(grep -c '^;; build-same' "$t")
   ok=1; why=""
   if [ -n "$expect" ]; then
-    coil build "$t" -o "$tmp/ref" >"$tmp/ref.log" 2>&1 && "$tmp/ref" >"$tmp/ref.out" 2>&1; got=$?
+    coil build "$t" -o "$tmp/ref" $ref_flags >"$tmp/ref.log" 2>&1 && "$tmp/ref" >"$tmp/ref.out" 2>&1; got=$?
     [ "$got" = "$expect" ] || { ok=0; why="reference exited $got"; }
     for backend in native llvm partitions; do
       [ $ok = 1 ] || break
