@@ -20,6 +20,8 @@ COIL and run:
     hand-built functions compiled straight from CIR;
   - optimized: hand-built functions through the optimizer (level 2), each run
     and, on AArch64, its code checked for what the optimizer must leave out;
+  - narrow: values of 8 and 16 bits compared with constants, every comparison,
+    as a value, a choice and a branch;
   - loaded: images put in memory: sharing pages, beside code that runs, given
     back, in a forked process;
   - kept: the store for data that outlives code (rt/kept.coil);
@@ -27,7 +29,8 @@ COIL and run:
     that interpreter;
   - fuzz: COUNT random graphs through the whole pipeline, in chunks under a
     time limit so that code that never returns fails, a failing chunk run again
-    a seed at a time to name the seeds; every transformation must have fired.
+    a seed at a time to name the seeds; every transformation must have fired,
+    and every value live between blocks must have a home of its own there.
 """
 
 from __future__ import annotations
@@ -48,7 +51,7 @@ import project_config  # noqa: E402
 
 SOURCES = ROOT / "src" / "declarative"
 CHUNK = 250
-SINGLES = ["rules", "toy", "variadic", "results", "passing", "cir-interp", "direct", "optimized", "kept", "loaded"]
+SINGLES = ["rules", "toy", "variadic", "results", "passing", "cir-interp", "direct", "optimized", "kept", "loaded", "narrow"]
 
 
 def fail(message: str) -> None:
@@ -116,7 +119,7 @@ def check_library_boundary(coil: str, work: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("compiler")
-    parser.add_argument("--count", type=int, default=2000, help="programs each fuzzer runs (default 2000)")
+    parser.add_argument("--count", type=int, default=6000, help="programs each fuzzer runs (default 6000)")
     args = parser.parse_args()
     host = (sys.platform, platform.machine().lower())
     if host not in {("darwin", "arm64"), ("linux", "x86_64")}:
