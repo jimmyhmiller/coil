@@ -755,8 +755,14 @@ What to know:
   same source is refused like any other program's.
 - **It is the size of the checked program.** A program that prints one line saves
   about 9 MB, nearly all of it the library's definitions.
-- **The session needs the toolchain**, as every `coil.jit` session does: the
-  library it compiles against is found from the `coil` on `PATH`.
+- **The session needs no toolchain for what the program had loaded.** The
+  compiler is in the program and the checked program in its state, so it does not
+  matter which `coil` is on `PATH`, or whether one is. A module of the library
+  the program had not loaded is read from the toolchain that built it, where that
+  was. Once that has been replaced, as by an install, or removed, such a module
+  is refused, saying so: the library there now is another. Building the program
+  again ends it. A session that adopts nothing finds its library from the `coil`
+  on `PATH`.
 - `--emit-state` applies to a native executable. It is refused with `--lib`,
   `--shared`, a wasm target, and a program read by a reader provider.
 
