@@ -404,6 +404,30 @@ shipped_unit() {
 }
 export -f shipped_unit
 
+# other_compiler: a toolchain whose SDK was changed after its coil was built
+# (two fields of one record of the compiler's change places): a program it
+# builds with --emit-state refuses its state (compiler-tests/jit/other_compiler.coil).
+other_compiler() {
+  local out=$work/results/other_compiler prefix=$work/other status=0 model
+  mkdir -p "$prefix/bin" "$prefix/lib/coil/compiler" "$work/other_host"
+  cp "$rewrite" "$prefix/bin/coil"
+  ln -s "$coil_root/src/stdlib" "$prefix/lib/coil/stdlib"
+  ln -s "$coil_root/src/declarative" "$prefix/lib/coil/declarative"
+  cp "$coil_root/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
+  (cd "$coil_root/src/compiler" && find . -path ./build -prune -o -type f -print | tar cf - -T -) | tar xf - -C "$prefix/lib/coil/compiler"
+  model=$prefix/lib/coil/compiler/src/model.loom
+  sed -e 's/^  hoist_keys: List\[Text\],$/  SWAPPED/' -e 's/^  hoist_names: List\[Text\],$/  hoist_keys: List[Text],/' -e 's/^  SWAPPED$/  hoist_names: List[Text],/' \
+    "$coil_root/src/compiler/src/model.loom" > "$model"
+  cmp -s "$model" "$coil_root/src/compiler/src/model.loom" && { echo "FAIL other_compiler: model.loom has no fields to swap"; return; }
+  cp "$here/compiler-tests/jit/other_compiler.coil" "$work/other_host/app.coil"
+  if ! (cd "$work/other_host" && env -u COIL_STDLIB CAP_MB=6144 CAP_SECONDS=900 "$cap" "$prefix/bin/coil" build app.coil -o app --emit-state app.state --quiet $JIT_BUILD_FLAGS) > "$out.log" 2>&1; then
+    echo "FAIL other_compiler: the program does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  (cd "$work/other_host" && env -u COIL_STDLIB PATH="$prefix/bin:$PATH" CAP_SECONDS=600 "$cap" ./app app.state) >> "$out.log" 2>&1 || status=$?
+  if [ $status -eq 0 ]; then echo "ok   other_compiler"; else echo "FAIL other_compiler: exit $status: $(grep -m1 step "$out.log" | cut -c1-200)"; fi
+}
+export -f other_compiler
+
 # scratch_footprint reads macOS's process footprint (proc_pid_rusage) to
 # see malloc's large-block cache given back: it runs on macOS only, as the
 # reference's harness runs it. So does edits_kept, which reads the resident
@@ -411,12 +435,12 @@ export -f shipped_unit
 macos_only=
 macos_own=edits_kept
 [ "$(uname)" = Darwin ] || { macos_only='^scratch_footprint$'; macos_own=; }
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed $macos_own}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed other_compiler $macos_own}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
-    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults) $1 ;;
+    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler) $1 ;;
     safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|trait_given_back|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept|reclaimed_names|given_back_dotted|impl_methods_modeled|monomorphs_reported|hoisted_again|hoisted_let_go|comptime_cell|variant_moved|outlives_code|code_given_back|compiles_ended|exit_list_kept|reclaim_chain|host_text_freed) own_one $1 ;;
     *) run_one $1 ;;
   esac
