@@ -729,12 +729,17 @@ zero many
   `true` and `false` together cover a `bool`. Floats are not patterns.
 - `(Wall)` is the nullary variant pattern, the same as `(Wall [])`.
 - `(mut n)` binds a mutable copy of the field, as it does in `let`; `(as e (Err
-  [x]))` names the whole value while testing it.
+  [x]))` names the whole value while testing it. An owner has no copy, so `(mut
+  n)`, or a struct's pattern, takes one only from a value with no name, such as a
+  call's result or `(take! (mut o))`.
 - A variant of the scrutinee's own sum needs no import in a pattern: `errno`
   matches `Errno` having imported only `IoError` (building one still takes the
   qualified `io/Errno`).
 - Payload names bind as in any arm: a payload of a named value is a reference to
-  it, so a nested pattern moves nothing out of the scrutinee.
+  it. A match with a nested or literal pattern gives the value it matches a name
+  of its own, as a `let` does. So what a nested pattern binds is always a
+  reference, which nothing moves out of, and an owner matched by name moves into
+  the match and is dropped when the match ends.
 - An arm may have no body, `(None [])`. It yields no value, so it is allowed only
   where the match is used as a statement.
 
@@ -1371,7 +1376,10 @@ closing a
   a reference keeps the temporaries of its initializer until the `let` ends. A
   temporary made in one branch is dropped only if that branch ran, and the
   last one made is dropped first. A `match` on a temporary consumes it: each arm owns what it
-  binds, and a `_` arm owns the whole value.
+  binds, and a `_` arm owns the whole value. With a nested or literal pattern, the
+  match owns the whole value instead and its arms borrow from it. A field read,
+  `(match (.f x) …)`, is a value too and moves the field out of `x`; `(match (field
+  x f) …)` matches it where it lies.
 - Stores through a raw `(ptr T)` never drop the old value.
 - `(set! (mut xs) i v)` on an array or slice replaces element `i`: the old
   element is dropped once `v` is in place. `(init! (mut xs) i v)` writes a slot
