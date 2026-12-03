@@ -21,13 +21,21 @@
 (import "coil.alloc" :as alloc :use [Allocator AllocRequest malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.hashmap" :use [HashMap for-entries])
-(import "coil.reader" :use [Diag])
+(import "coil.reader" :as reader :use [Diag Sexp])
 (import "coil.atomic" :as atomic)
+(import "loom.blocks" :as blocks)
+(import "loom.traits" :use [Kept evacuator Laid layout Headed cell-evacuator fields-evacuator Refers refers!] :reexport)
+(import "coil.str" :as str)
 
 (extern loom.region.mmap :as "mmap" :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
 (extern loom.region.madvise :as "madvise" :cc (cc/C) [(ptr u8) i64 i32] (-> i32))
 (extern loom.region.mprotect :as "mprotect" :cc (cc/C) [(ptr u8) i64 i32] (-> i32))
 (extern loom.region.memcpy :as "memcpy" :cc (cc/C) [(ptr u8) (ptr u8) i64] (-> (ptr u8)))
+(extern loom.region.memset :as "memset" :cc (cc/C) [(ptr u8) i32 i64] (-> (ptr u8)))
+(extern loom.region.malloc-size :as "malloc_size" :cc (cc/C) [(ptr i8)] (-> i64))
+(extern loom.region.backtrace :as "backtrace" :cc (cc/C) [(ptr i64) i32] (-> i32))
+(extern loom.region.backtrace-symbols-fd :as "backtrace_symbols_fd" :cc (cc/C) [(ptr i64) i32 i32] (-> void))
+(extern loom.region.c-free :as "free" :cc (cc/C) [(ptr i8)] (-> void))
 (extern loom.region.getenv :as "getenv" :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
 ;;; A thread's own value under a key of the operating system's, the pthread
 ;;; functions declared as pthread declares them: pthread_key_t is unsigned
@@ -64,6 +72,12 @@
 (thread-keys)
 (extern loom.region.sched-yield :as "sched_yield" :cc (cc/C) [] (-> i32))
 
+;;; What macOS is told a mapping is for, as mmap's file: its tag, one of an
+;;; application's own (blocks/tag), by which the pages of each are told apart
+;;; from outside. Another system's is told nothing.
+(defn memory-tag [(tag i64)] (-> i32) (blocks/memory-tag tag))
+;;; Code a session published, and its data (declarative.rt.jit).
+(defn published-tag [] (-> i64) 244)
 (defn ld [(a i64)] (-> i64) (load (primitive/cast (ptr i64) a)))
 (defn st! [(a i64) (v i64)] (-> void) (store! (primitive/cast (ptr i64) a) v))
 
@@ -96,7 +110,11 @@
    (chunks (ArrayList i64))
    (next i64)
    (end i64)
-   (entries (ArrayList Entry))])
+   (entries (ArrayList Entry))
+   ;; while the region's value is copied out of it, where that value is: a
+   ;; local, no slot that holds what it refers to (counts)
+   (local-lo i64)
+   (local-hi i64)])
 
 ;;; A store into something older: the slot (a field's address, or a list's
 ;;; element by its cell and index), and what copies the slot's value.
@@ -108,7 +126,7 @@
    (table i64)
    (top i64)
    ;; The chunks given back, to take again: GIVEN, a word per chunk, 1 while
-   ;; it is (the truth); FREE, those given most recently last, a chunk that
+   ;; it is (the truth), 2 once its pages are the system's again; FREE, those given most recently last, a chunk that
    ;; was taken since as part of a run left in it until it is popped (a
    ;; hint); GIVEN-COUNT, how many are.
    (given i64)
@@ -130,9 +148,9 @@
 (defn space-ready [] (-> (ptr Space))
   (let [s (space)]
     (when (= (.base (load s)) 0)
-      (let [base (primitive/cast i64 (loom.region.mmap (primitive/cast (ptr u8) 0) (* (chunk-count) (chunk-bytes)) 3 (os/os-pick 0x22 0x1002 0) -1 0))
-            table (primitive/cast i64 (loom.region.mmap (primitive/cast (ptr u8) 0) (* (chunk-count) 8) 3 (os/os-pick 0x22 0x1002 0) -1 0))
-            given (primitive/cast i64 (loom.region.mmap (primitive/cast (ptr u8) 0) (* (chunk-count) 8) 3 (os/os-pick 0x22 0x1002 0) -1 0))]
+      (let [base (primitive/cast i64 (loom.region.mmap (primitive/cast (ptr u8) 0) (* (chunk-count) (chunk-bytes)) 3 (os/os-pick 0x22 0x1002 0) (memory-tag (blocks/regions-tag)) 0))
+            table (primitive/cast i64 (loom.region.mmap (primitive/cast (ptr u8) 0) (* (chunk-count) 8) 3 (os/os-pick 0x22 0x1002 0) (memory-tag (blocks/words-tag)) 0))
+            given (primitive/cast i64 (loom.region.mmap (primitive/cast (ptr u8) 0) (* (chunk-count) 8) 3 (os/os-pick 0x22 0x1002 0) (memory-tag (blocks/words-tag)) 0))]
         (when (or (= base -1) (or (= table -1) (= given -1))) (panic "regions: the system refused the reserved range"))
         (store! (field s base) base)
         (store! (field s table) table)
@@ -337,7 +355,7 @@
 
 ;;; What allocates in R (the process's malloc for none).
 (defn allocator-of [(r (ptr Region))] (-> (dyn Allocator))
-  (if (= (primitive/cast i64 r) 0) (malloc-allocator) (primitive/make-dyn alloc/Allocator r)))
+  (if (= (primitive/cast i64 r) 0) (blocks/table-allocator) (primitive/make-dyn alloc/Allocator r)))
 
 ;;; The region at DEPTH among the thread's, or null for the process.
 (defn region-at-depth [(depth i64)] (-> (ptr Region))
@@ -365,15 +383,34 @@
                       (Region :lock 0 :depth depth :suspended 0 :parent parent
                               :chunks (ArrayList::new [i64] (malloc-allocator))
                               :next 0 :end 0
-                              :entries (ArrayList::new [Entry] (malloc-allocator))))]
+                              :entries (ArrayList::new [Entry] (malloc-allocator))
+                              :local-lo 0 :local-hi 0))]
     (set-current! r)
     depth))
 
 ;;; ---- headers ---------------------------------------------------------------------
-;;; A record's or data value's cell: where it was copied to (0 until it is),
-;;; its identity, and the function that copies it; the value after them.
+;;; A record's or data value's cell: a word, its identity, and the function that
+;;; copies it; the value after them. The word is, of a cell of the process's, how
+;;; many counted slots hold it (counts, below), or that it is permanent; and of a
+;;; region's, where it was copied to, or that it is permanent until it is. Which of
+;;; the two a cell is, its address says (region-of: one table, that every thread
+;;; reads). An image that is written puts its copy's address in either, and puts
+;;; back what was there (loom.image: cell-forward!). An address has MOVED-BIT, which
+;;; no count has, so that one read as the other ends the process there.
 (defn header-bytes [] (-> i64) 24)
-(defn forward-of [(p i64)] (-> i64) (ld (- p 24)))
+(defn copy-bytes! [(to i64) (from i64) (n i64)] (-> void) (do (loom.region.memcpy (primitive/cast (ptr u8) to) (primitive/cast (ptr u8) from) n) (do)))
+(defn moved-bit [] (-> i64) (<< 1 63))
+(defn moved-to [(q i64)] (-> i64) (| q (moved-bit)))
+;;; The address in W, a word moved-to gave.
+(defn moved-address [(w i64)] (-> i64) (& w (- (moved-bit) 1)))
+;;; Where the region's cell at P was copied to, 0 for nowhere yet.
+(defn forward-of [(p i64)] (-> i64)
+  (let [w (ld (- p 24))]
+    (cond (= w (permanent)) 0
+          (< w 0) (moved-address w)
+          :else (do (word-misread p "where it was copied to" "a count") 0))))
+(defn word-misread :inline (Never) [(p i64) (asked (slice u8)) (has (slice u8))] (-> void)
+  (panic "loom: a {} was asked for {}, and its word is {}" (cell-type-name p) asked has))
 (defn identity-of [(p i64)] (-> i64) (ld (- p 16)))
 (defn evacuator-of [(p i64)] (-> i64) (ld (- p 8)))
 
@@ -391,10 +428,1551 @@
 (defn new-cell [(bytes i64) (evacuate i64)] (-> i64)
   (let [p (+ (allocate (+ bytes (header-bytes)) 8) (header-bytes))
         id (next-identity)]
-    (st! (- p 24) 0)
     (st! (- p 16) id)
     (st! (- p 8) evacuate)
+    (first-count! p)
     p))
+
+;;; ---- what an evacuator is asked ------------------------------------------------------
+;;; An evacuator is called with a depth to copy to, or with -1 or -2 (slot-step),
+;;; or with one of these. Each is given its number here, in order, and nowhere
+;;; else: three came to have another's when branches that had each picked the next
+;;; one were merged, without a conflict, and one asked for the other's answer.
+(defn asked-each-by-a-number [(from Code) & (names Code)] (-> Code)
+  (let [(mut out) (primitive/code-list-new) first (primitive/code-int from)]
+    (push! (mut out) `do)
+    (for i (range 0 (primitive/code-count names))
+      (let [n (- first i)] (push! (mut out) `(defn ~(primitive/code-nth names i) [] (-> i64) ~n))))
+    (primitive/code-list-done out)))
+(asked-each-by-a-number -3
+  ;; copy into an image (into an image, below); the type's name (name-query);
+  ;; the digest of its layout, for another compiler's to be refused by; the
+  ;; types its fields refer to (which types can be in a ring)
+  image-target name-query layout-query types-query
+  ;; From here on, asked of a slot or a cell for what its counted references are
+  ;; to have done to them (count-op?): retained; released; released where
+  ;; nothing let go of starts a trial, by a cell made since the compiler was
+  ;; last left, which lets go only of references made since (cycles)
+  op-retain op-release op-release-quietly
+  ;; tallied (verify-counts!); marked reached (unreached-cells); found to be
+  ;; referred to from what may be given back (cycles)
+  op-tally op-mark op-suspect
+  ;; each said, where it is and of what kind, to what visit-with! was given
+  ;; (loom.memory); and with no cell, each field of the type: the variant it is
+  ;; of (-1 for a record's), the variant's name and its own, side by side, its
+  ;; offset, its evacuator and its bytes
+  op-visit parts-query)
+
+;;; ---- counts --------------------------------------------------------------------
+;;; A cell made in the process while a JIT session counts (count-from-now!)
+;;; holds how many counted slots refer to it: a field of a cell in the
+;;; process, an element of a list's or a map's body there, a cell of the
+;;; process's that holds a value (loom.rt: hold). A local is no slot. A
+;;; slot's references are retained and released by its evacuator, asked with
+;;; the targets op-retain and op-release (a cell's evacuator, so asked, does
+;;; it for each of its fields). A cell made while nothing counts, one in an
+;;; image, one an arena holds, is permanent: its count says so, and
+;;; retaining or releasing it does nothing. A region's cells are not
+;;; counted until a copy of one is made in the process.
+;;; (docs/rewrite/session-memory.md)
+;;; The count word: the count, and QUEUED while the cell is in the list of
+;;; those to look at when the compiler is next left (give-back-zeroes!).
+(defn count-word [(p i64)] (-> i64)
+  (let [w (ld (- p 24))]
+    (when (< w 0) (word-misread p "its count" "where it was copied to"))
+    w))
+(defn queued-bit [] (-> i64) 0x1000000000000000)
+(defn count-bits [] (-> i64) 0x00ffffffffffffff)
+;;; In the count word of a cell a trial is to start from (note-cell!); all
+;;; there is in that of one given back since, whose memory waits for that.
+(defn noted-bit [] (-> i64) 0x0800000000000000)
+(defn gone-noted [] (-> i64) 0x0a00000000000000)
+;;; In that of one noted that an owner was found to hold (owners-hold!): it is
+;;; no start.
+(defn owned-bit [] (-> i64) 0x0100000000000000)
+;;; In the count word of a cell of a declaration no state declares (loose!).
+(defn undeclared-bit [] (-> i64) 0x0400000000000000)
+(defn count-of [(p i64)] (-> i64)
+  (let [w (count-word p)] (if (= w (permanent)) w (& w (count-bits)))))
+(defn set-count! [(p i64) (n i64)] (-> void) (st! (- p 24) n))
+(defn permanent [] (-> i64) 0x4000000000000000)
+(defn newborn? [(p i64)] (-> bool) (> (identity-of p) (.grown (load (loose)))))
+;;; How the cell at P, done with, lets go of what it refers to.
+(defn release-op [(p i64)] (-> i64) (if (newborn? p) (op-release-quietly) (op-release)))
+;;; In the count word of a cell whose fields were let go, as it is given back
+;;; with a cycle it is in: they are not let go again.
+(defn emptied-bit [] (-> i64) 0x2000000000000000)
+(defn count-op? [(target i64)] (-> bool) (<= target (op-retain)))
+(defn counting-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+;;; Asked wherever a cell is made or a slot written, so it is a load and no call,
+;;; and what is done when it counts is a function of its own there: small, what
+;;; is made and written most goes into its callers.
+(defn counting? :inline (Always) [] (-> bool) (!= (load (counting-cell)) 0))
+;;; From now on what the process makes is counted: a JIT session was made.
+(defn count-from-now! [] (-> void)
+  (when (not (counting?))
+    (blocks/begin!)
+    (atomic/store (counting-cell) 1))
+  (do))
+
+;;; The count the cell just made at P starts with: 0 in the process while
+;;; counting (UNCOUNTED: an arena's, given back whole), else permanent.
+(defn first-count! :inline (Always) [(p i64)] (-> void)
+  (if (counting?) (first-count-now! p false) (set-count! p (permanent)))
+  (do))
+(defn first-count-now! :inline (Never) [(p i64) (uncounted bool)] (-> void)
+  (if (and (not uncounted) (= (depth-of p) 0))
+      ;; held by nothing yet: looked at when the compiler is next left
+      (do (set-count! p (queued-bit))
+          (queue-zero! p)
+          ;; and, once it is held, maybe by a ring it is in
+          (when (ring-type? (evacuator-of p)) (note-cell! p))
+          (when (holder? (evacuator-of p)) (state-made! p)))
+      (set-count! p (permanent)))
+  (when (!= (load (watching-cell)) 1) (made-watched! p uncounted))
+  (do))
+;;; Whether each cell made is looked at, for the verifier (LOOM_ARC_VERIFY) or
+;;; as the one watched (LOOM_ARC_WATCH): 1 when none is, 0 until it was asked.
+;;; The one word a program that asks for neither looks at for each.
+(defn watching-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+(defn made-watched! [(p i64) (uncounted bool)] (-> void)
+  ;; every cell of the process's, counted or permanent: a permanent cell's
+  ;; fields are counted slots too
+  (when (and (not uncounted) (= (depth-of p) 0)) (verify-made! p))
+  (watch! p "made")
+  (when (and (not (verifying?)) (= (atomic/read (watched-cell)) -1)) (store! (watching-cell) 1))
+  (do))
+
+;;; Whether the cell at P counts its holders.
+(defn counted? [(p i64)] (-> bool)
+  (and (!= p 0) (and (= (depth-of p) 0) (!= (count-word p) (permanent)))))
+
+(defn retain-cell! [(p i64)] (-> void)
+  (when (counted? p) (atomic/add (primitive/cast (ptr i64) (- p 24)) 1))
+  (do))
+
+(defn release-cell! [(p i64)] (-> void) (release-cell-as! p false))
+(defn release-cell-as! [(p i64) (quietly bool)] (-> void)
+  (when (counted? p)
+    (let [was (atomic/add (primitive/cast (ptr i64) (- p 24)) -1)
+          n (& was (count-bits))]
+      (when (<= n 0) (panic "loom: a {} released more often than it was retained" (cell-type-name p)))
+      ;; nothing holds it now: looked at when the compiler is next left
+      (when (and (= n 1) (= (& was (queued-bit)) 0))
+        (atomic/add (primitive/cast (ptr i64) (- p 24)) (queued-bit))
+        (queue-zero! p))
+      ;; held still, but maybe by a ring it is in (cycles)
+      (when (and (and (> n 1) (= (& was (| (emptied-bit) (noted-bit))) 0)) (not (or quietly (and (.quiet (load (loose))) (table? p)))))
+        (note-cell! p))))
+  (do))
+
+;;; ---- giving back -----------------------------------------------------------------
+;;; A cell nothing holds may still be a local's: it is given back when no
+;;; thread is in the compiler (compiler-left!), and only if nothing holds it
+;;; then. Its fields' references are released first, and each cell that
+;;; leaves at zero is looked at in turn. LOOM_REGION_DEBUG: what is given
+;;; back is written over and kept, so a value still used faults.
+(defstruct Zeroes [(lock i64) (cells (ArrayList i64)) (inside i64) (closing i64) (ready bool) (freed i64)])
+(defn zeroes [] (-> (ptr Zeroes)) (primitive/alloc-static Zeroes))
+
+(defn queue-zero! [(p i64)] (-> void)
+  (let [z (zeroes)]
+    (lock! (field z lock))
+    (when (not (.ready (load z)))
+      (store! (field z cells) (ArrayList::new [i64] (malloc-allocator)))
+      (store! (field z ready) true))
+    (push! (field z cells) p)
+    (unlock! (field z lock)))
+  (do))
+
+;;; A host's call into a session begins: until the last one ends, what
+;;; nothing holds may be a local's. One that begins while what nothing holds
+;;; is given back waits until it has been.
+(defn compiler-entered! [] (-> i64)
+  (let [(mut was) 0 (mut going) true]
+    (while going
+      (set! was (atomic/add (field (zeroes) inside) 1))
+      (if (= (atomic/read (field (zeroes) closing)) 0)
+          (set! going false)
+          (do (atomic/add (field (zeroes) inside) -1) (loom.region.sched-yield) (do))))
+    was))
+
+;;; What forgets what a session knows of what is gone (set-forgetting!).
+(defn forgetting [] (-> (ptr i64)) (primitive/alloc-static i64))
+(defn forget-gone! [] (-> void)
+  (let [f (load (forgetting))]
+    (when (!= f 0)
+      (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i64) (primitive/cast (ptr i8) f)))
+      0))
+  (do))
+
+(defn give-back! [] (-> void)
+  (give-back-zeroes!)
+  (when (blocks/on?)
+    (blocks/settle-made!)
+    (let [(mut going) true]
+      (while going
+        (blocks/settle-queue!)
+        (if (blocks/anything-gone?)
+            (do (forget-gone!)
+                (blocks/forgotten!)
+                ;; what was known of it held cells, and they more blocks
+                (give-back-zeroes!))
+            (set! going false)))))
+  (do))
+
+;;; ---- cycles ------------------------------------------------------------------------
+;;; What a declaration is made of refers to it: a function's checked body to
+;;; the function, when it calls itself, an impl's methods to the impl, and
+;;; what is known of the nodes of its form to what they name. So one that is
+;;; declared no more may be held by nothing but itself, which no count says.
+;;; It is told (loose!) by what declared it, and looked at once what nothing
+;;; holds was given back.
+;;;
+;;; Those told are supposed gone, and what each refers to is gone through, and
+;;; what that does, each the first time it is come to; so is what is known of a
+;;; number, a node or a mark (its facts are the node's, and theirs is the hold
+;;; on what they say). A declaration it was not told of is as far as it goes
+;;; (declared?). Of what was gone through, each that something else refers to
+;;; is held, and so is all that it comes to (keep-held!): that is gone through
+;;; again, once, and what is left goes. (The others used to be
+;;; supposed gone again without the held ones, as many times as holders are
+;;; deep: over 40 times for a program's first build.)
+;;;
+;;; Syntax may be held so too, by what is known of it: an expansion's mark has
+;;; its call, whose arguments have the calls in them, whose expansions are
+;;; known within it. What held such a ring from outside let go of something in
+;;; it that is held still: of a block, or of a number or a mark, which fewer
+;;; nodes have than had. Each of those is supposed gone with the rest.
+;;;
+;;; Nothing is garbage when the compiler is left, so what is the next time had
+;;; a reference that was there then, which something there then held, or is
+;;; made since altogether. What was made since and is given back lets go of
+;;; references made since alone, and that starts nothing: a state checked and
+;;; refused holds a copy of each of the session's lists.
+;;;
+;;; One that is held still is looked at again when something in its ring is let
+;;; go of, whatever of it that is: each cell, block, number and mark let go of
+;;; and held still starts a trial. (Those told of used to be looked at again
+;;; with each submission: for a program of some size a hundred and more, with
+;;; their bodies, for an edit of one line.)
+(defstruct Loose [(ready bool)
+                  ;; how many times it was supposed, and of how many cells and
+                  ;; blocks in all
+                  (trials i64) (through i64)
+                  ;; how many declarations were told of as declared no more
+                  (told i64)
+                  ;; and of those, how many there are still: dropped, and held
+                  (dropped i64)
+                  ;; those noted, each with the bit that says so
+                  (fewer-cells (ArrayList i64))
+                  (lock i64)
+                  ;; how many references to each were come to: cells, blocks by
+                  ;; their word, numbers and marks by what carries them
+                  (to-cells (HashMap i64 i64)) (to-blocks (HashMap i64 i64)) (to-ids (HashMap i64 i64)) (to-marks (HashMap i64 i64))
+                  ;; the slots of facts gone through, 1, and those of what is held
+                  ;; gone through again, 2
+                  (slots (HashMap i64 i64))
+                  (gone-cells (ArrayList i64)) (gone-blocks (ArrayList i64))
+                  ;; what is gone through now is held, and so is what it refers to
+                  (keeping bool) (quiet bool)
+                  ;; cells with identities up to this were there when the compiler was last
+                  ;; left; one given back that was not lets go only of references made
+                  ;; since (loom.blocks: quiet)
+                  (grown i64)
+                  ;; the states there are, and the owners made since (owners-hold!)
+                  (states (ArrayList i64)) (owners (HashMap i64 i64)) (held-cells (ArrayList i64)) (held-blocks (ArrayList i64))
+                  (looked i64) (looked-blocks i64)
+                  ;; what was made since the compiler was last left and is held from a
+                  ;; state by what was (owners-hold!), which of it is to be gone
+                  ;; through, and the numbers and marks syntax of it carries
+                  (walked (HashMap i64 i64)) (walk-cells (ArrayList i64)) (walk-blocks (ArrayList i64)) (rooted bool)
+                  (held-ids (HashMap i64 i64)) (held-marks (HashMap i64 i64))
+                  ;; what is known of these is next
+                  (ids (ArrayList i64)) (nodes (ArrayList i64)) (marks (ArrayList i64))
+                  ;; and of these is being gone through
+                  (now-ids (ArrayList i64)) (now-nodes (ArrayList i64)) (now-marks (ArrayList i64))
+                  ;; what goes through it (set-suspecting!)
+                  (suspect i64)])
+(defn loose [] (-> (ptr Loose)) (primitive/alloc-static Loose))
+(defn loose-ready! [] (-> void)
+  (let [l (loose) a (malloc-allocator)]
+    (when (not (.ready (load l)))
+      (store! (field l fewer-cells) (ArrayList::new [i64] a))
+      (store! (field l states) (ArrayList::new [i64] a)) (store! (field l owners) (HashMap::new-scalar [i64 i64] a))
+      (store! (field l held-cells) (ArrayList::new [i64] a)) (store! (field l held-blocks) (ArrayList::new [i64] a))
+      (store! (field l gone-cells) (ArrayList::new [i64] a)) (store! (field l gone-blocks) (ArrayList::new [i64] a))
+      (store! (field l walked) (HashMap::new-scalar [i64 i64] a))
+      (store! (field l walk-cells) (ArrayList::new [i64] a)) (store! (field l walk-blocks) (ArrayList::new [i64] a))
+      (store! (field l held-ids) (HashMap::new-scalar [i64 i64] a)) (store! (field l held-marks) (HashMap::new-scalar [i64 i64] a))
+      (store! (field l ids) (ArrayList::new [i64] a)) (store! (field l nodes) (ArrayList::new [i64] a))
+      (store! (field l marks) (ArrayList::new [i64] a))
+      (store! (field l now-ids) (ArrayList::new [i64] a)) (store! (field l now-nodes) (ArrayList::new [i64] a)) (store! (field l now-marks) (ArrayList::new [i64] a))
+      (store! (field l ready) true)))
+  (do))
+
+;;; The types every ring of records goes through one of (meta.loom's records
+;;; refer to one another round only through a declaration), said by whoever has
+;;; them (ring-type!), by their cells' evacuators.
+(defstruct RingTypes [(n i64) (of (array i64 8))])
+(defn ring-types [] (-> (ptr RingTypes)) (primitive/alloc-static RingTypes))
+(defn ring-type! [(ev i64)] (-> void)
+  (when (not (ring-type? ev))
+    (let [x (ring-types)]
+      (when (= (.n (load x)) 8) (panic "loom: more than 8 types rings go through"))
+      (store! (primitive/index (primitive/cast (ptr i64) (field x of)) (.n (load x))) ev)
+      (store! (field x n) (+ (.n (load x)) 1))))
+  (do))
+(defn ring-type? [(ev i64)] (-> bool)
+  (let [x (ring-types) (mut found) false]
+    (for i (range 0 (.n (load x))) (when (= (load (primitive/index (primitive/cast (ptr i64) (field x of)) i)) ev) (set! found true)))
+    found))
+
+;;; A state's tables are in no ring: nothing they hold refers to them, only
+;;; states and the layers over them. So a state given back, whose tables the
+;;; next one holds still, is no reason to look at them, nor is a layer. STATE
+;;; is the evacuator of a state's cell (state-type!).
+(defn state-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+(defn state-type! [(ev i64)] (-> void) (store! (state-cell) ev))
+;;; The other types that hold what a session has, up to 4, said as a state's is
+;;; (holder-type!): the session itself, and what it keeps for its metaprograms.
+(defn holder-cells [] (-> (ptr (array i64 4))) (primitive/alloc-static (array i64 4)))
+(defn holder-type! [(ev i64)] (-> void)
+  (let [(mut at) 0]
+    (while (and (< at 4) (and (!= (load (primitive/index (holder-cells) at)) 0) (!= (load (primitive/index (holder-cells) at)) ev))) (set! at (+ at 1)))
+    (when (= at 4) (panic "regions: more than 4 types said to hold what a session has"))
+    (store! (primitive/index (holder-cells) at) ev))
+  (do))
+(defn holder? [(ev i64)] (-> bool)
+  (let [h (holder-cells)]
+    (or (= ev (load (state-cell)))
+        (or (or (= ev (load (primitive/index h 0))) (= ev (load (primitive/index h 1)))) (or (= ev (load (primitive/index h 2))) (= ev (load (primitive/index h 3))))))))
+(defn table? [(p i64)] (-> bool) (or (= (evacuator-of p) (map-evacuator)) (= (evacuator-of p) (list-evacuator))))
+
+;;; ---- which types can be in a ring ---------------------------------------------------
+;;; Whether a cell of a type can come to itself is said by the types' own
+;;; declarations: the Loom compiler writes, for each, which types its fields
+;;; refer to (expr/compiler.coil: evacuation-forms; Refers), and syntax refers
+;;; to what facts are filed of it (facts-refer!). A cell of a type that comes
+;;; back to itself by none of them is in no ring, and letting go of it starts no
+;;; trial. A list or a map is as what it has in it.
+(defstruct TypeGraph [(ready bool) (lock i64) (found (ArrayList i64)) (syntax (ArrayList i64)) (rings (HashMap i64 i64))
+                      ;; those of a state that no type in a ring reaches (owner-type?)
+                      (owners (HashMap i64 i64)) (owners-known bool)])
+(defn type-graph [] (-> (ptr TypeGraph)) (primitive/alloc-static TypeGraph))
+(defn type-graph-ready! [] (-> void)
+  (let [g (type-graph) a (malloc-allocator)]
+    (when (not (.ready (load g)))
+      (store! (field g found) (ArrayList::new [i64] a)) (store! (field g syntax) (ArrayList::new [i64] a))
+      (store! (field g rings) (HashMap::new-scalar [i64 i64] a)) (store! (field g owners) (HashMap::new-scalar [i64 i64] a))
+      (store! (field g ready) true)))
+  (do))
+;;; Syntax, among types.
+(defn syntax-type [] (-> i64) 1)
+(defn type-found! [(ev i64)] (-> void) (push! (field (type-graph) found) ev) (do))
+(impl [T] Refers T (refers! [(x T)] (-> void) (do)))
+(impl Refers (ptr Sexp) (refers! [(x (ptr Sexp))] (-> void) (type-found! (syntax-type))))
+(impl Refers Diag (refers! [(x Diag)] (-> void) (type-found! (syntax-type))))
+(impl [(T Refers)] Refers (Option T) (refers! [(x (Option T))] (-> void) (type-refers! [T])))
+(impl [(T Refers) (E Refers)] Refers (Result T E) (refers! [(x (Result T E))] (-> void) (type-refers! [T]) (type-refers! [E])))
+(defn type-refers! [(T Refers)] [] (-> void) (refers! (primitive/zeroed T)))
+;;; A table of facts says T's of syntax.
+(defn facts-refer! [(T Refers)] [] (-> void)
+  (let [said (primitive/alloc-static i64)]
+    (when (= (atomic/read said) 0)
+      (facts-refer-now! [T])
+      (atomic/store said 1)
+      0))
+  (do))
+(defn facts-refer-now! [(T Refers)] [] (-> void)
+  (let [g (type-graph)]
+    (lock! (field g lock))
+    (type-graph-ready!)
+    (store! (field (field g found) len) 0)
+    (type-refers! [T])
+    (for i (range 0 (len (load (field g found))))
+      (let [ev (get (load (field g found)) i) (mut had) false]
+        (for k (range 0 (len (load (field g syntax)))) (when (= (get (load (field g syntax)) k) ev) (set! had true)))
+        (when (not had)
+          (push! (field g syntax) ev)
+          ;; what was worked out did not know of it
+          (store! (field g owners-known) false)
+          (HashMap::free! (field g rings))
+          (store! (field g rings) (HashMap::new-scalar [i64 i64] (malloc-allocator))))))
+    (unlock! (field g lock)))
+  (do))
+;;; Whether a cell whose evacuator is EV can come to itself.
+(defn type-in-ring? [(ev i64)] (-> bool)
+  (let [g (type-graph)]
+    (lock! (field g lock))
+    (type-graph-ready!)
+    (let [known (match (get (load (field g rings)) ev) (Some [n] n) (None [] -1))
+          yes (if (>= known 0) (= known 1) (type-comes-back? ev))]
+      (when (< known 0) (set! (field g rings) ev (if yes 1 0)))
+      (unlock! (field g lock))
+      yes)))
+(defn type-comes-back? [(ev i64)] (-> bool)
+  (let [(mut seen) (HashMap::new-scalar [i64 i64] (malloc-allocator))]
+    (types-from! ev (mut seen))
+    (let [yes (contains? seen ev)]
+      (HashMap::free! (mut seen))
+      yes)))
+;;; The types EV comes to, by their evacuators, put in SEEN: EV if it comes to
+;;; itself.
+(defn types-from! [(ev i64) (seen (mut (HashMap i64 i64)))] (-> void)
+  (let [g (type-graph) (mut next) (ArrayList::new [i64] (malloc-allocator)) (mut going) true]
+    (push! (mut next) ev)
+    (while going
+      (match (pop! (mut next))
+        (None [] (set! going false))
+        (Some [t]
+          (do
+            (store! (field (field g found) len) 0)
+            (if (= t (syntax-type))
+                (for i (range 0 (len (load (field g syntax)))) (type-found! (get (load (field g syntax)) i)))
+                (do (call-evacuator t 0 (types-query)) (do)))
+            (for i (range 0 (len (load (field g found))))
+              (let [to (get (load (field g found)) i)]
+                (when (not (contains? (load (mut seen)) to)) (set! (mut seen) to 1) (push! (mut next) to) 0)))))))
+    (free! (mut next)))
+  (do))
+;;; Whether a cell whose evacuator is EV is an owner: a state, or of a type a
+;;; state has that no type in a ring comes to. No ring holds it, nor is it in
+;;; one: while anything holds it, it is there, and so is what it holds.
+(defn owner-type? [(ev i64)] (-> bool)
+  (let [g (type-graph)]
+    (when (not (.owners-known (load g)))
+      (lock! (field g lock))
+      (type-graph-ready!)
+      (when (and (not (.owners-known (load g))) (!= (load (state-cell)) 0))
+        (let [a (malloc-allocator) (mut all) (HashMap::new-scalar [i64 i64] a) (mut held) (HashMap::new-scalar [i64 i64] a)]
+          (types-from! (load (state-cell)) (mut all))
+          (set! (mut all) (load (state-cell)) 1)
+          (for-entries [t n all] (when (type-comes-back? (load t)) (types-from! (load t) (mut held))))
+          (HashMap::free! (field g owners))
+          (store! (field g owners) (HashMap::new-scalar [i64 i64] a))
+          (for-entries [t n all] (when (not (contains? held (load t))) (set! (field g owners) (load t) 1)))
+          (HashMap::free! (mut all)) (HashMap::free! (mut held))
+          (store! (field g owners-known) true)))
+      (unlock! (field g lock)))
+    (and (.owners-known (load g)) (contains? (load (field g owners)) ev))))
+;;; Before a trial: of those let go of and held still, each that an owner's own
+;;; list has is no start, since it is held from outside any ring. A state
+;;; replaced, or refused, had a copy of each of the session's lists, and a module
+;;; edited of its own, which go when it does: what is in them is in the lists
+;;; of the one that came after. Those gone through are the states there are,
+;;; and the owners made since the compiler was last left, which is what was
+;;; copied; of a table, only one made since.
+;;;
+;;; And what those hold through things made since is held too, however many
+;;; there are between: a state, or the syntax a metaprogram keeps in the session,
+;;; made anew at each edit, of what the one before was made of. What is gone
+;;; through is what was made since, so it costs what the edit made. A program's
+;;; transform that kept a list of 682 things, made anew at each edit, had a trial
+;;; go through all the syntax in it.
+(defn state-made! [(p i64)] (-> void)
+  (let [l (loose)]
+    (lock! (field l lock)) (loose-ready!) (push! (field l states) p) (unlock! (field l lock)))
+  (do))
+(defn state-gone! [(p i64)] (-> void)
+  (let [xs (field (loose) states) (mut n) 0]
+    (for i (range 0 (len (load xs))) (let [x (get (load xs) i)] (when (!= x p) (set! xs (load n) x) (set! n (+ n 1)))))
+    (set! (.len xs) (load n)))
+  (do))
+(defn owners-hold! [] (-> void)
+  (let [l (loose) k (seeking)]
+    (for i (range 0 (len (load (field l states)))) (owner-holds! (get (load (field l states)) i)))
+    (for-entries [p n (field l owners)] (owner-holds! (load p)))
+    (clear! (field l owners))
+    (store! (field l rooted) false)
+    (while (> (+ (len (load (field l walk-cells))) (len (load (field l walk-blocks)))) 0)
+      (while (> (len (load (field l walk-cells))) 0) (match (pop! (field l walk-cells)) (Some [x] (walk-cell! x)) (None [] (do))))
+      (while (> (len (load (field l walk-blocks))) 0) (match (pop! (field l walk-blocks)) (Some [x] (walk-block! x)) (None [] (do)))))
+    (store! (field k target) 0))
+  (do))
+;;; What the cell at P, made since and held, refers to.
+(defn walk-cell! [(p i64)] (-> void)
+  (if (table? p)
+      (let [list (elements-of p)] (when (!= list 0) (store! (field (seeking) target) -4) (body-elements-op list (op-suspect))))
+      (do (store! (field (seeking) target) -3) (call-evacuator (evacuator-of p) p (op-suspect)) (do)))
+  (do))
+;;; And what the block of W does, and carries.
+(defn walk-block! [(w i64)] (-> void)
+  (store! (field (seeking) target) -4)
+  (blocks/each-ref! w (primitive/fnptr-of suspect-ref))
+  (when (= (& (ld w) (blocks/kind-mask)) (blocks/kind-nodes))
+    (let [l (loose)]
+      (for i (range 0 (/ (blocks/block-size w) (primitive/sizeof Sexp)))
+        (let [node (primitive/index (primitive/cast (ptr Sexp) (blocks/block-at w)) i)]
+          (when (> (load (field node node-id)) 0)
+            (set! (field l held-ids) (load (field node node-id)) 1)
+            (when (> (load (field node hyg)) 0) (set! (field l held-marks) (load (field node hyg)) 1))
+            (when (> (load (field node ctxt)) 0) (set! (field l held-marks) (load (field node ctxt)) 1)))))))
+  (do))
+;;; The list whose elements the table at P has, 0 for a table of facts, which
+;;; holds none but by what they are known of.
+(defn elements-of [(p i64)] (-> i64)
+  (cond (= (evacuator-of p) (list-evacuator)) p
+        (= (.facts (load (primitive/cast (ptr (MapBody i64 u8)) p))) 0) (primitive/cast i64 (.values (load (primitive/cast (ptr (MapBody i64 u8)) p))))
+        :else 0))
+;;; Something at P, or the block of W, is held: to be gone through itself, once,
+;;; when it was made since.
+(defn held-through! [(p i64)] (-> void)
+  (let [l (loose)]
+    (when (and (and (counted? p) (newborn? p)) (not (contains? (load (field l walked)) p)))
+      (set! (field l walked) p 1)
+      (push! (field l walk-cells) p)
+      0))
+  (do))
+(defn held-block! [(w i64)] (-> void)
+  (let [l (loose)]
+    (when (and (!= (& (ld w) (blocks/newborn-bit)) 0) (not (contains? (load (field l walked)) w)))
+      (set! (field l walked) w 1)
+      (push! (field l walk-blocks) w)
+      0))
+  (do))
+(defn owner-holds! [(p i64)] (-> void)
+  (store! (field (loose) rooted) true)
+  (store! (field (seeking) target) -3)
+  (call-evacuator (evacuator-of p) p (op-suspect))
+  (do))
+;;; A field of an owner, or of what was made since and is held: what it refers
+;;; to is held, and what a list of an owner's has, whenever that was made.
+(defn owner-field! [(p i64)] (-> void)
+  (owned! p)
+  (held-through! p)
+  (when (and (.rooted (load (loose))) (and (= (evacuator-of p) (list-evacuator)) (not (newborn? p))))
+    (store! (field (seeking) target) -4)
+    (body-elements-op p (op-suspect))
+    (store! (field (seeking) target) -3))
+  (do))
+(defn owned! [(p i64)] (-> void)
+  (when (and (counted? p) (= (& (count-word p) (| (noted-bit) (owned-bit))) (noted-bit)))
+    (atomic/add (primitive/cast (ptr i64) (- p 24)) (owned-bit))
+    0)
+  (do))
+;;; Whether the cell at P can be in a ring, by its type.
+(defn in-ring? [(p i64)] (-> bool)
+  (let [ev (evacuator-of p)]
+    (cond (= ev (list-evacuator)) (elements-in-ring? p)
+          (= ev (map-evacuator))
+            (let [b (primitive/cast (ptr (MapBody i64 u8)) p)]
+              ;; a layer has what it is over
+              (or (or (.syntax-keys (load b)) (elements-in-ring? (primitive/cast i64 (.values (load b)))))
+                  (and (!= (.parent (load b)) 0) (in-ring? (.parent (load b))))))
+          :else (type-in-ring? ev))))
+(defn elements-in-ring? [(list i64)] (-> bool)
+  (let [b (primitive/cast (ptr (ListBody u8)) list) ev (.element (load b)) n (.len (load (field b items))) data (primitive/cast i64 (.data (load (field b items))))]
+    (cond (or (= ev 0) (= ev (address-of-fn (primitive/fnptr-of evacuate-text)))) false
+          ;; references to cells, all of one type: as the first of them is
+          (= ev (pointer-evacuator))
+            (let [(mut at) 0 (mut i) 0]
+              (while (and (= (load at) 0) (< i n)) (set! at (ld (+ data (* i (.size (load b)))))) (set! i (+ i 1)))
+              (and (!= (load at) 0) (in-ring? (load at))))
+          :else true)))
+
+;;; The declaration at P is declared no more. A trial starts from it, once, as
+;;; from any cell let go of: what held it by declaring it may have been all
+;;; that did. From then on it is gone through when it is come to (declared?).
+(defn loose! [(p i64)] (-> void)
+  (when (and (counted? p) (= (& (count-word p) (undeclared-bit)) 0))
+    (let [l (loose)]
+      (lock! (field l lock))
+      (loose-ready!)
+      (when (= (& (count-word p) (undeclared-bit)) 0)
+        (atomic/add (primitive/cast (ptr i64) (- p 24)) (undeclared-bit))
+        (store! (field l told) (+ (.told (load l)) 1))
+        (store! (field l dropped) (+ (.dropped (load l)) 1)))
+      (unlock! (field l lock)))
+    (note-cell! p))
+  (do))
+;;; A trial starts from the cell at P (cycles): it was let go of and is held
+;;; still, maybe by a ring it is in, which what let go of it held by it; or it
+;;; is new, of a type rings go through (ring-type!), and a local may be all that
+;;; held its ring, which no count says. It is looked at once, and again when it
+;;; is let go of again.
+(defn note-cell! [(p i64)] (-> void)
+  (when (blocks/on?)
+    (let [l (loose)]
+      (lock! (field l lock))
+      (loose-ready!)
+      (when (= (& (count-word p) (noted-bit)) 0)
+        (atomic/add (primitive/cast (ptr i64) (- p 24)) (noted-bit))
+        (push! (field l fewer-cells) p)
+        0)
+      (unlock! (field l lock))))
+  (do))
+(defn one-to! [(m (ptr (HashMap i64 i64))) (k i64)] (-> i64)
+  (match (get-ptr (load m) k)
+    (Some [n] (do (store! n (+ (load n) 1)) (load n)))
+    (None [] (do (set! m k 1) 1))))
+
+(defn suspect-cell! [(p i64)] (-> void)
+  (cond (= (.target (load (seeking))) 0) (suspect-cell-now! p)
+        (= (.target (load (seeking))) -1) (note-image-cell! p)
+        (= (.target (load (seeking))) -2) (reach-cell! p)
+        (= (.target (load (seeking))) -3) (owner-field! p)
+        (= (.target (load (seeking))) -4) (do (owned! p) (held-through! p))
+        :else (do))
+  (do))
+(defn suspect-cell-now! [(p i64)] (-> void)
+  (when (counted? p)
+    (let [l (loose)]
+      (if (.keeping (load l))
+          (keep-cell! p)
+          ;; gone through the first time it is come to, not once all that refers
+          ;; to it was: some of that may be come to only by going through it. One
+          ;; supposed gone has been (its count is past any).
+          (let [n (one-to! (field l to-cells) p)]
+            (when (if (declared? p) (= n (count-of p)) (= n 1)) (push! (field l gone-cells) p) 0)
+            (do)))))
+  (do))
+;;; Whether what P is is held by being declared: of a type rings go through, and
+;;; not told of (loose!). A trial comes to all a program is made of by those, so
+;;; it goes through one only when all that refers to it was come to.
+(defn declared? [(p i64)] (-> bool) (and (= (& (count-word p) (undeclared-bit)) 0) (ring-type? (evacuator-of p))))
+
+;;; Whether K was gone through by MAP, and not found held since; and that it is
+;;; held, which no number of references come to says. Of what is gone through
+;;; only when all of them were, N is how many.
+(defn goes? [(map (ptr (HashMap i64 i64))) (k i64) (n i64)] (-> bool)
+  (match (get (load map) k) (Some [c] (or (>= c (supposed-from)) (>= c n))) (None [] false)))
+(defn held-now! [(map (ptr (HashMap i64 i64))) (k i64)] (-> void) (do (set! map k -1) (do)))
+(defn keep-cell! [(p i64)] (-> void)
+  (let [l (loose)]
+    (when (goes? (field l to-cells) p (if (declared? p) (count-of p) 1))
+      (held-now! (field l to-cells) p)
+      (push! (field l held-cells) p)
+      0))
+  (do))
+(defn keep-block! [(w i64)] (-> void)
+  (let [l (loose)]
+    (when (goes? (field l to-blocks) w 1)
+      (held-now! (field l to-blocks) w)
+      (push! (field l held-blocks) w)
+      0))
+  (do))
+(defn keep-id! [(id i64)] (-> void)
+  (let [l (loose)]
+    (when (and (blocks/filed? id) (goes? (field l to-ids) id 1))
+      (held-now! (field l to-ids) id)
+      (push! (field l ids) id)
+      0))
+  (do))
+(defn keep-mark! [(m i64)] (-> void)
+  (let [l (loose)]
+    (when (goes? (field l to-marks) m 1)
+      (held-now! (field l to-marks) m)
+      (push! (field l marks) m)
+      0))
+  (do))
+(defn suspect-block! [(address i64)] (-> void)
+  (let [w (blocks/word-of address) l (loose)]
+    (when (and (!= w 0) (!= (.target (load (seeking))) 0))
+      (cond (= (.target (load (seeking))) -2) (reach-block! w)
+            (<= (.target (load (seeking))) -3)
+              (do (when (!= (& (ld w) (blocks/fewer-bit)) 0) (st! w (& (ld w) (- -1 (blocks/fewer-bit)))))
+                  (held-block! w))
+            :else (do)))
+    (when (and (!= w 0) (= (.target (load (seeking))) 0))
+      (cond (.keeping (load l)) (keep-block! w)
+            (= (one-to! (field l to-blocks) w) 1) (do (push! (field l gone-blocks) w) (do))
+            :else (do))))
+  (do))
+(defn suspect-ref [(address i64)] (-> i64) (when (!= address 0) (suspect-block! address)) 0)
+;;; What element INDEX of the list body CELL, what is known of something gone,
+;;; refers to. The slot is one reference however it is come to: states share
+;;; the tables they read through, and a host's hold on a state is it again.
+(defn suspect-element! [(cell i64) (index i64)] (-> void)
+  (let [b (primitive/cast (ptr (ListBody u8)) cell) slot (+ (primitive/cast i64 (.data (.items (load b)))) (* index (.size (load b)))) l (loose)]
+    (let [was (match (get (load (field l slots)) slot) (Some [n] n) (None [] 0)) now (if (.keeping (load l)) 2 1)]
+      (when (= was (- now 1))
+        (set! (field l slots) slot now)
+        (element-op! cell index (op-suspect)))))
+  (do))
+(defn suspect-mark! [(m i64)] (-> void)
+  (when (and (> m 0) (.keeping (load (loose)))) (keep-mark! m))
+  (when (and (> m 0) (not (.keeping (load (loose)))))
+    (let [l (loose) c (blocks/carried)]
+      (when (and (= (one-to! (field l to-marks) m) 1) (> m (.mark-floor (load c))))
+        (push! (field l marks) m)
+        0)))
+  (do))
+
+;;; What the block of W, found gone, refers to and carries.
+(defn suspect-nodes! [(w i64)] (-> void)
+  (blocks/each-ref! w (primitive/fnptr-of suspect-ref))
+  (when (= (& (ld w) (blocks/kind-mask)) (blocks/kind-nodes))
+    (let [l (loose) c (blocks/carried)]
+      (for i (range 0 (/ (blocks/block-size w) (primitive/sizeof Sexp)))
+        (let [node (primitive/index (primitive/cast (ptr Sexp) (blocks/block-at w)) i) id (load (field node node-id))]
+          (when (> id 0)
+            (push! (field l nodes) (primitive/cast i64 node))
+            (when (.keeping (load l)) (keep-id! id))
+            (when (and (not (.keeping (load l))) (= (one-to! (field l to-ids) id) 1)
+                       (> id (.id-floor (load c))) (blocks/filed? id))
+              (push! (field l ids) id)
+              0)
+            (suspect-mark! (load (field node hyg)))
+            (suspect-mark! (load (field node ctxt))))))))
+  (do))
+
+;;; What else is supposed gone: blocks by their words, numbers, marks.
+(defstruct Seeds [(cells (ArrayList i64)) (blocks (ArrayList i64)) (ids (ArrayList i64)) (marks (ArrayList i64))])
+(defn seed-count [(x (ptr Seeds))] (-> i64) (+ (len (load (field x cells))) (len (load (field x blocks))) (+ (len (load (field x ids))) (len (load (field x marks))))))
+(defn free-seeds! [(x (ptr Seeds))] (-> void) (free! (field x cells)) (free! (field x blocks)) (free! (field x ids)) (free! (field x marks)) (do))
+
+;;; What FROM has, TO's, and FROM empty.
+(defn take-list! [(from (ptr (ArrayList i64))) (to (ptr (ArrayList i64)))] (-> void)
+  (blocks/emptied! to)
+  (let [was (load to)] (store! to (load from)) (store! from was))
+  (do))
+
+;;; The SEEDS supposed gone, and all they come to found.
+(defn suppose-gone! [(seeds (ptr Seeds))] (-> void)
+  (let [l (loose) a (blocks/table-allocator)]
+    (store! (field l to-cells) (HashMap::new-scalar [i64 i64] a)) (store! (field l to-blocks) (HashMap::new-scalar [i64 i64] a))
+    (store! (field l to-ids) (HashMap::new-scalar [i64 i64] a)) (store! (field l to-marks) (HashMap::new-scalar [i64 i64] a))
+    (store! (field l slots) (HashMap::new-scalar [i64 i64] a))
+    (blocks/emptied! (field l gone-cells)) (blocks/emptied! (field l gone-blocks))
+    (for i (range 0 (len (load (field seeds cells))))
+      (let [p (get (load (field seeds cells)) i)]
+        ;; past any count, so it is found once
+        (set! (field l to-cells) p (supposed-from))
+        (push! (field l gone-cells) p)))
+    (for i (range 0 (len (load (field seeds blocks))))
+      (let [w (get (load (field seeds blocks)) i)]
+        (set! (field l to-blocks) w (supposed-from))
+        (push! (field l gone-blocks) w)))
+    (for i (range 0 (len (load (field seeds ids))))
+      (set! (field l to-ids) (get (load (field seeds ids)) i) (supposed-from))
+      (push! (field l ids) (get (load (field seeds ids)) i)))
+    (for i (range 0 (len (load (field seeds marks))))
+      (set! (field l to-marks) (get (load (field seeds marks)) i) (supposed-from))
+      (push! (field l marks) (get (load (field seeds marks)) i)))
+    (go-through! (field l gone-cells) (field l gone-blocks)))
+  (do))
+;;; The CELLS and BLOCKS, and what they come to, which is put in them, until
+;;; nothing more is come to.
+(defn go-through! [(cells (ptr (ArrayList i64))) (blocks (ptr (ArrayList i64)))] (-> void)
+  (let [l (loose) (mut going) true]
+    (store! (field l looked) 0) (store! (field l looked-blocks) 0)
+    (while going
+      (cond (< (.looked (load l)) (len (load cells)))
+              (let [p (get (load cells) (.looked (load l)))]
+                (store! (field l looked) (+ (.looked (load l)) 1))
+                (call-evacuator (evacuator-of p) p (op-suspect))
+                (do))
+            (< (.looked-blocks (load l)) (len (load blocks)))
+              (let [w (get (load blocks) (.looked-blocks (load l)))]
+                (store! (field l looked-blocks) (+ (.looked-blocks (load l)) 1))
+                (suspect-nodes! w))
+            (and (!= (.suspect (load l)) 0)
+                 (> (+ (len (load (field l ids))) (+ (len (load (field l nodes))) (len (load (field l marks))))) 0))
+              ;; these apart, since going through what is known of them comes
+              ;; to others (a mark's, to the marks it is known within)
+              (do (take-list! (field l ids) (field l now-ids)) (take-list! (field l nodes) (field l now-nodes)) (take-list! (field l marks) (field l now-marks))
+                  (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i64) (primitive/cast (ptr i8) (.suspect (load l)))))
+                  (do))
+            :else (set! going false))))
+  (do))
+(defn supposed-from [] (-> i64) 0x0100000000000000)
+(defn supposed-done! [] (-> void)
+  (let [l (loose)]
+    (HashMap::free! (field l to-cells)) (HashMap::free! (field l to-blocks))
+    (HashMap::free! (field l to-ids)) (HashMap::free! (field l to-marks)) (HashMap::free! (field l slots)))
+  (do))
+
+;;; LOOM_ARC_VERIFY: the cells of the image just loaded, whose root is at
+;;; ROOT, noted as those made here are: their fields are counted slots.
+(defn note-image! [(root i64)] (-> void)
+  (when (and (counting?) (verifying?))
+    (let [k (seeking) (mut going) true]
+      (store! (field k image) (ArrayList::new [i64] (malloc-allocator)))
+      (store! (field k target) -1)
+      (note-image-cell! root)
+      (while going
+        (match (pop! (field k image))
+          (Some [p] (do (call-evacuator (evacuator-of p) p (op-suspect)) (do)))
+          (None [] (set! going false))))
+      (store! (field k target) 0)
+      (free! (field k image))))
+  (do))
+(defn note-image-cell! [(p i64)] (-> void)
+  (when (and (and (!= p 0) (in-image? p)) (not (contains? (load (field (verifying) cells)) p)))
+    (verify-made! p)
+    (push! (field (seeking) image) p))
+  (do))
+
+;;; What an evacuator asked op-suspect is asked it for, but for a trial (0):
+;;; -1, a loaded image's cells noted (note-image!); -2, what is reached from
+;;; the roots (verify-missed!).
+(defstruct Seeking [(target i64) (image (ArrayList i64))])
+(defn seeking [] (-> (ptr Seeking)) (primitive/alloc-static Seeking))
+;;; LOOM_ARC_TRIALS: each time something was looked at, how many dropped
+;;; declarations are held still, and how many trials there have been, through how
+;;; many cells and blocks: an edit's are the difference (edits_flat).
+(defn say-trials! [] (-> void)
+  (let [l (loose) asked (primitive/alloc-static i64)]
+    (when (= (load asked) 0)
+      (store! asked (if (!= (primitive/cast i64 (loom.region.getenv c"LOOM_ARC_TRIALS")) 0) 2 1)))
+    (when (= (load asked) 2)
+      (eprintln "loom: dropped {} trials {} through {}" (.dropped (load l)) (.trials (load l)) (.through (load l)))))
+  (do))
+(defn give-back-cycles! [] (-> void)
+  (when (blocks/on?)
+    (loose-ready!)
+    (when (to-look?) (owners-hold!))
+    (let [l (loose) before (.trials (load l)) (mut going) true]
+      ;; what goes may let go of more: until nothing does
+      (while going
+        (let [(mut seeds) (fewer!) (mut settled) false]
+          (when (> (seed-count (mut seeds)) 0)
+            (suppose-gone! (mut seeds))
+            (store! (field l trials) (+ (.trials (load l)) 1))
+            (store! (field l through) (+ (.through (load l)) (+ (len (load (field l gone-cells))) (len (load (field l gone-blocks))))))
+            (set! settled (> (keep-held!) 0))
+            (when settled (empty-gone!))
+            (supposed-done!))
+          (give-back!)
+          (set! going (or settled (to-look?)))
+          (free-seeds! (mut seeds))))
+      (clear! (field l walked)) (clear! (field l held-ids)) (clear! (field l held-marks))
+      (when (!= (.trials (load l)) before) (say-trials!))))
+  (do))
+
+;;; Whether anything is to be looked at for the first time.
+(defn to-look? [] (-> bool)
+  (let [l (loose) c (load (blocks/carried))]
+    (> (+ (len (load (field l fewer-cells))) (len (.fewer-blocks c)) (len (.fewer-ids c)) (len (.fewer-marks c))) 0)))
+
+;;; What was let go of since and is held still, each once.
+(defn fewer! [] (-> Seeds)
+  (let [c (blocks/carried) a (malloc-allocator) (mut cells) (ArrayList::new [i64] a) (mut blocks) (ArrayList::new [i64] a) (mut ids) (ArrayList::new [i64] a) (mut marks) (ArrayList::new [i64] a)]
+    (lock! (field (loose) lock))
+    (for i (range 0 (len (load (field (loose) fewer-cells))))
+      (let [p (get (load (field (loose) fewer-cells)) i)]
+        (if (= (count-word p) (gone-noted))
+            (free-cell-memory! p)
+            (let [owned (!= (& (count-word p) (owned-bit)) 0)]
+              (atomic/add (primitive/cast (ptr i64) (- p 24)) (- 0 (+ (noted-bit) (if owned (owned-bit) 0))))
+              (when (and (and (not owned) (> (count-of p) 0)) (in-ring? p)) (push! (mut cells) p) 0)
+              (do)))))
+    (blocks/emptied! (field (loose) fewer-cells))
+    (unlock! (field (loose) lock))
+    (for i (range 0 (len (load (field c fewer-blocks))))
+      (let [w (get (load (field c fewer-blocks)) i) x (ld w)]
+        ;; given back since, and maybe made again, it has no such bit
+        (when (!= (& x (blocks/fewer-bit)) 0)
+          (st! w (& x (- -1 (blocks/fewer-bit))))
+          (when (!= (& x (blocks/count-mask)) 0) (push! (mut blocks) w) 0))))
+    (blocks/emptied! (field c fewer-blocks))
+    (each-once! (field c fewer-ids) (field c ids) (field (loose) held-ids) (mut ids))
+    (each-once! (field c fewer-marks) (field c marks) (field (loose) held-marks) (mut marks))
+    (Seeds :cells cells :blocks blocks :ids ids :marks marks)))
+(defn each-once! [(fewer (ptr (ArrayList i64))) (counts (ptr (HashMap i64 i64))) (held (ptr (HashMap i64 i64))) (out (ptr (ArrayList i64)))] (-> void)
+  (let [(mut seen) (HashMap::new-scalar [i64 i64] (malloc-allocator))]
+    (for i (range 0 (len (load fewer)))
+      (let [m (get (load fewer) i)]
+        (when (and (and (not (contains? seen m)) (not (contains? (load held) m))) (> (blocks/how-many counts m) 0))
+          (set! (mut seen) m 1)
+          (push! out m))))
+    (HashMap::free! (mut seen))
+    (blocks/emptied! fewer))
+  (do))
+
+;;; How many of what refers to K were come to (MAP), K supposed gone or not.
+(defn come-to [(m (ptr (HashMap i64 i64))) (k i64)] (-> i64)
+  (match (get (load m) k) (Some [n] (if (>= n (supposed-from)) (- n (supposed-from)) n)) (None [] 0)))
+
+;;; Of what was gone through, each that something not found gone refers to is
+;;; held, and so is all it comes to that was found gone: gone through once
+;;; more, each once, and taken out of what goes. What is
+;;; left in gone-cells and gone-blocks is what nothing holds but itself. How
+;;; many that is.
+(defn keep-held! [] (-> i64)
+  (let [l (loose) c (blocks/carried)]
+    (blocks/emptied! (field l held-cells)) (blocks/emptied! (field l held-blocks))
+    (store! (field l keeping) true)
+    (for i (range 0 (len (load (field l gone-cells))))
+      (let [p (get (load (field l gone-cells)) i)]
+        (when (!= (come-to (field l to-cells) p) (count-of p)) (keep-cell! p))))
+    (for i (range 0 (len (load (field l gone-blocks))))
+      (let [w (get (load (field l gone-blocks)) i)]
+        (when (!= (come-to (field l to-blocks) w) (& (ld w) (blocks/count-mask))) (keep-block! w))))
+    (let [(mut ids) (ArrayList::new [i64] (malloc-allocator)) (mut marks) (ArrayList::new [i64] (malloc-allocator))]
+      (for-entries [k n (field l to-ids)] (when (!= (come-to (field l to-ids) (load k)) (blocks/how-many (field c ids) (load k))) (push! (mut ids) (load k)) 0))
+      (for-entries [k n (field l to-marks)] (when (!= (come-to (field l to-marks) (load k)) (blocks/how-many (field c marks) (load k))) (push! (mut marks) (load k)) 0))
+      (for i (range 0 (len ids)) (keep-id! (get ids i)))
+      (for i (range 0 (len marks)) (keep-mark! (get marks i)))
+      (free! (mut ids)) (free! (mut marks)))
+    (go-through! (field l held-cells) (field l held-blocks))
+    (store! (field l keeping) false)
+    (leave-out-held! (field l gone-cells) (field l to-cells))
+    (leave-out-held! (field l gone-blocks) (field l to-blocks))
+    (+ (len (load (field l gone-cells))) (len (load (field l gone-blocks))))))
+(defn held? [(map (ptr (HashMap i64 i64))) (k i64)] (-> bool) (match (get (load map) k) (Some [n] (= n -1)) (None [] false)))
+(defn leave-out-held! [(xs (ptr (ArrayList i64))) (map (ptr (HashMap i64 i64)))] (-> void)
+  (let [(mut n) 0]
+    (for i (range 0 (len (load xs)))
+      (let [x (get (load xs) i)]
+        (when (not (held? map x)) (set! xs (load n) x) (set! n (+ n 1)))))
+    (set! (.len xs) (load n)))
+  (do))
+
+(defn forget-nodes-of! [(w i64)] (-> void)
+  (when (= (& (ld w) (blocks/kind-mask)) (blocks/kind-nodes))
+    (let [l (loose) c (blocks/carried)]
+      (for i (range 0 (/ (blocks/block-size w) (primitive/sizeof Sexp)))
+        (let [node (primitive/index (primitive/cast (ptr Sexp) (blocks/block-at w)) i) id (load (field node node-id))]
+          (when (> id 0)
+            (push! (field c gone-nodes) (primitive/cast i64 node))
+            (when (and (and (> id (.id-floor (load c))) (blocks/filed? id)) (= (come-to (field l to-ids) id) (blocks/how-many (field c ids) id)))
+              (push! (field c gone-ids) id)
+              0)
+            (forget-mark-of! (load (field node hyg)))
+            (forget-mark-of! (load (field node ctxt))))))))
+  (do))
+(defn forget-mark-of! [(m i64)] (-> void)
+  (let [l (loose) c (blocks/carried)]
+    (when (and (> m (.mark-floor (load c))) (= (come-to (field l to-marks) m) (blocks/how-many (field c marks) m))) (blocks/condemn! m)))
+  (do))
+
+;;; What was found gone let go: each cell of it refers to nothing, so each is
+;;; held by nothing.
+(defn empty-gone! [] (-> void)
+  (let [l (loose)]
+    ;; said of all of them first: one let go of by another is no start of a trial
+    (for i (range 0 (len (load (field l gone-cells))))
+      (atomic/add (primitive/cast (ptr i64) (- (get (load (field l gone-cells)) i) 24)) (emptied-bit)))
+    (for i (range 0 (len (load (field l gone-cells))))
+      (let [p (get (load (field l gone-cells)) i)]
+        (call-evacuator (evacuator-of p) p (op-release))))
+    ;; what is known of the syntax found gone is forgotten as what is known of
+    ;; what nothing has, so nothing of it is held by that
+    (for i (range 0 (len (load (field l gone-blocks))))
+      (forget-nodes-of! (get (load (field l gone-blocks)) i))))
+  (do))
+
+;;; The compiler is left: the pages of the chunks given back go back to the
+;;; system, those side by side at once. While a compile runs they are only
+;;; offered (release-locked!), since it takes the same ones again.
+(defn return-chunks! [] (-> void)
+  (let [s (space-ready) base (.base (load s)) (mut from) -1]
+    (lock! (field s lock))
+    (for i (range 0 (+ (.top (load s)) 1))
+      (if (and (< i (.top (load s))) (= (ld (+ (.given (load s)) (* i 8))) 1))
+          (do (st! (+ (.given (load s)) (* i 8)) 2)
+              (when (< from 0) (set! from i)))
+          (when (>= from 0)
+            (blocks/return-pages! (+ base (* from (chunk-bytes))) (* (- i from) (chunk-bytes)) (blocks/regions-tag))
+            (set! from -1))))
+    (unlock! (field s lock)))
+  (do))
+
+;;; ---- spare chunks ------------------------------------------------------------------
+;;; The memory a metaprogram builds syntax in (meta.loom: scratch), a chunk for
+;;; each expansion under way, taken and given back for every one: as many as
+;;; expansions have been one within another. malloc, given each back, kept
+;;; another every so often, its pages with it, and a session grew by them.
+;;; One expansion may take hundreds, a transform of a large program or a module
+;;; compiled by its reader, and so does the next: what is kept is all of them, until
+;;; whoever runs expansions is done with them for now, and says so
+;;; (spare-chunks-idle!). Given back each time, the compiler took a fifth more
+;;; instructions to build itself.
+(defstruct Spare [(lock i64) (chunks (ArrayList i64)) (bytes i64) (used bool) (ready bool)])
+(defn spare [] (-> (ptr Spare)) (primitive/alloc-static Spare))
+(defn spare-chunk-take! [(bytes i64)] (-> i64)
+  (let [x (spare)]
+    (lock! (field x lock))
+    (when (not (.ready (load x)))
+      (store! (field x chunks) (ArrayList::new [i64] (malloc-allocator)))
+      (store! (field x bytes) bytes)
+      (store! (field x ready) true))
+    (when (!= bytes (.bytes (load x))) (panic "loom: a spare chunk of {} bytes was asked for, and they are of {}" bytes (.bytes (load x))))
+    (store! (field x used) true)
+    (let [c (match (pop! (field x chunks)) (Some [c] c) (None [] 0))]
+      (unlock! (field x lock))
+      (if (!= c 0)
+          c
+          (let [at (primitive/cast i64 (loom.region.mmap (primitive/cast (ptr u8) 0) bytes 3 (os/os-pick 0x22 0x1002 0) (memory-tag (blocks/scratch-tag)) 0))]
+            (if (= at -1) 0 at))))))
+(defn spare-chunk-give! [(at i64)] (-> void)
+  (let [x (spare)]
+    (lock! (field x lock))
+    (push! (field x chunks) at)
+    (unlock! (field x lock)))
+  (do))
+;;; No expansion is under way, nor is to be for a while: the compiler is left, or a
+;;; build has only its state to write. The spare chunks' pages go back to the system.
+(defn spare-chunks-idle! [] (-> void)
+  (let [x (spare)]
+    (lock! (field x lock))
+    (when (.used (load x))
+      (for i (range 0 (len (load (field x chunks))))
+        (blocks/return-pages! (get (load (field x chunks)) i) (.bytes (load x)) (blocks/scratch-tag)))
+      (store! (field x used) false))
+    (unlock! (field x lock)))
+  (do))
+
+;;; A host's call ends: when no other is in the compiler, the cells nothing
+;;; holds are given back.
+(defn compiler-left! [] (-> void)
+  (let [was (atomic/add (field (zeroes) inside) -1)]
+    (when (and (= was 1) (= (atomic/cas (field (zeroes) closing) 0 1) 0))
+      ;; none began between
+      (when (= (atomic/read (field (zeroes) inside)) 0)
+        (spare-chunks-idle!)
+        (return-chunks!)
+        (verify-now!)
+        (verify-counts! "giving back")
+        (give-back!)
+        (give-back-cycles!)
+        (store! (field (loose) grown) (atomic/read (identities)))
+        (when (.ready (load (loose))) (clear! (field (loose) owners)))
+        (when (blocks/on?) (blocks/grown!))
+        (when (and (verifying?) (verify-turn?)) (says-begin!))
+        (verify-facts!)
+        (verify-missed!)
+        (when (and (verifying?) (verify-turn?)) (says-end!)))
+      (atomic/store (field (zeroes) closing) 0)
+      0))
+  (do))
+
+(defn give-back-zeroes! [] (-> void)
+  (let [z (zeroes)]
+    (loop
+      (lock! (field z lock))
+      (let [n (if (.ready (load z)) (len (load (field z cells))) 0)]
+        (if (= n 0)
+            (do (unlock! (field z lock)) (break))
+            (let [p (match (pop! (field z cells)) (Some [x] x) (None [] 0))]
+              (unlock! (field z lock))
+              (look-at-zero! p))))))
+  (do))
+
+;;; P, queued: given back if nothing holds it, else no longer queued.
+(defn look-at-zero! [(p i64)] (-> void)
+  (when (!= p 0)
+    (let [w (count-word p)]
+      (if (!= (& w (count-bits)) 0)
+          (do (atomic/add (primitive/cast (ptr i64) (- p 24)) (- 0 (queued-bit)))
+              (when (and (newborn? p) (and (!= (evacuator-of p) (load (state-cell))) (owner-type? (evacuator-of p)))) (loose-ready!) (set! (field (loose) owners) p 1) 0)
+              (do))
+          (give-back-cell! p))))
+  (do))
+
+(defstruct Traced [(on i64) (seen (HashMap i64 i64))])
+(defn traced [] (-> (ptr Traced)) (primitive/alloc-static Traced))
+;;; LOOM_ARC_TRACE: each cell and storage given back noted, and one given
+;;; back twice said.
+(defn trace-give-back! [(p i64)] (-> void)
+  (let [t (traced)]
+    (when (= (.on (load t)) 0)
+      (store! (field t on) (if (!= (primitive/cast i64 (loom.region.getenv c"LOOM_ARC_TRACE")) 0) 2 1))
+      (store! (field t seen) (HashMap::new-scalar [i64 i64] (malloc-allocator))))
+    (when (= (.on (load t)) 2)
+      (let [ev (evacuator-of p)
+            data (if (= ev (list-evacuator)) (primitive/cast i64 (.data (load (field (primitive/cast (ptr (ListBody u8)) p) items)))) 0)]
+        (when (contains? (load (field t seen)) p) (panic "loom: a {} given back twice ({})" (cell-type-name p) p))
+        (when (and (!= data 0) (contains? (load (field t seen)) data))
+          (let [other (match (get (load (field t seen)) data) (Some [o] o) (None [] 0))]
+            (panic "loom: a list's storage given back twice ({}): its body {} (identity {}) and before it {} (identity {})"
+                   data p (identity-of p) other (identity-of other))))
+        (set! (field t seen) p 1)
+        (when (!= data 0) (set! (field t seen) data p)))))
+  (do))
+
+(defn give-back-cell! [(p i64)] (-> void)
+  (let [ev (evacuator-of p)
+        z (zeroes)]
+    ;; what it refers to let go, its storage with it (a list's elements, a
+    ;; map's keys and values)
+    (when (= (& (count-word p) (emptied-bit)) 0)
+      (store! (field (loose) quiet) (or (= ev (load (state-cell))) (= ev (map-evacuator))))
+      (call-evacuator ev p (release-op p))
+      (store! (field (loose) quiet) false)
+      0)
+    (trace-give-back! p)
+    (when (!= (& (count-word p) (undeclared-bit)) 0) (store! (field (loose) dropped) (- (.dropped (load (loose))) 1)))
+    (when (holder? ev) (state-gone! p))
+    ;; it may have been held when it was looked at
+    (when (and (.ready (load (loose))) (and (> (len (load (field (loose) owners))) 0) (contains? (load (field (loose) owners)) p))) (remove! (field (loose) owners) p) 0)
+    ;; LOOM_REGION_DEBUG keeps what is given back, written over, so nothing
+    ;; given back is made again where a value still used would read it
+    (when (not (.debug (load (space-ready))))
+      (cond (= ev (list-evacuator))
+              (ArrayList::free! (field (primitive/cast (ptr (ListBody u8)) p) items))
+            (= ev (map-evacuator))
+              (free-map-keys! p)
+            :else 0))
+    (verify-gone! p)
+    (store! (field z freed) (+ (.freed (load z)) 1))
+    (let [noted (!= (& (count-word p) (noted-bit)) 0)]
+     (if (.debug (load (space-ready)))
+        ;; the whole block (macOS says its size): a field read through it
+        ;; is 0xdbdb...
+        (let [base (primitive/cast (ptr i8) (- p (header-bytes)))
+              n (os/os-pick 0 (loom.region.malloc-size base) 0)]
+          (loom.region.memset (primitive/cast (ptr u8) base) 0xdb (if (> n 0) n (header-bytes)))
+          0)
+        (do (when (not noted) (loom.region.c-free (primitive/cast (ptr i8) (- p (header-bytes))))) 0))
+     ;; its memory goes when those noted are gone through
+     (when noted (set-count! p (gone-noted)))))
+  (do))
+(defn free-cell-memory! [(p i64)] (-> void)
+  (when (not (.debug (load (space-ready)))) (loom.region.c-free (primitive/cast (ptr i8) (- p (header-bytes)))))
+  (do))
+
+;;; The keys table of the map body P given back (its values are a list's
+;;; body, a cell of its own). A text-keyed table owns its keys' bytes, and
+;;; nothing else holds them (loom.rt: map-keys gives out copies).
+(defn free-map-keys! [(p i64)] (-> void)
+  (if (.text-keys (load (primitive/cast (ptr (MapBody (slice u8) u8)) p)))
+      (HashMap::free! (field (primitive/cast (ptr (MapBody (slice u8) u8)) p) keys))
+      (HashMap::free! (field (primitive/cast (ptr (MapBody i64 u8)) p) keys)))
+  (do))
+
+;;; Whether a slot at SLOT is counted: one in the process, which is no
+;;; arena's (ARENA: an arena is open, whose cells are given back whole).
+(defn counted-slot? :inline (Always) [(slot i64)] (-> bool) (and (counting?) (= (depth-of slot) 0)))
+
+;;; ---- verifying counts (LOOM_ARC_VERIFY) -----------------------------------------
+;;; Every counted cell made, and every slot of the process's that holds a
+;;; value (hold), is noted; verify-counts! tallies what each refers to and
+;;; says each cell whose count differs from its tally.
+(defstruct Verifying [(on bool) (lock i64) (cells (HashMap i64 i64)) (roots (ArrayList Entry)) (ready bool)])
+(defn verifying [] (-> (ptr Verifying)) (primitive/alloc-static Verifying))
+(defn verify-asked-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+;;; Whether LOOM_ARC_VERIFY asks for it, read once.
+(defn verifying? [] (-> bool)
+  (let [asked (verify-asked-cell)]
+    (when (= (atomic/read asked) 0)
+      (atomic/store asked (if (!= (primitive/cast i64 (loom.region.getenv c"LOOM_ARC_VERIFY")) 0) 2 1)))
+    (= (atomic/read asked) 2)))
+
+(defn verify-ready! [] (-> void)
+  (let [v (verifying)]
+    (when (not (.ready (load v)))
+      (store! (field v cells) (HashMap::new-scalar [i64 i64] (malloc-allocator)))
+      (store! (field v roots) (ArrayList::new [Entry] (malloc-allocator)))
+      (store! (field v ready) true)))
+  (do))
+
+(defn verify-made! [(p i64)] (-> void)
+  (when (verifying?)
+    (let [v (verifying)]
+      (lock! (field v lock))
+      (verify-ready!)
+      (set! (field v cells) p 0)
+      (unlock! (field v lock))))
+  (do))
+
+(defn verify-gone! [(p i64)] (-> void)
+  (when (verifying?)
+    (let [v (verifying)]
+      (lock! (field v lock))
+      (verify-ready!)
+      (remove! (field v cells) p)
+      (unlock! (field v lock))))
+  (do))
+
+;;; SLOT, of evacuator EV, a value the process holds outside any cell.
+(defn verify-root-gone! [(slot i64)] (-> void)
+  (when (verifying?)
+    (let [v (verifying)]
+      (lock! (field v lock))
+      (verify-ready!)
+      (let [roots (field v roots) (mut at) -1]
+        (for i (range 0 (len (load roots))) (when (= (.slot (get (load roots) i)) slot) (set! at i)))
+        (when (>= at 0)
+          (set! roots at (get (load roots) (- (len (load roots)) 1)))
+          (store! (field roots len) (- (len (load roots)) 1))))
+      (unlock! (field v lock))))
+  (do))
+(defn verify-root! [(slot i64) (ev i64)] (-> void)
+  (when (verifying?)
+    (let [v (verifying)]
+      (lock! (field v lock))
+      (verify-ready!)
+      (push! (field v roots) (Entry :slot slot :cell 0 :index 0 :evacuate ev :depth 0))
+      (unlock! (field v lock))))
+  (do))
+
+;;; The block ADDRESS is in tallied, when what is verified is blocks.
+(defstruct BlockTally [(counts (HashMap i64 i64)) (ready bool)])
+(defn block-tally [] (-> (ptr BlockTally)) (primitive/alloc-static BlockTally))
+(defn tally-block! [(address i64)] (-> void)
+  (let [w (blocks/word-of address) t (block-tally)]
+    (when (and (!= w 0) (.ready (load t)))
+      (let [had (match (get (load (field t counts)) w) (Some [n] n) (None [] 0))] (set! (field t counts) w (+ had 1)))))
+  (do))
+
+(defn tally! [(p i64)] (-> void)
+  (when (counted? p)
+    (let [v (verifying)]
+      (match (get (load (field v cells)) p)
+        (Some [n] (set! (field v cells) p (+ n 1)))
+        (None [] (eprintln "loom: a counted slot refers to {} which is no cell made since counting began" p)))))
+  (do))
+
+;;; Each block's count against the slots that refer into it (tallied with the
+;;; cells) and the blocks gone through that do. A block held by more than
+;;; those is held by something no count sees, which is said too: it is kept
+;;; for it.
+(defn verify-blocks! [(where (slice u8))] (-> void)
+  (let [t (block-tally) (mut wrong) 0 (mut all) 0]
+    (when (.ready (load t))
+      (blocks/each-live! (primitive/fnptr-of tally-refs))
+      (let [counts (field t counts)]
+        (blocks/each-live! (primitive/fnptr-of count-live))
+        (for-entries [w n counts]
+          (let [c (& (ld (load w)) (blocks/count-mask))]
+            (set! all (+ all 1))
+            (when (!= c (load n))
+              (when (< wrong 10)
+                (eprintln "loom: {}: a block of {} counts {} and {} refer into it" where (blocks/kind-name (load w)) c (load n)))
+              (set! wrong (+ wrong 1)))))
+        (when (> wrong 0) (eprintln "loom: {}: {} of {} blocks count wrongly" where wrong all)))
+      (HashMap::free! (field t counts))
+      (store! (field t counts) (HashMap::new-scalar [i64 i64] (malloc-allocator)))))
+  (do))
+(defn tally-refs [(w i64)] (-> i64) (when (= (& (ld w) (blocks/young-bit)) 0) (blocks/each-ref! w (primitive/fnptr-of tally-ref))) 0)
+(defn tally-ref [(address i64)] (-> i64) (tally-block! address) 0)
+(defn count-live [(w i64)] (-> i64)
+  (let [counts (field (block-tally) counts)]
+    (when (not (contains? (load counts) w)) (set! counts w 0))
+    0))
+
+;;; Every noted cell put in CELLS, and what each counted cell is referred to
+;;; by tallied afresh (the noted cells' lock held).
+(defn tally-all! [(cells (mut (ArrayList i64)))] (-> void)
+  (let [t (block-tally)]
+    (when (and (blocks/on?) (not (.ready (load t))))
+      (store! (field t counts) (HashMap::new-scalar [i64 i64] (malloc-allocator)))
+      (store! (field t ready) true)))
+  (let [v (verifying)]
+    (for-entries [k t (field v cells)] (push! (mut cells) (load k)))
+    (for i (range 0 (len cells)) (set! (field v cells) (get cells i) 0))
+    (for i (range 0 (len cells))
+      (let [p (get cells i)]
+        (call-evacuator (evacuator-of p) p (op-tally))))
+    (for i (range 0 (len (load (field v roots))))
+      (let [e (get (load (field v roots)) i)]
+        (call-evacuator (.evacuate e) (.slot e) (op-tally)))))
+  (do))
+
+;;; What a session knows of nodes, once what is gone was forgotten: each
+;;; number's count against the nodes that have it, and each table of facts
+;;; (loom.rt: facts) having nothing of a number no node has, nor of a node
+;;; given back. A table no state says it has (session.loom: forget_gone)
+;;; would have both.
+(defstruct FactsTally [(ids (HashMap i64 i64))])
+(defn facts-tally [] (-> (ptr FactsTally)) (primitive/alloc-static FactsTally))
+(defn tally-numbers [(w i64)] (-> i64)
+  (when (and (= (& (ld w) (blocks/kind-mask)) (blocks/kind-nodes)) (= (& (ld w) (blocks/young-bit)) 0))
+    (for i (range 0 (/ (blocks/block-size w) (primitive/sizeof Sexp)))
+      (let [id (load (field (primitive/index (primitive/cast (ptr Sexp) (blocks/block-at w)) i) node-id))]
+        (when (> id 0) (blocks/one-more! (field (facts-tally) ids) id)))))
+  0)
+(defn verify-facts! [] (-> void)
+  (when (and (and (verifying?) (blocks/on?)) (verify-turn?))
+    (let [v (verifying) c (blocks/carried) ids (field (facts-tally) ids) (mut wrong) 0 (mut stale) 0 (mut dead) 0]
+      (store! ids (HashMap::new-scalar [i64 i64] (malloc-allocator)))
+      (blocks/each-live! (primitive/fnptr-of tally-numbers))
+      (for-entries [k n (field c ids)]
+        (when (!= (blocks/how-many (field c ids) (load k)) (blocks/how-many ids (load k))) (set! wrong (+ wrong 1))))
+      (for-entries [k n ids]
+        (when (not (contains? (load (field c ids)) (load k))) (set! wrong (+ wrong 1))))
+      (lock! (field v lock))
+      (for-entries [p t (field v cells)]
+        (when (= (evacuator-of (load p)) (map-evacuator))
+          (let [b (primitive/cast (ptr (MapBody i64 u8)) (load p)) kind (.facts (load b))]
+            (when (or (= kind 1) (= kind 2))
+              (for-entries [k at (field b keys)]
+                (if (= kind 1)
+                    (when (and (> (load k) (.id-floor (load c))) (not (contains? (load ids) (load k)))) (set! stale (+ stale 1)))
+                    (when (blocks/dead? (load k)) (set! dead (+ dead 1)))))))))
+      (unlock! (field v lock))
+      (HashMap::free! ids)
+      (when (> (+ wrong (+ stale dead)) 0)
+        (eprintln "loom: {} numbers are carried by other than their count of nodes; facts are kept of {} numbers no node has and {} nodes given back" wrong stale dead))))
+  (do))
+
+;;; What is kept that nothing has use of: all there is gone through from the
+;;; roots, by a way of its own, what is known of a number, a node or a mark
+;;; only once a node that has it was come to. What was not come to is in a
+;;; ring of which none was told (cycles), or is kept by a count that is wrong.
+(defstruct Reaching [(cells (HashMap i64 i64)) (blocks (HashMap i64 i64)) (ids (HashMap i64 i64)) (marks (HashMap i64 i64))
+                     (next (ArrayList i64)) (next-blocks (ArrayList i64)) (tables (ArrayList i64)) (done (HashMap i64 i64))
+                     (missed i64) (missed-blocks i64)])
+(defn reaching [] (-> (ptr Reaching)) (primitive/alloc-static Reaching))
+(defn reach-cell! [(p i64)] (-> void)
+  (let [x (reaching)]
+    (when (and (and (!= p 0) (= (depth-of p) 0)) (not (contains? (load (field x cells)) p)))
+      (set! (field x cells) p 1)
+      (push! (field x next) p)))
+  (do))
+(defn reach-block! [(w i64)] (-> void)
+  (let [x (reaching)]
+    (when (not (contains? (load (field x blocks)) w))
+      (set! (field x blocks) w 1)
+      (push! (field x next-blocks) w)))
+  (do))
+(defn facts-of [(p i64)] (-> i64) (if (= (evacuator-of p) (map-evacuator)) (.facts (load (primitive/cast (ptr (MapBody i64 u8)) p))) 0))
+(defn reached-key? [(kind i64) (k i64)] (-> bool)
+  (let [x (reaching) c (blocks/carried)]
+    (cond (= kind 1) (or (<= k (.id-floor (load c))) (contains? (load (field x ids)) k))
+          (= kind 2) (let [w (blocks/word-of k)] (or (= w 0) (contains? (load (field x blocks)) w)))
+          :else (or (<= k (.mark-floor (load c))) (contains? (load (field x marks)) k)))))
+(defn reach-from-stacks! [] (-> void)
+  (let [x (reaching) (mut going) true]
+    (while going
+      (match (pop! (field x next))
+        (Some [p]
+          (if (> (facts-of p) 0)
+              (let [b (primitive/cast (ptr (MapBody i64 u8)) p)]
+                ;; its values are held by what its keys are of
+                (push! (field x tables) p)
+                (set! (field x cells) (primitive/cast i64 (.values (load b))) 1)
+                (reach-cell! (.parent (load b))))
+              (do (call-evacuator (evacuator-of p) p (op-suspect)) (do))))
+        (None []
+          (match (pop! (field x next-blocks))
+            (Some [w]
+              (blocks/each-ref! w (primitive/fnptr-of suspect-ref))
+              (when (= (& (ld w) (blocks/kind-mask)) (blocks/kind-nodes))
+                (for i (range 0 (/ (blocks/block-size w) (primitive/sizeof Sexp)))
+                  (let [node (primitive/index (primitive/cast (ptr Sexp) (blocks/block-at w)) i)]
+                    (when (> (load (field node node-id)) 0)
+                      (set! (field x ids) (load (field node node-id)) 1)
+                      (set! (field x marks) (load (field node hyg)) 1)
+                      (set! (field x marks) (load (field node ctxt)) 1))))))
+            (None [] (set! going false)))))))
+  (do))
+;;; What the tables come to have of keys come to since; whether any.
+(defn reach-facts! [] (-> bool)
+  (let [x (reaching) (mut any) false]
+    (for i (range 0 (len (load (field x tables))))
+      (let [b (primitive/cast (ptr (MapBody i64 u8)) (get (load (field x tables)) i)) kind (.facts (load b)) list (primitive/cast i64 (.values (load b)))
+            data (primitive/cast i64 (.data (.items (load (primitive/cast (ptr (ListBody u8)) list))))) size (.size (load (primitive/cast (ptr (ListBody u8)) list)))]
+        (for-entries [k at (field b keys)]
+          (when (>= (load at) 0)
+            (let [slot (+ data (* (load at) size))]
+              (when (and (not (contains? (load (field x done)) slot)) (reached-key? kind (load k)))
+                (set! (field x done) slot 1)
+                (set! any true)
+                ;; the mark it is known within
+                (when (and (= kind 5) (> (ld slot) 0)) (set! (field x marks) (ld slot) 1))
+                (element-op! list (load at) (op-suspect))
+                0))))))
+    any))
+(defn count-missed-block [(w i64)] (-> i64)
+  (let [x (reaching)]
+    (when (and (= (& (ld w) (blocks/young-bit)) 0) (not (contains? (load (field x blocks)) w))) (store! (field x missed-blocks) (+ (.missed-blocks (load x)) 1))))
+  0)
+(defn verify-missed! [] (-> void)
+  (when (and (and (verifying?) (blocks/on?)) (verify-turn?))
+    (let [x (reaching) v (verifying) a (malloc-allocator) t (block-tally) (mut cells) (ArrayList::new [i64] a)
+          (mut types) (HashMap::new [(slice u8) i64] a (str/keyops)) (mut going) true]
+      (store! x (Reaching :cells (HashMap::new-scalar [i64 i64] a) :blocks (HashMap::new-scalar [i64 i64] a) :ids (HashMap::new-scalar [i64 i64] a)
+                          :marks (HashMap::new-scalar [i64 i64] a) :next (ArrayList::new [i64] a) :next-blocks (ArrayList::new [i64] a)
+                          :tables (ArrayList::new [i64] a) :done (HashMap::new-scalar [i64 i64] a) :missed 0 :missed-blocks 0))
+      (lock! (field v lock))
+      (tally-all! (mut cells))
+      (blocks/each-live! (primitive/fnptr-of tally-refs))
+      (blocks/each-live! (primitive/fnptr-of count-live))
+      (store! (field (seeking) target) -2)
+      ;; the values of a table of facts are no root, whoever made it
+      (for i (range 0 (len cells))
+        (when (> (facts-of (get cells i)) 0) (set! (field x cells) (primitive/cast i64 (.values (load (primitive/cast (ptr (MapBody i64 u8)) (get cells i))))) 1)))
+      (for i (range 0 (len cells))
+        (let [p (get cells i)]
+          (when (or (= (count-word p) (permanent)) (> (count-of p) (match (get (load (field v cells)) p) (Some [n] n) (None [] 0)))) (reach-cell! p))))
+      (for i (range 0 (len (load (field v roots))))
+        (let [e (get (load (field v roots)) i)] (call-evacuator (.evacuate e) (.slot e) (op-suspect))))
+      (for-entries [w n (field t counts)]
+        (when (> (& (ld (load w)) (blocks/count-mask)) (load n)) (reach-block! (load w))))
+      (while going
+        (reach-from-stacks!)
+        (set! going (reach-facts!)))
+      (store! (field (seeking) target) 0)
+      (for i (range 0 (len cells))
+        (let [p (get cells i)]
+          (when (not (contains? (load (field x cells)) p))
+            (store! (field x missed) (+ (.missed (load x)) 1))
+            (let [name (cell-type-name p) had (match (get types name) (Some [n] n) (None [] 0))] (set! (mut types) name (+ had 1))))))
+      (blocks/each-live! (primitive/fnptr-of count-missed-block))
+      (HashMap::free! (field t counts))
+      (store! (field t counts) (HashMap::new-scalar [i64 i64] a))
+      (unlock! (field v lock))
+      (eprintln "loom: gone through from the roots: {} cells and {} blocks come to; {} cells and {} blocks kept for nothing, {} told"
+                (len (load (field x cells))) (len (load (field x blocks))) (.missed (load x)) (.missed-blocks (load x)) (.told (load (loose))))
+      (for _ (range 0 8)
+        (let [(mut best) "" (mut n) 0]
+          (for-entries [k c types] (when (> (load c) n) (set! n (load c)) (set! best (load k))))
+          (when (> n 0) (eprintln "loom: kept for nothing: {} {}" n best) (set! (mut types) best 0))))
+      (HashMap::free! (field x cells)) (HashMap::free! (field x blocks)) (HashMap::free! (field x ids)) (HashMap::free! (field x marks)) (HashMap::free! (field x done))
+      (free! (field x next)) (free! (field x next-blocks)) (free! (field x tables))
+      (HashMap::free! (mut types))
+      (free! (mut cells))))
+  (do))
+
+;;; Each counted cell's count against what refers to it; WHERE says when.
+;;; The cells' tallies are made again each time.
+;;; LOOM_ARC_VERIFY=N, N past 1: at every Nth time something changed alone, for a program whose
+;;; image has too many cells to go through each time.
+(defstruct VerifyTurn [(every i64) (at i64)
+                       ;; since the last look, a submission was accepted or given up, or a
+                       ;; state let go of: a host asks a state hundreds of small things,
+                       ;; which change nothing
+                       (changed bool) (now bool)])
+(defn verify-turn [] (-> (ptr VerifyTurn)) (primitive/alloc-static VerifyTurn))
+(defn verify-turn? [] (-> bool) (.now (load (verify-turn))))
+;;; The compiler is left: whether it is looked at now.
+(defn verify-now! [] (-> void)
+  (when (verifying?)
+    (let [t (verify-turn)]
+      (when (= (.every (load t)) 0)
+        (let [ns (env-numbers (env-text c"LOOM_ARC_VERIFY"))]
+          (store! (field t every) (if (or (= (len ns) 0) (< (get ns 0) 1)) 1 (get ns 0)))))
+      (if (= (.every (load t)) 1)
+          (store! (field t now) true)
+          (do (when (.changed (load t)) (store! (field t at) (+ (.at (load t)) 1)))
+              (store! (field t now) (and (.changed (load t)) (= (% (.at (load t)) (.every (load t))) 0)))
+              (store! (field t changed) false)))))
+  (do))
+(defn verify-counts! [(where (slice u8))] (-> void)
+  ;; within a call into the compiler, only where every time is looked at
+  (when (and (verifying?) (if (= where "giving back") (verify-turn?) (= (.every (load (verify-turn))) 1)))
+    (let [v (verifying)
+          (mut cells) (ArrayList::new [i64] (malloc-allocator))
+          (mut wrong) 0]
+      (says-begin!)
+      (lock! (field v lock))
+      (verify-ready!)
+      (tally-all! (mut cells))
+      (for i (range 0 (len cells))
+        (let [p (get cells i)
+              t (match (get (load (field v cells)) p) (Some [n] n) (None [] 0))]
+          (when (and (!= (count-word p) (permanent)) (!= t (count-of p)))
+            (when (< wrong 20)
+              (eprintln "loom: {}: a {} counts {} holders, and {} refer to it" where (cell-type-name p) (count-of p) t))
+            (set! wrong (+ wrong 1)))))
+      (verify-blocks! where)
+      (unlock! (field v lock))
+      (when (> wrong 0) (eprintln "loom: {}: {} of {} cells count wrongly" where wrong (len cells)))
+      (says-end!)
+      (ArrayList::free! (mut cells))))
+  (do))
+
+;;; What unreached-cells has reached from the roots, and what is left to go
+;;; through.
+(defstruct Reach [(seen (HashMap i64 i64)) (stack (ArrayList i64))])
+(defn reach-state [] (-> (ptr Reach)) (primitive/alloc-static Reach))
+(defn mark-reached! [(p i64)] (-> void)
+  (when (counted? p)
+    (let [r (reach-state)]
+      (when (not (contains? (load (field r seen)) p))
+        (set! (field r seen) p 1)
+        (push! (field r stack) p))))
+  (do))
+
+(defn env-text [(name (ptr i8))] (-> (slice u8))
+  (let [w (loom.region.getenv name)] (if (= (primitive/cast i64 w) 0) "" (str/from-cstr (primitive/cast (ptr i8) w)))))
+(defn env-numbers [(t (slice u8))] (-> (ArrayList i64))
+  (let [(mut out) (ArrayList::new [i64] (malloc-allocator)) (mut n) 0 (mut any) false]
+    (for i (range 0 (len t))
+      (let [ch (primitive/cast i64 (get t i))]
+        (if (= ch 44) (do (push! (mut out) n) (set! n 0) (set! any false))
+            (do (set! n (+ (* n 10) (- ch 48))) (set! any true)))))
+    (when any (push! (mut out) n))
+    out))
+
+(defn look-again! [] (-> void)
+  (store! (field (verify-turn) changed) true)
+  (do))
+
+;;; The counted cells no root reaches, by type: held by cycles. A root: a
+;;; cell held more than the counted cells refer to it (a host's handle, a
+;;; word), every permanent cell, and the process's hold cells.
+(defn count-unreached! [(v (ptr Verifying))] (-> i64)
+  (let [r (reach-state)
+        (mut by) (HashMap::new [(slice u8) i64] (malloc-allocator) (str/keyops))
+        (mut unreached) 0]
+    (store! (field r seen) (HashMap::new-scalar [i64 i64] (malloc-allocator)))
+    (store! (field r stack) (ArrayList::new [i64] (malloc-allocator)))
+    (lock! (field v lock))
+    ;; tallied as it is now: what was given back since the last tally held
+    ;; some of what is left, and a root is told by its count past its tally
+    (let [(mut cells) (ArrayList::new [i64] (malloc-allocator))]
+      (tally-all! (mut cells))
+      (ArrayList::free! (mut cells)))
+    (for-entries [k t (field v cells)]
+      (let [p (load k)]
+        (if (= (count-word p) (permanent))
+            (do (call-evacuator (evacuator-of p) p (op-mark)) 0)
+            (when (> (count-of p) (load t)) (mark-reached! p)))))
+    (for i (range 0 (len (load (field v roots))))
+      (let [e (get (load (field v roots)) i)] (call-evacuator (.evacuate e) (.slot e) (op-mark))))
+    (loop
+      (match (pop! (field r stack))
+        (Some [p] (do (call-evacuator (evacuator-of p) p (op-mark)) 0))
+        (None [] (break))))
+    (for-entries [k t (field v cells)]
+      (let [p (load k)]
+        (when (and (!= (count-word p) (permanent)) (not (contains? (load (field r seen)) p)))
+          (let [name (cell-type-name p)
+                had (match (get by name) (Some [n] n) (None [] 0))]
+            (set! (mut by) name (+ had 1))
+            (set! unreached (+ unreached 1))))))
+    (unlock! (field v lock))
+    (eprintln "loom: {} counted cells no root reaches" unreached)
+    (for-entries [k n (mut by)] (eprintln "loom:   {} {}" (load n) (load k)))
+    (HashMap::free! (mut by))
+    (HashMap::free! (field r seen))
+    (ArrayList::free! (field r stack))
+    unreached))
+
+;;; LOOM_ARC_SAYS=FILE: what the verifier says is added to FILE, each line whole,
+;;; and not to the program's standard error, which a test of it reads. The
+;;; program's other threads write there too while it speaks.
+(extern loom.region.fopen :as "fopen" :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr u8)))
+(extern loom.region.fileno :as "fileno" :cc (cc/C) [(ptr u8)] (-> i32))
+(extern loom.region.dup :as "dup" :cc (cc/C) [i32] (-> i32))
+(extern loom.region.dup2 :as "dup2" :cc (cc/C) [i32 i32] (-> i32))
+(extern loom.region.close :as "close" :cc (cc/C) [i32] (-> i32))
+(defstruct Says [(asked bool) (to i32) (kept i32)])
+(defn says [] (-> (ptr Says)) (primitive/alloc-static Says))
+(defn says-begin! [] (-> void)
+  (let [x (says)]
+    (when (not (.asked (load x)))
+      (store! (field x asked) true)
+      (let [path (loom.region.getenv c"LOOM_ARC_SAYS") f (if (= (primitive/cast i64 path) 0) (primitive/cast (ptr u8) 0) (loom.region.fopen (primitive/cast (ptr i8) path) c"a"))]
+        (store! (field x to) (if (= (primitive/cast i64 f) 0) (primitive/cast i32 -1) (loom.region.fileno f)))))
+    (when (>= (.to (load x)) 0)
+      (store! (field x kept) (loom.region.dup 2))
+      (loom.region.dup2 (.to (load x)) 2)
+      0))
+  (do))
+(defn says-end! [] (-> void)
+  (let [x (says)]
+    (when (and (.asked (load x)) (>= (.to (load x)) 0))
+      (loom.region.dup2 (.kept (load x)) 2)
+      (loom.region.close (.kept (load x)))
+      0))
+  (do))
+
+;;; With LOOM_ARC_VERIFY: how many counted cells no root reaches now.
+(defn unreached-cells [] (-> i64) (if (verifying?) (count-unreached! (verifying)) -1))
+;;; How many cells were given back.
+(defn cells-given-back [] (-> i64) (.freed (load (zeroes))))
+
+(defn cell-type-name [(p i64)] (-> (slice u8))
+  (let [ev (evacuator-of p)]
+    (cond (= ev (list-evacuator)) "list"
+          (= ev (map-evacuator)) "map"
+          :else (load (primitive/cast (ptr (slice u8)) (call-evacuator ev p (name-query)))))))
 
 ;;; A copy of the cell P (a value of BYTES) at DEPTH, the identity kept;
 ;;; the old cell forwarded to it.
@@ -408,17 +1986,43 @@
     (store! (field s cells) (+ (.cells (load s)) 1))
     (store! (field s copied) (+ (.copied (load s)) bytes)))
   (let [q (+ (allocate-at depth (+ bytes (header-bytes)) 8) (header-bytes))]
-    (loom.region.memcpy (primitive/cast (ptr u8) (- q 24)) (primitive/cast (ptr u8) (- p 24)) (+ bytes (header-bytes)))
-    (st! (- q 24) 0)
-    (st! (- p 24) q)
+    (loom.region.memcpy (primitive/cast (ptr u8) (- q (header-bytes))) (primitive/cast (ptr u8) (- p (header-bytes))) (+ bytes (header-bytes)))
+    (st! (- p 24) (moved-to q))
+    ;; A copy into the process is a cell made there: counted from 0 while
+    ;; counting, and it retains what it refers to there already
+    ;; (fresh-copy!, once its type's evacuator has it).
+    (if (= depth 0) (first-count! q) (set-count! q (permanent)))
+    (watch! q "copied")
     q))
+
+;;; LOOM_ARC_WATCH=ID: where the cell of that identity is made or copied.
+;;; Asked for once: every cell made comes here.
+(defn watched-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+(defn watch! [(p i64) (what (slice u8))] (-> void)
+  (let [cell (watched-cell)]
+    (when (= (atomic/read cell) 0)
+      (let [ns (env-numbers (env-text c"LOOM_ARC_WATCH"))]
+        (atomic/store cell (if (= (len ns) 0) -1 (get ns 0)))))
+    (when (= (atomic/read cell) (identity-of p))
+      (eprintln "WATCH {} {} at {} depth {}" what (identity-of p) p (depth-of p))
+      (let [(mut frames) (: (primitive/zeroed (array i64 24)) (array i64 24))
+            n (loom.region.backtrace (primitive/cast (ptr i64) (mut frames)) 24)]
+        (loom.region.backtrace-symbols-fd (primitive/cast (ptr i64) (mut frames)) n 2))))
+  (do))
+
+;;; The copy Q just made in the process, at TARGET: what its fields, as its
+;;; cell's evacuator EV goes through them, refer to there already is
+;;; retained, before what they refer to in a region is copied out (each
+;;; copy retained as its slot is rewritten: evacuate-pointer).
+(defn fresh-copy! :inline (Always) [(ev i64) (q i64) (target i64)] (-> void)
+  (when (and (= target 0) (counting?)) (made-counted-now! ev q))
+  (do))
 
 ;;; ---- into an image ---------------------------------------------------------------
 ;;; The evacuators, with TARGET image-target, copy a value whatever region
 ;;; it is in into an image of a state another process reads (loom.image):
 ;;; a cell's copy and a slot's value go to the image writer, whose functions
 ;;; are given here when it begins (image-hooks).
-(defn image-target [] (-> i64) -3)
 
 (defstruct ImageHooks [(cell i64) (slot i64)])
 (defn image-hooks [] (-> (ptr ImageHooks)) (primitive/alloc-static ImageHooks))
@@ -464,12 +2068,9 @@
 ;;; the address of a cell holding its type's name, qualified (loom.image
 ;;; writes a cell's evacuator so); the Loom compiler exports each under that
 ;;; name (export-evacuator), which a process loading an image finds it by.
-(defn name-query [] (-> i64) -4)
 ;;; Asked with this one, the digest of its type's layout: what an image says
 ;;; of each type it holds, for a process whose compiler has another type of
-;;; the name to refuse it (loom.image: mistake). Any target below
-;;; image-target is one of these two.
-(defn layout-query [] (-> i64) -5)
+;;; the name to refuse it (loom.image: mistake).
 
 ;;; H with V mixed in.
 (defn mix [(h i64) (v i64)] (-> i64) (primitive/imul (^ h v) 1099511628211))
@@ -506,6 +2107,46 @@
     (primitive/NamesType [q] `(export-c [~evacuate :as ~(primitive/code-str (evacuator-export-prefix) (primitive/code-source q))]))
     (primitive/NamesNoType [] (primitive/error "loom.region: export-evacuator of no struct or sum"))))
 
+;;; ---- visiting --------------------------------------------------------------------
+;;; Asked of a cell's evacuator (loom.memory), each of its slots said: where it
+;;; is and what kind it is of, to what visit-with! was given.
+;;; Asked of it, with no cell, each field of its type said: the variant it is
+;;; of (-1 for a record's), the variant's name and its own, side by side, its
+;;; offset, its evacuator and its bytes.
+(defn slot-cell [] (-> i64) 1)
+(defn slot-text [] (-> i64) 2)
+(defn slot-syntax [] (-> i64) 3)
+(defn slot-raw [] (-> i64) 4)
+(defstruct Visitor [(slot i64) (part i64)])
+(defn visitor [] (-> (ptr Visitor)) (primitive/alloc-static Visitor))
+(defn visit-with! [(slot (fnptr (cc/C) [i64 i64] i64)) (part (fnptr (cc/C) [i64 (ptr (slice u8)) i64 i64 i64] i64))] (-> void)
+  (store! (visitor) (Visitor :slot (primitive/cast i64 (primitive/cast (ptr i8) slot)) :part (primitive/cast i64 (primitive/cast (ptr i8) part))))
+  (do))
+(defn visit-slot! [(slot i64) (kind i64)] (-> void)
+  (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64 i64] i64) (primitive/cast (ptr i8) (.slot (load (visitor))))) slot kind)
+  (do))
+(defn bytes-of-type [T] [] (-> i64) (primitive/sizeof T))
+(defn address-of-slot [T] [(slot (ptr T))] (-> i64) (primitive/cast i64 slot))
+(defn say-part! [(variant i64) (of (slice u8)) (name (slice u8)) (offset i64) (ev i64) (size i64)] (-> void)
+  (let [names (primitive/alloc-stack (array (slice u8) 2)) at (primitive/cast (ptr (slice u8)) names)]
+    (store! at of)
+    (store! (primitive/index at 1) name)
+    (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64 (ptr (slice u8)) i64 i64 i64] i64) (primitive/cast (ptr i8) (.part (load (visitor))))) variant at offset ev size))
+  (do))
+
+;;; No call is in the compiler, nor begins, until compiler-open!: a heap is as
+;;; the last one left it.
+(defn compiler-closed! [] (-> void)
+  (let [z (zeroes) (mut going) true]
+    (while going
+      (if (and (= (atomic/read (field z inside)) 0) (= (atomic/cas (field z closing) 0 1) 0))
+          (if (= (atomic/read (field z inside)) 0)
+              (set! going false)
+              (do (atomic/store (field z closing) 0) (loom.region.sched-yield) (do)))
+          (do (loom.region.sched-yield) (do)))))
+  (do))
+(defn compiler-open! [] (-> void) (atomic/store (field (zeroes) closing) 0) (do))
+
 ;;; ---- evacuating ------------------------------------------------------------------
 ;;; An evacuator: (fn [slot target] i64). With TARGET a depth, the value at
 ;;; SLOT copied, as far as it lies in the region ending (the current one),
@@ -519,35 +2160,70 @@
 ;;; reaches directly (0 when none).
 (defn evacuator-type [] (-> Code) `(fnptr (cc/C) [i64 i64] i64))
 
-;;; A pointer to a record's cell.
+;;; What is asked of the reference at SLOT to the cell P (count-op?).
+(defn pointer-op! [(slot i64) (p i64) (target i64)] (-> i64)
+  (cond (= target (op-retain)) (retain-cell! p)
+        (= target (op-release)) (release-cell! p)
+        (= target (op-release-quietly)) (release-cell-as! p true)
+        (= target (op-tally)) (tally! p)
+        (= target (op-mark)) (mark-reached! p)
+        (= target (op-suspect)) (suspect-cell! p)
+        (= target (op-visit)) (visit-slot! slot (slot-cell))
+        :else (do))
+  0)
+(defn text-op! [(slot i64) (p i64) (target i64)] (-> i64)
+  (cond (= target (op-retain)) (blocks/retain-at! p)
+        (= target (op-release)) (blocks/release-at! p)
+        (= target (op-release-quietly)) (blocks/release-at-as! p true)
+        (= target (op-tally)) (tally-block! p)
+        (= target (op-suspect)) (suspect-block! p)
+        (= target (op-visit)) (visit-slot! slot (slot-text))
+        :else (do))
+  0)
+
+;;; A pointer to a record's cell. A slot of the process's rewritten to a
+;;; copy in the process holds it from then on: the copy is retained.
 (defn evacuate-pointer [(slot i64) (target i64)] (-> i64)
   (let [p (ld slot)]
-    (if (= p 0)
-        0
-        (let [d (depth-of p)]
-          (cond (< target 0) d
-                (<= d target) 0
-                (< d (current-depth)) d
-                :else
-                  (let [f (forward-of p)]
-                    (if (!= f 0)
-                        (do (st! slot f) 0)
-                        (let [ev (primitive/cast (fnptr (cc/C) [i64 i64] i64) (primitive/cast (ptr i8) (evacuator-of p)))
-                              q (primitive/call-ptr ev p target)]
-                          (st! slot q)
-                          0))))))))
+    (cond (= p 0) 0
+          (count-op? target) (pointer-op! slot p target)
+          :else
+            (let [d (depth-of p)]
+              (cond (< target 0) d
+                    (<= d target) 0
+                    (< d (current-depth)) d
+                    :else
+                      (let [f (forward-of p)
+                            q (if (!= f 0)
+                                  f
+                                  (let [ev (primitive/cast (fnptr (cc/C) [i64 i64] i64) (primitive/cast (ptr i8) (evacuator-of p)))]
+                                    (primitive/call-ptr ev p target)))]
+                        (st! slot q)
+                        (when (and (= target 0) (and (counted-slot? slot) (not (local-slot? slot)))) (retain-cell! q))
+                        0))))))
+
+;;; Whether SLOT is the local a region's value is being copied out into.
+(defn local-slot? [(slot i64)] (-> bool)
+  (let [r (current)]
+    (and (!= (primitive/cast i64 r) 0)
+         (and (>= slot (.local-lo (load r))) (< slot (.local-hi (load r)))))))
 
 ;;; Text: its bytes, copied (texts have no identity to keep).
 (defn evacuate-text [(slot i64) (target i64)] (-> i64)
   (let [p (ld slot)
         n (ld (+ slot 8))
         d (depth-of p)]
-    (cond (< target 0) d
+    (cond (count-op? target) (text-op! slot p target)
+          (< target 0) d
           (<= d target) 0
           :else
-            (let [q (allocate-at target (if (= n 0) 1 n) 1)]
+            ;; into the process while counting, a block, held by the slot it
+            ;; is rewritten in as a cell's copy is (evacuate-pointer)
+            (let [counted (and (= target 0) (counting?))
+                  q (if counted (blocks/allocate (if (= n 0) 1 n) (blocks/kind-text)) (allocate-at target (if (= n 0) 1 n) 1))]
               (loom.region.memcpy (primitive/cast (ptr u8) q) (primitive/cast (ptr u8) p) n)
               (st! slot q)
+              (when (and counted (and (counted-slot? slot) (not (local-slot? slot)))) (blocks/retain-at! q))
               0))))
 
 ;;; An optional pointer (a record's, a list's, a map's: one word each).
@@ -560,6 +2236,8 @@
 ;;; kept past its region would break. Into an image (image-target), a raw
 ;;; pointer is none the image can carry: only none at all is.
 (defn check-unheld [(slot i64) (target i64)] (-> i64)
+  (if (count-op? target)
+      (do (when (= target (op-visit)) (visit-slot! slot (slot-raw))) 0)
   (if (= target (image-target))
       (if (= (ld slot) 0)
           0
@@ -567,13 +2245,24 @@
       (let [d (depth-of (ld slot))]
         (cond (< target 0) d
               (> d target) (panic "regions: a pointer into a region (not a record's, a list's, a map's or text) is kept past it")
-              :else 0))))
+              :else 0)))))
 
 ;;; check-unheld for a pointer to a T: one function for each T, so the image
 ;;; writer tells syntax (a pointer to coil.reader.Sexp) from any other.
 ;;; Each is noted as one the first time its address is asked for
 ;;; (unheld-evacuator), so the writer knows a list of such pointers'.
-(defn check-unheld-of [T] [(slot i64) (target i64)] (-> i64) (check-unheld slot target))
+(defn check-unheld-of [T] [(slot i64) (target i64)] (-> i64)
+  (if (and (count-op? target) (= (alloc/type-id [T]) (alloc/type-id [Sexp])))
+      (do
+        (cond (= target (op-retain)) (blocks/retain-at! (ld slot))
+              (= target (op-release)) (blocks/release-at! (ld slot))
+              (= target (op-release-quietly)) (blocks/release-at-as! (ld slot) true)
+              (= target (op-tally)) (tally-block! (ld slot))
+              (= target (op-suspect)) (suspect-block! (ld slot))
+              (= target (op-visit)) (visit-slot! slot (slot-syntax))
+              :else (do))
+        0)
+      (check-unheld slot target)))
 
 (defn unheld-evacuators [] (-> (ptr (ArrayList i64))) (primitive/alloc-static (ArrayList i64)))
 (defn unheld-lock [] (-> (ptr i64)) (primitive/alloc-static i64))
@@ -653,18 +2342,8 @@
         (if (some? slot) (call-evacuator (.a x) (+ slot (.oa x)) target) 0)
         (if (ok? slot) (call-evacuator (.a x) (+ slot (.oa x)) target) (call-evacuator (.b x) (+ slot (.ob x)) target)))))
 
-
 (defn element-ref [T] [(slot (ref T))] (-> (ref T)) slot)
 
-;;; Which evacuator a slot of a type takes, by the type (0 for a value no
-;;; region holds part of). Every type a Loom value can have says: a type
-;;; without an impl is refused where a value of it is stored, rather than
-;;; kept past its region unseen.
-(deftrait Kept [Self] (evacuator [(x Self)] (-> i64)))
-;;; A digest of how a value of a type lies where it is held: a record's or
-;;; data type's is its declaration's (the Loom compiler writes it), with that
-;;; of each field held by value; anything else's, its size.
-(deftrait Laid [Self] (layout [(x Self)] (-> i64)))
 (impl [T] Laid T (layout [(x T)] (-> i64) (primitive/cast i64 (primitive/sizeof T))))
 (defn layout-for [(T Laid)] [] (-> i64) (layout (primitive/zeroed T)))
 (impl [(T Laid)] Laid (Option T) (layout [(x (Option T))] (-> i64) (mix 3 (layout-for [T]))))
@@ -718,13 +2397,6 @@
 (impl [A B C D E F G R] Kept (fnptr (cc/C) [A B C D E F G] R) (evacuator [(x (fnptr (cc/C) [A B C D E F G] R))] (-> i64) 0))
 (impl [A B C D E F G H R] Kept (fnptr (cc/C) [A B C D E F G H] R) (evacuator [(x (fnptr (cc/C) [A B C D E F G H] R))] (-> i64) 0))
 
-;;; A record or data type's: its cell's function (Headed). The Loom compiler
-;;; writes, for each, Headed, and Kept for a pointer to it, an option of one
-;;; and the value itself.
-(deftrait Headed [Self]
-  (cell-evacuator [(x Self)] (-> i64))
-  (fields-evacuator [(x Self)] (-> i64)))
-
 (defn evacuator-for [(T Kept)] [] (-> i64) (evacuator (primitive/zeroed T)))
 
 (defn call-evacuator [(ev i64) (slot i64) (target i64)] (-> i64)
@@ -743,6 +2415,7 @@
 ;;; its cell (0).
 (defn slot-step [(ev i64) (slot i64) (target i64)] (-> i64)
   (cond (>= target 0) (do (left! (call-evacuator ev slot target) slot 0 0 ev target) 0)
+        (count-op? target) (call-evacuator ev slot target)
         (= target -1) (call-evacuator ev slot -1)
         (= target (image-target)) (call-evacuator ev slot target)
         :else (let [d (call-evacuator ev slot -1)
@@ -766,7 +2439,16 @@
   (let [p (primitive/cast (ptr T) (new-cell (primitive/sizeof T) (cell-evacuator (primitive/zeroed T))))]
     (store! p v)
     (made! (fields-evacuator (primitive/zeroed T)) (primitive/cast i64 p))
+    (made-counted! (cell-evacuator (primitive/zeroed T)) (primitive/cast i64 p))
     p))
+
+;;; A cell just made at P, counted: what its fields refer to is retained.
+(defn made-counted! :inline (Always) [(ev i64) (p i64)] (-> void)
+  (when (counting?) (made-counted-now! ev p))
+  (do))
+(defn made-counted-now! :inline (Never) [(ev i64) (p i64)] (-> void)
+  (when (counted? p) (call-evacuator ev p (op-retain)))
+  (do))
 
 ;;; A cell just made at P, whose fields' evacuator is EV: made while regions
 ;;; are suspended, it is in the process, and what its fields reach in a
@@ -778,7 +2460,12 @@
 ;;; ---- stores --------------------------------------------------------------------
 ;;; V stored at SLOT; remembered when V reaches a region deeper than SLOT's.
 (defn write! [(T Kept)] [(slot (ptr T)) (v T)] (-> void)
-  (store! slot v)
+  (let [ev (evacuator-for [T])
+        counted (and (counting?) (and (!= ev 0) (counted-slot? (primitive/cast i64 slot))))]
+    ;; A counted slot lets go of what it held and holds V.
+    (when counted (call-evacuator ev (primitive/cast i64 slot) (op-release)))
+    (store! slot v)
+    (when counted (call-evacuator ev (primitive/cast i64 slot) (op-retain))))
   (let [ev (evacuator-for [T])]
     (when (!= ev 0)
       (let [r (current)]
@@ -814,15 +2501,22 @@
       (while (<= d parent-depth)
         (for i (range 0 n)
           (let [e (get (load entries) i)]
-            (when (= (.depth e) d)
+            ;; an element since taken out of its list (popped, truncated) is
+            ;; no one's: what lies past the list's end is not copied out
+            (when (and (= (.depth e) d) (entry-live? e))
               (left! (call-evacuator (.evacuate e) (entry-slot e) d) (.slot e) (.cell e) (.index e) (.evacuate e) d))))
         (set! d (+ d 1))))
     ;; Into the depth the code it returns to makes values at: the
-    ;; process's, when the parent is suspended.
+    ;; process's, when the parent is suspended. OUT is a local: what it
+    ;; refers to is not retained for it.
+    (store! (field r local-lo) (primitive/cast i64 (primitive/cast (ptr T) (mut out))))
+    (store! (field r local-hi) (+ (primitive/cast i64 (primitive/cast (ptr T) (mut out))) (primitive/sizeof T)))
     (evacuate-slot [T] (mut out) (if (and (!= (primitive/cast i64 (.parent (load r))) 0)
                                           (> (.suspended (load (.parent (load r)))) 0))
                                      0
                                      parent-depth))
+    (store! (field r local-lo) 0)
+    (store! (field r local-hi) 0)
     (set-current! (.parent (load r)))
     (let [s (space)]
       (store! (field s regions) (+ (.regions (load s)) 1))
@@ -838,6 +2532,12 @@
 (defn unwind! [] (-> void)
   (while (!= (primitive/cast i64 (current)) 0) (end! [i64] 0))
   (do))
+
+;;; Whether an entry's slot still holds what its holder holds: a field
+;;; always, an element while its list is that long.
+(defn entry-live? [(e Entry)] (-> bool)
+  (or (= (.cell e) 0)
+      (< (.index e) (.len (load (field (primitive/cast (ptr (ListBody u8)) (.cell e)) items))))))
 
 ;;; Where an entry's value is now: its field, or its list's element.
 (defn entry-slot [(e Entry)] (-> i64)
@@ -909,7 +2609,10 @@
 ;;; is read through the layer (loom.rt: overlay-list-map).
 (defstruct MapBody [K V] [(keys (HashMap K i64)) (values (ptr (ListBody V))) (text-keys bool) (parent i64) (copier i64)
                            ;; keys that are syntax nodes, by identity (an image writes each node's copy)
-                           (syntax-keys bool)])
+                           (syntax-keys bool)
+                           ;; what its keys are, when it has what a session knows of
+                           ;; them (loom.rt: facts): 1 nodes' numbers, 2 nodes, 3 marks
+                           (facts i64)])
 
 (defn list-body-bytes [] (-> i64) (primitive/sizeof (ListBody u8)))
 (defn map-body-bytes [] (-> i64) (primitive/sizeof (MapBody i64 u8)))
@@ -922,23 +2625,89 @@
   (let [n (.len (load a))
         bytes (* n size)
         old (primitive/cast i64 (.data (load a)))
-        buf (if (= n 0) 0 (allocate-at target bytes 8))]
+        buf (cond (= n 0) 0
+                  ;; a large one copied into the process is where it would grow
+                  (and (blocks/on?) (and (>= bytes (blocks/table-from)) (= (primitive/cast i64 (region-at-depth target)) 0))) (blocks/make-table bytes)
+                  :else (allocate-at target bytes 8))]
     (when (> n 0) (loom.region.memcpy (primitive/cast (ptr u8) buf) (primitive/cast (ptr u8) old) bytes))
     (store! (field a data) (primitive/cast (ptr u8) buf))
     (store! (field a cap) n)
     (store! (field a alc) (allocator-at target))
+    ;; A body copied into the process retains what its elements refer to
+    ;; there already (fresh-copy!).
+    (when (and (!= ev 0) (and (= target 0) (counted? cell)))
+      (for i (range 0 n) (call-evacuator ev (+ buf (* i size)) (op-retain))))
     (when (!= ev 0)
       (for i (range 0 n) (left! (call-evacuator ev (+ buf (* i size)) target) 0 cell i ev target)))
     (do)))
 
 (defn evacuate-list-body [(p i64) (target i64)] (-> i64)
-  (let [q (copy-cell p (list-body-bytes) target)
-        b (primitive/cast (ptr (ListBody u8)) q)]
-    (move-elements! q (field b items) (.size (load b)) (.element (load b)) target)
-    q))
+  (if (count-op? target)
+      (do (body-elements-op p target) 0)
+      (let [q (copy-cell p (list-body-bytes) target)
+            b (primitive/cast (ptr (ListBody u8)) q)]
+        (move-elements! q (field b items) (.size (load b)) (.element (load b)) target)
+        q)))
+
+;;; OP done to each node that is a key of the map body P.
+(defn each-node-key! [(p i64) (op i64)] (-> void)
+  (for-entries [k v (field (primitive/cast (ptr (MapBody i64 u8)) p) keys)] (node-key! (load k) op))
+  (do))
+(defn node-key! [(node i64) (op i64)] (-> void)
+  (cond (= op (op-retain)) (blocks/retain-at! node)
+        (= op (op-release)) (blocks/release-at! node)
+        (= op (op-release-quietly)) (blocks/release-at-as! node true)
+        (= op (op-tally)) (tally-block! node)
+        (= op (op-suspect)) (suspect-block! node)
+        :else (do))
+  (do))
+
+;;; OP done to each element of the list body P.
+(defn body-elements-op [(p i64) (op i64)] (-> void)
+  (let [b (primitive/cast (ptr (ListBody u8)) p)
+        ev (.element (load b))
+        size (.size (load b))
+        n (.len (load (field b items)))
+        data (primitive/cast i64 (.data (load (field b items))))]
+    (when (!= ev 0) (for i (range 0 n) (call-evacuator ev (+ data (* i size)) op))))
+  (do))
+
+;;; Element INDEX of the list body CELL: OP done to it.
+(defn element-op! [(cell i64) (index i64) (op i64)] (-> void)
+  (let [b (primitive/cast (ptr (ListBody u8)) cell)
+        ev (.element (load b))]
+    (when (!= ev 0)
+      (call-evacuator ev (+ (primitive/cast i64 (.data (.items (load b)))) (* index (.size (load b)))) op)))
+  (do))
+
+;;; Whether the list body CELL's elements are counted slots.
+(defn counted-body? [(cell i64)] (-> bool) (counted-slot? cell))
+;;; OP done to what element I of the list body CELL refers to, while a session
+;;; counts, when the body is the process's.
+(defn element-counted! :inline (Never) [(cell i64) (i i64) (op i64)] (-> void)
+  (when (counted-body? cell) (element-op! cell i op))
+  (do))
 
 (defn evacuate-map-body [(p i64) (target i64)] (-> i64)
+  (if (count-op? target)
+      ;; its values' body and the body it is a layer over
+      (let [b (primitive/cast (ptr (MapBody i64 u8)) p)]
+        ;; A trial goes through what is known of something by that (suspect!),
+        ;; not by the table it is filed in, which holds none of it: a table held
+        ;; would hold every ring a fact closes. One that is gone lets go of
+        ;; its facts as it is given back, and a trial starts from each.
+        (when (not (and (= target (op-suspect)) (and (> (.facts (load b)) 0) (= (.target (load (seeking))) 0))))
+          (evacuate-pointer (primitive/cast i64 (field b values)) target)
+          (do))
+        (when (!= (.parent (load b)) 0) (evacuate-pointer (primitive/cast i64 (field b parent)) target))
+        ;; and the nodes that are its keys
+        (when (and (.syntax-keys (load b)) (!= (.facts (load b)) 2)) (each-node-key! p target))
+        0)
+      (evacuate-map-body-to p target)))
+
+(defn evacuate-map-body-to [(p i64) (target i64)] (-> i64)
   (let [q (copy-cell p (map-body-bytes) target)]
+    (fresh-copy! (map-evacuator) q target)
     (if (.text-keys (load (primitive/cast (ptr (MapBody (slice u8) u8)) q)))
         (let [b (primitive/cast (ptr (MapBody (slice u8) u8)) q)]
           (store! (field b keys) (rebuilt-keys [(slice u8)] (field b keys) target)))
@@ -963,6 +2732,35 @@
     (when (> (cap (load old)) 0) (grow! (mut out) (cap (load old))))
     (for-entries [k v old] (set! (mut out) (load k) (load v)))
     out))
+
+;;; KEYS made large enough for MORE's keys, before they are put in it one by one
+;;; in MORE's order, where it would grow on the way. Two tables of the same keys
+;;; hash them alike, so MORE's order is the order of their slots in KEYS: put in a
+;;; table that is yet to grow, they fill one end of it, and each is probed for
+;;; through the run of all of those before it. What a session settled took
+;;; minutes (and a copy of a large map did: loom.rt, copy-map).
+(defn room-for! [K] [(keys (ptr (HashMap K i64))) (more (ptr (HashMap K i64)))] (-> void)
+  (when (full-with? keys (len (load more)))
+    (let [(mut fresh) 0]
+      (for-entries [k v more] (when (not (contains? (load keys) (load k))) (set! fresh (+ fresh 1))))
+      (when (full-with? keys fresh)
+        (grow! keys (* 2 (+ (len (load keys)) fresh)))
+        0)))
+  (do))
+
+;;; Whether KEYS grows (coil.hashmap: set!) before N more are in it.
+(defn full-with? [K] [(keys (ptr (HashMap K i64))) (n i64)] (-> bool)
+  (>= (* 4 (+ (len (load keys)) (+ (.tombs (load keys)) (+ n 1)))) (* 3 (cap (load keys)))))
+
+;;; T, which is empty, made as large as N keys put in it one by one would leave it:
+;;; for keys in the order another table has them, of which there are N.
+(defn sized-for! [K] [(t (ptr (HashMap K i64))) (n i64)] (-> void)
+  (when (> n 0)
+    (let [(mut room) 8]
+      (while (>= (* 4 n) (* 3 room)) (set! room (* 2 room)))
+      (grow! t room)
+      0))
+  (do))
 
 ;;; ---- what the Loom compiler writes for each record and data type uses ---------
 (defn fn-address [(f (fnptr (cc/C) [i64 i64] i64))] (-> i64) (address-of-fn f))

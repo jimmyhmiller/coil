@@ -233,6 +233,24 @@ loom_maps() {
   if [ $status -eq 0 ]; then echo "ok   loom_maps"; else echo "FAIL loom_maps: step $status"; fi
 }
 export -f loom_maps
+# loom_counts: what Loom's counts give back, with no compiler over them: a
+# chain nothing holds, a removed key's value, and a cycle, which stays and is
+# told as held by no root (compiler-tests/ownership).
+loom_counts() {
+  local out=$work/results/loom_counts status=0 how
+  if ! (cd "$here/compiler-tests/ownership" && CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build -o "$work/loom-counts" --quiet) > "$out.log" 2>&1; then
+    echo "FAIL loom_counts: it does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  LOOM_ARC_VERIFY=1 CAP_SECONDS=600 "$cap" "$work/loom-counts" >> "$out.log" 2>&1 || status=$?
+  # a cell's one word read as what it is not ends the process, saying so
+  for how in count moved; do
+    if CAP_SECONDS=60 "$cap" "$work/loom-counts" $how > "$out.$how" 2>&1 || ! grep -q "loom: a .* was asked for .*, and its word is" "$out.$how"; then
+      [ "$status" != 0 ] || status="$how, read as the other and not refused"
+    fi
+  done
+  if [ "$status" = 0 ]; then echo "ok   loom_counts"; else echo "FAIL loom_counts: step $status"; fi
+}
+export -f loom_counts
 
 # loom_faults: the table of loaded code the fault handler reads, with no
 # compiler over it: more loaded and given back than it has entries, and its
@@ -273,6 +291,19 @@ adopted_panic() {
   if [ $status -eq 0 ]; then echo "ok   adopted_panic"; else echo "FAIL adopted_panic: exit $status: $(grep -m1 step "$out.log")"; fi
 }
 export -f adopted_panic
+
+# state_elf: the state of a program for x86-64 Linux, whose object is the
+# native ELF backend's with debugging information: what a build that saves its
+# state makes is counted, and the backend's state for the values a debugger
+# follows had the storage of a list of the build's (native-x64.loom:
+# x64_quick_compile), which was given back twice. Every state built for this
+# machine goes through native.loom's. No machine need run it.
+state_elf() {
+  local out=$work/results/state_elf status=0
+  MallocScribble=1 CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/compiler-tests/jit/adopted_panic.coil" -o "$work/elf-app" --emit-state "$work/elf-app.state" --target x86_64-unknown-linux-gnu --backend native --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1 || status=$?
+  if [ $status -eq 0 ] && [ -s "$work/elf-app.state" ]; then echo "ok   state_elf"; else echo "FAIL state_elf: exit $status: $(grep -m1 error "$out.log")"; fi
+}
+export -f state_elf
 
 # adopted_bytes: a program built with --emit-state gives its session a state
 # cut short, junk, then its own, each written over once jit-session-adopt!
@@ -345,6 +376,7 @@ export -f held_files
 # which it reads the process's resident size from).
 own_one() {
   local name=$1 out=$work/results/$1
+  if [ $name = edits_kept ] && poisoned; then echo "skip edits_kept: nothing given back is ever freed with LOOM_REGION_DEBUG"; return; fi
   if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/compiler-tests/jit/$name.coil" -o "$work/own-$name" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
     echo "FAIL $name: the host does not build: $(grep -m1 error "$out.log")"; return
   fi
@@ -432,6 +464,96 @@ other_compiler() {
 }
 export -f other_compiler
 
+# adopted_rings: a program that adopted its state, edited, with the verifier
+# looking now and then for what nothing holds but itself, and as many dropped
+# declarations held after 24 relayouts as after 6, of a struct of the session's
+# and of one the program was built with
+# (compiler-tests/jit/adopted_rings.coil).
+adopted_rings() {
+  local out=$work/results/adopted_rings looks held
+  if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/compiler-tests/jit/adopted_rings.coil" -o "$work/rings-app" --emit-state "$work/rings-app.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL adopted_rings: the program does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  if ! LOOM_ARC_TRIALS=1 LOOM_ARC_VERIFY=9 CAP_MB=8192 CAP_SECONDS=900 "$cap" "$work/rings-app" "$work/rings-app.state" > "$out.log" 2> "$out.err"; then
+    echo "FAIL adopted_rings: $(head -2 "$out.log" | tr '\n' ' ' | cut -c1-200)"; return
+  fi
+  looks=$(grep -c 'gone through from the roots' "$out.err")
+  if [ "$looks" -lt 2 ]; then echo "FAIL adopted_rings: the verifier looked $looks times, which shows nothing"; return; fi
+  if grep 'gone through from the roots' "$out.err" | grep -qv '; 0 cells and 0 blocks kept'; then
+    echo "FAIL adopted_rings: $(grep 'gone through from the roots' "$out.err" | tail -1 | cut -c1-200); $(grep 'kept for nothing: ' "$out.err" | tail -2 | tr '\n' ' ')"; return
+  fi
+  held=$(awk '
+    /^loom: dropped/ { dropped = $3 }
+    /^mark/ { held[$2, $3] = dropped; marks++ }
+    END {
+      if (marks != 48 || held["image", 24] == "") { print "only " marks + 0 " edits were marked"; exit }
+      for (i = split("session image", of, " "); i > 0; i--)
+        if (held[of[i], 24] > held[of[i], 6]) printf "a struct of the %s: %d dropped declarations held after 6 edits and %d after 24; ", of[i], held[of[i], 6], held[of[i], 24]
+    }' "$out.err")
+  if [ -n "$held" ]; then echo "FAIL adopted_rings: $held"; return; fi
+  echo "ok   adopted_rings ($looks looks)"
+}
+export -f adopted_rings
+
+# operands_edited: functions with macro calls for operands defined again 60 times,
+# with the verifier looking at each third time for what nothing holds but itself,
+# and no dropped declaration held at the end (compiler-tests/jit/operands_edited.coil).
+operands_edited() {
+  local out=$work/results/operands_edited looks held
+  if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/compiler-tests/jit/operands_edited.coil" -o "$work/operands-edited" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL operands_edited: the host does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  if ! (cd / && LOOM_ARC_TRIALS=1 LOOM_ARC_VERIFY=3 CAP_MB=8192 CAP_SECONDS=900 "$cap" "$work/operands-edited") > "$out.log" 2> "$out.err"; then
+    echo "FAIL operands_edited: $(head -2 "$out.log" | tr '\n' ' ' | cut -c1-200)"; return
+  fi
+  looks=$(grep -c 'gone through from the roots' "$out.err")
+  if [ "$looks" -lt 15 ]; then echo "FAIL operands_edited: the verifier looked $looks times, which shows nothing"; return; fi
+  if grep 'gone through from the roots' "$out.err" | grep -qv '; 0 cells and 0 blocks kept'; then
+    echo "FAIL operands_edited: $(grep 'gone through from the roots' "$out.err" | grep -v '; 0 cells and 0 blocks kept' | tail -1 | cut -c1-200)"; return
+  fi
+  held=$(awk '/^loom: dropped/ { n = $3; any = 1 } END { print any ? n : "unsaid" }' "$out.err")
+  if [ "$held" != 0 ]; then echo "FAIL operands_edited: dropped declarations held at the end: $held"; return; fi
+  echo "ok   operands_edited ($looks looks)"
+}
+export -f operands_edited
+
+# edits_flat: what the runtime says of each edit's trials (compiler-tests/jit/edits_flat.coil):
+# as many dropped declarations held after the 50th of one edit as after the
+# 10th, and at most twice as much gone through for it in a program ten times the
+# size.
+edits_flat() {
+  local out=$work/results/edits_flat said
+  if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/compiler-tests/jit/edits_flat.coil" -o "$work/edits-flat" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL edits_flat: the host does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  if ! (cd / && LOOM_ARC_TRIALS=1 CAP_SECONDS=900 "$cap" "$work/edits-flat") > "$out.log" 2> "$out.err"; then
+    echo "FAIL edits_flat: $(head -2 "$out.log" | tr '\n' ' ' | cut -c1-200)"; return
+  fi
+  said=$(awk '
+    /^loom: dropped/ { dropped = $3; through = $7 }
+    /^mark/ { held[$2, $3, $4] = dropped; gone[$2, $3, $4] = through; marks++ }
+    END {
+      split("a function|a struct laid out anew", name, "|")
+      if (marks != 200 || through == 0) { print "FAIL: " marks " edits marked, " through + 0 " gone through"; exit }
+      for (k = 0; k < 2; k++) {
+        for (n = 20; n <= 200; n += 180) {
+          if (held[n, k, 50] > held[n, k, 10]) bad = bad sprintf(" %s, of %d: %d dropped declarations held after 10 and %d after 50;", name[k + 1], n, held[n, k, 10], held[n, k, 50])
+          each[n] = (gone[n, k, 50] - gone[n, k, 10]) / 40
+        }
+        if (each[200] > 2 * each[20]) bad = bad sprintf(" %s: %d gone through an edit in the small program and %d in the large;", name[k + 1], each[20], each[200])
+        said = said sprintf("%s%s: %d and %d gone through, %d held", k ? "; " : "", name[k + 1], each[20], each[200], held[200, k, 50])
+      }
+      print (bad != "" ? "FAIL:" bad : "ok (" said ")")
+    }' "$out.err")
+  case $said in ok*) echo "ok   edits_flat ${said#ok }" ;; *) echo "FAIL edits_flat:${said#FAIL:}" ;; esac
+}
+export -f edits_flat
+
+# Whether what is given back is written over and kept (LOOM_REGION_DEBUG), so
+# that nothing is freed: what a session grows by says nothing then.
+poisoned() { [ -n "${LOOM_REGION_DEBUG:-}" ]; }
+export -f poisoned
+
 # adopted_anywhere: a program built with --emit-state by a toolchain of its own
 # adopts its state with no coil on PATH, with another first on it, and with that
 # toolchain's compiler replaced as it runs and before, then gone (compiler-tests/jit/adopted_anywhere.coil).
@@ -468,17 +590,22 @@ export -f adopted_anywhere
 macos_only=
 macos_own=edits_kept
 [ "$(uname)" = Darwin ] || { macos_only='^scratch_footprint$'; macos_own=; }
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed other_compiler cancelled_place relayout_given_back modules_in_text static_storage instances_listed type_ids settled_layers adopted_anywhere forms_doubled $macos_own}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed other_compiler cancelled_place relayout_given_back modules_in_text static_storage instances_listed type_ids settled_layers adopted_anywhere forms_doubled state_elf edited_while_running edits_flat adopted_rings loom_counts operands_edited monomorphs_listed $macos_own}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
-    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler|adopted_anywhere) $1 ;;
-    safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|trait_given_back|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept|reclaimed_names|given_back_dotted|impl_methods_modeled|monomorphs_reported|hoisted_again|hoisted_let_go|comptime_cell|variant_moved|outlives_code|code_given_back|compiles_ended|exit_list_kept|reclaim_chain|host_text_freed|cancelled_place|relayout_given_back|modules_in_text|static_storage|instances_listed|type_ids|settled_layers|forms_doubled) own_one $1 ;;
+    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler|adopted_anywhere|state_elf|edits_flat|adopted_rings|loom_counts|operands_edited|memory_kept) $1 ;;
+    safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|trait_given_back|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept|reclaimed_names|given_back_dotted|impl_methods_modeled|monomorphs_reported|hoisted_again|hoisted_let_go|comptime_cell|variant_moved|outlives_code|code_given_back|compiles_ended|exit_list_kept|reclaim_chain|host_text_freed|cancelled_place|relayout_given_back|modules_in_text|static_storage|instances_listed|type_ids|settled_layers|forms_doubled|edited_while_running|monomorphs_listed) own_one $1 ;;
     *) run_one $1 ;;
   esac
 }
 export -f dispatch
 echo "$names" | tr ' ' '\n' | xargs -P "$jobs" -I{} bash -c 'dispatch {}' | sort > "$work/summary"
+# A name that said nothing did not run, and is a failure: one dispatched to a
+# function there is none of was counted as no test at all.
+for name in $names; do
+  grep -Eq "^(ok|FAIL|skip) +$name([^a-z0-9_]|\$)" "$work/summary" || echo "FAIL $name: it said nothing, so it did not run" >> "$work/summary"
+done
 cat "$work/summary"
 echo "$(grep -c '^ok' "$work/summary") passed, $(grep -c '^FAIL' "$work/summary") failed"

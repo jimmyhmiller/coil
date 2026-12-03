@@ -1,0 +1,666 @@
+;;; Blocks: where syntax, and the text it and the compiler's records hold, is
+;;; made in the process while a JIT session counts (loom.region: counts).
+;;;
+;;; A block is one allocation: nodes (a node of its own, or a list's, side by
+;;; side), a list's header, or text. What refers into one refers anywhere in
+;;; it, a node to where it lies among its list's and a name to the middle of
+;;; the text it was read from, so a block is found from any address in it:
+;;; blocks are made in spans of 64 KB of one reserved range, each span's of
+;;; one size, with a word for each before them.
+;;;
+;;; The word counts the slots that refer into the block (a counted slot's
+;;; evacuator, asked to retain or release) and the nodes and headers of other
+;;; blocks that do. Nodes are made by the reader and by metaprograms as plain
+;;; copies, so what they refer to is counted once, when no call is in the
+;;; compiler (settle-made!): each block made since is gone through, and then each
+;;; that nothing refers into is given back, with what its nodes held
+;;; (settle-queue!). Nodes are trees, and hold one another in no ring but through
+;;; what is known of them (loom.region: cycles). They do not change but where
+;;; rt.coil fixes one up in place, which says so (changed!).
+;;; (docs/rewrite/session-memory.md)
+(module loom.blocks)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+(import "coil.alloc" :as alloc :use [Allocator AllocRequest malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.reader" :as reader :use [Sexp])
+(import "coil.atomic" :as atomic)
+
+(extern loom.blocks.mmap :as "mmap" :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
+(extern loom.blocks.madvise :as "madvise" :cc (cc/C) [(ptr u8) i64 i32] (-> i32))
+(extern loom.blocks.memcpy :as "memcpy" :cc (cc/C) [(ptr u8) (ptr u8) i64] (-> (ptr u8)))
+(extern loom.blocks.memset :as "memset" :cc (cc/C) [(ptr u8) i32 i64] (-> (ptr u8)))
+(extern loom.blocks.getenv :as "getenv" :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+(extern loom.blocks.sched-yield :as "sched_yield" :cc (cc/C) [] (-> i32))
+
+(defn ld [(a i64)] (-> i64) (load (primitive/cast (ptr i64) a)))
+(defn st! [(a i64) (v i64)] (-> void) (store! (primitive/cast (ptr i64) a) v))
+
+;;; What each mapping is for, which macOS tells the pages of apart by
+;;; (loom.memory): regions' chunks, spans, a metaprogram's scratch, and the
+;;; words that say which chunk or span is what.
+(defn memory-tag [(tag i64)] (-> i32) (os/os-pick (primitive/cast i32 -1) (primitive/cast i32 (<< tag 24)) (primitive/cast i32 -1)))
+(defn regions-tag [] (-> i64) 240)
+(defn spans-tag [] (-> i64) 241)
+(defn scratch-tag [] (-> i64) 242)
+(defn words-tag [] (-> i64) 243)
+
+(defn span-shift [] (-> i64) 16)
+(defn span-bytes [] (-> i64) 65536)
+;;; 64 GB of them: addresses, not memory.
+(defn span-count [] (-> i64) 1048576)
+
+;;; ---- sizes -----------------------------------------------------------------------
+;;; A node is 96 bytes and a header 40; text is any size. Past the last, a
+;;; block has spans of its own.
+(defn class-count [] (-> i64) 36)
+(defn class-size [(c i64)] (-> i64)
+  (if (< c 8) (* 16 (+ c 1))                         ; 16 .. 128
+      (let [k (- c 8) up (/ k 4)]                    ; 160 192 224 256, 320 384 448 512, ...
+        (* (<< 32 up) (+ (% k 4) 5)))))                    ; ... to 16384
+(defn class-for [(bytes i64)] (-> i64)
+  (let [(mut c) 0]
+    (while (and (< c (class-count)) (< (class-size c) bytes)) (set! c (+ c 1)))
+    c))
+(defn large [] (-> i64) (class-count))
+;;; How many blocks a span of class C has, and where the first is in it.
+(defn per-span [(c i64)] (-> i64) (/ (- (span-bytes) 16) (+ (class-size c) 8)))
+(defn first-at [(c i64)] (-> i64) (& (+ (* 8 (per-span c)) 15) -16))
+
+;;; ---- the word -----------------------------------------------------------------------
+(defn count-mask [] (-> i64) 0xffffffffff)
+(defn live-bit [] (-> i64) 0x010000000000)
+;;; Made since the last settle!: what its nodes refer to is not counted yet.
+(defn young-bit [] (-> i64) 0x020000000000)
+;;; In the list of those to look at (settle!).
+(defn queued-bit [] (-> i64) 0x040000000000)
+;;; In the list of those let go of and held still (fewer).
+(defn fewer-bit [] (-> i64) 0x080000000000)
+;;; Made since the compiler was last left (released-quietly).
+(defn newborn-bit [] (-> i64) 0x400000000000)
+(defn kind-text [] (-> i64) 0)
+(defn kind-nodes [] (-> i64) 0x100000000000)
+(defn kind-header [] (-> i64) 0x200000000000)
+(defn kind-mask [] (-> i64) 0x300000000000)
+;;; A list's elements or a map's table, large ones: their owner's, counted by
+;;; nothing here (table-allocator).
+(defn kind-table [] (-> i64) 0x300000000000)
+
+(defstruct Blocks
+  [(lock i64)
+   ;; The block that lets go now was made since the compiler was last left, so it lets go
+   ;; only of references made since: nothing else is the less held for it, and
+   ;; what it lets go of starts no trial (loom.region: cycles).
+   (quiet bool)
+   ;; those made since that some hold
+   (newborn (ArrayList i64))
+   (base i64)
+   ;; a word for each span: 0 for none, else its first span's number plus one
+   ;; by 256, and its class
+   (table i64)
+   (top i64)
+   ;; by class, the words of blocks given back
+   (free (array (ArrayList i64) 36))
+   ;; by class, the next block of the span being filled, and how many are left
+   (next (array i64 36))
+   (left (array i64 36))
+   ;; by how many spans, those of large blocks given back
+   (runs (HashMap i64 (ArrayList i64)))
+   (queue (ArrayList i64))
+   (on bool)
+   (debug bool)
+   ;; what there is, for the diagnostics
+   (made i64)
+   (given i64)
+   (held-bytes i64)
+   (table-bytes i64)])
+(defn blocks [] (-> (ptr Blocks)) (primitive/alloc-static Blocks))
+
+(defn lock! [] (-> void)
+  (let [cell (field (blocks) lock) (mut spins) 0]
+    (while (!= (atomic/cas cell 0 1) 0)
+      (set! spins (+ spins 1))
+      (when (> spins 64) (loom.blocks.sched-yield) (set! spins 0)))
+    (do)))
+(defn unlock! [] (-> void) (atomic/store (field (blocks) lock) 0) (do))
+
+;;; Blocks from now on (a session counts).
+(defn begin! [] (-> void)
+  (let [b (blocks)]
+    (lock!)
+    (when (not (.on (load b)))
+      (let [flags (os/os-pick 0x4022 0x1042 0)
+            base (primitive/cast i64 (loom.blocks.mmap (primitive/cast (ptr u8) 0) (* (span-count) (span-bytes)) 3 (primitive/cast i32 flags) (memory-tag (spans-tag)) 0))
+            table (primitive/cast i64 (loom.blocks.mmap (primitive/cast (ptr u8) 0) (* (span-count) 8) 3 (primitive/cast i32 flags) (memory-tag (words-tag)) 0))]
+        (when (or (= base -1) (= table -1)) (panic "blocks: the system refused the reserved range"))
+        ;; spans lie at multiples of their size
+        (store! (field b base) (& (+ base (- (span-bytes) 1)) (- 0 (span-bytes))))
+        (store! (field b table) table)
+        (for c (range 0 (class-count)) (store! (primitive/index (field b free) c) (ArrayList::new [i64] (malloc-allocator))))
+        (store! (field b runs) (HashMap::new-scalar [i64 (ArrayList i64)] (malloc-allocator)))
+        (store! (field b queue) (ArrayList::new [i64] (malloc-allocator)))
+        (store! (field b newborn) (ArrayList::new [i64] (malloc-allocator)))
+        (store! (field b debug) (!= (primitive/cast i64 (loom.blocks.getenv c"LOOM_REGION_DEBUG")) 0))
+        (carried-ready!)
+        (store! (field b on) true)))
+    (unlock!))
+  (do))
+(defn on? [] (-> bool) (.on (load (blocks))))
+
+;;; ---- what nodes carry ---------------------------------------------------------------
+;;; A node has a number, which syntax built at its place shares, and the marks
+;;; of the expansions that made it. Each is counted by the nodes that carry
+;;; it, as of the last settling: what a session knows of one goes when the
+;;; last node that has it does, and what it came to know of one no node has
+;;; kept goes at once (gone). A fact is noted as it is first filed
+;;; (note-fact!, loom.rt: facts).
+(defstruct Carried
+  [(ids (HashMap i64 i64)) (marks (HashMap i64 i64))
+   ;; nodes no count sees, made before counting began or a loaded image's,
+   ;; have numbers and marks up to these
+   (id-floor i64) (mark-floor i64)
+   (fresh-ids (ArrayList i64)) (fresh-marks (ArrayList i64))
+   (gone-ids (ArrayList i64)) (gone-nodes (ArrayList i64)) (gone-marks (ArrayList i64))
+   ;; blocks let go of and held still, numbers with facts and marks that
+   ;; fewer nodes have than had, but some (loom.region: cycles)
+   (fewer-blocks (ArrayList i64)) (fewer-ids (ArrayList i64)) (fewer-marks (ArrayList i64)) (condemned (HashMap i64 i64))])
+(defn carried [] (-> (ptr Carried)) (primitive/alloc-static Carried))
+(defn carried-ready! [] (-> void)
+  (let [c (carried) a (malloc-allocator) large (primitive/make-dyn Allocator (table-allocator-state))]
+    (store! c (Carried :ids (HashMap::new-scalar [i64 i64] large) :marks (HashMap::new-scalar [i64 i64] large)
+                       :id-floor (load (field (reader/node-id-cell) n)) :mark-floor (load (mark-cell))
+                       :fresh-ids (ArrayList::new [i64] a) :fresh-marks (ArrayList::new [i64] a)
+                       :gone-ids (ArrayList::new [i64] a) :gone-nodes (ArrayList::new [i64] a)
+                       :gone-marks (ArrayList::new [i64] a)
+                       :fewer-blocks (ArrayList::new [i64] a) :fewer-ids (ArrayList::new [i64] a) :fewer-marks (ArrayList::new [i64] a) :condemned (HashMap::new-scalar [i64 i64] a))))
+  (do))
+
+;;; The last mark an expansion was given, in this process: no two have one.
+(defn mark-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+(defn next-mark! [] (-> i64) (let [m (+ (load (mark-cell)) 1)] (store! (mark-cell) m) m))
+;;; A loaded image's nodes have numbers up to ID and marks up to MARK.
+(defn image-nodes-to! [(id i64) (mark i64)] (-> void)
+  (when (< (load (mark-cell)) mark) (store! (mark-cell) mark))
+  (when (on?)
+    (let [c (carried)]
+      (when (< (.id-floor (load c)) id) (store! (field c id-floor) id))
+      (when (< (.mark-floor (load c)) mark) (store! (field c mark-floor) mark))))
+  (do))
+
+(defn one-more! [(m (ptr (HashMap i64 i64))) (k i64)] (-> void)
+  (match (get-ptr (load m) k) (Some [n] (do (store! n (+ (load n) 1)) 0)) (None [] (do (set! m k 1) 0)))
+  (do))
+;;; One of a number's has facts filed of it: in its count.
+(defn filed-bit [] (-> i64) 0x010000000000)
+;;; One less: what its count was when none is left, else 0.
+(defn one-less! [(m (ptr (HashMap i64 i64))) (k i64)] (-> i64)
+  (match (get-ptr (load m) k)
+    (Some [n]
+      (let [was (load n)]
+        (if (> (& was (- (filed-bit) 1)) 1)
+            (do (store! n (- was 1)) 0)
+            (do (remove! m k) was))))
+    (None [] (panic "loom: {} is carried by fewer nodes than let it go" k))))
+;;; Whether something is filed of the number ID, which some node has.
+(defn filed? [(id i64)] (-> bool) (match (get (load (field (carried) ids)) id) (Some [n] (!= (& n (filed-bit)) 0)) (None [] false)))
+(defn how-many [(m (ptr (HashMap i64 i64))) (k i64)] (-> i64)
+  (match (get (load m) k) (Some [n] (& n (- (filed-bit) 1))) (None [] 0)))
+
+(defn carry! [(node (ptr Sexp))] (-> void)
+  (let [c (carried) id (.node-id node)]
+    ;; no number: room a list has past its nodes
+    (when (> id 0)
+      (one-more! (field c ids) id)
+      (carry-marks! node)))
+  (do))
+(defn carry-marks! [(node (ptr Sexp))] (-> void)
+  (when (> (.hyg node) 0) (one-more! (field (carried) marks) (.hyg node)))
+  (when (> (.ctxt node) 0) (one-more! (field (carried) marks) (.ctxt node)))
+  (do))
+(defn carry-no-more! [(node (ptr Sexp))] (-> void)
+  (let [id (.node-id node)]
+    (when (> id 0)
+      (number-less! id)
+      (let-go-marks! node)))
+  (do))
+(defn number-less! [(id i64)] (-> void)
+  (let [c (carried) was (one-less! (field c ids) id)]
+    ;; a loaded image's nodes, which are not counted, may have it still
+    (when (> id (.id-floor (load c)))
+      (cond (!= (& was (filed-bit)) 0) (do (push! (field c gone-ids) id) (do))
+            (and (and (= was 0) (not (.quiet (load (blocks))))) (filed? id)) (do (push! (field c fewer-ids) id) (do))
+            :else (do))))
+  (do))
+(defn let-go-marks! [(node (ptr Sexp))] (-> void)
+  (when (> (.hyg node) 0) (mark-less! (.hyg node)))
+  (when (> (.ctxt node) 0) (mark-less! (.ctxt node)))
+  (do))
+(defn mark-less! [(m i64)] (-> void)
+  (when (mark-let-go! m) (push! (field (carried) gone-marks) m) 0)
+  (do))
+;;; One that had the mark M, a node or a mark known within it, has it no more:
+;;; whether nothing has it now.
+(defn mark-let-go! [(m i64)] (-> bool)
+  (let [c (carried) last (!= (one-less! (field c marks) m) 0)]
+    ;; one something has still may be held by what is known of it alone
+    (when (and (and (not last) (not (.quiet (load (blocks))))) (> m (.mark-floor (load c)))) (push! (field c fewer-marks) m) 0)
+    last))
+;;; The marks what is known of was found to hold alone (loom.region: cycles):
+;;; they go as those no node has.
+(defn condemn! [(m i64)] (-> void)
+  (set! (field (carried) condemned) m 1)
+  (push! (field (carried) gone-marks) m)
+  (do))
+;;; How many have the mark M, none that is condemned.
+(defn mark-holders [(m i64)] (-> i64)
+  (if (contains? (load (field (carried) condemned)) m) 0 (how-many (field (carried) marks) m)))
+;;; Whether NODE was gone through: what it refers to and carries is counted.
+(defn settled-node? [(node i64)] (-> bool)
+  (let [w (word-of node)] (and (!= w 0) (and (!= (& (ld w) (live-bit)) 0) (= (& (ld w) (young-bit)) 0)))))
+
+;;; Something is first filed of the node numbered K (KIND 1) or the mark K (3, 5).
+(defn note-fact! [(kind i64) (k i64)] (-> void)
+  (when (on?)
+    (cond (= kind 1) (do (push! (field (carried) fresh-ids) k) (do))
+          (or (= kind 3) (= kind 5)) (do (push! (field (carried) fresh-marks) k) (do))
+          ;; by the node K itself
+          (= kind 2) (let [w (word-of k)] (when (!= w 0) (note-fewer! w)))
+          :else (do)))
+  (do))
+
+;;; The numbers facts were first filed of since the last time: those some
+;;; node has are to go with the last of them, and the others now.
+(defn fresh-gone! [] (-> void)
+  (let [c (carried)]
+    (for i (range 0 (len (load (field c fresh-ids))))
+      (let [id (get (load (field c fresh-ids)) i)]
+        (when (> id (.id-floor (load c)))
+          (match (get-ptr (load (field c ids)) id)
+            ;; what is filed of it may have closed a ring it is in, which a
+            ;; local alone held: a trial starts from it (loom.region: cycles)
+            (Some [n] (do (store! n (| (load n) (filed-bit))) (push! (field c fewer-ids) id) 0))
+            (None [] (do (push! (field c gone-ids) id) 0))))))
+    (emptied! (field c fresh-ids))
+    ;; and so may what is filed of a mark
+    (for i (range 0 (len (load (field c fresh-marks))))
+      (let [m (get (load (field c fresh-marks)) i)]
+        (when (> m (.mark-floor (load c))) (push! (field c fewer-marks) m) 0))))
+  (do))
+
+(defn anything-gone? [] (-> bool)
+  (let [c (load (carried))]
+    (> (+ (+ (len (.gone-ids c)) (len (.gone-nodes c))) (+ (len (.gone-marks c)) (len (.fresh-marks c)))) 0)))
+(defn forgotten! [] (-> void)
+  (let [c (carried)]
+    (emptied! (field c gone-ids)) (emptied! (field c gone-nodes))
+    (emptied! (field c gone-marks)) (emptied! (field c fresh-marks))
+    (when (> (len (load (field c condemned))) 0)
+      (HashMap::free! (field c condemned))
+      (store! (field c condemned) (HashMap::new-scalar [i64 i64] (malloc-allocator)))))
+  (do))
+;;; XS emptied, its room given back when it was a project's load and not an
+;;; edit's.
+(defn emptied! [(xs (ptr (ArrayList i64)))] (-> void)
+  (if (> (cap (load xs)) 65536)
+      (do (free! xs) (store! xs (ArrayList::new [i64] (malloc-allocator))))
+      (store! (field xs len) 0))
+  (do))
+
+;;; ---- from an address ----------------------------------------------------------------
+;;; The word of the block ADDRESS is in, 0 when it is in none.
+(defn word-of [(address i64)] (-> i64)
+  (let [b (blocks) base (.base (load b))]
+    (if (or (= base 0) (or (< address base) (>= address (+ base (* (- (span-count) 1) (span-bytes))))))
+        0
+        (let [entry (ld (+ (.table (load b)) (* 8 (>> (- address base) (span-shift)))))]
+          (if (= entry 0)
+              0
+              (let [c (& entry 255)
+                    span (+ base (* (- (>> entry 8) 1) (span-bytes)))]
+                (if (= c (large))
+                    (if (>= address (+ span 16)) span 0)
+                    (let [at (- address (+ span (first-at c)))]
+                      (if (< at 0)
+                          0
+                          (let [i (/ at (class-size c))] (if (< i (per-span c)) (+ span (* 8 i)) 0)))))))))))
+
+(defn span-of [(word i64)] (-> i64) (& word (- 0 (span-bytes))))
+(defn class-of [(word i64)] (-> i64)
+  (let [b (blocks)] (& (ld (+ (.table (load b)) (* 8 (>> (- word (.base (load b))) (span-shift))))) 255)))
+;;; Where the block of WORD begins, and its size.
+(defn block-at [(word i64)] (-> i64)
+  (let [c (class-of word) span (span-of word)]
+    (if (= c (large)) (+ span 16) (+ span (first-at c) (* (/ (- word span) 8) (class-size c))))))
+(defn block-size [(word i64)] (-> i64)
+  (let [c (class-of word)] (if (= c (large)) (- (* (ld (+ word 8)) (span-bytes)) 16) (class-size c))))
+
+;;; ---- making and giving back ----------------------------------------------------------
+(defn take-spans! [(n i64) (c i64)] (-> i64)
+  (let [b (blocks) at (.top (load b))]
+    (when (> (+ at n) (- (span-count) 1)) (panic "blocks: the reserved range is full"))
+    (store! (field b top) (+ at n))
+    (for i (range 0 n) (st! (+ (.table (load b)) (* 8 (+ at i))) (| (* 256 (+ at 1)) c)))
+    (+ (.base (load b)) (* at (span-bytes)))))
+
+(defn take-word! [(c i64)] (-> i64)
+  (let [b (blocks) free (primitive/index (field b free) c)]
+    (match (pop! free)
+      (Some [w] w)
+      (None []
+        (do
+          (when (= (load (primitive/index (field b left) c)) 0)
+            (store! (primitive/index (field b next) c) (take-spans! 1 c))
+            (store! (primitive/index (field b left) c) (per-span c)))
+          (let [w (load (primitive/index (field b next) c))]
+            (store! (primitive/index (field b next) c) (+ w 8))
+            (store! (primitive/index (field b left) c) (- (load (primitive/index (field b left) c)) 1))
+            w))))))
+
+(defn take-large! [(bytes i64)] (-> i64)
+  (let [b (blocks) n (/ (+ bytes 16 (- (span-bytes) 1)) (span-bytes))
+        again (match (get-ptr (load (field b runs)) n) (Some [xs] (match (pop! xs) (Some [w] w) (None [] 0))) (None [] 0))
+        w (if (!= again 0) again (take-spans! n (large)))]
+    (st! (+ w 8) n)
+    w))
+
+(defn allocate [(bytes i64) (kind i64)] (-> i64)
+  (lock!)
+  (let [b (blocks) c (class-for bytes)
+        w (if (= c (large)) (take-large! bytes) (take-word! c))
+        at (block-at w)]
+    ;; past what a list has so far, its nodes say nothing
+    (when (!= kind (kind-text)) (loom.blocks.memset (primitive/cast (ptr u8) at) 0 (block-size w)))
+    (st! w (| (live-bit) (young-bit) (queued-bit) (newborn-bit) kind))
+    (push! (field b queue) w)
+    (store! (field b made) (+ (.made (load b)) 1))
+    (store! (field b held-bytes) (+ (.held-bytes (load b)) (block-size w)))
+    (unlock!)
+    at))
+
+;;; The pages of BYTES at AT given back to the system at once, and read as zero
+;;; from then on. Told only that it may take them (MADV_FREE_REUSABLE), macOS
+;;; leaves them resident until it is short of memory, and what a session is
+;;; said to have grows by each page it ever used; they are mapped anew.
+;;; Linux's MADV_DONTNEED gives them back.
+(defn return-pages! [(at i64) (bytes i64) (tag i64)] (-> void)
+  (if (= (os/os-pick 0 1 0) 1)
+      (let [q (primitive/cast i64 (loom.blocks.mmap (primitive/cast (ptr u8) at) bytes 3 0x1012 (memory-tag tag) 0))]
+        (when (!= q at) (panic "loom: {} bytes at {} could not be mapped anew" bytes at)))
+      (do (loom.blocks.madvise (primitive/cast (ptr u8) at) bytes (os/os-pick 4 7 0)) (do)))
+  (do))
+
+;;; W's block no one's: to be made again, or in debug never.
+(defn give-back-locked! [(w i64)] (-> void)
+  (let [b (blocks) c (class-of w) size (block-size w) table (= (& (ld w) (kind-mask)) (kind-table))]
+    (store! (field b given) (+ (.given (load b)) 1))
+    (store! (field b held-bytes) (- (.held-bytes (load b)) size))
+    (st! w 0)
+    ;; a table is made again even so: nothing refers into one
+    (cond (and (.debug (load b)) (not table)) (do (loom.blocks.memset (primitive/cast (ptr u8) (block-at w)) 0xdb size) 0)
+          (= c (large))
+            (let [n (ld (+ w 8))]
+              (return-pages! (+ w 16384) (- (* n (span-bytes)) 16384) (spans-tag))
+              (when (not (contains? (load (field b runs)) n)) (set! (field b runs) n (ArrayList::new [i64] (malloc-allocator))) 0)
+              (match (get-ptr (load (field b runs)) n) (Some [xs] (do (push! xs w) 0)) (None [] 0)))
+          :else (do (push! (primitive/index (field b free) c) w) 0)))
+  (do))
+
+;;; What a reader or a builder is done with before anything counts it.
+(defn release-block! [(address i64)] (-> void)
+  (let [w (word-of address)]
+    (when (!= w 0)
+      (lock!)
+      (let [x (ld w)]
+        (when (and (!= (& x (live-bit)) 0) (and (= (& x (count-mask)) 0) (!= (& x (young-bit)) 0))) (give-back-locked! w)))
+      (unlock!)))
+  (do))
+
+;;; ---- what refers into a block ---------------------------------------------------------
+(defn retain-at! [(address i64)] (-> void)
+  (let [w (word-of address)] (when (!= w 0) (atomic/add (primitive/cast (ptr i64) w) 1)))
+  (do))
+
+;;; W, a block held still, is one a trial starts from (loom.region: cycles);
+;;; text holds nothing, and is in no ring.
+(defn note-fewer! [(w i64)] (-> void)
+  (when (and (!= (& (ld w) (kind-mask)) (kind-text)) (= (& (ld w) (fewer-bit)) 0))
+    (lock!)
+    (st! w (| (ld w) (fewer-bit)))
+    (push! (field (carried) fewer-blocks) w)
+    (unlock!))
+  (do))
+(defn release-at! [(address i64)] (-> void) (release-at-as! address false))
+(defn release-at-as! [(address i64) (quietly bool)] (-> void)
+  (let [w (word-of address)]
+    (when (!= w 0)
+      (let [was (atomic/add (primitive/cast (ptr i64) w) -1)]
+        (when (= (& was (count-mask)) 0) (panic "loom: a block released more often than it was retained ({})" (block-at w)))
+        (cond (= (& was (count-mask)) 1)
+                (when (= (& was (queued-bit)) 0)
+                  (lock!)
+                  (st! w (| (ld w) (queued-bit)))
+                  (push! (field (blocks) queue) w)
+                  (unlock!))
+              ;; held still, but maybe by what it holds alone
+              (or quietly (.quiet (load (blocks)))) (do)
+              :else (note-fewer! w)))))
+  (do))
+
+;;; Where NODE's kind refers to: its text, or its list's header; 0 for none.
+(defn node-ref [(node (ptr Sexp))] (-> i64)
+  (match (.kind node)
+    (reader/KSym [t] (primitive/cast i64 (data t)))
+    (reader/KKw [t] (primitive/cast i64 (data t)))
+    (reader/KStr [t] (primitive/cast i64 (data t)))
+    (reader/KCStr [t] (primitive/cast i64 (data t)))
+    (reader/KList [xs] (primitive/cast i64 xs))
+    (reader/KVec [xs] (primitive/cast i64 xs))
+    (_ 0)))
+
+(defn dead? [(address i64)] (-> bool)
+  (let [w (word-of address)]
+    (and (!= w 0) (= (& (ld w) (live-bit)) 0))))
+
+;;; What the block of W, made since the last settle!, refers to held by it.
+;;; A list's storage has room past its last node, where copies of nodes since
+;;; taken out may lie: one that refers to a block given back is such a one,
+;;; and is cleared, so that it lets go of nothing it did not hold.
+(defn hold-refs! [(w i64)] (-> void)
+  (let [kind (& (ld w) (kind-mask)) at (block-at w)]
+    (cond (= kind (kind-nodes))
+            (for i (range 0 (/ (block-size w) (primitive/sizeof Sexp)))
+              (let [node (primitive/index (primitive/cast (ptr Sexp) at) i) to (node-ref node)]
+                (if (dead? to)
+                    (do (set! (.kind node) (reader/KInt 0)) (set! (.node-id node) 0) (do))
+                    (do (retain-at! to) (carry! node)))))
+          (= kind (kind-header))
+            (let [xs (primitive/cast (ptr (ArrayList Sexp)) at) to (primitive/cast i64 (.data xs))]
+              (if (dead? to) (panic "loom: a list's nodes were given back before the list") (retain-at! to)))
+          :else (do)))
+  (do))
+
+(defn release-refs! [(w i64)] (-> void)
+  (let [kind (& (ld w) (kind-mask)) at (block-at w)]
+    (cond (= kind (kind-nodes))
+            (for i (range 0 (/ (block-size w) (primitive/sizeof Sexp)))
+              (let [node (primitive/index (primitive/cast (ptr Sexp) at) i)]
+                (when (> (.node-id node) 0)
+                  (push! (field (carried) gone-nodes) (primitive/cast i64 node))
+                  (carry-no-more! node))
+                (release-at! (node-ref node))))
+          (= kind (kind-header)) (release-at! (primitive/cast i64 (.data (primitive/cast (ptr (ArrayList Sexp)) at))))
+          :else (do)))
+  (do))
+
+;;; NODE referred to WAS and was changed in place: if it has been gone
+;;; through, it holds what it refers to now, and no longer that.
+(defn changed! [(node (ptr Sexp)) (was i64)] (-> void)
+  (let [now (node-ref node)]
+    (when (!= now was)
+      (let [w (word-of (primitive/cast i64 node))]
+        (when (and (!= w 0) (= (& (ld w) (young-bit)) 0))
+          (retain-at! now)
+          (release-at! was)))))
+  (do))
+
+;;; No call is in the compiler: what was made since the last time is gone
+;;; through, and what nothing refers into given back. How many were.
+;;; What is made since gone through (settle-made!), and what nothing refers
+;;; into given back (settle-queue!): loom.region does one and then the other,
+;;; with what is to be forgotten of what went between.
+
+;;; Those made since hold what they refer to, all of them before any goes.
+(defn settle-made! [] (-> void)
+  (let [queue (field (blocks) queue)]
+    (for i (range 0 (len (load queue)))
+      (let [w (get (load queue) i) x (ld w)]
+        (when (and (!= (& x (live-bit)) 0) (!= (& x (young-bit)) 0))
+          (st! w (- x (young-bit)))
+          (hold-refs! w)))))
+  (fresh-gone!)
+  (do))
+
+;;; The compiler has been left: what there is is no newborn from now on.
+(defn grown! [] (-> void)
+  (let [xs (field (blocks) newborn)]
+    (for i (range 0 (len (load xs)))
+      (let [w (get (load xs) i)] (when (!= (& (ld w) (live-bit)) 0) (st! w (& (ld w) (- -1 (newborn-bit)))))))
+    (emptied! xs))
+  (do))
+
+(defn settle-queue! [] (-> i64)
+  (let [(mut gone) 0 (mut going) true]
+    (while going
+      (match (pop! (field (blocks) queue))
+        (None [] (set! going false))
+        (Some [w] (when (look-at! w) (set! gone (+ gone 1))))))
+    gone))
+
+;;; W, queued: given back when nothing refers into it, else queued no more.
+(defn look-at! [(w i64)] (-> bool)
+  (let [x (ld w)]
+    (cond (= (& x (live-bit)) 0) false
+          (!= (& x (count-mask)) 0)
+            (do (st! w (& x (- -1 (queued-bit))))
+                (when (!= (& x (newborn-bit)) 0) (push! (field (blocks) newborn) w) 0)
+                false)
+          :else (do (let [was (.quiet (load (blocks)))]
+                      (store! (field (blocks) quiet) (!= (& x (newborn-bit)) 0))
+                      (release-refs! w)
+                      (store! (field (blocks) quiet) was))
+                    (lock!)
+                    (give-back-locked! w)
+                    (unlock!)
+                    true))))
+
+;;; ---- for the diagnostics ----------------------------------------------------------------
+;;; F of each block's word there is, but for tables', and of every one's.
+(defn each-live! [(f (fnptr (cc/C) [i64] i64))] (-> void) (each-word! f false) (do))
+(defn each-held! [(f (fnptr (cc/C) [i64] i64))] (-> void) (each-word! f true) (do))
+(defn each-word! [(f (fnptr (cc/C) [i64] i64)) (tables bool)] (-> void)
+  (let [b (blocks) (mut at) 0]
+    (while (< at (.top (load b)))
+      (let [entry (ld (+ (.table (load b)) (* 8 at))) c (& entry 255) span (+ (.base (load b)) (* at (span-bytes)))]
+        (if (= c (large))
+            (do (when (and (= (- (>> entry 8) 1) at) (and (!= (& (ld span) (live-bit)) 0) (or tables (!= (& (ld span) (kind-mask)) (kind-table))))) (primitive/call-ptr f span) 0)
+                (set! at (+ at 1)))
+            (do (for i (range 0 (per-span c))
+                  (let [w (+ span (* 8 i))] (when (!= (& (ld w) (live-bit)) 0) (primitive/call-ptr f w) 0)))
+                (set! at (+ at 1)))))))
+  (do))
+;;; F of each address the block of W refers to.
+(defn each-ref! [(w i64) (f (fnptr (cc/C) [i64] i64))] (-> void)
+  (let [kind (& (ld w) (kind-mask)) at (block-at w)]
+    (cond (= kind (kind-nodes))
+            (for i (range 0 (/ (block-size w) (primitive/sizeof Sexp)))
+              (primitive/call-ptr f (node-ref (primitive/index (primitive/cast (ptr Sexp) at) i))))
+          (= kind (kind-header)) (do (primitive/call-ptr f (primitive/cast i64 (.data (primitive/cast (ptr (ArrayList Sexp)) at)))) (do))
+          :else (do)))
+  (do))
+(defn kind-name [(w i64)] (-> (slice u8))
+  (let [k (& (ld w) (kind-mask))] (cond (= k (kind-nodes)) "nodes" (= k (kind-header)) "a list's header" :else "text")))
+
+;;; ---- as an allocator ------------------------------------------------------------------
+(defstruct BlockAllocator [])
+(defn block-allocator-state [] (-> (ptr BlockAllocator)) (primitive/alloc-static BlockAllocator))
+(defn block-allocator [] (-> (dyn Allocator)) (primitive/make-dyn Allocator (block-allocator-state)))
+
+(defn kind-for [(type i64)] (-> i64)
+  (cond (= type (alloc/type-id [Sexp])) (kind-nodes)
+        (= type (alloc/type-id [(ArrayList Sexp)])) (kind-header)
+        :else (kind-text)))
+
+(impl Allocator BlockAllocator
+  (allocate [(self (ptr BlockAllocator)) (request (ref AllocRequest))] (-> (Option (ptr i8)))
+    (Some (primitive/cast (ptr i8) (allocate (load (field request bytes)) (kind-for (load (field request type-id)))))))
+  (resize [(self (ptr BlockAllocator)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> bool)
+    false)
+  (remap [(self (ptr BlockAllocator)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> (Option (ptr i8)))
+    (let [n (load (field new bytes)) o (load (field old bytes))
+          q (allocate n (kind-for (load (field new type-id))))]
+      (when (!= (primitive/cast i64 memory) 0)
+        (loom.blocks.memcpy (primitive/cast (ptr u8) q) (primitive/cast (ptr u8) memory) (if (< o n) o n))
+        (release-block! (primitive/cast i64 memory)))
+      (Some (primitive/cast (ptr i8) q))))
+  (deallocate [(self (ptr BlockAllocator)) (memory (ptr i8)) (request (ref AllocRequest))] (-> i64)
+    (release-block! (primitive/cast i64 memory))
+    0))
+
+;;; ---- large tables ---------------------------------------------------------------------
+;;; What a list or a map in the process keeps its elements or its keys in, while
+;;; a session counts: malloc's, but for a large one, which is spans of its own.
+;;; A table as large as a program's, made again at the size it had each time
+;;; enough of its keys have come and gone, was kept by malloc once given back,
+;;; its pages and all, and not used for the next. A span's pages go back at
+;;; once, and the next table of its size is put there.
+(defn table-from [] (-> i64) 262144)
+(defstruct TableAllocator [])
+(defn table-allocator-state [] (-> (ptr TableAllocator)) (primitive/alloc-static TableAllocator))
+(defn table-allocator [] (-> (dyn Allocator))
+  (if (on?) (primitive/make-dyn Allocator (table-allocator-state)) (malloc-allocator)))
+
+(defn make-table [(bytes i64)] (-> i64)
+  (lock!)
+  (let [b (blocks) w (take-large! bytes)]
+    (st! w (+ (| (live-bit) (kind-table)) 1))
+    (store! (field b held-bytes) (+ (.held-bytes (load b)) (block-size w)))
+    (store! (field b table-bytes) (+ (.table-bytes (load b)) (block-size w)))
+    (unlock!)
+    (block-at w)))
+;;; Whether ADDRESS is a table's (else it is malloc's).
+(defn table? [(address i64)] (-> bool)
+  (let [w (word-of address)] (and (!= w 0) (= (& (ld w) (kind-mask)) (kind-table)))))
+(defn free-table! [(address i64)] (-> void)
+  (lock!)
+  (let [b (blocks) w (word-of address)]
+    (store! (field b table-bytes) (- (.table-bytes (load b)) (block-size w)))
+    (give-back-locked! w))
+  (unlock!)
+  (do))
+
+(impl Allocator TableAllocator
+  (allocate [(self (ptr TableAllocator)) (request (ref AllocRequest))] (-> (Option (ptr i8)))
+    (if (>= (load (field request bytes)) (table-from))
+        (Some (primitive/cast (ptr i8) (make-table (load (field request bytes)))))
+        (alloc/allocate (malloc-allocator) request)))
+  (resize [(self (ptr TableAllocator)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> bool)
+    false)
+  (remap [(self (ptr TableAllocator)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> (Option (ptr i8)))
+    (let [n (load (field new bytes)) o (load (field old bytes)) was (primitive/cast i64 memory)]
+      (if (and (< n (table-from)) (not (table? was)))
+          (alloc/remap (malloc-allocator) memory old new)
+          (match (allocate self new)
+            (Some [q]
+              (do
+                (when (!= was 0)
+                  (loom.blocks.memcpy (primitive/cast (ptr u8) q) (primitive/cast (ptr u8) memory) (if (< o n) o n))
+                  (deallocate self memory old)
+                  0)
+                (Some q)))
+            (None [] (None))))))
+  (deallocate [(self (ptr TableAllocator)) (memory (ptr i8)) (request (ref AllocRequest))] (-> i64)
+    (if (table? (primitive/cast i64 memory))
+        (do (free-table! (primitive/cast i64 memory)) 0)
+        (alloc/deallocate (malloc-allocator) memory request))))
