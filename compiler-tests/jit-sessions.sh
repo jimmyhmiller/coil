@@ -376,7 +376,7 @@ export -f held_files
 # trait-obj-list-signature). edits_kept: what a session keeps of a
 # function defined again and of a struct laid out anew, over and over, in a
 # program with live's transform, within live's soak budgets (on macOS,
-# which it reads the process's resident size from). ended_inside: the same
+# which it reads the process's footprint from). ended_inside: the same
 # after a compile's thread, or an entry's, ended inside a call into coil.jit.
 # cancelled_early, sent_again: what a compile that ended anywhere had under way,
 # checked again when the same is sent again.
@@ -676,8 +676,8 @@ export -f adopted_anywhere
 
 # scratch_footprint reads macOS's process footprint (proc_pid_rusage) to
 # see malloc's large-block cache given back: it runs on macOS only, as the
-# reference's harness runs it. So does edits_kept, which reads the resident
-# size the same way, and memory_kept, whose blocks macOS alone says.
+# reference's harness runs it. So does edits_kept, which reads the same, and
+# memory_kept, whose blocks macOS alone says.
 macos_only=
 macos_own="edits_kept memory_kept ended_inside"
 [ "$(uname)" = Darwin ] || { macos_only='^scratch_footprint$'; macos_own=; }
