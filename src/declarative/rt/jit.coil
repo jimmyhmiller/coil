@@ -11,6 +11,8 @@
 (import "coil.alloc" :as alloc)
 (import "coil.arraylist" :use [ArrayList])
 (import "declarative.rt.image" :as image)
+(import "declarative.target" :as target)
+(target/machine-pick (import "declarative.a64.target" :as isa) (import "declarative.x64.target" :as isa))
 
 (extern declarative.rt.jit.mmap :as "mmap" :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
 (extern declarative.rt.jit.mprotect :as "mprotect" :cc (cc/C) [(ptr u8) i64 i32] (-> i32))
@@ -216,7 +218,8 @@
 
 ;;; An image linked into this process. Its code is followed by a table with one
 ;;; address per symbol its code names, for code that reaches a symbol through
-;;; the table: `size` bytes from `base`, which nothing writes again. Its data,
+;;; the table, and by an island for each symbol from outside that its code
+;;; calls or jumps to: `size` bytes from `base`, which nothing writes again. Its data,
 ;;; if it has any, is at `data`, and stays writable.
 (defstruct Loaded [(base (ptr u8)) (size i64) (data (ptr u8)) (im image/Image) (place Place)])
 
@@ -249,6 +252,49 @@
   (for b (range 0 8)
     (set! (index base (+ at b)) (primitive/cast u8 (& (>> v (cast u64 (* b 8))) 255)))))
 
+;;; ---- calls of what is far away -------------------------------------------------------
+;;;
+;;; A call or a jump to a symbol reaches 128 MiB either way (2 GiB on x86-64), and
+;;; a symbol from outside the image may be further: the system's libraries are,
+;;; and so may be a chunk the process mapped long before. One that does not reach
+;;; goes to the symbol's island, after the image's table: code that jumps to the
+;;; address in the symbol's slot of the table. An island uses a register that no
+;;; call keeps and no argument is in (x16; r11).
+
+;;; Whether instruction `op` calls or jumps to its symbol.
+(defn goes? [(op i64)] (-> bool)
+  (target/machine-pick (or (= op isa/BL) (= op isa/B-SYMBOL)) (or (= op isa/CALL) (= op isa/JMP-SYMBOL))))
+
+;;; The bytes of an island, its symbol's slot of the table at `slot` and itself at `at`.
+(defn island [(slot i64) (at i64)] (-> (ArrayList u8))
+  (let [(mut code) (ArrayList::new [u8] (alloc/malloc-allocator))
+        (mut from) (ArrayList::new [i64] (alloc/malloc-allocator))
+        (mut ops) (ArrayList::new [i64] (alloc/malloc-allocator))]
+    (target/machine-pick
+      (do (put-through! (mut code) (mut from) (mut ops) isa/ADRP-GOT 16 0)
+          (put-through! (mut code) (mut from) (mut ops) isa/LDR-GOT 16 16)
+          (isa/encode! (mut code) isa/BR 16 0 0 0 0))
+      (do (put-through! (mut code) (mut from) (mut ops) isa/MOV-GOT 11 0)
+          (isa/encode! (mut code) isa/JMP-REG 11 0 0 0 0)))
+    (for i (range 0 (len from))
+      (let [spot (get from i)
+            p (primitive/index (load (field code data)) 0)]
+        (write32! p spot (isa/patch (get ops i) (read32 p spot) 0 slot (+ at spot)))))
+    (free! (mut from))
+    (free! (mut ops))
+    code))
+
+;;; An instruction of an island that names the slot, and where its bits for that are.
+(defn put-through! [(code (mut (ArrayList u8))) (from (mut (ArrayList i64))) (ops (mut (ArrayList i64)))
+                    (op i64) (a i64) (b i64)] (-> void)
+  (let [start (len code)
+        bits (isa/encode! (mut code) op a b 0 0 0)]
+    (push! (mut from) (+ start bits))
+    (push! (mut ops) op)))
+
+;;; The bytes there is room for an island in.
+(const ISLAND 16)
+
 ;;; Give an image addresses and make it runnable, among the code that stays.
 (defn load-image [(im image/Image) (outside (ArrayList u64))
                   (patch (fnptr (cc/C) [i64 u32 i64 i64 i64] u32))] (-> Loaded)
@@ -265,15 +311,23 @@
         names (len (.names im))
         table (up-to bytes 8)
         (mut slots) (ArrayList::new [i64] (alloc/malloc-allocator))
-        (mut used) 0]
-    (for _ (range 0 names) (push! (mut slots) -1))
+        (mut islands) (ArrayList::new [i64] (alloc/malloc-allocator))
+        (mut used) 0
+        (mut apart) 0]
+    (for _ (range 0 names)
+      (push! (mut slots) -1)
+      (push! (mut islands) -1))
     (for i (range 0 (len (.reloc-at im)))
       (let [s (get (.reloc-symbol im) i)]
         (when (< (get slots s) 0)
           (set! (mut slots) s (load used))
-          (set! used (+ (load used) 1)))))
+          (set! used (+ (load used) 1)))
+        (when (and (< (get (.defined im) s) 0) (and (< (get islands s) 0) (goes? (get (.reloc-op im) i))))
+          (set! (mut islands) s (load apart))
+          (set! apart (+ (load apart) 1)))))
     (lock!)
-    (let [size (+ table (* 8 (load used)))
+    (let [beyond (up-to (+ table (* 8 (load used))) ISLAND)
+          size (if (= (load apart) 0) (+ table (* 8 (load used))) (+ beyond (* ISLAND (load apart))))
           at (place! which size (len (.data im)))
           c (.chunk at)
           base (primitive/index (.base c) (.code-at at))
@@ -290,19 +344,31 @@
       (for i (range 0 (len (.pointer-at im)))
         (write64! data (get (.pointer-at im) i)
                   (primitive/cast u64 (named-in im outside here there (get (.pointer-symbol im) i)))))
+      (for s (range 0 names)
+        (when (>= (get islands s) 0)
+          (let [at (+ beyond (* (get islands s) ISLAND))
+                (mut code) (island (+ here (+ table (* (get slots s) 8))) (+ here at))]
+            (when (> (len code) ISLAND) (panic "an island takes {} bytes, and there is room for {}" (len code) ISLAND))
+            (for i (range 0 (len code)) (set! (index written (+ at i)) (get code i)))
+            (free! (mut code)))))
       (for i (range 0 (len (.reloc-at im)))
         (let [spot (get (.reloc-at im) i)
-              s (get (.reloc-symbol im) i)]
-          (write32! written spot
-                    (patch (get (.reloc-op im) i) (read32 written spot) (address-in im outside here there s)
-                           (+ here (+ table (* (get slots s) 8))) (+ here spot)))))
+              s (get (.reloc-symbol im) i)
+              op (get (.reloc-op im) i)
+              slot (+ here (+ table (* (get slots s) 8)))
+              itself (address-in im outside here there s)
+              to (if (and (>= (get islands s) 0) (and (goes? op) (not (isa/reloc-fits? op itself slot (+ here spot)))))
+                     (+ here (+ beyond (* (get islands s) ISLAND)))
+                     itself)]
+          (write32! written spot (patch op (read32 written spot) to slot (+ here spot)))))
       (when (and (not (.twice c)) (!= (declarative.rt.jit.mprotect (.base c) (.data-at c) 5) 0))
         (panic "cannot make code executable"))
-      (os/os-pick (declarative.rt.jit.clear-cache base (primitive/index base bytes))
-                  (declarative.rt.jit.invalidate base bytes)
+      (os/os-pick (declarative.rt.jit.clear-cache base (primitive/index base size))
+                  (declarative.rt.jit.invalidate base size)
                   (do))
       (unlock!)
       (free! (mut slots))
+      (free! (mut islands))
       (Loaded :base base :size size :data data :im im :place at))))
 
 ;;; Where symbol `s` is, which the image's code or data names.
