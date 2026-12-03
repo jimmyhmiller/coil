@@ -282,7 +282,8 @@ adopted_bytes() {
   if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/compiler-tests/jit/adopted_bytes.coil" -o "$work/ab-app" --emit-state "$work/ab-app.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
     echo "FAIL adopted_bytes: the program does not build: $(grep -m1 error "$out.log")"; return
   fi
-  MallocScribble=1 CAP_SECONDS=600 "$cap" "$work/ab-app" "$work/ab-app.state" >> "$out.log" 2>&1 || status=$?
+  if ! python3 "$here/compiler-tests/jit/other-layout.py" "$work/ab-app.state" "$work/ab-app.other" >> "$out.log" 2>&1; then echo "FAIL adopted_bytes: no state to alter"; return; fi
+  MallocScribble=1 CAP_SECONDS=600 "$cap" "$work/ab-app" "$work/ab-app.state" "$work/ab-app.other" >> "$out.log" 2>&1 || status=$?
   if [ $status -eq 0 ]; then echo "ok   adopted_bytes"; else echo "FAIL adopted_bytes: exit $status: $(grep -m1 -A1 step "$out.log" | tr '\n' ' ' | cut -c1-200)"; fi
 }
 export -f adopted_bytes
