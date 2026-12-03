@@ -744,6 +744,10 @@ above (see [Opting into redefinition](#opting-into-redefinition)).
 
 What to know:
 
+- **The bytes are the caller's again when the call returns**, whatever it
+  answers. The session keeps nothing of them: what it needs it copies, and a
+  state it refuses leaves nothing behind. Free them, or unmap them, at once: they
+  are the size of the checked program, for as long as the program runs otherwise.
 - **The state belongs to one build.** Each build gives the program a function
   that returns a number of its own and records both in the state, and
   `jit-session-adopt!` refuses a state whose function is not in this process
