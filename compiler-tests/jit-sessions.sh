@@ -429,6 +429,34 @@ other_compiler() {
 }
 export -f other_compiler
 
+# adopted_anywhere: a program built with --emit-state by a toolchain of its own
+# adopts its state with no coil on PATH, with another first on it, and with that
+# toolchain's compiler replaced, then gone (compiler-tests/jit/adopted_anywhere.coil).
+adopted_anywhere() {
+  local out=$work/results/adopted_anywhere prefix=$work/anywhere host=$work/anywhere_host bare=/usr/bin:/bin:/usr/sbin:/sbin how
+  mkdir -p "$prefix/bin" "$prefix/lib/coil/compiler" "$host/other"
+  cp "$rewrite" "$prefix/bin/coil"
+  ln -s "$coil_root/src/stdlib" "$prefix/lib/coil/stdlib"
+  ln -s "$coil_root/src/declarative" "$prefix/lib/coil/declarative"
+  cp "$coil_root/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
+  (cd "$coil_root/src/compiler" && find . -path ./build -prune -o -type f -print | tar cf - -T -) | tar xf - -C "$prefix/lib/coil/compiler"
+  cp "$here/compiler-tests/jit/adopted_anywhere.coil" "$host/app.coil"
+  printf '#!/bin/sh\nexit 1\n' > "$host/other/coil"; chmod +x "$host/other/coil"
+  if ! (cd "$host" && env -u COIL_STDLIB CAP_MB=6144 CAP_SECONDS=900 "$cap" "$prefix/bin/coil" build app.coil -o app --emit-state app.state --quiet $JIT_BUILD_FLAGS) > "$out.log" 2>&1; then
+    echo "FAIL adopted_anywhere: the program does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  for how in "its own:$prefix/bin:there" "none::there" "another:$host/other:there" "replaced:$prefix/bin:moved" "gone::moved"; do
+    local name=${how%%:*} rest=${how#*:}
+    [ "$name" = replaced ] && { rm "$prefix/bin/coil"; cp "$host/other/coil" "$prefix/bin/coil"; }
+    [ "$name" = gone ] && rm "$prefix/bin/coil"
+    if ! (cd "$host" && env -u COIL_STDLIB PATH="${rest%:*}:$bare" CAP_SECONDS=600 "$cap" ./app app.state "${rest##*:}") >> "$out.log" 2>&1; then
+      echo "FAIL adopted_anywhere: with the coil found $name: $(grep -A1 step "$out.log" | tail -2 | tr '\n' ' ' | cut -c1-260)"; return
+    fi
+  done
+  echo "ok   adopted_anywhere"
+}
+export -f adopted_anywhere
+
 # scratch_footprint reads macOS's process footprint (proc_pid_rusage) to
 # see malloc's large-block cache given back: it runs on macOS only, as the
 # reference's harness runs it. So does edits_kept, which reads the resident
@@ -436,12 +464,12 @@ export -f other_compiler
 macos_only=
 macos_own=edits_kept
 [ "$(uname)" = Darwin ] || { macos_only='^scratch_footprint$'; macos_own=; }
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed other_compiler cancelled_place relayout_given_back modules_in_text forms_doubled $macos_own}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed other_compiler cancelled_place relayout_given_back modules_in_text adopted_anywhere forms_doubled $macos_own}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
-    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler) $1 ;;
+    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler|adopted_anywhere) $1 ;;
     safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|trait_given_back|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept|reclaimed_names|given_back_dotted|impl_methods_modeled|monomorphs_reported|hoisted_again|hoisted_let_go|comptime_cell|variant_moved|outlives_code|code_given_back|compiles_ended|exit_list_kept|reclaim_chain|host_text_freed|cancelled_place|relayout_given_back|modules_in_text|forms_doubled) own_one $1 ;;
     *) run_one $1 ;;
   esac
