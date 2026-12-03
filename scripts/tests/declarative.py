@@ -22,11 +22,14 @@ COIL and run:
     and, on AArch64, its code checked for what the optimizer must leave out;
   - narrow: values of 8 and 16 bits compared with constants, every comparison,
     as a value, a choice and a branch;
+  - far: a function longer than its branches reach, from both compiles, and a
+    call further than a call reaches;
   - loaded: images put in memory: sharing pages, beside code that runs, given
     back, in a forked process;
   - kept: the store for data that outlives code (rt/kept.coil);
-  - cir-fuzz: COUNT random CIR functions, compiled straight from CIR, against
-    that interpreter;
+  - cir-fuzz: COUNT random CIR functions, loops entered past their heads among
+    them, compiled straight from CIR and by the optimizer, against that
+    interpreter;
   - fuzz: COUNT random graphs through the whole pipeline, in chunks under a
     time limit so that code that never returns fails, a failing chunk run again
     a seed at a time to name the seeds; every transformation must have fired,
@@ -51,7 +54,7 @@ import project_config  # noqa: E402
 
 SOURCES = ROOT / "src" / "declarative"
 CHUNK = 250
-SINGLES = ["rules", "toy", "variadic", "results", "passing", "cir-interp", "direct", "optimized", "kept", "loaded", "narrow"]
+SINGLES = ["rules", "toy", "variadic", "results", "passing", "cir-interp", "direct", "optimized", "kept", "loaded", "narrow", "far"]
 
 
 def fail(message: str) -> None:
