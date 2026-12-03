@@ -283,7 +283,10 @@ adopted_bytes() {
     echo "FAIL adopted_bytes: the program does not build: $(grep -m1 error "$out.log")"; return
   fi
   if ! python3 "$here/compiler-tests/jit/other-layout.py" "$work/ab-app.state" "$work/ab-app.other" >> "$out.log" 2>&1; then echo "FAIL adopted_bytes: no state to alter"; return; fi
-  MallocScribble=1 CAP_SECONDS=600 "$cap" "$work/ab-app" "$work/ab-app.state" "$work/ab-app.other" >> "$out.log" 2>&1 || status=$?
+  # Its state is a gigabyte where the toolchain has no coil.jit unit for the
+  # program, whose own compiler is then checked with it: the program holds it,
+  # the altered one, and the copy it offers.
+  MallocScribble=1 CAP_MB=8192 CAP_SECONDS=600 "$cap" "$work/ab-app" "$work/ab-app.state" "$work/ab-app.other" >> "$out.log" 2>&1 || status=$?
   if [ $status -eq 0 ]; then echo "ok   adopted_bytes"; else echo "FAIL adopted_bytes: exit $status: $(grep -m1 -A1 step "$out.log" | tr '\n' ' ' | cut -c1-200)"; fi
 }
 export -f adopted_bytes
