@@ -137,7 +137,8 @@ A child is started with `posix_spawnp`, never `fork`, so spawning is safe from a
 number of threads at once. What the child gets is the same on Linux and macOS, and is
 what Python's and Java's children get:
 
-- the current environment, `set-env!` included;
+- the current environment, `set-env!` included, or the one `SpawnOptions`' `environment`
+  gives it: `(Some ["NAME=VALUE" …])` is all of it, and may be empty;
 - its three standard streams as the policies say, and **no other descriptor** of this
   process: not one this library opened, and not one other code opened without
   close-on-exec. (On Linux that last part needs glibc 2.34; with an older C library

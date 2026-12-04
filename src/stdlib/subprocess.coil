@@ -7,7 +7,8 @@
 (import "coil.time" :as time)
 (import "coil.selectors" :as selectors)
 (import "coil.cancellation" :as cancellation)
-(import "coil.str" :as str)
+(import "coil.str" :as str :use [find])
+(import "coil.slice" :as slice)
 (import "coil.cc" :as cc)
 
 (export Stdio
@@ -90,8 +91,15 @@
 ;;; `pass-fds` is a borrowed allowlist of open descriptors >= 3. These alone
 ;;; survive in addition to stdio; their close-on-exec flags in the parent stay
 ;;; unchanged. Keep the descriptors open until spawn returns.
+;;; `environment` is the child's whole environment, each entry `NAME=VALUE`, borrowed
+;;; until spawn returns: `(Some [])` is an empty one, and `None` is this process's. An
+;;; entry without a name and an `=`, or with a NUL in it, is `InvalidCommand`. The
+;;; program is looked up on this process's PATH in any case.
 (defstruct SpawnOptions
-  [(cwd (ptr i8)) (new-process-group bool) (pass-fds (slice i32))])
+  [(cwd (ptr i8))
+   (new-process-group bool)
+   (pass-fds (slice i32))
+   (environment (Option (slice (slice u8))))])
 
 (impl SpawnOptions
   (new [] (-> SpawnOptions)
@@ -100,6 +108,7 @@
       (store! (field options new-process-group) false)
       (store! (field options pass-fds)
               (slice::new [i32] (primitive/cast (ptr i32) 0) 0))
+      (store! (field options environment) (None))
       (load options))))
 
 (defn inherit-stdio [] (-> Stdio)
@@ -455,6 +464,161 @@
   (store! (field child status-code) 0)
   0)
 
+;; ---- what environment the child has ------------------------------------------
+
+(defn names-variable? [(entry (slice u8))] (-> bool)
+  (match (find entry "=")
+    (Some [at] (> at 0))
+    (None [] false)))
+
+;; ENVIRONMENT as `posix_spawnp` takes it. One of the caller's own is an argument list of
+;; its entries (BUILT, as `build-argv` counts them), which `free-environment` frees.
+(defn build-environment [(a (dyn alloc/Allocator))
+                         (environment (Option (slice (slice u8))))
+                         (built (ptr i64))] (-> (Result (ptr (ptr i8)) SubprocessError))
+  (store! built 0)
+  (match environment
+    (None [] (Ok (os/environment)))
+    (Some [entries]
+          (block :done
+            (for [i 0 (len entries)]
+              (when (not (names-variable? (get entries i)))
+                (return-from :done (Err (InvalidCommand)))))
+            (if (> (len entries) 0)
+                (build-argv a (get entries 0) (slice/subslice entries 1 (len entries)) built)
+                (match (alloc/alloc [(ptr i8)] a 1)
+                  (None [] (Err (OutOfMemory)))
+                  (Some [memory]
+                        (do
+                          (set! memory 0 (primitive/cast (ptr i8) 0))
+                          (Ok (data memory))))))))))
+
+(defn free-environment [(a (dyn alloc/Allocator))
+                        (environment (Option (slice (slice u8))))
+                        (built-environment (ptr (ptr i8)))
+                        (built i64)] (-> i64)
+  (match environment
+    (None [] 0)
+    (Some [entries]
+          (if (> (len entries) 0)
+              (free-argv a built-environment (get entries 0)
+                         (slice/subslice entries 1 (len entries)) built)
+              (do
+                (alloc/free [(ptr i8)] a (slice::new built-environment 1))
+                0)))))
+
+(defn spawn-child [(a (dyn alloc/Allocator))
+                     (child (ptr Child))
+                     (program (slice u8))
+                     (args (slice (slice u8)))
+                     (stdin-policy Stdio)
+                     (stdout-policy Stdio)
+                     (stderr-policy Stdio)
+                     (options SpawnOptions)
+                     (environment (ptr (ptr i8)))] (-> (Result (ptr Child)
+                                                         SubprocessError))
+  (if (or (= (len program) 0)
+          (or (merges? stdin-policy) (merges? stdout-policy)))
+      (Err (InvalidCommand))  ; only stderr can merge into stdout
+      (let [stdin-pipe (primitive/alloc-stack (array i32 2))
+            stdout-pipe (primitive/alloc-stack (array i32 2))
+            stderr-pipe (primitive/alloc-stack (array i32 2))
+            built (primitive/alloc-stack i64)]
+        (init-pair stdin-pipe)
+        (init-pair stdout-pipe)
+        (init-pair stderr-pipe)
+        (block :done
+               ;; Validate before allocating pipes: a closed requested fd must
+               ;; not become valid merely because a new stdio pipe reuses it.
+               (let [error (pass-fds-error (.pass-fds options))]
+                 (when (!= error 0)
+                   (return-from :done (Err (SpawnFailed (primitive/cast i64 error))))))
+               (let [error
+                       (if (stdio-piped? stdin-policy) (make-pipe stdin-pipe) 0)]
+                 (if (!= error 0)
+                     (return-from :done (Err (PipeFailed error)))
+                     0))
+               (let [error
+                       (if (stdio-piped? stdout-policy)
+                           (make-pipe stdout-pipe)
+                           0)]
+                 (if (!= error 0)
+                     (do
+                       (close-pair stdin-pipe)
+                       (return-from :done (Err (PipeFailed error))))
+                     0))
+               (let [error
+                       (if (stdio-piped? stderr-policy)
+                           (make-pipe stderr-pipe)
+                           0)]
+                 (if (!= error 0)
+                     (do
+                       (close-pair stdin-pipe)
+                       (close-pair stdout-pipe)
+                       (return-from :done (Err (PipeFailed error))))
+                     0))
+               (match (build-argv a program args built)
+                 (Err [error]
+                      (do
+                        (close-pair stdin-pipe)
+                        (close-pair stdout-pipe)
+                        (close-pair stderr-pipe)
+                        (return-from :done (Err error))))
+                 (Ok [argv]
+                     (let [actions
+                             (primitive/cast (ptr i8)
+                                             (primitive/alloc-stack SpawnStorage))
+                           attr
+                             (primitive/cast (ptr i8)
+                                             (primitive/alloc-stack SpawnStorage))
+                           signals
+                             (primitive/cast (ptr i8)
+                                             (primitive/alloc-stack SpawnStorage))
+                           pid (primitive/alloc-stack i32)
+                           _actions (posix_spawn_file_actions_init actions)
+                           _attr (posix_spawnattr_init attr)
+                           described
+                             (spawn-describe! actions
+                                              attr
+                                              signals
+                                              stdin-policy
+                                              stdout-policy
+                                              stderr-policy
+                                              stdin-pipe
+                                              stdout-pipe
+                                              stderr-pipe
+                                              options)
+                           error
+                             (if (!= described 0)
+                                 described
+                                 (os/posix_spawnp pid
+                                                  (load argv)
+                                                  actions
+                                                  attr
+                                                  argv
+                                                  environment))]
+                       (posix_spawn_file_actions_destroy actions)
+                       (posix_spawnattr_destroy attr)
+                       (free-argv a argv program args (load built))
+                       ; the child's ends: it has its own copies now, or none
+                       (close-if-open (load (primitive/index stdin-pipe 0)))
+                       (close-if-open (load (primitive/index stdout-pipe 1)))
+                       (close-if-open (load (primitive/index stderr-pipe 1)))
+                       (if (!= error 0)
+                           (do
+                             (close-if-open (load (primitive/index stdin-pipe 1)))
+                             (close-if-open (load (primitive/index stdout-pipe 0)))
+                             (close-if-open (load (primitive/index stderr-pipe 0)))
+                             (Err (SpawnFailed (primitive/cast i64 error))))
+                           (do
+                             (init-child child
+                                         (load pid)
+                                         (load (primitive/index stdin-pipe 1))
+                                         (load (primitive/index stdout-pipe 0))
+                                         (load (primitive/index stderr-pipe 0))
+                                         (.new-process-group options))
+                             (Ok child))))))))))
+
 (impl Child
   ;;; Spawn `program` with exact argument bytes and no shell interpretation. `args` excludes
   ;;; argv[0], which is set to `program`. The executable is located with PATH like Python's
@@ -474,107 +638,15 @@
                        (stderr-policy Stdio)
                        (options SpawnOptions)] (-> (Result (ptr Child)
                                                            SubprocessError))
-    (if (or (= (len program) 0)
-            (or (merges? stdin-policy) (merges? stdout-policy)))
-        (Err (InvalidCommand))  ; only stderr can merge into stdout
-        (let [stdin-pipe (primitive/alloc-stack (array i32 2))
-              stdout-pipe (primitive/alloc-stack (array i32 2))
-              stderr-pipe (primitive/alloc-stack (array i32 2))
-              built (primitive/alloc-stack i64)]
-          (init-pair stdin-pipe)
-          (init-pair stdout-pipe)
-          (init-pair stderr-pipe)
-          (block :done
-                 ;; Validate before allocating pipes: a closed requested fd must
-                 ;; not become valid merely because a new stdio pipe reuses it.
-                 (let [error (pass-fds-error (.pass-fds options))]
-                   (when (!= error 0)
-                     (return-from :done (Err (SpawnFailed (primitive/cast i64 error))))))
-                 (let [error
-                         (if (stdio-piped? stdin-policy) (make-pipe stdin-pipe) 0)]
-                   (if (!= error 0)
-                       (return-from :done (Err (PipeFailed error)))
-                       0))
-                 (let [error
-                         (if (stdio-piped? stdout-policy)
-                             (make-pipe stdout-pipe)
-                             0)]
-                   (if (!= error 0)
-                       (do
-                         (close-pair stdin-pipe)
-                         (return-from :done (Err (PipeFailed error))))
-                       0))
-                 (let [error
-                         (if (stdio-piped? stderr-policy)
-                             (make-pipe stderr-pipe)
-                             0)]
-                   (if (!= error 0)
-                       (do
-                         (close-pair stdin-pipe)
-                         (close-pair stdout-pipe)
-                         (return-from :done (Err (PipeFailed error))))
-                       0))
-                 (match (build-argv a program args built)
-                   (Err [error]
-                        (do
-                          (close-pair stdin-pipe)
-                          (close-pair stdout-pipe)
-                          (close-pair stderr-pipe)
-                          (return-from :done (Err error))))
-                   (Ok [argv]
-                       (let [actions
-                               (primitive/cast (ptr i8)
-                                               (primitive/alloc-stack SpawnStorage))
-                             attr
-                               (primitive/cast (ptr i8)
-                                               (primitive/alloc-stack SpawnStorage))
-                             signals
-                               (primitive/cast (ptr i8)
-                                               (primitive/alloc-stack SpawnStorage))
-                             pid (primitive/alloc-stack i32)
-                             _actions (posix_spawn_file_actions_init actions)
-                             _attr (posix_spawnattr_init attr)
-                             described
-                               (spawn-describe! actions
-                                                attr
-                                                signals
-                                                stdin-policy
-                                                stdout-policy
-                                                stderr-policy
-                                                stdin-pipe
-                                                stdout-pipe
-                                                stderr-pipe
-                                                options)
-                             error
-                               (if (!= described 0)
-                                   described
-                                   (os/posix_spawnp pid
-                                                    (load argv)
-                                                    actions
-                                                    attr
-                                                    argv
-                                                    (os/environment)))]
-                         (posix_spawn_file_actions_destroy actions)
-                         (posix_spawnattr_destroy attr)
-                         (free-argv a argv program args (load built))
-                         ; the child's ends: it has its own copies now, or none
-                         (close-if-open (load (primitive/index stdin-pipe 0)))
-                         (close-if-open (load (primitive/index stdout-pipe 1)))
-                         (close-if-open (load (primitive/index stderr-pipe 1)))
-                         (if (!= error 0)
-                             (do
-                               (close-if-open (load (primitive/index stdin-pipe 1)))
-                               (close-if-open (load (primitive/index stdout-pipe 0)))
-                               (close-if-open (load (primitive/index stderr-pipe 0)))
-                               (Err (SpawnFailed (primitive/cast i64 error))))
-                             (do
-                               (init-child child
-                                           (load pid)
-                                           (load (primitive/index stdin-pipe 1))
-                                           (load (primitive/index stdout-pipe 0))
-                                           (load (primitive/index stderr-pipe 0))
-                                           (.new-process-group options))
-                               (Ok child))))))))))
+    (let [built (primitive/alloc-stack i64)]
+      (match (build-environment a (.environment options) built)
+        (Err [error] (Err error))
+        (Ok [environment]
+            (let [spawned (spawn-child a child program args
+                                       stdin-policy stdout-policy stderr-policy
+                                       options environment)]
+              (free-environment a (.environment options) environment (load built))
+              spawned)))))
 
   ;;; Backward-compatible spawn with inherited cwd and no process group.
   (spawn [(a (dyn alloc/Allocator))
