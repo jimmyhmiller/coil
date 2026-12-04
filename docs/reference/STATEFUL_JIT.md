@@ -216,6 +216,11 @@ imported by name like one on disk.
   when the other is done. A compile, prepare or publish gives 1, an environment check
   or load no environment, and adopting a state or setting a source provider -1.
   `jit-cancel!`, `jit-cancel-poll!` and the calls that only read are never refused.
+- A text a call gives without taking an allocator is not yours to free. What a session
+  says of its last compile (`jit-diagnostic`, `jit-diagnostic-text`, `jit-pending`) is
+  there until that session is next asked to compile, whatever other sessions do. A
+  state's sources and their names are there until the state is released. Copy what you
+  keep for longer.
 - You may nest calls synchronously. An entry may compile in any session. So may
   what code run at compile time calls, in any session but the one it runs for,
   which refuses it and says so. A thread that such code starts is another thread,
