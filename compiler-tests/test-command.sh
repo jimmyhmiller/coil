@@ -38,5 +38,13 @@ printf '(module one)\n(defn main [] (-> i64) 0)\n' > "$tmp/named/one.coil"
 (cd "$tmp/named" && PATH="$tmp/bin:$PATH" COIL_STDLIB="${COIL_STDLIB:-$here/src/stdlib}" CAP_SECONDS=300 "$cap" coil lint one.coil > "$tmp/named.out" 2>&1); o=$?
 if [ $o = 0 ] && ! [ -s "$tmp/named.out" ]; then echo "ok   lint by name"; pass=$((pass+1));
 else echo "FAIL lint by name: exit $o"; head -3 "$tmp/named.out"; fail=$((fail+1)); fi
+# C code that calls back what the program exports, linked with compile-time code too
+# (coil-bugs elf-comptime-runtime-callbacks).
+check() { if [ "$2" = "$3" ]; then echo "ok   $1"; pass=$((pass+1)); else echo "FAIL $1: $3"; fail=$((fail+1)); fi; }
+cc -fPIC -c "$here/compiler-tests/callbacks/calls.c" -o "$tmp/calls.o"
+(cd "$here/compiler-tests/callbacks" && CAP_SECONDS=300 "$cap" "$rewrite" build callbacks.coil --link-flag "$tmp/calls.o" -o "$tmp/callbacks" > "$tmp/callbacks.out" 2>&1)
+"$tmp/callbacks"; check "a program C calls back" 33 $?
+said=$(cd "$here/compiler-tests/callbacks" && CAP_SECONDS=300 "$cap" "$rewrite" build called.coil --link-flag "$tmp/calls.o" -o "$tmp/called" 2>&1 | head -1)
+check "an export called at compile time" "error: C code called coil_said, a function this program exports, while the program is being compiled: it is there only once the program is" "$said"
 echo "$pass passed, $fail failed"
 [ $fail = 0 ]
