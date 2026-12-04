@@ -155,6 +155,15 @@ In a function without the flag, from `-O2`, values that are never live at once
 share frame slots (`share-places` in `alloc.pass`); sharing them here would break
 this.
 
+From `-O2`, a call can show values: an operand with CIR's flag `AF-SHOWN` is not
+passed, but is in the caller's frame while the call runs, and the compile says
+where (`shown` in `machine.coil`'s `Compiled`: how far from the frame register, or
+the constant it is). It is for a JIT whose runtime must find the values of a frame
+from inside a call. A shown value is stored in the frame where it is written, not
+at each call, and is in the same place in every call that shows it; one that only
+calls in cold blocks show is stored there instead. Below `-O2` such a call is an
+error.
+
 ## The `llvm-ir` escape hatch
 The corpus' inline-IR surface is finite and straight-line (no control flow, no
 phi). `codegen_native_ir.coil` lowers a small IR subset, with the line tokenizer
