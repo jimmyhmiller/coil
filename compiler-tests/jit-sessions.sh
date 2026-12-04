@@ -338,6 +338,28 @@ adopted_reading() {
 }
 export -f adopted_reading
 
+# exact_tails: a program built optimized jumps to no function but where
+# tail-calls says, once a checker asks (exact-tail-calls!), and its state says
+# so; built without, its state says that too. At -O0 every jump is said.
+exact_tails() {
+  local out=$work/results/exact_tails dir=$work/exact-tails how level uses answer status=0
+  mkdir -p "$dir"
+  cp "$here/compiler-tests/jit/exact_tails.coil" "$dir/exact_tails.coil"
+  cp "$here/compiler-tests/jit/exact_tails_lib.coil" "$dir/exact-tails-lib.coil"
+  for how in "exact --release" "plain --release" "plain -O0"; do
+    level=${how#* }; uses=""; answer=${how% *}
+    if [ "$answer" = exact ]; then uses="--use exact-tails-lib"; fi
+    if [ "$level" = -O0 ]; then answer=exact; fi
+    if ! (cd "$dir" && COIL_NAMESPACE_ROOTS=. CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build exact_tails.coil -o app --emit-state app.state --quiet $level $uses) > "$out.log" 2>&1; then
+      echo "FAIL exact_tails: the program does not build ($how): $(grep -m1 error "$out.log")"; return
+    fi
+    CAP_SECONDS=600 "$cap" "$dir/app" "$dir/app.state" "$answer" >> "$out.log" 2>&1 || status=$?
+    if [ $status -ne 0 ]; then echo "FAIL exact_tails: $how: exit $status: $(grep -m1 -A1 step "$out.log" | tr '\n' ' ' | cut -c1-160)"; return; fi
+  done
+  echo "ok   exact_tails"
+}
+export -f exact_tails
+
 # held_files: a program's state holds the files its build read. After the
 # build, the module it imports is changed, then removed; a session adopting
 # the state reads it as the build did (tests/jit/held_files.coil).
@@ -710,12 +732,12 @@ export -f adopted_anywhere
 macos_only=
 macos_own="edits_kept memory_kept ended_inside"
 [ "$(uname)" = Darwin ] || { macos_only='^scratch_footprint$'; macos_own=; }
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) handed_in_order written_twice jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity dependents_cast tail_calls_told trait_given_back bound_declared_again literals_named warnings_kept compile_time_only accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed other_compiler cancelled_place relayout_given_back modules_in_text static_storage instances_listed type_ids settled_layers rejected_instances adopted_anywhere forms_doubled state_elf edited_while_running without_unit edits_flat adopted_rings loom_counts operands_edited monomorphs_listed exits_registered exits_at_end cancelled_deep comptime_let_go comptime_left large_frames pointer_tails cancelled_early sent_again decisions_kept chosen_methods body_mended compiled_within numbered_alike compiles_refused texts_held cancelled_in_turn compiled_at_once sessions_at_once declared_by_calls declared_for_others comptime_divides $macos_own}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) handed_in_order written_twice jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity dependents_cast tail_calls_told exact_tails trait_given_back bound_declared_again literals_named warnings_kept compile_time_only accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed other_compiler cancelled_place relayout_given_back modules_in_text static_storage instances_listed type_ids settled_layers rejected_instances adopted_anywhere forms_doubled state_elf edited_while_running without_unit edits_flat adopted_rings loom_counts operands_edited monomorphs_listed exits_registered exits_at_end cancelled_deep comptime_let_go comptime_left large_frames pointer_tails cancelled_early sent_again decisions_kept chosen_methods body_mended compiled_within numbered_alike compiles_refused texts_held cancelled_in_turn compiled_at_once sessions_at_once declared_by_calls declared_for_others comptime_divides $macos_own}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
-    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler|adopted_anywhere|state_elf|edits_flat|without_unit|adopted_rings|loom_counts|operands_edited|memory_kept|comptime_let_go|sessions_at_once) $1 ;;
+    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler|adopted_anywhere|state_elf|edits_flat|without_unit|adopted_rings|exact_tails|loom_counts|operands_edited|memory_kept|comptime_let_go|sessions_at_once) $1 ;;
     handed_in_order|written_twice|safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|dependents_cast|tail_calls_told|trait_given_back|bound_declared_again|literals_named|warnings_kept|compile_time_only|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept|reclaimed_names|given_back_dotted|impl_methods_modeled|monomorphs_reported|hoisted_again|hoisted_let_go|comptime_cell|variant_moved|outlives_code|code_given_back|compiles_ended|exit_list_kept|reclaim_chain|host_text_freed|cancelled_place|relayout_given_back|modules_in_text|static_storage|instances_listed|type_ids|settled_layers|rejected_instances|forms_doubled|edited_while_running|monomorphs_listed|exits_registered|exits_at_end|cancelled_deep|comptime_left|ended_inside|large_frames|pointer_tails|cancelled_early|sent_again|decisions_kept|chosen_methods|body_mended|compiled_within|numbered_alike|compiles_refused|texts_held|cancelled_in_turn|compiled_at_once|declared_by_calls|declared_for_others|comptime_divides) own_one $1 ;;
     *) run_one $1 ;;
   esac
