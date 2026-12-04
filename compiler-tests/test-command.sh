@@ -30,5 +30,13 @@ clamp_test.coil --filter=another
 --list clamp_test.coil
 clamp_test.coil --filter keeps
 CASES
+# Run by its name, from a folder that has no such file, the compiler finds itself: a
+# lint's first run builds the profile by a compiler of its own (coil-bugs c86fhxv8m3r).
+mkdir -p "$tmp/bin" "$tmp/named"
+ln -s "$rewrite" "$tmp/bin/coil"
+printf '(module one)\n(defn main [] (-> i64) 0)\n' > "$tmp/named/one.coil"
+(cd "$tmp/named" && PATH="$tmp/bin:$PATH" COIL_STDLIB="${COIL_STDLIB:-$here/src/stdlib}" CAP_SECONDS=300 "$cap" coil lint one.coil > "$tmp/named.out" 2>&1); o=$?
+if [ $o = 0 ] && ! [ -s "$tmp/named.out" ]; then echo "ok   lint by name"; pass=$((pass+1));
+else echo "FAIL lint by name: exit $o"; head -3 "$tmp/named.out"; fail=$((fail+1)); fi
 echo "$pass passed, $fail failed"
 [ $fail = 0 ]
