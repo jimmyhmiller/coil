@@ -383,6 +383,8 @@ export -f held_files
 # checked again when the same is sent again.
 # compiled_within: what compile-time code calls compiles in another session.
 # compiles_refused: a call that compiles while another thread's does.
+# cancelled_in_turn: cancels of two sessions' submissions, in any order.
+# compiled_at_once: two threads that take no care of each other, for 12 seconds.
 own_one() {
   local name=$1 out=$work/results/$1
   if [[ $name = edits_kept || $name = ended_inside ]] && poisoned; then echo "skip $name: nothing given back is ever freed with LOOM_REGION_DEBUG"; return; fi
@@ -394,6 +396,21 @@ own_one() {
   if [ $status -eq 0 ]; then echo "ok   $name"; else echo "FAIL $name: exit $status: $(head -1 "$out.log" | cut -c1-160)"; fi
 }
 export -f own_one
+
+# sessions_at_once: two threads make a process's first sessions at once, and one
+# makes sessions while the other frees its own. Which is lost, if one is, is chance: of
+# 60 runs 18 lost one, with the list changed under no lock.
+sessions_at_once() {
+  local out=$work/results/sessions_at_once i
+  if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/compiler-tests/jit/sessions_at_once.coil" -o "$work/sessions-at-once" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL sessions_at_once: the host does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if ! CAP_SECONDS=120 "$cap" "$work/sessions-at-once" > "$out.$i" 2>&1; then echo "FAIL sessions_at_once: run $i: $(head -1 "$out.$i" | cut -c1-160)"; return; fi
+  done
+  echo "ok   sessions_at_once"
+}
+export -f sessions_at_once
 
 # The demo in the reference's src/examples/jit_expose: its output is its
 # contract.
@@ -684,13 +701,13 @@ export -f adopted_anywhere
 macos_only=
 macos_own="edits_kept memory_kept ended_inside"
 [ "$(uname)" = Darwin ] || { macos_only='^scratch_footprint$'; macos_own=; }
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity dependents_cast trait_given_back accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed other_compiler cancelled_place relayout_given_back modules_in_text static_storage instances_listed type_ids settled_layers rejected_instances adopted_anywhere forms_doubled state_elf edited_while_running without_unit edits_flat adopted_rings loom_counts operands_edited monomorphs_listed exits_registered exits_at_end cancelled_deep comptime_let_go comptime_left large_frames pointer_tails cancelled_early sent_again decisions_kept chosen_methods body_mended compiled_within compiles_refused $macos_own}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity dependents_cast trait_given_back accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed other_compiler cancelled_place relayout_given_back modules_in_text static_storage instances_listed type_ids settled_layers rejected_instances adopted_anywhere forms_doubled state_elf edited_while_running without_unit edits_flat adopted_rings loom_counts operands_edited monomorphs_listed exits_registered exits_at_end cancelled_deep comptime_let_go comptime_left large_frames pointer_tails cancelled_early sent_again decisions_kept chosen_methods body_mended compiled_within compiles_refused cancelled_in_turn compiled_at_once sessions_at_once $macos_own}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
-    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler|adopted_anywhere|state_elf|edits_flat|without_unit|adopted_rings|loom_counts|operands_edited|memory_kept|comptime_let_go) $1 ;;
-    safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|dependents_cast|trait_given_back|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept|reclaimed_names|given_back_dotted|impl_methods_modeled|monomorphs_reported|hoisted_again|hoisted_let_go|comptime_cell|variant_moved|outlives_code|code_given_back|compiles_ended|exit_list_kept|reclaim_chain|host_text_freed|cancelled_place|relayout_given_back|modules_in_text|static_storage|instances_listed|type_ids|settled_layers|rejected_instances|forms_doubled|edited_while_running|monomorphs_listed|exits_registered|exits_at_end|cancelled_deep|comptime_left|ended_inside|large_frames|pointer_tails|cancelled_early|sent_again|decisions_kept|chosen_methods|body_mended|compiled_within|compiles_refused) own_one $1 ;;
+    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler|adopted_anywhere|state_elf|edits_flat|without_unit|adopted_rings|loom_counts|operands_edited|memory_kept|comptime_let_go|sessions_at_once) $1 ;;
+    safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|dependents_cast|trait_given_back|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept|reclaimed_names|given_back_dotted|impl_methods_modeled|monomorphs_reported|hoisted_again|hoisted_let_go|comptime_cell|variant_moved|outlives_code|code_given_back|compiles_ended|exit_list_kept|reclaim_chain|host_text_freed|cancelled_place|relayout_given_back|modules_in_text|static_storage|instances_listed|type_ids|settled_layers|rejected_instances|forms_doubled|edited_while_running|monomorphs_listed|exits_registered|exits_at_end|cancelled_deep|comptime_left|ended_inside|large_frames|pointer_tails|cancelled_early|sent_again|decisions_kept|chosen_methods|body_mended|compiled_within|compiles_refused|cancelled_in_turn|compiled_at_once) own_one $1 ;;
     *) run_one $1 ;;
   esac
 }
