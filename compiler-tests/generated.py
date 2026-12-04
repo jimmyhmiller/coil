@@ -40,6 +40,8 @@ CAP = str(ROOT / 'compiler-tests/capped.sh')
 DIFFERENT = [
     ('bodies', r'(let-field|let-dot|letmut-dot)/write-(num|give)/owner', 'builds',
      "a field's owner moves out of a (mut T) parameter and the field is given another: each is dropped once"),
+    ('bodies', r'(let-mut|letmut-mut|let-load|letmut-load|let-twice)/write-(num|give)/owner', 'builds',
+     "what a (mut T) parameter refers to moves out whole and is given another before the function returns: each is dropped once"),
     ('owners', r'struct/\w+/struct/match', 'builds',
      "a struct's pattern inside another reads a field that owns nothing, of an owner: it takes nothing, and each is dropped once"),
     ('calls', r'\w+(-\w+)?/(bare|macro|call|sum|and|minus|equal|qualified)/(ptr|ptr-own|array)-written', 'builds',
