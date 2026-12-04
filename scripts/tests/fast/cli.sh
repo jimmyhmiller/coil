@@ -1529,6 +1529,9 @@ section_cross() {
       bad "$ftarget keeps frame records" "want \"frame-pointer\"=\"$fwant\" on every function"
     fi
   done
+  # LLVM makes COFF objects for Windows alone, and ends the process at another system's.
+  expect_out "a COFF object is made for Windows alone" "a COFF object for another system than Windows is refused" \
+    "$COIL" emit-obj "$T/xframes.coil" --target x86_64-unknown-linux-coff -o "$T/xcoff.o"
   # A module's own definition shadows a core macro of the same name under any
   # target: a cross build expands the program's runtime definitions as written.
   printf '(module xshadow)\n(defn scope [(n i64)] (-> i64) (+ n 1))\n(defn main [] (-> i32) (cast i32 (scope 41)))\n' > "$T/xshadow.coil"

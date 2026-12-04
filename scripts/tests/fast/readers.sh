@@ -99,6 +99,27 @@ case "$rc|$out" in
   *) bad "a precompiled provider may not reflect" "exit $rc: $out" ;;
 esac
 
+# Several readers may be given precompiled in one build: with both of these given,
+# neither is compiled for it; with one, the other is.
+mkdir -p "$WORK/two/src" "$WORK/two-artifacts"
+printf '[package]\nname = "two"\nentry = "src/main.coil"\nsource-roots = ["src"]\n\n[readers]\n".aa" = "two.ra"\n".bb" = "two.rb"\n\n[modules]\n"two.da" = "src/d.aa"\n"two.db" = "src/d.bb"\n' \
+  > "$WORK/two/Coil.toml"
+for r in ra rb; do
+  printf '(module two.%s)\n(import "coil.primitive" :as p)\n(reader-provider "two.%s" decode)\n(defn decode [(context Code)] (-> Code)\n  (p/code-read (p/code-nth context 2) `(reader-config)))\n' $r $r \
+    > "$WORK/two/src/$r.coil"
+done
+echo '(defn a [] (-> i64) 3)' > "$WORK/two/src/d.aa"
+echo '(defn b [] (-> i64) 4)' > "$WORK/two/src/d.bb"
+printf '(module two.main)\n(import "two.da" :as a)\n(import "two.db" :as b)\n(defn main [] (-> i64) (+ (a/a) (b/b)))\n' > "$WORK/two/src/main.coil"
+one=$(cd "$WORK/two" && "$COIL" build-provider two.ra decode -o "$WORK/two-artifacts" 2>&1)
+other=$(cd "$WORK/two" && "$COIL" build-provider two.rb decode -o "$WORK/two-artifacts" 2>&1)
+compiled() { grep -c "coil-trace count reader.unit.released" <<<"$1"; }
+out=$(cd "$WORK/two" && COIL_TRACE=1 "$COIL" run --reader-artifact "$one" 2>&1); rc=$?
+half="$rc $(compiled "$out")"
+out=$(cd "$WORK/two" && COIL_TRACE=1 "$COIL" run --reader-artifact "$one" --reader-artifact "$other" 2>&1); rc=$?
+[ "$half|$rc $(compiled "$out")" = "7 1|7 0" ] && ok "project: several precompiled readers in one build" \
+  || bad "project: several precompiled readers in one build" "with one: $half, want 7 1; with both, want 7 0: $rc $out"
+
 expect "two reader providers for one input is an error" 1 \
   "more than one --use module declares a reader provider" \
   "$COIL" check $R/raw.answer --use rd.raw --use rd.brainfuck
