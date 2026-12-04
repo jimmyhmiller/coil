@@ -179,9 +179,14 @@ first multiple of 7: 7
 ```
 
 - `let` binds in sequence. A plain name is immutable; `(mut name)` is a mutable
-  cell, written with `(set! name value)`. For plain data (no `Drop`) the cell is a
-  copy, even of a parameter or another local: `(let [(mut c) r] …)` never changes
-  `r`. To alias a place instead, write it as `(mut place)`.
+  cell, written with `(set! name value)`. For plain data (no `Drop`) either one
+  holds a copy of the local it is given, a whole struct or array as much as a
+  number: `(let [c r] …)` keeps what `r` was when `r` is written later, and
+  `(let [(mut c) r] …)` never changes `r`.
+- To name a place instead, write it as `(mut place)`: `(let [(mut c) (mut r)] …)`
+  makes `c` another name of `r`, written through and read through, and
+  `(let [c (mut r)] …)` one that only shows what `r` holds. A plain name of a
+  `(mut T)` parameter, which is a borrow, shows what the caller's variable holds.
 - `(if test then else)` requires both branches, and they must have the same type.
 - `(do a b c)` runs forms in order and yields the last.
 - `cond` takes flat test/value pairs; `:else` is always true. `case` compares one
