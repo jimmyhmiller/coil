@@ -522,6 +522,38 @@ operands_edited() {
 }
 export -f operands_edited
 
+# comptime_let_go: what is come to from the roots after 48 edits of something with code
+# that runs at compile time is as much as after 24, but for the few cells and blocks
+# that any edit leaves (compiler-tests/jit/comptime_let_go.coil).
+comptime_let_go() {
+  local out=$work/results/comptime_let_go said
+  if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/compiler-tests/jit/comptime_let_go.coil" -o "$work/comptime-let-go" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL comptime_let_go: the host does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  if ! (cd / && LOOM_ARC_VERIFY=6 CAP_MB=8192 CAP_SECONDS=900 "$cap" "$work/comptime-let-go") > "$out.log" 2> "$out.err"; then
+    echo "FAIL comptime_let_go: $(head -2 "$out.log" | tr '\n' ' ' | cut -c1-200)"; return
+  fi
+  said=$(awk '
+    /gone through from the roots/ {
+      for (j = 1; j < NF; j++) if ($j == "roots:") { c = $(j + 1); b = $(j + 4) }
+      if ($0 !~ /; 0 cells and 0 blocks kept/) bad = $0
+    }
+    /^mark/ { cells[$2, $3] = c; blocks[$2, $3] = b; marks++ }
+    END {
+      if (marks != 240 || cells[0, 24] + 0 == 0) { print "FAIL: " marks + 0 " edits marked, " cells[0, 24] + 0 " cells come to"; exit }
+      if (bad != "") { print "FAIL: " bad; exit }
+      split("a comptime in a function|a macro|a macro given its arguments in memory|a constant|a function with none", name, "|")
+      for (k = 4; k >= 0; k--) {
+        x = (cells[k, 48] - cells[k, 24]) / 24; y = (blocks[k, 48] - blocks[k, 24]) / 24
+        if (k == 4) { c0 = x; b0 = y; continue }
+        if (x > c0 + 4 || y > b0 + 4) wrong = wrong sprintf(" %s: %.1f cells and %.1f blocks an edit, and %.1f and %.1f for a function with no compile-time code;", name[k + 1], x, y, c0, b0)
+      }
+      print (wrong != "" ? "FAIL:" wrong : "ok")
+    }' "$out.err")
+  if [ "$said" = ok ]; then echo "ok   comptime_let_go"; else echo "FAIL comptime_let_go:${said#FAIL:}"; fi
+}
+export -f comptime_let_go
+
 # edits_flat: what the runtime says of each edit's trials (compiler-tests/jit/edits_flat.coil):
 # as many dropped declarations held after the 50th of one edit as after the
 # 10th, and at most twice as much gone through for it in a program ten times the
@@ -644,13 +676,13 @@ export -f adopted_anywhere
 macos_only=
 macos_own="edits_kept memory_kept"
 [ "$(uname)" = Darwin ] || { macos_only='^scratch_footprint$'; macos_own=; }
-names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed other_compiler cancelled_place relayout_given_back modules_in_text static_storage instances_listed type_ids settled_layers rejected_instances adopted_anywhere forms_doubled state_elf edited_while_running without_unit edits_flat adopted_rings loom_counts operands_edited monomorphs_listed exits_registered exits_at_end cancelled_deep $macos_own}
+names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | grep -v -e '_lib$' -e '^host_environment_' ${macos_only:+-e "$macos_only"}) jit_expose held_files shipped_unit safety_prelude checker_reports refutable_default comptime_resend deferred_top image_roundtrip comptime_redefined comptime_overflow given_back_sources dependents_parity trait_given_back accepted_kept adopted_panic adopted_bytes env_texts_allocated adopted_reading check_error_again abort_then_overflow impl_given_back trait_declared_again type_ref_written struct_declared_again sum_declared_again host_called reclaimed_names given_back_dotted impl_methods_modeled monomorphs_reported loom_maps hoisted_again hoisted_let_go comptime_cell project_namespace_file variant_moved outlives_code code_given_back loom_faults compiles_ended exit_list_kept reclaim_chain host_text_freed other_compiler cancelled_place relayout_given_back modules_in_text static_storage instances_listed type_ids settled_layers rejected_instances adopted_anywhere forms_doubled state_elf edited_while_running without_unit edits_flat adopted_rings loom_counts operands_edited monomorphs_listed exits_registered exits_at_end cancelled_deep comptime_let_go comptime_left $macos_own}
 # Each fixture run as its kind is (macOS's xargs -I takes a command of at
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
-    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler|adopted_anywhere|state_elf|edits_flat|without_unit|adopted_rings|loom_counts|operands_edited|memory_kept) $1 ;;
-    safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|trait_given_back|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept|reclaimed_names|given_back_dotted|impl_methods_modeled|monomorphs_reported|hoisted_again|hoisted_let_go|comptime_cell|variant_moved|outlives_code|code_given_back|compiles_ended|exit_list_kept|reclaim_chain|host_text_freed|cancelled_place|relayout_given_back|modules_in_text|static_storage|instances_listed|type_ids|settled_layers|rejected_instances|forms_doubled|edited_while_running|monomorphs_listed|exits_registered|exits_at_end|cancelled_deep) own_one $1 ;;
+    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler|adopted_anywhere|state_elf|edits_flat|without_unit|adopted_rings|loom_counts|operands_edited|memory_kept|comptime_let_go) $1 ;;
+    safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|trait_given_back|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept|reclaimed_names|given_back_dotted|impl_methods_modeled|monomorphs_reported|hoisted_again|hoisted_let_go|comptime_cell|variant_moved|outlives_code|code_given_back|compiles_ended|exit_list_kept|reclaim_chain|host_text_freed|cancelled_place|relayout_given_back|modules_in_text|static_storage|instances_listed|type_ids|settled_layers|rejected_instances|forms_doubled|edited_while_running|monomorphs_listed|exits_registered|exits_at_end|cancelled_deep|comptime_left) own_one $1 ;;
     *) run_one $1 ;;
   esac
 }
