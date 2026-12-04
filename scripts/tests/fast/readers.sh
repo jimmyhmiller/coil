@@ -145,6 +145,21 @@ case "$rc|$out" in
   *) bad "a provider's error names the file, the reader and the bad part" "exit $rc: $out" ;;
 esac
 
+# What `code-read` cannot read is where it is in the file, when that is what it was given.
+mkdir -p "$WORK/unread/src"
+printf '[package]\nname = "unread"\nentry = "src/main.coil"\n\n[readers]\n".guest" = "unread.reader"\n\n[modules]\n"unread.data" = "src/data.guest"\n' \
+  > "$WORK/unread/Coil.toml"
+printf '(module unread.reader)\n(import "coil.primitive" :as p)\n(reader-provider "unread.reader" decode)\n(defn decode [(context Code)] (-> Code)\n  (p/code-read (p/code-nth context 2) `(reader-config)))\n' \
+  > "$WORK/unread/src/reader.coil"
+printf '\n  )\n' > "$WORK/unread/src/data.guest"
+printf '(module unread.main)\n(import "unread.data" :as d)\n(defn main [] (-> i64) 0)\n' > "$WORK/unread/src/main.coil"
+out=$(cd "$WORK/unread" && "$COIL" check 2>&1); rc=$?
+case "$rc|$out" in
+  "1|"*"with reader 'unread.reader': code-read: unexpected ')'"*"src/data.guest:2:3"*)
+    ok "what code-read cannot read is said where it is in the file" ;;
+  *) bad "what code-read cannot read is said where it is in the file" "exit $rc: $out" ;;
+esac
+
 # A provider that does not compile is reported where the provider is wrong, for
 # the file that needed it.
 mkdir -p "$WORK/rdc/src"
