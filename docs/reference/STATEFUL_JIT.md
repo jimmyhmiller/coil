@@ -174,12 +174,13 @@ Linux x86-64 (as ELF); on any other target a `--jit=native` build has no backend
 | `(jit-symbol-address s NAME)` | `(ptr i8)` | Address of an `export-c` symbol; null if absent |
 | `(jit-symbol-at s ADDRESS START)` | `(slice u8)` | Name of the symbol whose code ADDRESS is in, with where it begins stored at START; `""` when the session loaded no code there. An `Llvm` session knows where a function is when its section holds a function the session exports, as every function of a Mach-O object's one code section does |
 | `(jit-diagnostic s)`, `(jit-pending s)`, `(jit-status s)` | | Why the last submission failed (every located diagnostic of its compile); the pending candidate |
-| `(jit-diagnostic-count s)`, `(jit-diagnostic-text s I)`, `(jit-diagnostic-error? s I)` | | The same diagnostics one by one, each as `jit-diagnostic` prints it, error or warning |
+| `(jit-diagnostic-count s)`, `(jit-diagnostic-text s I)`, `(jit-diagnostic-error? s I)` | | The same diagnostics one by one, each as `jit-diagnostic` prints it, error or warning. Of a submission that compiled, its warnings, while `jit-diagnostic` is empty |
 | `(jit-diagnostic-offset s I)` | `i64` | The byte of the raw submission diagnostic I points at, whatever its origins say; -1 when it points at nothing the submission wrote |
 | `(jit-session-set-quiet! s true)` | 0 | Stop also writing diagnostics to stderr; `jit-diagnostic` still has them |
 | `(jit-next-ticket s)` | `i64` | The ticket of the session's next compilation, for `jit-cancel!` (below) |
 | `(jit-cancel! s TICKET)` | 0 | From any thread, stop the compilation TICKET names where its code run at compile time next checks (below) |
 | `(jit-cancelled? s)` | `bool` | Whether a cancel ended the last compilation |
+| `(jit-busy? s)` | `bool` | Whether the last call that compiles was refused only because another thread's was compiling (below) |
 | `(jit-cancel-poll! WHERE)` | 0 | A cancel check for native code that compile-time code may call (below) |
 | `(jit-session-set-source-name! s NAME)` | 0 | Name submitted source `NAME` in diagnostics instead of `<jit>` |
 | `(jit-session-add-source-origin! s NAME LINE COLUMN START END)` | 0 | Say bytes `[START, END)` of each submission are file `NAME` from `LINE`:`COLUMN` (1-based) on, so each form a client puts in text of its own is reported where it sits in its file; `END` -1 is the submission's end; text in no origin keeps the submission's name; origins are added in order and do not overlap |
@@ -213,7 +214,7 @@ imported by name like one on disk.
 - A call that compiles while another thread's call compiles is refused at once,
   with the diagnostic "coil.jit: another session is compiling on another thread; …".
   It never waits, and nothing is prepared, published or accepted by it. Send it again
-  when the other is done. A compile, prepare or publish gives 1, an environment check
+  when the other is done: `jit-busy?` says that this is why. A compile, prepare or publish gives 1, an environment check
   or load no environment, and adopting a state or setting a source provider -1.
   `jit-cancel!`, `jit-cancel-poll!` and the calls that only read are never refused.
 - A text a call gives without taking an allocator is not yours to free. What a session
