@@ -10,6 +10,12 @@ reference (`coil`) and by this compiler, which must do the same.
            owner is numbered, and the program says which were dropped twice or never.
   reads    A struct that holds owners and what owns nothing, in a def, a binding, a parameter
            or behind a reference, and each way to read a part of it.
+  calls    A call of a method of a bound's trait in a generic's body, of a T reached each way
+           and written each way, at kinds of type that have a method of that name of their
+           own, or that point at or stand for one that has. The same with the types written
+           out, and of a generic type with a method for every T and one for this T.
+  steps    A pointer or reference to a T, or to an array, stepped over in a generic's body, at
+           a T that is an array and at ones that are not.
 
 Projects use few of these, and what they do not use went wrong without a word: an
 owner dropped twice, a name that saw a later write, a compiler that died.
@@ -19,7 +25,7 @@ in whatever words (golden.sh compares those). DIFFERENT lists what is known to b
 otherwise, and why; what is on the list and no longer differs is said, to be taken off.
 
 Without --all, a slice runs: each way to bind and each way to use at least once.
-Usage: compiler-tests/generated.py [bodies|owners|reads] [--all] [-j N] [--keep DIR] [FILTER]
+Usage: compiler-tests/generated.py [bodies|owners|reads|calls|steps] [--all] [-j N] [--keep DIR] [FILTER]
 FILTER: a regular expression that the case's name, such as let-mut/set, must match.
 REWRITE: the compiler tested."""
 import argparse, concurrent.futures, os, re, shutil, subprocess, sys, tempfile
@@ -40,6 +46,11 @@ DIFFERENT = [
      'the same of what a match binds in such a name (coil-bugs c7octjm4k4m)'),
     ('owners', r'struct/\w+/struct/match', 'builds',
      "a struct's pattern inside another reads a field that owns nothing, of an owner: it takes nothing, and each is dropped once"),
+    ('calls', r'\w+(-\w+)?/(bare|macro|call|sum|and|minus|equal|qualified)/(ptr|ptr-own|array)-written', 'builds',
+     "a reference to a pointer or an array, with the types written out: what it refers to implements the trait, and that impl's method is called; "
+     'the reference finds a method of what the pointer points at, or of the slice, and refuses to give it the reference'),
+    ('steps', r'(ref|mut)/twice/array-array', 'other',
+     'a step over a (ref T) and another over the result: both go as far here; the second of the reference goes over an element of the first'),
 ]
 
 # ---- generic bodies ------------------------------------------------------------------
@@ -318,6 +329,176 @@ def read_program(place, read):
     return READS + function.replace('READ', READ[read]) + '\n(defn main [] (-> i64) (do (p/store! (made) 3) (print "{}" %s) (end) 0))\n' % main
 
 
+# ---- which method is called --------------------------------------------------------------
+
+# A trait's method answers a number below 100 for each kind of type, and the type's own
+# method of that name the same and 100 more; a function of the name, 500.
+CALLS = '''(module g)
+(import "coil.primitive" :as p)
+(import "coil.io" :use *)
+(import "coil.cc" :as cc)
+(defstruct P [(x i64)])
+(defstruct Q [(x i64)])
+(defstruct Box [T] [(tag i64) (v T)])
+(deftrait Kind [Self] (kind [(s (ref Self))] (-> i64)))
+(deftrait Size [Self] (size [(s (ref Self))] (-> i64)))
+(deftrait Put [Self] (put! [(s (mut Self)) (n i64)] (-> i64)))
+(deftrait Say [Self] (say [(s (ref Self))] (-> i64)))
+(impl [(T Kind)] Say T (say [(s (ref T))] (-> i64) (+ 1000 (kind s))))
+(impl Kind i64 (kind [(s (ref i64))] (-> i64) 1)) (impl i64 (kind [(s (ref i64))] (-> i64) 101))
+(impl Kind P (kind [(s (ref P))] (-> i64) 2)) (impl P (kind [(s (ref P))] (-> i64) 102))
+(impl Kind Q (kind [(s (ref Q))] (-> i64) 3))
+(impl [T] Kind (ptr T) (kind [(s (ref (ptr T)))] (-> i64) 4))
+(impl [(const N i64)] Kind (array i64 N) (kind [(s (ref (array i64 N)))] (-> i64) 5))
+(impl [T] Kind (slice T) (kind [(s (ref (slice T)))] (-> i64) 6)) (impl (slice i64) (kind [(s (slice i64))] (-> i64) 106))
+(impl [T] Kind (Box T) (kind [(s (ref (Box T)))] (-> i64) 7)) (impl (Box i64) (kind [(s (ref (Box i64)))] (-> i64) 107))
+(impl [T] Kind (Option T) (kind [(s (ref (Option T)))] (-> i64) 8)) (impl (Option i64) (kind [(s (ref (Option i64)))] (-> i64) 108))
+(impl Size i64 (size [(s (ref i64))] (-> i64) 1)) (defn size [(n (ref i64))] (-> i64) 500)
+(impl Size P (size [(s (ref P))] (-> i64) 2)) (impl P (size [(s (ref P))] (-> i64) 102))
+(impl Put P (put! [(s (mut P)) (n i64)] (-> i64) (do (set! (.x s) n) 2))) (impl P (put! [(s (mut P)) (n i64)] (-> i64) (do (set! (.x s) (* 2 n)) 102)))
+(impl Add P (+ [(a P) (b P)] (-> P) (P :x (+ (.x a) (.x b))))) (impl P (+ [(a P) (b P)] (-> P) (P :x 100)))
+(impl Neg P (neg [(a P)] (-> P) (P :x (- 0 (.x a))))) (impl P (neg [(a P)] (-> P) (P :x 100)))
+(impl Eq P (= [(a (ref P)) (b (ref P))] (-> bool) true)) (impl P (= [(a (ref P)) (b (ref P))] (-> bool) false))
+(impl [T] (Box T) (pick [(b (ref (Box T)))] (-> i64) 1) (go [(b (ref (Box T)))] (-> i64) (pick b)))
+(impl (Box i64) (pick [(b (ref (Box i64)))] (-> i64) 101))
+(impl [T] (slice T) (pick [(s (slice T))] (-> i64) 2)) (impl (array i64 2) (pick [(s (ref (array i64 2)))] (-> i64) 102))
+(defn call-kind [(x Code)] (-> Code) `(kind ~x))
+(defn bound-in [(name Code) (what Code) (body Code)] (-> Code) `(let [~name ~what] ~body))
+(defn same [T] [(t T)] (-> T) t)
+(defn applied [T] [(t (ref T)) (f (fnptr (cc/C) [(ref T)] i64))] (-> i64) (p/call-ptr f t))
+(defn held [] (-> (ptr i64)) (p/alloc-static i64))
+(defn held-p [] (-> (ptr P)) (p/alloc-static P))
+'''
+
+# A kind of type: how it is written, and a value of it.
+CALLED = {
+    'int': ('i64', '7'), 'own': ('P', '(P :x 7)'), 'plain': ('Q', '(Q :x 7)'), 'ptr': ('(ptr i64)', '(held)'), 'ptr-own': ('(ptr P)', '(held-p)'),
+    'array': ('(array i64 2)', '(: [7 8] (array i64 2))'), 'slice': ('(slice i64)', '(: [7 8 9] (slice i64))'),
+    'box': ('(Box i64)', '(Box :tag 0 :v 7)'), 'option': ('(Option i64)', '(Some 7)'),
+}
+
+# Where the T is: the parameter, the body around the call, which is of Y, what is given, A a
+# value of T, and the storage that takes.
+AT = {
+    'value': ('(t T)', 'CALL', 't', 'A', None), 'ref': ('(t (ref T))', 'CALL', 't', 'a', 'a A'),
+    'mut': ('(t (mut T))', 'CALL', 't', '(mut a)', '(mut a) A'), 'ptr': ('(t (ptr T))', 'CALL', 't', '(p/cast (ptr X) (mut a))', '(mut a) A'),
+    'let': ('(t T)', '(let [y t] CALL)', 'y', 'A', None), 'letmut': ('(t T)', '(let [(mut y) t] CALL)', 'y', 'A', None),
+    'let-ref': ('(t (ref T))', '(let [y t] CALL)', 'y', 'a', 'a A'), 'macro-let': ('(t T)', '(bound-in y t CALL)', 'y', 'A', None),
+    'field': ('(b (ref (Box T)))', 'CALL', '(p/field b v)', 'a', 'a (Box :tag 0 :v A)'), 'dot': ('(b (ref (Box T)))', 'CALL', '(.v b)', 'a', 'a (Box :tag 0 :v A)'),
+    'match': ('(o (ref (Option T)))', '(match o (Some [y] CALL) (None [] -1))', 'y', 'a', 'a (Some A)'), 'call': ('(t T)', 'CALL', '(same t)', 'A', None),
+    'fn': ('(t (ref T))', '(applied t (fn [y] CALL))', 'y', 'a', 'a A'), 'literals': ('(t T)', '(match 2 (1 -1) (_ CALL))', 't', 'A', None),
+    'box': ('(t (ref (Box T)))', 'CALL', 't', 'a', 'a (Box :tag 0 :v A)'), 'option': ('(t (ref (Option T)))', 'CALL', 't', 'a', 'a (Some A)'),
+    'array': ('(t (ref (array T 2)))', 'CALL', 't', 'a', 'a (: [A A] (array X 2))'), 'slice': ('(t (slice T))', 'CALL', 't', 'A2', None),
+}
+
+# A way to call: the T's bounds, and the call.
+CALL = {
+    'bare': ('Kind', '(kind Y)'), 'qualified': ('Kind', '(Kind::kind Y)'), 'macro': ('Kind', '(call-kind Y)'), 'call': ('Kind', '(call kind Y)'),
+    'sum': ('Kind', '(+ (kind Y) (kind Y) (* 10 (kind Y)))'), 'and': ('Kind', '(if (and (> (kind Y) 0) (or (> (kind Y) 99) (= (kind Y) 1))) (kind Y) 0)'),
+    'minus': ('Kind', '(- (kind Y))'), 'blanket': ('Kind', '(say Y)'), 'function': ('Size', '(size Y)'), 'put': ('Put', '(put! (mut Y) 5)'),
+    'plus': ('Add Kind', '(kind (+ Y Y Y))'), 'plus-x': ('Add Into', '(into (+ Y Y Y))'), 'equal': ('Eq', '(if (= Y Y) 1 0)'), 'unequal': ('Eq', '(if (!= Y Y) 1 0)'),
+    'negated': ('Neg Into', '(into (- Y))'), 'pick': ('Kind', '(pick Y)'), 'go': ('Kind', '(go Y)'), 'typed': ('Kind', '(Box::pick Y)'),
+}
+INTO = '(deftrait Into [Self] (into [(s Self)] (-> i64)))\n(impl Into P (into [(s P)] (-> i64) (.x s)))\n(impl Into i64 (into [(s i64)] (-> i64) s))\n'
+
+
+def call_program(at, call, types, generic=True, written_out=True):
+    """The GENERIC function that has its T there and calls so, at each of TYPES; and what
+    the same call gives with the type WRITTEN_OUT."""
+    param, around, receiver, argument, storage = AT[at]
+    bounds, body = CALL[call]
+    body = around.replace('CALL', body).replace('Y', receiver)
+    text = CALLS + INTO + ('(defn f [(T %s)] [%s] (-> i64) %s)\n' % (bounds, param, body) if generic else '')
+    for t in types:
+        written, value = CALLED[t]
+        fill = lambda x: x.replace('A2', '(: [%s %s] (slice %s))' % (value, value, written)).replace('A', value).replace('X', written)
+        if written_out:
+            text += '(defn own-%s [%s] (-> i64) %s)\n' % (t, re.sub(r'\bT\b', written, param), body)
+        calls = ['(f %s)' % fill(argument)] * generic + ['(own-%s %s)' % (t, fill(argument))] * written_out
+        text += '(defn at-%s [] (-> i64) (do (let [%s] (println "%s%s" %s)) 0))\n' % (
+            t, fill(storage) if storage else 'none 0', t, ' {}' * len(calls), ' '.join(calls))
+    return text + '(defn main [] (-> i64) (do ' + ' '.join('(at-%s)' % t for t in types) + ' 0))\n'
+
+
+def call_case(case, work):
+    """The differences at each kind of type, all in one program. When that is refused each
+    kind is tried by itself, and the generic function apart from the one written out, as
+    what one of them is refused for hides the other."""
+    at, call = case
+    difference, reference = compared('%s/%s/all' % case, call_program(at, call, list(CALLED)), work)
+    if difference is None and reference == 'runs':
+        return []
+    found = []
+    for t in CALLED:
+        for how, parts in (('generic', (True, False)), ('written', (False, True))):
+            name = '%s/%s/%s-%s' % (at, call, t, how)
+            difference, _ = compared(name, call_program(at, call, [t], *parts), work)
+            if difference:
+                found.append((name, difference))
+    return found
+
+
+def call_cases(everything):
+    return [(a, c) for a in AT for c in CALL] if everything else rotated(AT, CALL, lambda a, c: True, 2)
+
+
+# ---- how far a pointer steps -------------------------------------------------------------
+
+# What is stepped over: the parameter, the base, and what is given, a pointer to a T called A.
+STEPPED = {
+    'ptr': ('(t (ptr T))', 't', 'A'), 'ref': ('(t (ref T))', 't', '(load-ref A)'), 'mut': ('(t (mut T))', 't', '(load-ref A)'),
+    'let': ('(t (ptr T))', 'y', 'A'), 'letmut': ('(t (ptr T))', '(mut m)', 'A'), 'cast': ('(t (ptr u8))', '(p/cast (ptr T) t)', '(p/cast (ptr u8) A)'),
+    'array-of': ('(t (ptr (array T 2)))', 't', '(p/cast (ptr (array X 2)) A)'), 'written': ('(t (ptr (array i64 4)))', 't', '(p/cast (ptr (array i64 4)) A)'),
+    'written-let': ('(t (ptr (array i64 4)))', 'y', '(p/cast (ptr (array i64 4)) A)'), 'ptr-ptr': ('(t (ptr (ptr T)))', 't', '(p/cast (ptr (ptr X)) A)'),
+    'box': ('(t (ptr (Box T)))', 't', '(p/cast (ptr (Box X)) A)'),
+}
+# How it is stepped.
+STEP = {
+    'index': '(p/index BASE 1)', 'back': '(p/index BASE -1)', 'twice': '(p/index (p/index BASE 1) 1)',
+    'computed': '(p/index BASE (+ n 2))', 'macro': '(step-of BASE)',
+}
+STEP_TYPES = {
+    'int': 'i64', 'byte': 'u8', 'array': '(array i64 4)', 'bytes': '(array u8 3)', 'array-array': '(array (array i64 2) 4)', 'struct': '(Box i64)',
+    'ptr': '(ptr i64)', 'slice': '(slice i64)',
+}
+
+
+def step_program(base, step, types):
+    """How many bytes the step goes, of a pointer to each of TYPES."""
+    param, what, given = STEPPED[base]
+    text = '''(module g)
+(import "coil.primitive" :as p)
+(import "coil.io" :use *)
+(defstruct Box [T] [(tag i64) (v T)])
+(defn step-of [(x Code)] (-> Code) `(p/index ~x 1))
+(defn f [T] [(of (ptr T)) %s (n i64)] (-> i64)
+  (let [y t (mut m) t] (- (p/cast i64 (p/cast (ptr u8) %s)) (p/cast i64 (p/cast (ptr u8) t)))))
+''' % (param, STEP[step].replace('BASE', what))
+    for t in types:
+        written = STEP_TYPES[t]
+        # A (ref T) or (mut T) is a place's, which the pointer is cast to.
+        argument = given.replace('(load-ref A)', 'A').replace('A', 'a').replace('X', written)
+        text += '(defn at-%s [] (-> i64) (let [a (p/cast (ptr %s) (p/alloc-stack (array i64 64)))] (println "%s {}" (f a %s 0)) 0))\n' % (t, written, t, argument)
+    return text + '(defn main [] (-> i64) (do ' + ' '.join('(at-%s)' % t for t in types) + ' 0))\n'
+
+
+def step_case(case, work):
+    base, step = case
+    difference, reference = compared('%s/%s/all' % case, step_program(base, step, list(STEP_TYPES)), work)
+    if difference is None and reference == 'runs':
+        return []
+    found = []
+    for t in STEP_TYPES:
+        difference, _ = compared('%s/%s/%s' % (base, step, t), step_program(base, step, [t]), work)
+        if difference:
+            found.append(('%s/%s/%s' % (base, step, t), difference))
+    return found
+
+
+def step_cases(everything):
+    return [(b, s) for b in STEPPED for s in STEP] if everything else rotated(STEPPED, STEP, lambda b, s: True, 1)
+
+
 # ---- running them ----------------------------------------------------------------------
 
 def outcome(compiler, env, source, program):
@@ -429,7 +610,8 @@ def owner_cases(everything):
     return cases
 
 
-SETS = {'bodies': (body_cases, body_case), 'owners': (owner_cases, owner_case), 'reads': (read_cases, read_case)}
+SETS = {'bodies': (body_cases, body_case), 'owners': (owner_cases, owner_case), 'reads': (read_cases, read_case),
+        'calls': (call_cases, call_case), 'steps': (step_cases, step_case)}
 
 
 def main():
