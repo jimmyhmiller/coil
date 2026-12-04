@@ -186,7 +186,8 @@ first multiple of 7: 7
 - To name a place instead, write it as `(mut place)`: `(let [(mut c) (mut r)] …)`
   makes `c` another name of `r`, written through and read through, and
   `(let [c (mut r)] …)` one that only shows what `r` holds. A plain name of a
-  `(mut T)` parameter, which is a borrow, shows what the caller's variable holds.
+  `(mut T)` parameter, which is a borrow, is such a name too where `T` is written
+  as a struct or an array; of any other `T`, and of a type parameter, it is a copy.
 - `(if test then else)` requires both branches, and they must have the same type.
 - `(do a b c)` runs forms in order and yields the last.
 - `cond` takes flat test/value pairs; `:else` is always true. `case` compares one
