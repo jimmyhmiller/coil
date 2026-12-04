@@ -638,9 +638,44 @@ edits_flat() {
       }
       print (bad != "" ? "FAIL:" bad : "ok (" said ")")
     }' "$out.err")
-  case $said in ok*) echo "ok   edits_flat ${said#ok }" ;; *) echo "FAIL edits_flat:${said#FAIL:}" ;; esac
+  case $said in ok*) echo "ok   edits_flat edits_go_through ${said#ok }" ;; *) echo "FAIL edits_flat:${said#FAIL:}" ;; esac
 }
 export -f edits_flat
+
+# edits_go_through: what the compiler says it went through for each edit
+# (compiler-tests/jit/edits_go_through.coil), after the first two of its kind: as much in a
+# program of 400 functions as in one of 20, and the impls as often for an edit of forty
+# functions as for one of one.
+edits_go_through() {
+  local out=$work/results/edits_go_through said
+  if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/compiler-tests/jit/edits_go_through.coil" -o "$work/edits-go-through" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
+    echo "FAIL edits_go_through: the host does not build: $(grep -m1 error "$out.log")"; return
+  fi
+  if ! (cd / && COIL_TRACE=1 CAP_SECONDS=900 "$cap" "$work/edits-go-through") > "$out.log" 2> "$out.err"; then
+    echo "FAIL edits_go_through: $(head -2 "$out.log" | tr '\n' ' ' | cut -c1-200)"; return
+  fi
+  said=$(awk '
+    $1 == "coil-trace" && ($3 == "submission.forms" || $3 == "impls.gone") { sum[$3] += $4 }
+    $1 == "mark" { marks++; for (w in sum) at[w, $2, $3, $4] = sum[w] }
+    END {
+      split("submission.forms impls.gone", what, " ")
+      if (marks != 32) { print "FAIL: " marks + 0 " edits marked"; exit }
+      for (k = 1; k <= 2; k++) {
+        w = what[k]
+        for (e = 0; e < 2; e++) {
+          small[w, e] = at[w, 20, e, 8] - at[w, 20, e, 2]; large = at[w, 400, e, 8] - at[w, 400, e, 2]
+          # A count that says nothing guards nothing.
+          if (small[w, e] <= 0) bad = bad " " w " counts nothing;"
+          if (large != small[w, e]) bad = bad sprintf(" %s: %d for six edits of %d in 20 functions and %d in 400;", w, small[w, e], e ? 41 : 1, large)
+          said = said sprintf("%s%s of %d: %d", said != "" ? ", " : "", w, e ? 41 : 1, small[w, e])
+        }
+      }
+      if (small["impls.gone", 1] != small["impls.gone", 0]) bad = bad sprintf(" impls.gone: %d for six edits of one function and %d for six of 41;", small["impls.gone", 0], small["impls.gone", 1])
+      print (bad != "" ? "FAIL:" bad : "ok (" said ")")
+    }' "$out.err")
+  case $said in ok*) echo "ok   edits_go_through ${said#ok }" ;; *) echo "FAIL edits_go_through:${said#FAIL:}" ;; esac
+}
+export -f edits_go_through
 
 # Whether what is given back is written over and kept (LOOM_REGION_DEBUG), so
 # that nothing is freed: what a session grows by says nothing then.
@@ -737,7 +772,7 @@ names=${*:-$(ls "$fixtures"/*.coil | xargs -n1 basename | sed 's/\.coil$//' | gr
 # most 255 bytes, so the choice is a function of its own).
 dispatch() {
   case $1 in
-    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler|adopted_anywhere|state_elf|edits_flat|without_unit|adopted_rings|exact_tails|loom_counts|operands_edited|memory_kept|comptime_let_go|sessions_at_once) $1 ;;
+    source_graph|adopted_state|namespace_file|jit_expose|held_files|shipped_unit|image_roundtrip|given_back_sources|adopted_panic|adopted_bytes|adopted_reading|host_called|loom_maps|project_namespace_file|loom_faults|other_compiler|adopted_anywhere|state_elf|edits_flat|edits_go_through|without_unit|adopted_rings|exact_tails|loom_counts|operands_edited|memory_kept|comptime_let_go|sessions_at_once) $1 ;;
     handed_in_order|written_twice|safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|dependents_cast|tail_calls_told|trait_given_back|bound_declared_again|literals_named|warnings_kept|compile_time_only|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept|reclaimed_names|given_back_dotted|impl_methods_modeled|monomorphs_reported|hoisted_again|hoisted_let_go|comptime_cell|variant_moved|outlives_code|code_given_back|compiles_ended|exit_list_kept|reclaim_chain|host_text_freed|cancelled_place|relayout_given_back|modules_in_text|static_storage|instances_listed|type_ids|settled_layers|rejected_instances|forms_doubled|edited_while_running|monomorphs_listed|exits_registered|exits_at_end|cancelled_deep|comptime_left|ended_inside|large_frames|pointer_tails|cancelled_early|sent_again|decisions_kept|chosen_methods|body_mended|compiled_within|numbered_alike|compiles_refused|texts_held|cancelled_in_turn|compiled_at_once|declared_by_calls|declared_for_others|comptime_divides) own_one $1 ;;
     *) run_one $1 ;;
   esac
