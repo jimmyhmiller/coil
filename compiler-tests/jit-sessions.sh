@@ -287,7 +287,9 @@ adopted_panic() {
   if ! CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build "$here/compiler-tests/jit/adopted_panic.coil" -o "$work/ap-app" --emit-state "$work/ap-app.state" --quiet $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
     echo "FAIL adopted_panic: the program does not build: $(grep -m1 error "$out.log")"; return
   fi
-  CAP_SECONDS=600 "$cap" "$work/ap-app" "$work/ap-app.state" >> "$out.log" 2>&1 || status=$?
+  # From its source it has the compiler in its state, and takes 4.1 GB when nothing it
+  # gives back is freed (LOOM_REGION_DEBUG).
+  CAP_MB=6144 CAP_SECONDS=600 "$cap" "$work/ap-app" "$work/ap-app.state" >> "$out.log" 2>&1 || status=$?
   if [ $status -eq 0 ]; then echo "ok   adopted_panic"; else echo "FAIL adopted_panic: exit $status: $(grep -m1 step "$out.log")"; fi
 }
 export -f adopted_panic
