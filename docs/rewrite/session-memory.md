@@ -26,6 +26,9 @@ value of a map. Every store into such a slot goes through `loom/write!` or
 - **A cell whose count falls to zero** may still be a local's. It is put in a
   list, as is every new cell, and looked at when the last call leaves the
   compiler (`compiler-left!`). No local holds anything then.
+  A thread that ends inside a call has left it: a compile that code run at compile
+  time ended from a function of the host's, or an entry that ended its thread
+  (`own-calls!`).
 - **Syntax and text** are in blocks (`dsls/loom/blocks.coil`), each with a count
   of what refers into it, a node or the whole. What nodes refer to is not counted
   as they are made, by the reader and by metaprograms, but once, when the

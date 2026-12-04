@@ -1,0 +1,139 @@
+(module ended-inside.host)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.io" :use *)
+(import "coil.str" :use *)
+(import "coil.thread" :use [Thread])
+(import "coil.time" :as time)
+(import "coil.jit" :as jit)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p :use [alloc-static])
+
+; A thread may end inside a call into coil.jit. Code run at compile time calls a
+; function of the host's, that calls coil.jit, and there it is cancelled, or comes to
+; the end of its stack, or aborts: the compile ends, and its thread with it. Or a
+; submission's entry ends the thread it runs on. What nothing holds is given back when
+; no call is inside, and those calls never ended: the session serves on, and gave
+; nothing back from then on, some 220 KB an edit (loom.region: own-calls!).
+;
+; After each of them, a function is defined again and again, and the program is
+; resident no more for it than a session that had none of them (edits_kept's budget).
+
+(extern getpid :cc (cc/C) [] (-> i32))
+(extern proc_pid_rusage :cc (cc/C) [i32 i32 (ptr u8)] (-> i32))
+(extern end-thread :as "pthread_exit" :cc (cc/C) [(ptr i8)] (-> void))
+
+; What is resident, in KB (edits_kept).
+(defn resident-kb [] (-> i64)
+  (let [(mut info) (: (zeroed (array u8 512)) (array u8 512))]
+    (proc_pid_rusage (getpid) 2 (cast (ptr u8) (mut info)))
+    (/ (load (cast (ptr i64) (index (cast (ptr u8) (mut info)) 64))) 1024)))
+
+(defn session [] (-> (ptr (ptr jit/JitSession))) (alloc-static (ptr jit/JitSession)))
+(defn said? [(part (slice u8))] (-> bool)
+  (match (find (jit/jit-diagnostic (load (session))) part) (Some [_] true) (None [] false)))
+
+; ---- what the host's functions do, called by code that runs at compile time ----
+
+(defn spins :cc (cc/C) [] (-> i64) (loop (jit/jit-cancel-poll! "the host's loop")) 0)
+
+(defn deeper [(n i64)] (-> i64) (+ (jit/jit-cancel-poll! "the host's recursion") (+ 1 (deeper (+ n 1)))))
+(defn recurses :cc (cc/C) [] (-> i64) (deeper 0))
+
+; An allocator with no memory to give, which says so and aborts.
+(defstruct Exhausted [(asked i64)])
+(impl alloc/Allocator Exhausted
+  (allocate [(self (ptr Exhausted)) (request (ref alloc/AllocRequest))] (-> (Option (ptr i8))) (panic "no memory for {} bytes" (.bytes (load request))))
+  (resize [(self (ptr Exhausted)) (memory (ptr i8)) (old (ref alloc/AllocRequest)) (new (ref alloc/AllocRequest))] (-> bool) false)
+  (remap [(self (ptr Exhausted)) (memory (ptr i8)) (old (ref alloc/AllocRequest)) (new (ref alloc/AllocRequest))] (-> (Option (ptr i8))) (None))
+  (deallocate [(self (ptr Exhausted)) (memory (ptr i8)) (request (ref alloc/AllocRequest))] (-> i64) 0))
+(defn exhausted [] (-> (ptr Exhausted)) (alloc-static Exhausted))
+(defn environment [] (-> (ptr jit/JitEnv)) (alloc-static jit/JitEnv))
+(defn aborts :cc (cc/C) [] (-> i64)
+  (len (jit/jit-env-dependents (load (session)) (load (environment)) "app.held" (p/make-dyn alloc/Allocator (exhausted)))))
+(defn aborted? [] (-> bool)
+  (do (store! (environment) (jit/jit-env-current (load (session))))
+      (let [r (refused-in (fnptr-of aborts) "code run at compile time aborted")]
+        (jit/jit-env-release! (load (session)) (load (environment)))
+        r)))
+
+; ---- the ways ----
+
+(defstruct Cancel [(ticket i64)])
+(defn cancel-later [(arg (ptr i8))] (-> (ptr i8))
+  (match (time/Duration::millis 100) (Ok [d] (do (time/sleep d) 0)) (Err [_] 0))
+  (jit/jit-cancel! (load (session)) (.ticket (cast (ptr Cancel) arg)))
+  (cast (ptr i8) 0))
+
+; A compile whose comptime calls F: whether it was refused, saying PART.
+(defn refused-in [(f (fnptr (cc/C) [] i64)) (part (slice u8))] (-> bool)
+  (let [(mut b) (StrBuf::new (malloc-allocator))]
+    (format! (mut b) "(module app) (const N (comptime (call-ptr (cast (fnptr (cc/C) [] i64) (cast (ptr i8) {})))))" (cast i64 (cast (ptr i8) f)))
+    (and (!= (jit/jit-compile! (load (session)) (finish! (mut b))) 0) (said? part))))
+
+(defn cancelled? [] (-> bool)
+  (let [(mut c) (Cancel :ticket (jit/jit-next-ticket (load (session)))) (mut t) (Thread :handle (cast (ptr i8) 0))]
+    (Thread::spawn (cast (ptr Thread) (mut t)) (fnptr-of cancel-later) (cast (ptr i8) (mut c)))
+    (let [r (refused-in (fnptr-of spins) "compile-time evaluation cancelled")]
+      (join (cast (ptr Thread) (mut t)))
+      r)))
+
+; A submission on a thread of its own, whose entry ends that thread.
+(defn ends :cc (cc/C) [] (-> i64) (do (end-thread (cast (ptr i8) 0)) 0))
+(defn submits [(arg (ptr i8))] (-> (ptr i8))
+  (let [(mut b) (StrBuf::new (malloc-allocator))]
+    (format! (mut b) "(call-ptr (cast (fnptr (cc/C) [] i64) (cast (ptr i8) {})))" (cast i64 (cast (ptr i8) (fnptr-of ends))))
+    (jit/jit-compile-with-entry! (load (session)) "" (finish! (mut b)))
+    (store! (cast (ptr i64) arg) 1)
+    arg))
+(defn entry-ended? [] (-> bool)
+  (let [(mut came-back) 0 (mut t) (Thread :handle (cast (ptr i8) 0))]
+    (Thread::spawn (cast (ptr Thread) (mut t)) (fnptr-of submits) (cast (ptr i8) (mut came-back)))
+    (join (cast (ptr Thread) (mut t)))
+    (= came-back 0)))
+
+(defn ended? [(way i64)] (-> bool)
+  (cond (= way 0) true
+        (= way 1) (cancelled?)
+        (= way 2) (refused-in (fnptr-of recurses) "overflowed its stack")
+        (= way 3) (aborted?)
+        :else (entry-ended?)))
+
+(defn lowest [(a i64) (b i64)] (-> i64) (if (< a b) a b))
+
+; The KB an edit kept over 80 edits, between the lowest resident of the first ten and
+; of the last (edits_kept); -1 when one is refused.
+(defn kept-per-edit [] (-> i64)
+  (let [(mut early) 0x7fffffffffffffff (mut late) 0x7fffffffffffffff (mut failed) false]
+    (for [i 0 100]
+      (when (not failed)
+        (let [(mut b) (StrBuf::new (malloc-allocator)) (mut e) (StrBuf::new (malloc-allocator))]
+          (format! (mut b) "(module app) (retire-defn f) (defn f [] (-> i64) (let [(mut t) {}] (for [k 0 12] (when (> k 3) (set! t (+ t k)) 0)) t))" i)
+          (format! (mut e) "(- (app.f) {})" (+ i 60))
+          (when (!= (jit/jit-compile-with-entry! (load (session)) (finish! (mut b)) (finish! (mut e))) 0)
+            (println "edit {} refused:\n{}" i (jit/jit-diagnostic (load (session)))) (set! failed true) 0)
+          (jit/jit-reclaim-retired! (load (session)))
+          (let [kb (resident-kb)]
+            (when (and (>= i 20) (< i 30)) (set! early (lowest early kb)) 0)
+            (when (>= i 90) (set! late (lowest late kb)) 0)))
+        0))
+    (if failed -1 (/ (- late early) 70))))
+
+(defn main [] (-> i64)
+  (let [(mut s) (jit/jit-session-new (malloc-allocator)) (mut r) 0]
+    (store! (session) (cast (ptr jit/JitSession) (mut s)))
+    (jit/jit-session-set-quiet! (mut s) true)
+    (when (!= (jit/jit-compile! (mut s) "(module app) (import \"coil.cc\" :as cc) (defn held [] (-> i64) 1) (defn f [] (-> i64) (held)) (defn user [] (-> i64) (held))") 0)
+      (println "the program is refused:\n{}" (jit/jit-diagnostic (mut s))) (set! r 1) 0)
+    (for [way 0 5]
+      (when (= (load r) 0)
+        (if (not (ended? way))
+            (do (println "way {}: it did not end so:\n{}" way (jit/jit-diagnostic (mut s))) (set! r 2) 0)
+            (let [kb (kept-per-edit)]
+              (println "after {}: {} KB an edit (budget 64)"
+                       (cond (= way 0) "nothing" (= way 1) "a cancel at a host's poll" (= way 2) "an overflow at one" (= way 3) "an abort in a host call" :else "an entry that ended its thread")
+                       kb)
+              (when (< kb 0) (set! r 3) 0)
+              (when (> kb 64) (set! r (+ 4 way)) 0)
+              0))
+        0))
+    (load r)))
