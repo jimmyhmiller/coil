@@ -206,10 +206,22 @@ imported by name like one on disk.
 - Preparing a second candidate aborts the first. There is no API to replace
   the whole source or replay it.
 - Serialize compiler calls across the process: sessions share compiler state,
-  including the checked prelude. You may nest calls synchronously, but never
-  run two at once, even on different sessions. The calls may all come from one worker
+  including the checked prelude. Never run two at once, even on different
+  sessions. The calls may all come from one worker
   thread, and other threads may run code published by any session meanwhile.
   `jit-evaluate!` and entry expressions run on the calling thread.
+- A call that compiles while another thread's call compiles is refused at once,
+  with the diagnostic "coil.jit: another session is compiling on another thread; …".
+  It never waits, and nothing is prepared, published or accepted by it. Send it again
+  when the other is done. A compile, prepare or publish gives 1, an environment check
+  or load no environment, and adopting a state or setting a source provider -1.
+  `jit-cancel!`, `jit-cancel-poll!` and the calls that only read are never refused.
+- You may nest calls synchronously. An entry may compile in any session. So may
+  what code run at compile time calls, in any session but the one it runs for,
+  which refuses it and says so. A thread that such code starts is another thread,
+  and is refused.
+- While a submission's entry runs, other calls may compile, on any thread. If one is
+  compiling when the entry returns, the submission waits for it before it is accepted.
 - `COIL_META_MAIN=1` asks for metaprograms on the process main thread. An
   embedding host honors it only when it compiles on its main thread; a
   submission from any other thread fails with a diagnostic saying so.
