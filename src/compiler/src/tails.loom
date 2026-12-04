@@ -1,0 +1,291 @@
+// The calls a function may make in tail position (coil.meta's tail-calls): its
+// elaborated body gone through once, from its end to its beginning, with what is
+// still to come after each expression. What each expression is to this is
+// dependencies.logic's to say (calls in tail position).
+//
+// What is to come is said of two kinds of way to the return. ALWAYS is of every
+// way there: a call that stands before a condition is followed by whichever branch
+// the condition chooses. SOMETIMES is of the best way: a call made under one
+// condition may make a later one known, and LLVM then takes it straight to where
+// that leads. So in a branch what counts is SOMETIMES.
+//
+// A loop's end is followed by its beginning. It comes to nothing when the loop is
+// left from there, by what the function can know before what it last called is
+// done, as LLVM then makes the last time around by itself. What a loop's beginning
+// comes to is known once the walk gets there, so a body where it comes to nothing
+// is gone through again, until nothing new is learned.
+use rewrite.model *;
+use rewrite.types *;
+use rewrite.load (Compiler);
+use rewrite.check (expr_children);
+use rewrite.dispatch (drop_definition);
+use rewrite.ownership as ownership;
+use rewrite.dependencies as rules;
+
+// What a body calls in tail position: these functions, and what it can't name.
+record TailCalls { functions: List[Func], unnamed: bool }
+
+// How much is to be done before the return.
+const work: i64 = 0;    // something
+const reading: i64 = 1; // nothing but computing, from memory too
+const nothing: i64 = 2; // nothing but computing from what the function has
+
+// Where a break or a continue leads: what comes after, what the break's value is to
+// the function's, and how many scopes are open there.
+record Exit { always: i64, sometimes: i64, given: rules::Given, again: i64, depth: i64 }
+
+// What is done when control leaves a scope: an owner dropped, if it still holds its
+// value, or what a defer says.
+data Leaving { Dropped(ty: Type, holding: Holding), Deferred(cleanup: Expr) }
+
+// Whether an owner holds its value where its scope ends: it was never moved out; it was
+// on some ways there; it was on every way that runs the scope to its end.
+data Holding { Held, MaybeHeld, Gone }
+
+// RETURNED and PARTS: the locals whose value may be the function's, or a part of what
+// makes it up. BEGINNINGS: what each loop's beginning comes to, by its target.
+// VOID: the function gives no value. FOUND, and NAMED, whose symbols are in it.
+record Walk {
+  c: Compiler, f: Func, deferring: bool, reads: Map[i64, bool], void: bool,
+  always: i64, sometimes: i64,
+  returned: Map[i64, bool], parts: Map[i64, bool], moved: Map[i64, Holding],
+  exits: Map[i64, Exit], beginnings: Map[i64, i64], open: List[Leaving],
+  learned: bool, found: TailCalls, named: Map[Text, bool],
+}
+
+// READS: the constants' values in BODY, which are no calls of it. DEFERRING: BODY is a
+// generic's, elaborated with its type parameters abstract.
+fn tail_calls(c: Compiler, f: Func, body: Expr, deferring: bool, reads: Map[i64, bool]) -> TailCalls {
+  let w = Walk { c: c, f: f, deferring: deferring, reads: reads, void: is_void(f.result) or is_never(f.result),
+                 always: nothing, sometimes: nothing,
+                 returned: Map[i64, bool](), parts: Map[i64, bool](), moved: Map[i64, Holding](),
+                 exits: Map[i64, Exit](), beginnings: Map[i64, i64](), open: List[Leaving](),
+                 learned: true, found: TailCalls { functions: List[Func](), unnamed: false }, named: Map[Text, bool]() };
+  let depths = Map[i64, i64]();
+  for p in f.params { depths.put(p.id, 0); }
+  note_moves(w, body, 0, depths);
+  while w.learned {
+    w.learned = false;
+    after(w, nothing, nothing);
+    // The parameters it owns go as it ends, the first of them last.
+    for p in f.params { if ownership::owner_here?(c, f, p.ty, deferring) { leaving(w, Dropped(p.ty, holding(w, p))); } }
+    for p in f.params { if ownership::owner_here?(c, f, p.ty, deferring) { w.open.push(Dropped(p.ty, holding(w, p))); } }
+    before(w, body, rules::Whole);
+    while len(w.open) > 0 { loom::pop(w.open); }
+  }
+  w.found
+}
+
+fn after(w: Walk, always: i64, sometimes: i64) { w.always = always; w.sometimes = sometimes; }
+
+// Whether each owner is moved out of, wherever BODY does it. DEPTHS: in how many
+// branches each owner's scope is. A move in as many is made on every way that runs the
+// scope to its end; one in more may not be. An owner given a value again may hold it.
+fn note_moves(w: Walk, e: Expr, depth: i64, depths: Map[i64, i64]) {
+  match e.kind {
+    EOwned(l, _, _) => depths.put(l.id, depth),
+    ESet(l, _) => w.moved.put(l.id, MaybeHeld),
+    EMove(l) => w.moved.put(l.id, match w.moved.find(l.id) { None => if depths.find(l.id) == Some(depth) { Gone } else { MaybeHeld }, Some(_) => MaybeHeld }),
+    _ => match rules::moved_by(e) { Some(l) => w.moved.put(l.id, MaybeHeld), None => {} },
+  }
+  let kids = expr_children(e);
+  for i in 0..len(kids) { note_moves(w, kids[i], if rules::chosen?(e, i) { depth + 1 } else { depth }, depths); }
+  loom::release(kids);
+}
+
+// Whether the owner L holds its value where its scope ends.
+fn holding(w: Walk, l: Local) -> Holding { match w.moved.find(l.id) { Some(h) => h, None => Held } }
+
+// A call of G, or of what can't be named, with W still to come, its value GIVEN.
+fn jumped_to(w: Walk, g: Option[Func], whole: bool) {
+  if w.always == work or not (whole or w.void) { return; }
+  match g {
+    Some(g) => if not w.named.has?(g.symbol) { w.named.put(g.symbol, true); w.found.functions.push(g); },
+    None => { w.found.unnamed = true; }
+  }
+}
+
+// ---- what is dropped --------------------------------------------------------------------
+
+// A value of type T dropped: its own drop first, then each part it has.
+fn dropped(w: Walk, t: Type) {
+  if w.sometimes == work { return; }
+  for part in ownership::dropped_parts(w.c, w.f, t, w.deferring) {
+    let always = w.always;
+    let sometimes = w.sometimes;
+    if not part.certain { w.always = sometimes; }
+    dropped(w, part.ty);
+    if not part.certain { after(w, min(w.always, always), max(w.sometimes, sometimes)); }
+  }
+  match t {
+    // What the generic is made for may have nothing to drop.
+    TParam(_) => jumped_to(w, None, false),
+    _ => match drop_definition(w.c, t) {
+      Some(m) => { jumped_to(w, Some(m), false); after(w, work, work); }
+      None => {}
+    },
+  }
+}
+
+fn leaving(w: Walk, l: Leaving) {
+  match l {
+    Dropped(_, Gone) => {}
+    Dropped(t, Held) => dropped(w, t),
+    // What moved it out may have been the last thing done.
+    Dropped(t, MaybeHeld) => {
+      let always = w.always;
+      let sometimes = w.sometimes;
+      dropped(w, t);
+      after(w, always, sometimes);
+    }
+    Deferred(cleanup) => before(w, cleanup, rules::Apart),
+  }
+}
+
+fn scope(w: Walk, l: Leaving, body: Expr, given: rules::Given) {
+  leaving(w, l);
+  w.open.push(l);
+  before(w, body, given);
+  loom::pop(w.open);
+}
+
+// Control goes to where TO says, out of the scopes opened since, the last opened first.
+fn leaves(w: Walk, to: Exit, level: i64) {
+  after(w, level, level);
+  let opened = len(w.open);
+  var k = to.depth;
+  while k < opened {
+    if w.sometimes == work { return; }
+    // Left before its end, where it may not have moved out yet.
+    leaving(w, match w.open[k] { Dropped(t, Gone) => Dropped(t, MaybeHeld), l => l });
+    k += 1;
+  }
+}
+
+// ---- the walk ---------------------------------------------------------------------------
+
+// W is what comes after E; made what comes before E's first part is done. GIVEN: what E's
+// value is to the function's.
+fn before(w: Walk, e: Expr, given: rules::Given) {
+  if w.reads.has?(loom::handle(e)) { return; }
+  match rules::local_given(e) { Some(l) => { value_of(w, l, given); return; } None => {} }
+  match e.kind {
+    EDo(items) => {
+      var k = len(items) - 1;
+      while k >= 0 { before(w, items[k], if k == len(items) - 1 { given } else { rules::Apart }); k -= 1; }
+    }
+    ELet(l, value, body) => {
+      before(w, body, given);
+      before(w, value, held_by(w, l));
+    }
+    ESet(l, value) => {
+      replaced(w, l.ty);
+      before(w, value, held_by(w, l));
+    }
+    EAssign(place, value) => {
+      if rules::done?(e) { after(w, work, work); }
+      replaced(w, value.ty);
+      match place.kind { ELocal(l) => before(w, value, held_by(w, l)), _ => { before(w, value, rules::Apart); before(w, place, rules::Apart); } }
+    }
+    EIf(test, yes, no) => {
+      let always = w.always;
+      let sometimes = w.sometimes;
+      branch(w, sometimes, yes, given);
+      let a1 = w.always;
+      let s1 = w.sometimes;
+      branch(w, sometimes, no, given);
+      after(w, min(min(a1, w.always), always), max(s1, w.sometimes));
+      before(w, test, if rules::condition_given?(yes, no) { after(w, always, sometimes); given } else { rules::Apart });
+    }
+    EAnd(left, right) | EOr(left, right) => {
+      let always = w.always;
+      let sometimes = w.sometimes;
+      branch(w, sometimes, right, given);
+      after(w, min(always, w.always), max(sometimes, w.sometimes));
+      before(w, left, match right.kind { EBool(_) => { after(w, always, sometimes); given } _ => rules::Apart });
+    }
+    EMatch(subject, arms) => {
+      let sometimes = w.sometimes;
+      var a = w.always;
+      var s = work;
+      var whole = false;
+      for arm in arms {
+        branch(w, sometimes, arm.body, given);
+        a = min(a, w.always);
+        s = max(s, w.sometimes);
+        for b in arm.binds { match held_by(w, b.local) { Apart => {} _ => { whole = true; } } }
+      }
+      after(w, a, s);
+      before(w, subject, if whole { rules::Whole } else { rules::Apart });
+    }
+    EBlock(t, body) => {
+      w.exits.put(t.id, Exit { always: w.always, sometimes: w.sometimes, given: given, again: work, depth: len(w.open) });
+      before(w, body, given);
+    }
+    ELoop(t, body) => {
+      let again = match w.beginnings.find(t.id) { Some(n) => n, None => work };
+      w.exits.put(t.id, Exit { always: w.always, sometimes: w.sometimes, given: given, again: again, depth: len(w.open) });
+      after(w, again, again);
+      before(w, body, rules::Apart);
+      if w.sometimes == nothing and again != nothing { w.beginnings.put(t.id, nothing); w.learned = true; }
+    }
+    EBreak(t, value) => {
+      let to = exit(w, t);
+      leaves(w, to, to.sometimes);
+      before(w, value, to.given);
+    }
+    EContinue(t) => { let to = exit(w, t); leaves(w, to, to.again); }
+    EDefer(cleanup, body) => scope(w, Deferred(cleanup), body, given),
+    EOwned(l, holds, body) => scope(w, Dropped(l.ty, if holds { holding(w, l) } else { MaybeHeld }), body, given),
+    ETemporary(l, body) => scope(w, Dropped(l.ty, MaybeHeld), body, given),
+    EDrop(value) => {
+      leaving(w, Dropped(value.ty, if loom::some?(rules::local_given(value)) { MaybeHeld } else { Held }));
+      before(w, value, rules::Apart);
+    }
+    // Laid out with the program, and no code of the body's.
+    EGlobal(_) | EStatic(_, _, _) => read(w, e),
+    _ => {
+      if rules::called?(e) {
+        let whole = match given { Whole => true, _ => false };
+        match e.kind { ECall(g, _) => jumped_to(w, Some(g), whole), _ => jumped_to(w, None, whole) }
+        if rules::in_place?(e) { read(w, e); } else { after(w, work, work); }
+      } else if rules::done?(e) { after(w, work, work); }
+      else { read(w, e); }
+      let kids = expr_children(e);
+      var k = len(kids) - 1;
+      while k >= 0 { before(w, kids[k], rules::given_by(e, k, given)); k -= 1; }
+      loom::release(kids);
+    }
+  }
+}
+
+fn branch(w: Walk, sometimes: i64, body: Expr, given: rules::Given) {
+  after(w, sometimes, sometimes);
+  before(w, body, given);
+}
+
+fn read(w: Walk, e: Expr) { if rules::reads_memory?(e) { after(w, min(w.always, reading), min(w.sometimes, reading)); } }
+
+fn exit(w: Walk, t: Target) -> Exit { match w.exits.find(t.id) { Some(x) => x, None => fail "leaving {t.id}, which nothing around it is" } }
+
+// What a local of type T held before it is given another value goes, if it held one.
+fn replaced(w: Walk, t: Type) { if ownership::owner_here?(w.c, w.f, t, w.deferring) { leaving(w, Dropped(t, MaybeHeld)); } }
+
+// The local L's value is GIVEN.
+fn value_of(w: Walk, l: Local, given: rules::Given) {
+  match given {
+    Apart => {}
+    Part => if not w.parts.has?(l.id) { w.parts.put(l.id, true); learned_in_loop(w); },
+    Whole => if not w.returned.has?(l.id) { w.returned.put(l.id, true); learned_in_loop(w); },
+  }
+}
+
+// A loop that comes to nothing at its end leads back to what was walked before this.
+fn learned_in_loop(w: Walk) { if len(w.beginnings) > 0 { w.learned = true; } }
+
+fn held_by(w: Walk, l: Local) -> rules::Given {
+  if w.returned.has?(l.id) { rules::Whole } else if w.parts.has?(l.id) { rules::Part } else { rules::Apart }
+}
+
+fn min(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
