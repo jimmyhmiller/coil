@@ -179,6 +179,16 @@ EOF
     bad "the REPL lists definitions of every module and reports a type containing itself" "exit $rc: $out"
   fi
 
+  # What the process's memory is used for, and nothing kept of a `:reset`.
+  out=$( (for _ in 1 2 3 4 5 6 7 8 9 10; do printf ':reset\n:memory\n'; done; echo ':q') | "$COIL" repl 2>&1); rc=$?
+  kept=$(sed -n 's/^  what the session knows: \([0-9]*\)\.\([0-9]\) MB$/\1\2/p' <<<"$out")
+  if [ "$rc" = 0 ] && [ "$(wc -l <<<"$kept")" -eq 10 ] && [ $(($(tail -1 <<<"$kept") - $(sed -n 2p <<<"$kept"))) -le 5 ] \
+     && grep -q "definitions of its own$" <<<"$out"; then
+    ok "repl: :memory says what memory is used for, and a :reset leaves none of it"
+  else
+    bad "repl: :memory says what memory is used for, and a :reset leaves none of it" "exit $rc: $(tail -24 <<<"$out")"
+  fi
+
   # Every top-level definition, multi-line ones included, is compiled into the
   # session and answered `; ok`, not just the `(def…` heads.
   out=$(printf '%s\n' '(defstruct Pair [(left i64) (right i64)])' '(impl Pair' '  (new [] (-> Pair)' \
