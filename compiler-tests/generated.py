@@ -38,12 +38,8 @@ CAP = str(ROOT / 'compiler-tests/capped.sh')
 # ---- what is known to differ: (set, the cases, what ours does, why) ------------------
 
 DIFFERENT = [
-    ('bodies', r'let-alias/(set|store|poke|set-num|store-num|poke-num|set-give|maybe-set|loop-set|num-set-num)/\w+', 'builds',
-     'a name let binds to (mut t) is written through; the reference has it a (ref T) unless it is written (mut y) (coil-bugs c7octjm4k4m)'),
     ('bodies', r'(let-field|let-dot|letmut-dot)/write-(num|give)/owner', 'builds',
      "a field's owner moves out of a (mut T) parameter and the field is given another: each is dropped once"),
-    ('owners', r'(option|sum)/mutalias/name-(set|setfield)/match', 'builds',
-     'the same of what a match binds in such a name (coil-bugs c7octjm4k4m)'),
     ('owners', r'struct/\w+/struct/match', 'builds',
      "a struct's pattern inside another reads a field that owns nothing, of an owner: it takes nothing, and each is dropped once"),
     ('calls', r'\w+(-\w+)?/(bare|macro|call|sum|and|minus|equal|qualified)/(ptr|ptr-own|array)-written', 'builds',
@@ -78,6 +74,7 @@ BODIES = '''(module g)
 (defn bnum [(T Num)] [(b (ref (Box T)))] (-> i64) (num (p/field b v)))
 (defn poke [T] [(t (mut T)) (u T)] (-> i64) (do (set! t u) 0))
 (defn same [T] [(t T)] (-> T) t)
+(defn lend [T] [(t (mut T))] (-> (mut T)) (mut t))
 (defn one [] (-> (ptr i64)) (let [q (p/alloc-static i64)] (p/store! q 1) q))
 (defn two [] (-> (ptr i64)) (let [q (p/alloc-static i64)] (p/store! q 2) q))
 '''
@@ -121,11 +118,16 @@ BIND = {
     'let-mut': ('(t (mut T))', let('y t'), MUT, '(set! t u)'),
     'letmut-mut': ('(t (mut T))', let('(mut y) t'), MUT, '(set! t u)'),
     'let-alias': ('(t (mut T))', let('y (mut t)'), MUT, '(set! t u)'),
+    'letmut-alias': ('(t (mut T))', let('(mut y) (mut t)'), MUT, '(set! t u)'),
+    'let-lent': ('(t (mut T))', let('y (lend (mut t))'), MUT, '(set! t u)'),
+    'letmut-lent': ('(t (mut T))', let('(mut y) (lend (mut t))'), MUT, '(set! t u)'),
     'let-load': ('(t (mut T))', let('y (load t)'), MUT, '(set! t u)'),
     'letmut-load': ('(t (mut T))', let('(mut y) (load t)'), MUT, '(set! t u)'),
     'let-field': ('(b (mut (Box T)))', let('y (p/field b v)'), BOX_MUT, '(set! (.v b) u)'),
     'let-dot': ('(b (mut (Box T)))', let('y (.v b)'), BOX_MUT, '(set! (.v b) u)'),
     'letmut-dot': ('(b (mut (Box T)))', let('(mut y) (.v b)'), BOX_MUT, '(set! (.v b) u)'),
+    'let-field-alias': ('(b (mut (Box T)))', let('y (mut (.v b))'), BOX_MUT, '(set! (.v b) u)'),
+    'letmut-field-alias': ('(b (mut (Box T)))', let('(mut y) (mut (.v b))'), BOX_MUT, '(set! (.v b) u)'),
     'let-call': ('(t T)', let('y (same t)'), VALUE, None),
     'letmut-call': ('(t T)', let('(mut y) (same t)'), VALUE, None),
     'let-twice': ('(t (mut T))', let('z t y z'), MUT, '(set! t u)'),
@@ -255,6 +257,7 @@ REACH = {
     'take': ('', '(let [(mut o) MADE] MATCH<(take! (mut o))>)'),
     'alias': ('', '(let [o MADE q o] MATCH<q>)'),
     'mutalias': ('', '(let [(mut o) MADE q (mut o)] MATCH<q>)'),
+    'mutname': ('', '(let [(mut o) MADE (mut q) (mut o)] MATCH<q>)'),
     'do': ('', '(let [o MADE] MATCH<(do o)>)'),
 }
 
