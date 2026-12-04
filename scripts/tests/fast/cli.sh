@@ -2388,6 +2388,26 @@ nonnull-cast|a null pointer cast to \(nonnull T\).*safety_checks.coil:@:|(load (
 CASES
   out=$("$T/safety" index 2>&1)
   case "$out" in *"stack trace:"*) ok "safety: a trap prints a stack trace" ;; *) bad "safety: a trap prints a stack trace" "$out" ;; esac
+  # Naming it turns on the library's own checks, and so does coil.safety.operations,
+  # which checks the same operations and leaves the heap as it is.
+  cat > "$T/collection.coil" <<'EOF'
+(module collection)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.args" :as args)
+(import "coil.arraylist" :use *)
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (args/init! argc argv)
+  (let [(mut xs) (ArrayList::new [i64] (malloc-allocator))
+        ys [1 2 3]]
+    (push! (mut xs) 7)
+    (if (= (args/nth 1) "list") (get xs 3) (get ys (+ (len xs) 2)))))
+EOF
+  local module
+  for module in coil.safety coil.safety.operations; do
+    build "$T/collection.coil" "$T/collection" --use $module || return
+    expect_crash 'ArrayList index out of bounds in get' "--use $module: a list checks its index" "$T/collection" list
+    expect_crash 'index out of bounds: index 3, len 3.*collection.coil:10:' "--use $module: an array's index is checked" "$T/collection" array
+  done
 }
 
 # ---------------------------------------------------------------------------

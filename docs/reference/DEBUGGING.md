@@ -116,6 +116,15 @@ collection such as `ArrayList` checks its own invariants too. Importing
 `coil.safety` from source does not: that needs `--debug-checks` or a profile with
 `debug-checks = true`.
 
+Most of what `coil.safety` costs is the debug allocator. `--use coil.safety.operations`,
+in its place, has every check above and leaves the program its own heap, so a double
+free, a write past a block and a leak go unreported.
+
+A host that goes on after a failed check or a panic, such as one that catches the
+SIGABRT of code it compiled with `coil.jit`, can ask `coil.panic` what it was:
+`(last-message)` and `(last-place)`. They are the session's own, so a function compiled
+in the session reads them.
+
 ## Runtime checks: `--debug-checks`
 
 ```text
