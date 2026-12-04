@@ -81,6 +81,7 @@ def steps(quick: bool) -> list[Step]:
         Step("projects", [f"{FAST}/projects.sh"]),
         # The C ABI in both directions, and extern aliases.
         Step("c-abi", [PY, "scripts/tests/c-abi.py"], quick=True),
+        Step("c-abi-shapes", [PY, "scripts/tests/c-abi-shapes.py", "--count", "200"], quick=True),
         # WebAssembly programs run under node.
         Step("wasm", [PY, f"{FAST}/wasm.py"]),
         Step("wasm/quick", [PY, f"{FAST}/wasm.py", "--quick"], quick=True),
