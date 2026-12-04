@@ -2,6 +2,11 @@
 # Differential tests. Each tests/programs/NAME.coil starts with comment lines:
 #   ;; expect: N          the program exits with status N, printing what the
 #                         reference's build prints
+#   ;; ours: N            a reference bug (filed in coil-bugs) not copied: the
+#                         reference refuses it or runs it wrong and is not asked;
+#                         the rewrite's exits with status N, printing the lines
+#                         given, each as
+#   ;; prints: LINE
 #   ;; error: TEXT        checking fails with a diagnostic containing TEXT
 #   ;; build-error: TEXT  building fails so (static assertions run only then)
 #   ;; run-error: TEXT    `run` fails so (both compilers; the rewrite's says TEXT)
@@ -36,6 +41,8 @@ for t in "$root"/compiler-tests/programs/*.coil; do
   name=$(basename "$t" .coil)
   case "$name" in *"$filter"*) ;; *) continue ;; esac
   expect=$(sed -n 's/^;; expect: //p' "$t" | head -1)
+  ours=$(sed -n 's/^;; ours: //p' "$t" | head -1)
+  [ -z "$ours" ] || expect=$ours
   error=$(sed -n 's/^;; error: //p' "$t" | head -1)
   build_error=$(sed -n 's/^;; build-error: //p' "$t" | head -1)
   run_error=$(sed -n 's/^;; run-error: //p' "$t" | head -1)
@@ -47,8 +54,11 @@ for t in "$root"/compiler-tests/programs/*.coil; do
   build_same=$(grep -c '^;; build-same' "$t")
   ok=1; why=""
   if [ -n "$expect" ]; then
-    coil build "$t" -o "$tmp/ref" $ref_flags >"$tmp/ref.log" 2>&1 && "$tmp/ref" >"$tmp/ref.out" 2>&1; got=$?
-    [ "$got" = "$expect" ] || { ok=0; why="reference exited $got"; }
+    if [ -n "$ours" ]; then sed -n 's/^;; prints: //p' "$t" >"$tmp/ref.out"
+    else
+      coil build "$t" -o "$tmp/ref" $ref_flags >"$tmp/ref.log" 2>&1 && "$tmp/ref" >"$tmp/ref.out" 2>&1; got=$?
+      [ "$got" = "$expect" ] || { ok=0; why="reference exited $got"; }
+    fi
     for backend in native llvm partitions; do
       [ $ok = 1 ] || break
       lane="--backend $backend"; [ $backend = partitions ] && lane="--backend llvm --release"
