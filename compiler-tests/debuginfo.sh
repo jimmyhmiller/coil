@@ -65,5 +65,17 @@ for p in $programs; do
     fi
   done
 done
+# LLVM's, at -O0: the prologue ends where the body begins, not on the
+# function's own line before its arguments are stored (coil-bugs chg5u0l53qz).
+if [ $# -eq 0 ]; then
+  p=$here/compiler-tests/debuginfo/llvm/arguments.coil
+  if ! "$cap" "$rewrite" build "$p" --backend llvm -O0 -g -o "$work/llvm" > "$work/llvm.log" 2>&1; then
+    echo "FAIL llvm/arguments: $(head -1 "$work/llvm.log")"; fail=$((fail+1))
+  else
+    rows "$work/llvm" > "$work/llvm.rows"
+    if grep -q '^_arguments.seen prologue .*arguments.coil 5 3$' "$work/llvm.rows"; then echo "ok   llvm/arguments"; pass=$((pass+1))
+    else echo "FAIL llvm/arguments: $(grep '^_arguments.seen prologue' "$work/llvm.rows")"; fail=$((fail+1)); fi
+  fi
+fi
 echo "debuginfo: $pass passed, $fail failed"
 [ $fail -eq 0 ]

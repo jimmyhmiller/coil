@@ -741,6 +741,24 @@ dispatch() {
     handed_in_order|written_twice|safety_prelude|checker_reports|refutable_default|comptime_resend|deferred_top|comptime_redefined|comptime_overflow|dependents_parity|dependents_cast|tail_calls_told|trait_given_back|bound_declared_again|literals_named|warnings_kept|compile_time_only|accepted_kept|env_texts_allocated|check_error_again|abort_then_overflow|impl_given_back|trait_declared_again|type_ref_written|struct_declared_again|sum_declared_again|edits_kept|reclaimed_names|given_back_dotted|impl_methods_modeled|monomorphs_reported|hoisted_again|hoisted_let_go|comptime_cell|variant_moved|outlives_code|code_given_back|compiles_ended|exit_list_kept|reclaim_chain|host_text_freed|cancelled_place|relayout_given_back|modules_in_text|static_storage|instances_listed|type_ids|settled_layers|rejected_instances|forms_doubled|edited_while_running|monomorphs_listed|exits_registered|exits_at_end|cancelled_deep|comptime_left|ended_inside|large_frames|pointer_tails|cancelled_early|sent_again|decisions_kept|chosen_methods|body_mended|compiled_within|numbered_alike|compiles_refused|texts_held|cancelled_in_turn|compiled_at_once|declared_by_calls|declared_for_others|comptime_divides) own_one $1 ;;
     *) run_one $1 ;;
   esac
+  # A state is as large as the program that saved it, over a GB of one with the
+  # compiler in it from its source, and a dozen at once filled the disk.
+  local saved
+  case $1 in
+    adopted_state) saved="adopted/adopted.state adopted/other.state" ;;
+    namespace_file) saved=ns-app.state ;;
+    project_namespace_file) saved=nsp-app.state ;;
+    given_back_sources) saved=gb-app.state ;;
+    adopted_panic) saved=ap-app.state ;;
+    state_elf) saved=elf-app.state ;;
+    adopted_bytes) saved="ab-app.state ab-app.other" ;;
+    adopted_reading) saved=ar-app.state ;;
+    exact_tails) saved=exact-tails/app.state ;;
+    held_files) saved=held-app.state ;;
+    adopted_rings) saved=rings-app.state ;;
+    *) saved="" ;;
+  esac
+  for s in $saved; do rm -f "$work/$s"; done
 }
 export -f dispatch
 echo "$names" | tr ' ' '\n' | xargs -P "$jobs" -I{} bash -c 'dispatch {}' | sort > "$work/summary"
