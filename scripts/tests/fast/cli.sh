@@ -1583,6 +1583,22 @@ EOF
     "$COIL" check "$T/ximport/src/main.coil" --target wasm64-unknown-unknown
   expect_rc 0 "an import a macro chose between (--target x86_64 Linux)" \
     "$COIL" emit-obj "$T/ximport/src/main.coil" --target x86_64-unknown-linux-gnu -o "$T/ximport.o"
+  # x86-64 reaches its frame by 32-bit distances: one over 2 GB is said at the
+  # function, at either level, where the encoder panicked.
+  cat > "$T/xframe.coil" <<'EOF'
+(module xframe)
+(import "coil.primitive" :as primitive)
+(defn big [(n i64)] (-> i64)
+  (let [(mut a) (primitive/zeroed (array i64 300000000))]
+    (store! (primitive/index a n) 3)
+    (load (primitive/index a n))))
+(defn main [] (-> i64) (big 1))
+EOF
+  local xlevel
+  for xlevel in -O0 -O2; do
+    expect_rc_out 1 "'xframe.big' has 2400000008 bytes of locals" "a frame over 2 GB is an error for x86_64 ($xlevel)" \
+      "$COIL" emit-obj "$T/xframe.coil" --backend native $xlevel --target x86_64-unknown-linux-gnu -o "$T/xframe.o"
+  done
   if [ "$HOST_OS" = Darwin ]; then
     local out rc kind
     # comptime code runs in the compiler, so it is compiled for this machine
