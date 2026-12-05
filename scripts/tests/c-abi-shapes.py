@@ -39,6 +39,7 @@ SHAPES = [
     (["f64", "f64", "f64", "f64"], 16), (["u64", "u8"], 0), (["f64", "f32"], 0), (["f32", "f32"], 0), (["u32", "f32"], 8),
     (["v2u64"], 0), (["v4f32"], 0), (["v4u32"], 0), (["v2f64"], 0), (["v2f32"], 0), (["v2f32", "v2f32"], 0), (["v2f32", "u64"], 0),
     (["v2u64", "v2u64"], 0), (["v4f32", "u64"], 0),
+    (["f64", "f64"], 32), (["u64", "u8"], 32), (["f64", "u64"], 64), (["u64", "u64", "u64", "u64", "u64"], 128),
 ]
 
 
@@ -169,7 +170,9 @@ def made_in_coil(result: str) -> str:
 def program(cases: list[tuple[list[str], str]]) -> tuple[str, str, list[int], list[str]]:
     """The C file, the Coil file, what each call must give, and what each call is."""
     c_types, coil_types = declarations()
-    c = ["#include <stdint.h>", "#include <stdarg.h>", c_types]
+    c = ["#include <stdint.h>", "#include <stdarg.h>", c_types,
+         # The asm hides from the compiler that the address is of something aligned.
+         'static uint64_t misplaced(const void *at, uint64_t align) { __asm__("" : "+r"(at)); return (uintptr_t)at % align; }']
     coil = ["(module abi_shapes)", '(import "coil.cc" :as cc)', '(import "coil.layout" :as layout)', '(import "coil.primitive" :as p)', coil_types]
     folds = [(f"S{n}", str(n), field_leaves(n, "r")) for n in range(len(SHAPES))] + [(v, v, lane_places("r", v)) for v in VECTORS]
     for t, name, places in folds:
@@ -190,7 +193,9 @@ def program(cases: list[tuple[list[str], str]]) -> tuple[str, str, list[int], li
         fold = "fold" + (result[1:] if result[0] == "S" else result)
         # C's function, and C's caller of Coil's.
         done = f"return {in_c(result, [f'((h >> {k}) & 127)' for k in range(scalars(result))])};" if whole else "return h;"
-        body = " ".join(f"h = h * 31 + (uint64_t){p};" for p in places)
+        # A struct that says what it is aligned to is there, wherever it was passed.
+        body = " ".join(f"h += misplaced(&a{i}, {SHAPES[int(t[1:])][1]});" for i, t in enumerate(types) if t[0] == "S" and SHAPES[int(t[1:])][1])
+        body += " " + " ".join(f"h = h * 31 + (uint64_t){p};" for p in places)
         c.append(f"{spelled(result)} take{n}({params}) {{ uint64_t h = 0; {body} {done} }}")
         call = f"f({', '.join(in_c(t, vs) for t, vs in zip(types, values))})"
         c.append(f"uint64_t give{n}({spelled(result)} (*f)({params})) {{ return {f'{fold}({call})' if whole else call}; }}")
@@ -246,7 +251,7 @@ def main() -> int:
         (work / "shapes.coil").write_text(coil)
         c_target = ["-target", args.target] if args.target else []
         subprocess.run([cc, *c_target, "-O1", "-w", "-c", "shapes.c", "-o", "shapes.o"], cwd=work, check=True)
-        for backend in args.backend or (["llvm"] if args.target else [None, "llvm"]):
+        for backend in args.backend or (["llvm"] if args.target else [None, "llvm", "native"]):
             for flags in (["-O0"], ["-O0", "--no-debug"], ["--release"]):
                 label = f"{backend or 'default'} {' '.join(flags)}"
                 exe = work / "shapes"
