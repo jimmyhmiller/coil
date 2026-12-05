@@ -1274,6 +1274,8 @@ closing a.txt
   or a part of one, that holds nothing -- whose value was moved, or made with
   `(let [x (uninit [T])] …)` -- and it holds a value once the call returns. A
   variable made with `uninit` is not read, nor dropped, until it is given one.
+  It is storage for as long as its `let` lasts. After that its room in the frame
+  is another such variable's, so a pointer to it must not be kept.
 - `(mut x)` and `(ref x)` lend x without giving it up, so they can't fill a
   parameter that takes an owner by value. Pass `x` to move it, or `(clone x)`.
 - A generic parameter is an owner exactly when its instance is: `(o (Option T))`
