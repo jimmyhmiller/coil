@@ -342,18 +342,18 @@ export -f adopted_reading
 # tail-calls says, once a checker asks (exact-tail-calls!), and its state says
 # so; built without, its state says that too. At -O0 every jump is said.
 exact_tails() {
-  local out=$work/results/exact_tails dir=$work/exact-tails how level uses answer status=0
+  local out=$work/results/exact_tails dir=$work/exact-tails how level uses answer moved status=0
   mkdir -p "$dir"
   cp "$here/compiler-tests/jit/exact_tails.coil" "$dir/exact_tails.coil"
   cp "$here/compiler-tests/jit/exact_tails_lib.coil" "$dir/exact-tails-lib.coil"
   for how in "exact --release" "plain --release" "plain -O0"; do
     level=${how#* }; uses=""; answer=${how% *}
     if [ "$answer" = exact ]; then uses="--use exact-tails-lib"; fi
-    if [ "$level" = -O0 ]; then answer=exact; fi
+    if [ "$level" = -O0 ]; then answer=exact; moved=kept; else moved=moved; fi
     if ! (cd "$dir" && COIL_NAMESPACE_ROOTS=. CAP_MB=6144 CAP_SECONDS=900 "$cap" "$rewrite" build exact_tails.coil -o app --emit-state app.state --quiet $level $uses) > "$out.log" 2>&1; then
       echo "FAIL exact_tails: the program does not build ($how): $(grep -m1 error "$out.log")"; return
     fi
-    CAP_SECONDS=600 "$cap" "$dir/app" "$dir/app.state" "$answer" >> "$out.log" 2>&1 || status=$?
+    CAP_SECONDS=600 "$cap" "$dir/app" "$dir/app.state" "$answer" "$moved" >> "$out.log" 2>&1 || status=$?
     if [ $status -ne 0 ]; then echo "FAIL exact_tails: $how: exit $status: $(grep -m1 -A1 step "$out.log" | tr '\n' ' ' | cut -c1-160)"; return; fi
   done
   echo "ok   exact_tails"
