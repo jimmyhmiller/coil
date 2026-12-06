@@ -3,6 +3,7 @@ nREPL, and asked for readings and heaps through the two pipes loom.memory answer
 from __future__ import annotations
 
 import importlib.util
+import bisect
 import os
 import re
 import shutil
@@ -408,7 +409,7 @@ class Subject:
                 m = re.match(r"(VM_ALLOC|ALLOC|FREE) +(0x[0-9a-f]+)-(0x[0-9a-f]+)", line)
                 if not m or " | " not in line:
                     continue
-                frames = [re.sub(r"^.*0x[0-9a-f]+ \([^)]*\) ", "", f.strip()).split("  ")[0] for f in line.split(" | ")]
+                frames = [self.jit_name(f) or re.sub(r"^.*0x[0-9a-f]+ \([^)]*\) ", "", f.strip()).split("  ")[0] for f in line.split(" | ")]
                 # when the runtime is all there is, it is who asked
                 asked = [f for f in frames if f and not skip.match(f)] or [f for f in frames if f and not re.match(NOT_MAKERS, f)] or frames
                 who = " < ".join(reversed(asked[-3:]))
@@ -423,6 +424,37 @@ class Subject:
                         else:
                             out[at] = (had[0], who)
         return out
+
+    def jit_name(self, frame: str) -> str:
+        """The symbol of the JIT code at FRAME's address, if it is code the process loaded (it was started with COIL_PERF_MAP, and the JIT
+        wrote each function it loaded to /tmp/perf-<pid>.map: declarative/rt/jit.coil), as "jit NAME"; else "". Macros' and the program's
+        code have no other name malloc_history knows."""
+        if "???" not in frame:
+            return ""
+        found = re.findall(r"0x[0-9a-f]+", frame)
+        if not found:
+            return ""
+        at = int(found[0], 16)
+        path = Path(f"/tmp/perf-{self.process.pid}.map")
+        if not path.exists():
+            return ""
+        size = path.stat().st_size
+        if getattr(self, "perf_read", -1) != size:
+            spans = []
+            for line in path.read_text(errors="replace").splitlines():
+                parts = line.split(" ", 2)
+                if len(parts) == 3:
+                    spans.append((int(parts[0], 16), int(parts[1], 16), parts[2]))
+            spans.sort(key=lambda x: x[0])
+            self.perf_spans, self.perf_starts, self.perf_read = spans, [x[0] for x in spans], size
+        # the function that starts last at or before AT and reaches past it; of two at one start (code loaded again where code was let
+        # go), the later line, which sort keeps after the other
+        i = bisect.bisect_right(self.perf_starts, at) - 1
+        for j in range(i, max(i - 64, -1), -1):
+            start, length, name = self.perf_spans[j]
+            if at < start + length:
+                return f"jit {name}"
+        return ""
 
     def stop(self) -> None:
         if self.client is not None:
