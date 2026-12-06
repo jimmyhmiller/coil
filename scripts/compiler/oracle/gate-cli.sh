@@ -322,6 +322,91 @@ expect_out "1 passed; 0 failed" "coil test runs the tests when an imported modul
   bash -c 'cd "$1" && "$2" test lib_test.coil' _ "$T/mainimport" "$COIL"
 expect_rc 3 "an imported module's main is an ordinary function (lib/main)" \
   bash -c 'cd "$1" && "$2" run entry.coil >/dev/null' _ "$T/mainimport" "$COIL"
+
+# A Coil --lib archive keeps its private copy of the stdlib, functions AND their
+# static cells, internal; the cells used to be exported and collided with the
+# program's own (15 duplicate symbols under -force_load).
+mkdir -p "$T/libdup"
+printf '(module libdup-lib)\n(defn lib-hello [] (-> i64) (println "from lib") 7)\n(export-c [lib-hello :as "libdup_hello"])\n' > "$T/libdup/lib.coil"
+printf '(module libdup-app)\n(extern libdup_hello :cc c [] (-> i64))\n(defn main [] (-> i64) (println "app {}" (libdup_hello)) 0)\n' > "$T/libdup/app.coil"
+"$COIL" build "$T/libdup/lib.coil" --lib -o "$T/libdup/liblib.a" >/dev/null 2>&1
+libdup_out=$("$COIL" build "$T/libdup/app.coil" -o "$T/libdup/app" --link-flag "-Wl,-force_load,$T/libdup/liblib.a" 2>&1)
+case "$libdup_out" in
+  *"duplicate symbol"*) bad "a Coil --lib archive links into a Coil program without duplicate stdlib statics" "$libdup_out" ;;
+  *) ok "a Coil --lib archive links into a Coil program without duplicate stdlib statics" ;;
+esac
+expect_out "app 7" "the program and the archive each run their own stdlib copy" "$T/libdup/app"
+
+# A transform that rebuilds forms keeps their source locations: with coil.arc.auto
+# active, each unused import is reported at its own line.
+printf '(module arcloc)\n(import "coil.lint.unused" :as u)\n(import "coil.arc.auto" :as aa)\n(import "coil.time" :as t)\n(import "coil.json" :as j)\n(defn main [] (-> i64) 0)\n' > "$T/arcloc.coil"
+arcloc_out=$("$COIL" check "$T/arcloc.coil" 2>&1)
+case "$arcloc_out" in
+  *"arcloc.coil:4:1"*"arcloc.coil:5:1"*) ok "rebuilt forms keep their own source locations" ;;
+  *) bad "rebuilt forms keep their own source locations" "$arcloc_out" ;;
+esac
+
+# A command run from inside a workspace member's directory compiles that member
+# inside its workspace: its namespace and the other members resolve.
+mkdir -p "$T/wsm/pkgs/alpha/src" "$T/wsm/pkgs/beta/src"
+printf '[workspace]\nname = "wsm"\nmembers = ["pkgs/*"]\n' > "$T/wsm/Coil.toml"
+printf '[package]\nname = "alpha"\n' > "$T/wsm/pkgs/alpha/Coil.toml"
+printf '[package]\nname = "beta"\nentry = "src/main.coil"\n' > "$T/wsm/pkgs/beta/Coil.toml"
+printf '(module wsm.alpha.core)\n(defn seven [] (-> i64) 7)\n' > "$T/wsm/pkgs/alpha/src/core.coil"
+printf '(module wsm.beta.main)\n(import "wsm.alpha.core" :as core)\n(defn main [] (-> i64) (core/seven))\n' > "$T/wsm/pkgs/beta/src/main.coil"
+expect_rc 0 "checking a file from inside a workspace member resolves the other members" \
+  bash -c 'cd "$1" && "$2" check src/main.coil' _ "$T/wsm/pkgs/beta" "$COIL"
+
+# A failed assertion or property is a test verdict, not a crash.
+printf '(module verdict)\n(import "coil.prop" :use *)\n(deftest bad (assert-eq 1 2))\n(defprop always-false [(x i64)] false)\n' > "$T/verdict_test.coil"
+verdict_out=$("$COIL" test "$T/verdict_test.coil" 2>&1)
+case "$verdict_out" in
+  *"signal"*) bad "a failed assertion or property is reported without a signal" "$verdict_out" ;;
+  *"test bad ... FAILED"*"FAILED after 1 case "*) ok "a failed assertion or property is reported without a signal" ;;
+  *) bad "a failed assertion or property is reported without a signal" "$verdict_out" ;;
+esac
+
+# `coil test DIR` with no Coil.toml runs every *_test.coil under the directory.
+mkdir -p "$T/testdir/t/nested"
+printf '(module td-a)\n(deftest one (assert-eq 1 1))\n' > "$T/testdir/t/a_test.coil"
+printf '(module td-b)\n(deftest two (assert-eq 2 2))\n' > "$T/testdir/t/nested/b_test.coil"
+expect_out "2 test files: 2 passed, 0 failed" "coil test DIR outside a project runs the directory's tests" \
+  bash -c 'cd "$1" && "$2" test t' _ "$T/testdir" "$COIL"
+
+# A library package (no entry, no src/main.coil) checks its modules and tests and
+# has no program to build.
+mkdir -p "$T/libpkg/src" "$T/libpkg/tests"
+printf '[package]\nname = "libpkg"\n' > "$T/libpkg/Coil.toml"
+printf '(module libpkg.core)\n(defn twice [(x i64)] (-> i64) (* 2 x))\n' > "$T/libpkg/src/core.coil"
+printf '(module libpkg.orphan)\n(defn broken [] (-> i64) (no-such-function))\n' > "$T/libpkg/src/orphan.coil"
+printf '(module libpkg.core-test)\n(import "libpkg.core" :as c)\n(deftest t (assert-eq (c/twice 2) 4))\n' > "$T/libpkg/tests/core_test.coil"
+expect_out "no-such-function" "library check covers modules no test imports" \
+  bash -c 'cd "$1" && "$2" check' _ "$T/libpkg" "$COIL"
+rm "$T/libpkg/src/orphan.coil"
+expect_rc 0 "library check passes once its modules are clean" bash -c 'cd "$1" && "$2" check' _ "$T/libpkg" "$COIL"
+expect_out "is a library package" "building a library package says there is nothing to link" \
+  bash -c 'cd "$1" && "$2" build' _ "$T/libpkg" "$COIL"
+
+# `lint --fix` runs only the requested checkers: a checker module that lives in the
+# project's source roots but is not in [lint] rules does not run.
+mkdir -p "$T/lintscope/src" "$T/lintscope/tools"
+printf '[package]\nname = "lintscope"\nsource-roots = ["src", "tools"]\n' > "$T/lintscope/Coil.toml"
+printf '(module lintscope.main)\n(defn main [] (-> i64) 0)\n' > "$T/lintscope/src/main.coil"
+printf '(module lintscope.noisy)\n(import "coil.primitive" :as primitive)\n(defn noisy [(ms Code)] (-> Code) (primitive/warn (get ms 0) "UNREQUESTED CHECKER RAN") `0)\n(checker noisy)\n' > "$T/lintscope/tools/noisy.coil"
+lintscope_out=$(cd "$T/lintscope" && "$COIL" lint --fix 2>&1)
+case "$lintscope_out" in
+  *"UNREQUESTED CHECKER RAN"*) bad "lint --fix runs only requested checkers" "$lintscope_out" ;;
+  *) ok "lint --fix runs only requested checkers" ;;
+esac
+
+# manual-box migration also recognizes the modern `set!` initialization.
+printf '(module mbset)\n(import "coil.alloc" :as alloc :use [create unwrap-ptr malloc-allocator])\n(defstruct P [(x i64)])\n(defn make [] (-> (ptr P))\n  (let [p (unwrap-ptr [P] (create [P] (malloc-allocator)))]\n    (set! p (P :x 1))\n    p))\n(defn main [] (-> i64) (.x (make)))\n' > "$T/mbset.coil"
+"$COIL" lint "$T/mbset.coil" --fix >/dev/null 2>&1
+mbset=$(cat "$T/mbset.coil")
+case "$mbset" in
+  *"box!"*) case "$mbset" in *"unwrap-ptr [P]"*) bad "manual-box rewrites a set!-initialized create" "$mbset" ;; *) ok "manual-box rewrites a set!-initialized create" ;; esac ;;
+  *) bad "manual-box rewrites a set!-initialized create" "$mbset" ;;
+esac
 rm -rf "$T/default-build"
 mkdir -p "$T/default-build"
 ( cd "$T/default-build" && "$COIL" build "$T/seven.coil" >/dev/null 2>&1 )
