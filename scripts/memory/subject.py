@@ -465,3 +465,4 @@ class Subject:
             self.process.kill()
             self.process.wait()
             self.said.close()
+            shutil.copy(self.work / "said", Path(tempfile.gettempdir()) / f"names-said-{self.process.pid}.txt")

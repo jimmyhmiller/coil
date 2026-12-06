@@ -95,7 +95,7 @@ class Makers:
         self.lost, self.dead, self.kept, self.edits = {}, {}, [], edits
         # what malloc keeps may come late: as many edits as were looked at. The others are made by each of them
         early, last = (warm, warm + edits) if kept else (4, 16)
-        subject.start(more={"MallocStackLogging": "full", "COIL_PERF_MAP": "1"})
+        subject.start(more={"MallocStackLogging": "full", "COIL_PERF_MAP": "1", "COIL_TRACE_NAMES": "1"})
         try:
             for i in range(early):
                 subject.edit(i)
