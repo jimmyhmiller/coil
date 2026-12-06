@@ -1,6 +1,1812 @@
-;;; Not ported yet.
+;;; The private nightly release, and the triage that hands a failed nightly to the
+;;; autofix agent. The nightly workflows run these; each is a tool, not a check:
+;;;
+;;;   package-toolchain --output DIR --commit SHA --sequence N [--compiler PATH]
+;;;       [--published-at TIME] [--signing-identity ID] [--notary-profile PROFILE]
+;;;     Install the compiler into a fresh tree, archive it deterministically as
+;;;     DIR/coil-TARGET.tar.gz, and describe it in DIR/TARGET.json (also printed).
+;;;   plan-nightly --base-url URL --audience AUD --commit SHA [--channel NAME]
+;;;     The release identity of a commit, and whether Gatekeeper wants it built, as
+;;;     `key=value` lines for $GITHUB_OUTPUT.
+;;;   publish-nightly --base-url URL --audience AUD --input DIR [--channel NAME]
+;;;     Publish the packaged targets in DIR as one Gatekeeper transaction.
+;;;   gatekeeper --base-url URL --audience AUD METHOD PATH [BODY]
+;;;     One authenticated Gatekeeper call; prints the JSON answer.
+;;;   nightly-triage --run-id ID --max-attempts N --logs-dir DIR [--force true|false]
+;;;     Decide whether a failed nightly goes to the autofix agent, fetch its failed
+;;;     jobs' logs, and write the decision to $GITHUB_OUTPUT.
+;;;
+;;; Each does its job and exits 0, or says on standard error why it refused and
+;;; exits 1 (2 for a bad argument). Every request to Gatekeeper carries a freshly
+;;; minted, short-lived GitHub OIDC token, so no long-lived credential exists in the
+;;; workflow. TLS trusts the system's roots, or the bundle SSL_CERT_FILE names.
 (module dev.release)
+(import "coil.alloc" :as alloc)
 (import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :as str :use [StrBuf Rune])
+(import "coil.slice" :use [subslice sort])
+(import "coil.fs" :as fs)
+(import "coil.io" :as io)
+(import "coil.os" :as os)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.json" :as json)
+(import "coil.unicode" :as unicode)
+(import "coil.subprocess" :as sp)
+(import "coil.primitive" :as primitive)
+(import "dev.proc" :as proc :use [cat cat3 num heap])
+(import "dev.build" :as build)
 
 (defn run [(compiler (slice u8)) (args (ArrayList (slice u8)))] (-> i64)
-  (panic "scripts/dev: this command is not ported from Python yet"))
+  (let [command (get args 0)]
+    (cond (= command "package-toolchain") (package-toolchain args)
+          (= command "plan-nightly") (plan-nightly args)
+          (= command "publish-nightly") (publish-nightly args)
+          (= command "gatekeeper") (gatekeeper args)
+          (= command "nightly-triage") (nightly-triage args)
+          :else (panic "dev.release does not serve the command {}" command))))
+
+;; ---- stopping ---------------------------------------------------------------------
+
+(extern exit-process :as "exit" :cc (cc/C) [i32] (-> never))
+
+;;; Stop with MESSAGE on standard error and exit status 1: the tool refuses.
+(defn refuse [(message (slice u8))] (-> never)
+  (eprintln "{}" message)
+  (exit-process 1))
+
+;; ---- options ----------------------------------------------------------------------
+
+;;; A command's options and positional arguments, parsed as argparse parses them.
+(defstruct Options
+  [(names (ArrayList (slice u8)))
+   (values (ArrayList (Option (slice u8))))
+   (positional (ArrayList (slice u8)))])
+
+;;; How a command is called: its name, its usage line, its options and the ones it
+;;; requires, and the names of its positional arguments, of which the first
+;;; POSITIONAL-REQUIRED must be given.
+(defstruct Command
+  [(name (slice u8))
+   (usage (slice u8))
+   ; each a list of names separated by spaces
+   (options (slice u8))
+   (required (slice u8))
+   (positional (slice u8))
+   (positional-required i64)])
+
+;;; The names in TEXT, separated by spaces.
+(defn names-in [(text (slice u8))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] (heap))]
+    (for w (iter (str/split (heap) text " "))
+      (unless (= (len w) 0) (push! (mut out) w) 0))
+    out))
+
+(defn bad-usage [(c Command) (message (slice u8))] (-> never)
+  (eprintln "usage: scripts/dev.sh {} {}" (.name c) (.usage c))
+  (eprintln "{}: error: {}" (.name c) message)
+  (exit-process 2))
+
+;;; Does A look like a negative number, which argparse takes as a value?
+(defn negative-number? [(a (slice u8))] (-> bool)
+  (and (> (len a) 1) (= (get a 0) #\-)
+       (block :digits
+         (for [i 1 (len a)]
+           (let [c (get a i)]
+             (unless (or (and (>= c #\0) (<= c #\9)) (= c #\.)) (return-from :digits false))))
+         true)))
+
+;;; The option KEY names: itself, or the one option it is an unambiguous prefix of.
+(defn resolve-option [(c Command) (key (slice u8))] (-> (Option i64))
+  (let [names (names-in (.options c))
+        (mut exact) -1
+        (mut matches) (ArrayList::new [i64] (heap))]
+    (for [i 0 (len names)]
+      (cond (= (get names i) key) (set! exact i)
+            (str/starts-with (get names i) key) (push! (mut matches) i)
+            :else 0))
+    (cond (>= exact 0) (Some exact)
+          (= (len matches) 1) (Some (get matches 0))
+          (= (len matches) 0) (None)
+          :else (let [(mut could) ""]
+                  (for [m 0 (len matches)]
+                    (set! could (cat3 could (if (= m 0) "" ", ") (get names (get matches m)))))
+                  (bad-usage c (cat3 (cat3 "ambiguous option: " key " could match ") could ""))))))
+
+;;; Parse ARGS (the command name first) for C. `--name value`, `--name=value` and an
+;;; unambiguous prefix of a name all work, and a later value replaces an earlier one.
+(defn parse-options [(c Command) (args (ArrayList (slice u8)))] (-> Options)
+  (let [names (names-in (.options c))
+        wanted (names-in (.positional c))
+        (mut values) (ArrayList::new [(Option (slice u8))] (heap))
+        (mut positional) (ArrayList::new [(slice u8)] (heap))
+        (mut unknown) (ArrayList::new [(slice u8)] (heap))
+        (mut only-positional) false
+        (mut i) 1
+        n (len args)]
+    (for [_ 0 (len names)] (push! (mut values) (None [(slice u8)])))
+    (loop
+      (when (>= i n) (break))
+      (let [a (get args i)]
+        (set! i (+ i 1))
+        (cond (or only-positional (not (str/starts-with a "-")) (= a "-") (negative-number? a))
+                (push! (mut positional) a)
+              (= a "--") (set! only-positional true)
+              (or (= a "-h") (= a "--help"))
+                (do (println "usage: scripts/dev.sh {} {}" (.name c) (.usage c))
+                    (exit-process 0))
+              (str/starts-with a "--")
+                (let [eq (match (find a "=") (Some [at] at) (None [] -1))
+                      key (if (>= eq 0) (subslice a 0 eq) a)]
+                  (match (resolve-option c key)
+                    (None [] (push! (mut unknown) a))
+                    (Some [k]
+                      (if (>= eq 0)
+                          (set! (mut values) k (Some (subslice a (+ eq 1) (len a))))
+                          (if (or (>= i n)
+                                  (and (str/starts-with (get args i) "-")
+                                       (not (negative-number? (get args i)))))
+                              (bad-usage c (cat3 "argument " (get names k) ": expected one argument"))
+                              (do (set! (mut values) k (Some (get args i)))
+                                  (set! i (+ i 1))))))))
+              :else (push! (mut unknown) a))))
+    (let [(mut missing) ""]
+      (for r (iter (names-in (.required c)))
+        (let [given (block :given
+                      (for [k 0 (len names)]
+                        (when (= (get names k) r)
+                          (return-from :given (match (get values k) (Some [_] true) (None [] false)))))
+                      false)]
+          (unless given (set! missing (cat3 missing (if (= (len missing) 0) "" ", ") r)) 0)))
+      (for [p (len positional) (.positional-required c)]
+        (set! missing (cat3 missing (if (= (len missing) 0) "" ", ") (get wanted p))))
+      (unless (= (len missing) 0)
+        (bad-usage c (cat "the following arguments are required: " missing))))
+    (for [p (len wanted) (len positional)] (push! (mut unknown) (get positional p)))
+    (unless (= (len unknown) 0)
+      (let [(mut said) ""]
+        (for [u 0 (len unknown)] (set! said (cat3 said (if (= u 0) "" " ") (get unknown u))))
+        (bad-usage c (cat "unrecognized arguments: " said))))
+    (Options :names names :values values :positional positional)))
+
+;;; The value given for option NAME, if any.
+(defn option [(o Options) (name (slice u8))] (-> (Option (slice u8)))
+  (block :found
+    (for [k 0 (len (.names o))]
+      (when (= (get (.names o) k) name) (return-from :found (get (.values o) k))))
+    (panic "dev.release asked for an option it does not declare: {}" name)))
+
+(defn option-or [(o Options) (name (slice u8)) (default (slice u8))] (-> (slice u8))
+  (match (option o name) (Some [v] v) (None [] default)))
+
+;;; Python's int() of TEXT: optional surrounding whitespace and sign, decimal digits
+;;; with single underscores between them.
+(defn python-int [(text (slice u8))] (-> (Option i64))
+  (let [t (str/trim text)
+        n (len t)
+        negative (and (> n 0) (= (get t 0) #\-))
+        start (if (and (> n 0) (or (= (get t 0) #\-) (= (get t 0) #\+))) 1 0)
+        (mut value) 0
+        (mut digits) 0
+        (mut ok) (> n start)]
+    (for [i start n]
+      (let [c (get t i)]
+        (cond (and (>= c #\0) (<= c #\9))
+                (do (set! value (+ (* value 10) (cast i64 (- c #\0)))) (set! digits (+ digits 1)))
+              (and (= c #\_) (> i start) (< (+ i 1) n)
+                   (!= (get t (- i 1)) #\_) (!= (get t (+ i 1)) #\_))
+                0
+              :else (set! ok false))))
+    (if (and ok (> digits 0) (<= digits 18)) (Some (if negative (- 0 value) value)) (None))))
+
+(defn int-option [(c Command) (o Options) (name (slice u8))] (-> i64)
+  (let [text (option-or o name "")]
+    (match (python-int text)
+      (Some [v] v)
+      (None [] (bad-usage c (cat3 (cat3 "argument " name ": invalid int value: '") text "'"))))))
+
+;; ---- text, as Python writes it ----------------------------------------------------
+
+;;; One UTF-8 scalar: its code point and length, or point -1 and the length of the
+;;; maximal invalid subpart, which Python's decoder treats as one error.
+(defstruct Scalar [(point i64) (size i64)])
+
+(defn scalar-at [(s (slice u8)) (at i64)] (-> Scalar)
+  (let [n (len s)
+        b0 (cast i64 (get s at))]
+    (cond (< b0 0x80) (Scalar :point b0 :size 1)
+          (or (< b0 0xc2) (> b0 0xf4)) (Scalar :point -1 :size 1)
+          :else
+            (let [need (cond (< b0 0xe0) 1 (< b0 0xf0) 2 :else 3)
+                  lo (cond (= b0 0xe0) 0xa0 (= b0 0xf0) 0x90 :else 0x80)
+                  hi (cond (= b0 0xed) 0x9f (= b0 0xf4) 0x8f :else 0xbf)
+                  (mut point) (cond (= need 1) (& b0 0x1f) (= need 2) (& b0 0x0f) :else (& b0 0x07))
+                  (mut k) 1]
+              (block :scalar
+                (loop
+                  (when (> k need) (return-from :scalar (Scalar :point point :size k)))
+                  (when (>= (+ at k) n) (return-from :scalar (Scalar :point -1 :size k)))
+                  (let [c (cast i64 (get s (+ at k)))]
+                    (when (or (< c (if (= k 1) lo 0x80)) (> c (if (= k 1) hi 0xbf)))
+                      (return-from :scalar (Scalar :point -1 :size k)))
+                    (set! point (| (<< point 6) (& c 0x3f)))
+                    (set! k (+ k 1)))))))))
+
+;;; The code points of S as Python decodes bytes with `surrogateescape`: each byte
+;;; of an invalid sequence becomes U+DC80 + byte.
+(defn code-points [(s (slice u8))] (-> (ArrayList i64))
+  (let [(mut out) (ArrayList::new [i64] (heap))
+        (mut at) 0]
+    (loop
+      (when (>= at (len s)) (break))
+      (let [sc (scalar-at s at)]
+        (if (>= (.point sc) 0)
+            (push! (mut out) (.point sc))
+            (for [k 0 (.size sc)] (push! (mut out) (+ 0xdc00 (cast i64 (get s (+ at k)))))))
+        (set! at (+ at (.size sc)))))
+    out))
+
+(defn valid-utf8? [(s (slice u8))] (-> bool)
+  (let [(mut at) 0]
+    (block :valid
+      (loop
+        (when (>= at (len s)) (break))
+        (let [sc (scalar-at s at)]
+          (when (< (.point sc) 0) (return-from :valid false))
+          (set! at (+ at (.size sc)))))
+      true)))
+
+(defn push-utf8! [(b (mut StrBuf)) (cp i64)] (-> i64)
+  (cond (< cp 0x80) (push! (mut b) (cast u8 cp))
+        (< cp 0x800) (do (push! (mut b) (cast u8 (| 0xc0 (>> cp 6))))
+                         (push! (mut b) (cast u8 (| 0x80 (& cp 0x3f)))))
+        (< cp 0x10000) (do (push! (mut b) (cast u8 (| 0xe0 (>> cp 12))))
+                           (push! (mut b) (cast u8 (| 0x80 (& (>> cp 6) 0x3f))))
+                           (push! (mut b) (cast u8 (| 0x80 (& cp 0x3f)))))
+        :else (do (push! (mut b) (cast u8 (| 0xf0 (>> cp 18))))
+                  (push! (mut b) (cast u8 (| 0x80 (& (>> cp 12) 0x3f))))
+                  (push! (mut b) (cast u8 (| 0x80 (& (>> cp 6) 0x3f))))
+                  (push! (mut b) (cast u8 (| 0x80 (& cp 0x3f))))))
+  0)
+
+;;; N in lowercase hexadecimal, at least WIDTH digits.
+(defn hex [(n i64) (width i64)] (-> (slice u8))
+  (let [(mut digits) (StrBuf::new (heap))
+        (mut v) n
+        (mut count) 0]
+    (loop
+      (when (and (= v 0) (>= count width)) (break))
+      (push! (mut digits) (get "0123456789abcdef" (& v 15)))
+      (set! v (>> v 4))
+      (set! count (+ count 1)))
+    (let [backwards (str digits)
+          (mut b) (StrBuf::new (heap))]
+      (for [i 0 (len backwards)] (push! (mut b) (get backwards (- (- (len backwards) 1) i))))
+      (str b))))
+
+;;; BYTES decoded as UTF-8 with Python's "replace": each maximal invalid subpart
+;;; becomes U+FFFD.
+(defn decode-replace [(bytes (slice u8))] (-> (slice u8))
+  (let [(mut b) (StrBuf::new (heap))
+        (mut at) 0]
+    (loop
+      (when (>= at (len bytes)) (break))
+      (let [sc (scalar-at bytes at)]
+        (push-utf8! (mut b) (if (>= (.point sc) 0) (.point sc) 0xfffd))
+        (set! at (+ at (.size sc)))))
+    (str b)))
+
+(defn rune [(cp i64)] (-> Rune) (Rune :value (cast u32 cp)))
+
+;;; Python's str.isspace.
+(defn python-space? [(cp i64)] (-> bool)
+  (or (and (>= cp 0x1c) (<= cp 0x1f))
+      (and (not (and (>= cp 0xd800) (<= cp 0xdfff))) (unicode/whitespace? (rune cp)))))
+
+;;; Python's str.isprintable for one code point: not a control, format, surrogate,
+;;; private-use or unassigned character, nor a separator other than the space.
+(defn python-printable? [(cp i64)] (-> bool)
+  (cond (= cp 0x20) true
+        (and (>= cp 0xd800) (<= cp 0xdfff)) false
+        :else (let [category (unicode/general-category-abbrev (unicode/general-category (rune cp)))]
+                (not (or (= (get category 0) #\C) (= (get category 0) #\Z))))))
+
+;;; TEXT without the leading and trailing whitespace Python's str.strip() removes.
+(defn python-strip [(text (slice u8))] (-> (slice u8))
+  (let [points (code-points text)
+        (mut lo) 0
+        (mut hi) (len points)]
+    (loop (if (and (< lo hi) (python-space? (get points lo))) (set! lo (+ lo 1)) (break)))
+    (loop (if (and (> hi lo) (python-space? (get points (- hi 1)))) (set! hi (- hi 1)) (break)))
+    (let [(mut b) (StrBuf::new (heap))]
+      (for [i lo hi] (push-point! (mut b) (get points i)))
+      (str b))))
+
+;;; Append code point CP, writing an escaped byte (U+DC80..U+DCFF) back as that byte.
+(defn push-point! [(b (mut StrBuf)) (cp i64)] (-> i64)
+  (if (and (>= cp 0xdc80) (<= cp 0xdcff))
+      (push! (mut b) (cast u8 (- cp 0xdc00)))
+      (push-utf8! (mut b) cp)))
+
+;;; The first N code points of TEXT, as Python's TEXT[:N].
+(defn python-prefix [(text (slice u8)) (n i64)] (-> (slice u8))
+  (let [points (code-points text)
+        (mut b) (StrBuf::new (heap))
+        k (if (< n (len points)) n (len points))]
+    (for [i 0 k] (push-point! (mut b) (get points i)))
+    (str b)))
+
+;;; TEXT as Python's repr() writes a str.
+(defn python-repr [(text (slice u8))] (-> (slice u8))
+  (let [points (code-points text)
+        quote (if (and (proc/contains? text "'") (not (proc/contains? text "\""))) (: 34 u8) (: 39 u8))
+        (mut b) (StrBuf::new (heap))]
+    (push! (mut b) quote)
+    (for cp (iter points)
+      (cond (or (= cp (cast i64 quote)) (= cp 0x5c)) (do (push! (mut b) #\\) (push! (mut b) (cast u8 cp)))
+            (= cp 0x09) (push-str! (mut b) "\\t")
+            (= cp 0x0a) (push-str! (mut b) "\\n")
+            (= cp 0x0d) (push-str! (mut b) "\\r")
+            (or (< cp 0x20) (= cp 0x7f)) (push-str! (mut b) (cat "\\x" (hex cp 2)))
+            (< cp 0x7f) (push! (mut b) (cast u8 cp))
+            (python-printable? cp) (push-utf8! (mut b) cp)
+            (<= cp 0xff) (push-str! (mut b) (cat "\\x" (hex cp 2)))
+            (<= cp 0xffff) (push-str! (mut b) (cat "\\u" (hex cp 4)))
+            :else (push-str! (mut b) (cat "\\U" (hex cp 8)))))
+    (push! (mut b) quote)
+    (str b)))
+
+;;; BYTES as Python's repr() writes a bytes object.
+(defn python-bytes-repr [(bytes (slice u8))] (-> (slice u8))
+  (let [quote (if (and (proc/contains? bytes "'") (not (proc/contains? bytes "\""))) (: 34 u8) (: 39 u8))
+        (mut b) (StrBuf::new (heap))]
+    (push! (mut b) #\b)
+    (push! (mut b) quote)
+    (for c (iter bytes)
+      (cond (or (= c quote) (= c #\\)) (do (push! (mut b) #\\) (push! (mut b) c))
+            (= c #\tab) (push-str! (mut b) "\\t")
+            (= c #\newline) (push-str! (mut b) "\\n")
+            (= c (: 13 u8)) (push-str! (mut b) "\\r")
+            (or (< c (: 32 u8)) (>= c (: 127 u8))) (push-str! (mut b) (cat "\\x" (hex (cast i64 c) 2)))
+            :else (push! (mut b) c)))
+    (push! (mut b) quote)
+    (str b)))
+
+;;; TEXT as a JSON string, as Python's json.dumps writes it: ASCII only.
+(defn push-json-string! [(b (mut StrBuf)) (text (slice u8))] (-> i64)
+  (push! (mut b) #\")
+  (for cp (iter (code-points text))
+    (cond (= cp 0x22) (push-str! (mut b) "\\\"")
+          (= cp 0x5c) (push-str! (mut b) "\\\\")
+          (= cp 0x0a) (push-str! (mut b) "\\n")
+          (= cp 0x0d) (push-str! (mut b) "\\r")
+          (= cp 0x09) (push-str! (mut b) "\\t")
+          (= cp 0x08) (push-str! (mut b) "\\b")
+          (= cp 0x0c) (push-str! (mut b) "\\f")
+          (and (>= cp 0x20) (< cp 0x7f)) (push! (mut b) (cast u8 cp))
+          (< cp 0x10000) (push-str! (mut b) (cat "\\u" (hex cp 4)))
+          :else (let [v (- cp 0x10000)]
+                  (push-str! (mut b) (cat "\\u" (hex (+ 0xd800 (>> v 10)) 4)))
+                  (push-str! (mut b) (cat "\\u" (hex (+ 0xdc00 (& v 0x3ff)) 4))))))
+  (push! (mut b) #\")
+  0)
+
+(defn json-string [(text (slice u8))] (-> (slice u8))
+  (let [(mut b) (StrBuf::new (heap))]
+    (push-json-string! (mut b) text)
+    (str b)))
+
+;;; TEXT encoded as urllib.parse.quote_plus encodes a query value.
+(defn quote-plus [(text (slice u8))] (-> (slice u8))
+  (let [(mut b) (StrBuf::new (heap))]
+    (for c (iter text)
+      (cond (or (and (>= c #\a) (<= c #\z)) (and (>= c #\A) (<= c #\Z)) (and (>= c #\0) (<= c #\9))
+                (= c #\_) (= c #\.) (= c #\-) (= c #\~))
+              (push! (mut b) c)
+            (= c #\space) (push! (mut b) #\+)
+            :else (do (push! (mut b) #\%)
+                      (push-str! (mut b) (upper (hex (cast i64 c) 2))))))
+    (str b)))
+
+(defn upper [(text (slice u8))] (-> (slice u8))
+  (let [(mut b) (StrBuf::new (heap))]
+    (for c (iter text) (push! (mut b) (if (and (>= c #\a) (<= c #\z)) (- c (: 32 u8)) c)))
+    (str b)))
+
+(defn lower [(text (slice u8))] (-> (slice u8))
+  (let [(mut b) (StrBuf::new (heap))]
+    (for c (iter text) (push! (mut b) (if (and (>= c #\A) (<= c #\Z)) (+ c (: 32 u8)) c)))
+    (str b)))
+
+;; ---- numbers, as Python writes them -----------------------------------------------
+
+(extern strtod :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f64))
+(extern snprintf :cc (cc/C) [(ptr i8) u64 (ptr i8) ...] (-> i32))
+
+(defn parse-float [(text (slice u8))] (-> f64)
+  (strtod (str/to-cstr (heap) text) (cast (ptr (ptr i8)) 0)))
+
+;;; The shortest decimal digits that read back as X (positive and finite), and the
+;;; power of ten of the first: X = 0.D1D2… × 10^(EXPONENT+1).
+(defstruct Digits [(digits (slice u8)) (exponent i64)])
+
+(defn shortest-digits [(x f64)] (-> Digits)
+  (let [buf (match (alloc/alloc [u8] (heap) 64) (Some [b] b) (None [] (panic "out of memory")))
+        out (cast (ptr i8) (data buf))]
+    (block :found
+      (for [precision 0 17]
+        (snprintf out 64 c"%.*e" (cast i32 precision) x)
+        (when (= (strtod out (cast (ptr (ptr i8)) 0)) x)
+          (let [text (str/from-cstr out)
+                e (match (find text "e") (Some [at] at) (None [] (panic "snprintf wrote no exponent: {}" text)))
+                (mut digits) (StrBuf::new (heap))]
+            (for [i 0 e] (unless (= (get text i) #\.) (push! (mut digits) (get text i)) 0))
+            (let [all (str digits)
+                  (mut end) (len all)]
+              (loop (if (and (> end 1) (= (get all (- end 1)) #\0)) (set! end (- end 1)) (break)))
+              (return-from :found
+                (Digits :digits (subslice all 0 end)
+                        :exponent (match (python-int (subslice text (+ e 1) (len text)))
+                                    (Some [v] v)
+                                    (None [] (panic "snprintf wrote a bad exponent: {}" text)))))))))
+      (panic "no 17-digit form of a double reads back as itself"))))
+
+;;; The float written as TEXT, as Python's float repr writes it, with INFINITY for
+;;; an infinite value (json.dumps writes "Infinity", repr writes "inf").
+(defn python-float [(text (slice u8)) (infinity (slice u8))] (-> (slice u8))
+  (let [x (parse-float text)
+        negative (or (< x 0.0) (and (= x 0.0) (str/starts-with text "-")))
+        sign (if negative "-" "")
+        magnitude (if (< x 0.0) (- 0.0 x) x)]
+    (cond (= magnitude 0.0) (cat sign "0.0")
+          (> magnitude 1.7976931348623157e308) (cat sign infinity)
+          :else
+            (let [d (shortest-digits magnitude)
+                  digits (.digits d)
+                  n (len digits)
+                  point (+ (.exponent d) 1)]
+              (cat sign
+                   (cond (or (<= point -4) (> point 16))
+                           (cat3 (cat (subslice digits 0 1) (if (> n 1) (cat "." (subslice digits 1 n)) ""))
+                                 (if (< (.exponent d) 0) "e-" "e+")
+                                 (let [e (if (< (.exponent d) 0) (- 0 (.exponent d)) (.exponent d))]
+                                   (if (< e 10) (cat "0" (num e)) (num e))))
+                         (<= point 0) (cat3 "0." (zeros (- 0 point)) digits)
+                         (>= point n) (cat3 digits (zeros (- point n)) ".0")
+                         :else (cat3 (subslice digits 0 point) "." (subslice digits point n))))))))
+
+(defn zeros [(n i64)] (-> (slice u8))
+  (let [(mut b) (StrBuf::new (heap))]
+    (for [_ 0 n] (push! (mut b) #\0))
+    (str b)))
+
+;;; A JSON number's TEXT as Python writes the value it parses to: an integer as
+;;; itself, anything with a fraction or exponent as a float.
+(defn python-number [(text (slice u8)) (infinity (slice u8))] (-> (slice u8))
+  (if (or (proc/contains? text ".") (proc/contains? text "e") (proc/contains? text "E"))
+      (python-float text infinity)
+      (if (= text "-0") "0" text)))
+
+;; ---- JSON -------------------------------------------------------------------------
+
+;;; A parsed JSON document and one value in it.
+(defstruct Value [(doc json/Doc) (at i64)])
+
+(defn parse-json [(text (slice u8)) (what (slice u8))] (-> Value)
+  (match (json/parse (heap) text)
+    (Ok [d] (Value :doc d :at 0))
+    (Err [e] (refuse (cat3 (cat3 what " is not JSON (error " (num (json/error-code e)))
+                           (cat3 " at byte " (num (json/error-offset e)) ")")
+                           "")))))
+
+(defn token-of [(v Value)] (-> json/Token) (json/token (.doc v) (.at v)))
+
+(defn string? [(v Value)] (-> bool) (json/is-string? (token-of v)))
+
+(defn object? [(v Value)] (-> bool) (json/is-object? (token-of v)))
+
+(defn child-count [(v Value)] (-> i64) (json/child-count (json/token (.doc v) (.at v))))
+
+(defn decoded [(d json/Doc) (at i64)] (-> (slice u8))
+  (match (json/string-decode (heap) d (json/token d at))
+    (Ok [s] s)
+    (Err [_] (refuse "a JSON string holds an unpaired surrogate"))))
+
+;;; The string V holds.
+(defn text-of [(v Value)] (-> (slice u8)) (decoded (.doc v) (.at v)))
+
+;;; Member KEY of object V (the last, when the key repeats, as Python keeps it).
+(defn member [(v Value) (key (slice u8))] (-> (Option Value))
+  (let [(mut found) -1]
+    (for [n 0 (child-count v)]
+      (when (= (decoded (.doc v) (json/object-key (.doc v) (.at v) n)) key)
+        (set! found (json/object-value (.doc v) (.at v) n))
+        0))
+    (if (>= found 0) (Some (Value :doc (.doc v) :at found)) (None))))
+
+;;; V[KEY], which must exist: WHAT names V when it does not.
+(defn need [(v Value) (key (slice u8)) (what (slice u8))] (-> Value)
+  (unless (object? v) (refuse (cat what " is not a JSON object")))
+  (match (member v key)
+    (Some [m] m)
+    (None [] (refuse (cat3 (cat3 what " has no " (python-repr key)) "" "")))))
+
+;;; V[KEY] as a string, which it must be.
+(defn need-text [(v Value) (key (slice u8)) (what (slice u8))] (-> (slice u8))
+  (let [m (need v key what)]
+    (unless (string? m)
+      (refuse (cat3 (cat3 what "[" (python-repr key)) "] is not a string: " (python-repr-value m))))
+    (text-of m)))
+
+(defn nth [(v Value) (n i64)] (-> Value)
+  (Value :doc (.doc v) :at (json/array-nth (.doc v) (.at v) n)))
+
+;;; Does V hold the string TEXT? (False for any other kind, as Python's == is.)
+(defn text-is? [(v Value) (text (slice u8))] (-> bool)
+  (and (string? v) (= (text-of v) text)))
+
+;;; One object member: its key and value.
+(defstruct Entry [(key (slice u8)) (value i64)])
+
+(defn entry-cmp [(x Entry) (y Entry)] (-> i64) (str/cmp (.key x) (.key y)))
+
+;;; The members of object V as a Python dict holds them: in the order keys first
+;;; appear, each with its last value.
+(defn entries [(v Value)] (-> (ArrayList Entry))
+  (let [(mut out) (ArrayList::new [Entry] (heap))]
+    (for [n 0 (child-count v)]
+      (let [key (decoded (.doc v) (json/object-key (.doc v) (.at v) n))
+            value (json/object-value (.doc v) (.at v) n)
+            seen (block :seen
+                   (for [k 0 (len out)]
+                     (when (= (.key (get out k)) key) (return-from :seen k)))
+                   -1)]
+        (if (>= seen 0)
+            (set! (mut out) seen (Entry :key key :value value))
+            (push! (mut out) (Entry :key key :value value)))))
+    out))
+
+;;; Append V as Python's json.dumps writes it, with SORTED as sort_keys.
+(defn dump! [(b (mut StrBuf)) (v Value) (sorted bool)] (-> i64)
+  (let [t (token-of v)]
+    (cond (json/is-null? t) (push-str! (mut b) "null")
+          (json/is-bool? t) (push-str! (mut b) (if (json/bool t) "true" "false"))
+          (json/is-number? t) (push-str! (mut b) (python-number (json/number-text (.doc v) t) "Infinity"))
+          (json/is-string? t) (push-json-string! (mut b) (text-of v))
+          (json/is-array? t)
+            (do (push! (mut b) #\[)
+                (for [n 0 (child-count v)]
+                  (when (> n 0) (push-str! (mut b) ", ") 0)
+                  (dump! (mut b) (nth v n) sorted))
+                (push! (mut b) #\]))
+          :else
+            (let [members (entries v)]
+              (when sorted (sort (slice::new (.data members) (len members)) (fnptr-of entry-cmp)) 0)
+              (push! (mut b) #\{)
+              (for [n 0 (len members)]
+                (when (> n 0) (push-str! (mut b) ", ") 0)
+                (push-json-string! (mut b) (.key (get members n)))
+                (push-str! (mut b) ": ")
+                (dump! (mut b) (Value :doc (.doc v) :at (.value (get members n))) sorted))
+              (push! (mut b) #\})))
+    0))
+
+(defn dumps [(v Value) (sorted bool)] (-> (slice u8))
+  (let [(mut b) (StrBuf::new (heap))]
+    (dump! (mut b) v sorted)
+    (str b)))
+
+;;; V as Python's repr() writes the value json.loads makes of it.
+(defn python-repr-value [(v Value)] (-> (slice u8))
+  (let [t (token-of v)]
+    (cond (json/is-null? t) "None"
+          (json/is-bool? t) (if (json/bool t) "True" "False")
+          (json/is-number? t) (python-number (json/number-text (.doc v) t) "inf")
+          (json/is-string? t) (python-repr (text-of v))
+          (json/is-array? t)
+            (let [(mut b) (StrBuf::new (heap))]
+              (push! (mut b) #\[)
+              (for [n 0 (child-count v)]
+                (when (> n 0) (push-str! (mut b) ", ") 0)
+                (push-str! (mut b) (python-repr-value (nth v n))))
+              (push! (mut b) #\])
+              (str b))
+          :else
+            (let [(mut b) (StrBuf::new (heap))
+                  members (entries v)]
+              (push! (mut b) #\{)
+              (for [n 0 (len members)]
+                (when (> n 0) (push-str! (mut b) ", ") 0)
+                (push-str! (mut b) (python-repr (.key (get members n))))
+                (push-str! (mut b) ": ")
+                (push-str! (mut b) (python-repr-value (Value :doc (.doc v) :at (.value (get members n))))))
+              (push! (mut b) #\})
+              (str b)))))
+
+;;; V as an f-string writes it: a string as itself, anything else as its repr.
+(defn python-str-value [(v Value)] (-> (slice u8))
+  (if (string? v) (text-of v) (python-repr-value v)))
+
+;;; A list of strings as Python's repr() writes it.
+(defn python-repr-list [(items (ArrayList (slice u8)))] (-> (slice u8))
+  (let [(mut b) (StrBuf::new (heap))]
+    (push! (mut b) #\[)
+    (for [i 0 (len items)]
+      (when (> i 0) (push-str! (mut b) ", ") 0)
+      (push-str! (mut b) (python-repr (get items i))))
+    (push! (mut b) #\])
+    (str b)))
+
+;; ---- time -------------------------------------------------------------------------
+
+(defn pad [(n i64) (width i64)] (-> (slice u8))
+  (let [digits (num n)]
+    (if (< (len digits) width) (cat (zeros (- width (len digits))) digits) digits)))
+
+;;; SECONDS since the epoch as UTC "YYYY-MM-DDTHH:MM:SS".
+(defn utc-text [(seconds i64)] (-> (slice u8))
+  (let [days (if (>= seconds 0) (/ seconds 86400) (- (/ (+ seconds 1) 86400) 1))
+        rest (- seconds (* days 86400))
+        ; days to a civil date: Howard Hinnant's days_from_civil, inverted
+        z (+ days 719468)
+        era (/ (if (>= z 0) z (- z 146096)) 146097)
+        doe (- z (* era 146097))
+        yoe (/ (- (+ (- doe (/ doe 1460)) (/ doe 36524)) (/ doe 146096)) 365)
+        doy (- doe (- (+ (* 365 yoe) (/ yoe 4)) (/ yoe 100)))
+        mp (/ (+ (* 5 doy) 2) 153)
+        day (+ (- doy (/ (+ (* 153 mp) 2) 5)) 1)
+        month (if (< mp 10) (+ mp 3) (- mp 9))
+        year (+ (+ yoe (* era 400)) (if (<= month 2) 1 0))]
+    (cat3 (cat3 (pad year 4) "-" (pad month 2))
+          (cat3 "-" (pad day 2) "T")
+          (cat3 (cat3 (pad (/ rest 3600) 2) ":" (pad (% (/ rest 60) 60) 2))
+                ":" (pad (% rest 60) 2)))))
+
+;;; Now, as `datetime.now(timezone.utc).isoformat()` with "Z" for "+00:00".
+(defn now-iso [] (-> (slice u8))
+  (match (time/wall-now)
+    (Err [_] (refuse "the wall clock cannot be read"))
+    (Ok [t] (let [micros (/ (.nsec t) 1000)]
+              (cat3 (utc-text (.sec t)) (if (= micros 0) "" (cat "." (pad micros 6))) "Z")))))
+
+;; ---- files ------------------------------------------------------------------------
+
+(extern lstat :cc (cc/C) [(ptr i8) (ptr u8)] (-> i32))
+
+;;; What lstat says of a path, for the hosts a release is built on: Darwin on arm64
+;;; and Linux on x86_64 (and Linux on arm64, where developers run this tool).
+(defstruct Status [(mode i64) (links i64) (device i64) (inode i64) (size i64)])
+
+(defn stat-word [(base (ptr u8)) (offset i64) (width i64)] (-> i64)
+  (case width
+    2 (cast i64 (load (cast (ptr u16) (index base offset))))
+    4 (cast i64 (load (cast (ptr u32) (index base offset))))
+    (load (cast (ptr i64) (index base offset)))))
+
+;;; `(read-status BASE)`: the Status in the `struct stat` at BASE, read at this
+;;; target's offsets and widths.
+(defn read-status [(base Code)] (-> Code)
+  (match (target-os)
+    (Darwin [] `(Status :mode (stat-word ~base 4 2) :links (stat-word ~base 6 2)
+                        :device (stat-word ~base 0 4) :inode (stat-word ~base 8 8)
+                        :size (stat-word ~base 96 8)))
+    (Linux [] (match (target-arch)
+                (X86_64 [] `(Status :mode (stat-word ~base 24 4) :links (stat-word ~base 16 8)
+                                    :device (stat-word ~base 0 8) :inode (stat-word ~base 8 8)
+                                    :size (stat-word ~base 48 8)))
+                (Aarch64 [] `(Status :mode (stat-word ~base 16 4) :links (stat-word ~base 20 4)
+                                     :device (stat-word ~base 0 8) :inode (stat-word ~base 8 8)
+                                     :size (stat-word ~base 48 8)))
+                (_ `(panic "dev.release reads file metadata only on Darwin and on Linux for x86_64 or arm64"))))
+    (_ `(panic "dev.release reads file metadata only on Darwin and on Linux for x86_64 or arm64"))))
+
+;;; The status of PATH itself (a link is not followed), or None when it has none.
+(defn status [(path (slice u8))] (-> (Option Status))
+  (let [buf (match (alloc/alloc [u8] (heap) 256) (Some [b] b) (None [] (panic "out of memory")))
+        base (data buf)]
+    (if (!= (lstat (str/to-cstr (heap) path) base) 0)
+        (None)
+        (Some (read-status base)))))
+
+(const S-IFMT 0o170000)
+(const S-IFDIR 0o040000)
+(const S-IFREG 0o100000)
+(const S-IFLNK 0o120000)
+
+(defn file-type [(s Status)] (-> i64) (& (.mode s) S-IFMT))
+
+(defn env-value [(name (slice u8))] (-> (Option (slice u8)))
+  (let [value (os/getenv (str/to-cstr (heap) name))]
+    (if (= (cast i64 value) 0) (None) (Some (str/from-cstr value)))))
+
+;;; At most the first N bytes of BYTES.
+(defn head [(bytes (slice u8)) (n i64)] (-> (slice u8))
+  (if (> (len bytes) n) (subslice bytes 0 n) bytes))
+
+(defn read-bytes [(path (slice u8))] (-> (slice u8))
+  (match (fs/read-file (heap) path)
+    (Ok [b] b)
+    (Err [_] (refuse (cat "cannot read " path)))))
+
+(defn write-bytes! [(path (slice u8)) (bytes (slice u8))] (-> i64)
+  (match (fs/write-file (heap) path bytes)
+    (Ok [_] 0)
+    (Err [_] (refuse (cat "cannot write " path)))))
+
+;;; Append TEXT to the file at PATH, creating it.
+(defn append! [(path (slice u8)) (text (slice u8))] (-> i64)
+  (match (fs/open-file (heap) path (| fs/O_WRONLY fs/O_CREAT fs/O_APPEND) 438)
+    (Err [_] (refuse (cat "cannot open " path)))
+    (Ok [f] (let [fd (cast i32 (.fd f))
+                  (mut at) 0]
+              (loop
+                (when (>= at (len text)) (break))
+                (let [wrote (cast i64 (io/write fd (cast (ptr i8) (index (data text) at))
+                                                (cast isize (- (len text) at))))]
+                  (when (<= wrote 0) (refuse (cat "cannot write " path)))
+                  (set! at (+ at wrote))))
+              (os/close fd)
+              0))))
+
+;;; Make directory PATH and any missing parents.
+(defn make-dirs! [(path (slice u8))] (-> i64)
+  (let [(mut at) 1]
+    (loop
+      (when (> at (len path)) (break))
+      (when (or (= at (len path)) (= (get path at) #\/))
+        (let [prefix (subslice path 0 at)]
+          (unless (proc/file? prefix)
+            (match (fs/create-dir (heap) prefix 511)
+              (Ok [_] 0)
+              (Err [_] (unless (proc/file? prefix) (refuse (cat "cannot create " prefix)) 0)))
+            0)))
+      (set! at (+ at 1)))
+    0))
+
+;;; PATH from the working directory, when it is relative.
+(defn absolute [(path (slice u8))] (-> (slice u8))
+  (if (str/starts-with path "/") path (cat3 (proc/cwd) "/" path)))
+
+;;; PATH as Python's pathlib writes it: no empty or "." components.
+(defn normalize [(path (slice u8))] (-> (slice u8))
+  (let [(mut b) (StrBuf::new (heap))
+        absolute (str/starts-with path "/")]
+    (when absolute (push! (mut b) #\/) 0)
+    (for part (iter (str/split (heap) path "/"))
+      (unless (or (= (len part) 0) (= part "."))
+        (unless (or (= (len (str b)) 0) (= (str b) "/")) (push! (mut b) #\/) 0)
+        (push-str! (mut b) part)
+        0))
+    (if (= (len (str b)) 0) "." (str b))))
+
+;;; DIRECTORY / NAME, as pathlib joins them (an absolute NAME replaces DIRECTORY).
+(defn join [(directory (slice u8)) (name (slice u8))] (-> (slice u8))
+  (normalize (if (str/starts-with name "/") name (cat3 directory "/" name))))
+
+;;; Every path under ROOT, relative to it, sorted as strings.
+(defn tree-paths [(root (slice u8))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] (heap))]
+    (walk! root "" (mut out))
+    (sort (slice::new (.data out) (len out)) (fnptr-of proc/name-cmp))
+    out))
+
+(defn walk! [(root (slice u8)) (relative (slice u8)) (out (mut (ArrayList (slice u8))))] (-> i64)
+  (let [directory (if (= (len relative) 0) root (cat3 root "/" relative))]
+    (match (fs/Directory::list (heap) directory)
+      (Err [_] (refuse (cat "cannot list " directory)))
+      (Ok [names]
+        (for name (iter names)
+          (let [path (if (= (len relative) 0) name (cat3 relative "/" name))]
+            (push! (mut out) path)
+            (match (status (cat3 root "/" path))
+              (Some [s] (when (= (file-type s) S-IFDIR) (walk! root path (mut out)) 0))
+              (None [] 0))))))
+    0))
+
+;;; Remove PATH and everything under it, if it exists.
+(defn remove-tree! [(path (slice u8))] (-> i64)
+  (let [(mut argv) (ArrayList::new [(slice u8)] (heap))]
+    (push! (mut argv) "-rf")
+    (push! (mut argv) path)
+    (proc/run "rm" (slice::new (.data argv) (len argv)) "" 600)
+    0))
+
+;;; Run PROGRAM with ARGS and this tool's standard streams; refuse when it fails.
+(defn run-checked! [(program (slice u8)) (args (ArrayList (slice u8)))] (-> i64)
+  (let [(mut child) (zeroed sp/Child)]
+    (match (sp/Child::spawn-with-options (heap) (mut child) program (slice::new (.data args) (len args))
+                                         (sp/inherit-stdio) (sp/inherit-stdio) (sp/inherit-stdio)
+                                         (sp/SpawnOptions::new))
+      (Err [_] (refuse (cat "cannot run " program)))
+      (Ok [_]
+        (match (sp/Child::wait (mut child))
+          (Ok [(sp/Exited [0])] 0)
+          (Ok [(sp/Exited [code])] (refuse (cat3 (cat3 "`" program "` exited ") (num code) "")))
+          (Ok [(sp/Signaled [signal])] (refuse (cat3 (cat3 "`" program "` died of signal ") (num signal) "")))
+          (Err [_] (refuse (cat "cannot wait for " program))))))))
+
+(defn words [(items (slice (slice u8)))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] (heap))]
+    (for w (iter items) (push! (mut out) w))
+    out))
+
+;; ---- SHA-256 ----------------------------------------------------------------------
+
+;;; A file read a megabyte at a time.
+(defstruct Chunks [(fd i32) (path (slice u8)) (buffer (slice u8))])
+
+(defn open-chunks [(path (slice u8))] (-> Chunks)
+  (match (fs/open-file (heap) path fs/O_RDONLY 0)
+    (Err [_] (refuse (cat "cannot read " path)))
+    (Ok [f] (Chunks :fd (cast i32 (.fd f)) :path path
+                    :buffer (match (alloc/alloc [u8] (heap) 1048576) (Some [b] b) (None [] (panic "out of memory")))))))
+
+;;; The next piece of the file, empty at its end. It is valid until the next call.
+(defn next-chunk! [(c (mut Chunks))] (-> (slice u8))
+  (let [got (cast i64 (io/read (.fd c) (cast (ptr i8) (data (.buffer c))) (cast isize (len (.buffer c)))))]
+    (when (< got 0) (refuse (cat "cannot read " (.path c))))
+    (subslice (.buffer c) 0 got)))
+
+(defn close-chunks! [(c (mut Chunks))] (-> i64)
+  (os/close (.fd c))
+  (alloc/free (heap) (.buffer c))
+  0)
+
+;;; SHA-256 (FIPS 180-4), fed a piece at a time. Written here rather than taken
+;;; from the compiler's own: this tool must build with the seed compiler, which knows
+;;; nothing of the checkout's compiler modules.
+(defstruct Sha256 [(h (array u32 8)) (block (array u8 64)) (used i64) (total i64)])
+
+(def SHA256-K
+  [(: 0x428a2f98 u32) 0x71374491 0xb5c0fbcf 0xe9b5dba5 0x3956c25b 0x59f111f1 0x923f82a4 0xab1c5ed5
+   0xd807aa98 0x12835b01 0x243185be 0x550c7dc3 0x72be5d74 0x80deb1fe 0x9bdc06a7 0xc19bf174
+   0xe49b69c1 0xefbe4786 0x0fc19dc6 0x240ca1cc 0x2de92c6f 0x4a7484aa 0x5cb0a9dc 0x76f988da
+   0x983e5152 0xa831c66d 0xb00327c8 0xbf597fc7 0xc6e00bf3 0xd5a79147 0x06ca6351 0x14292967
+   0x27b70a85 0x2e1b2138 0x4d2c6dfc 0x53380d13 0x650a7354 0x766a0abb 0x81c2c92e 0x92722c85
+   0xa2bfe8a1 0xa81a664b 0xc24b8b70 0xc76c51a3 0xd192e819 0xd6990624 0xf40e3585 0x106aa070
+   0x19a4c116 0x1e376c08 0x2748774c 0x34b0bcb5 0x391c0cb3 0x4ed8aa4a 0x5b9cca4f 0x682e6ff3
+   0x748f82ee 0x78a5636f 0x84c87814 0x8cc70208 0x90befffa 0xa4506ceb 0xbef9a3f7 0xc67178f2])
+
+(defn sha256-new [] (-> Sha256)
+  (let [(mut s) (zeroed Sha256)]
+    (set! (.h s) [(: 0x6a09e667 u32) 0xbb67ae85 0x3c6ef372 0xa54ff53a
+                  0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19])
+    s))
+
+(defn rotr [(x u32) (n u32)] (-> u32)
+  (| (>> x n) (<< x (- (: 32 u32) n))))
+
+;;; Mix the full 64-byte block into the state.
+(defn sha256-block! [(s (mut Sha256))] (-> i64)
+  (let [(mut w) (zeroed (array u32 64))
+        (mut v) (.h s)]
+    (for [i 0 16]
+      (set! (index w i)
+            (| (<< (cast u32 (get (.block s) (* 4 i))) (: 24 u32))
+               (<< (cast u32 (get (.block s) (+ (* 4 i) 1))) (: 16 u32))
+               (<< (cast u32 (get (.block s) (+ (* 4 i) 2))) (: 8 u32))
+               (cast u32 (get (.block s) (+ (* 4 i) 3))))))
+    (for [i 16 64]
+      (let [a (get w (- i 15))
+            b (get w (- i 2))
+            s0 (^ (rotr a 7) (rotr a 18) (>> a (: 3 u32)))
+            s1 (^ (rotr b 17) (rotr b 19) (>> b (: 10 u32)))]
+        (set! (index w i) (primitive/iadd (primitive/iadd (get w (- i 16)) s0)
+                                          (primitive/iadd (get w (- i 7)) s1)))))
+    (for [i 0 64]
+      (let [a (get v 0) b (get v 1) c (get v 2) d (get v 3)
+            e (get v 4) f (get v 5) g (get v 6) h (get v 7)
+            t1 (primitive/iadd (primitive/iadd h (^ (rotr e 6) (rotr e 11) (rotr e 25)))
+                               (primitive/iadd (^ (& e f) (& (^ e (: 0xffffffff u32)) g))
+                                               (primitive/iadd (get SHA256-K i) (get w i))))
+            t2 (primitive/iadd (^ (rotr a 2) (rotr a 13) (rotr a 22))
+                               (^ (& a b) (& a c) (& b c)))]
+        (set! v [(primitive/iadd t1 t2) a b c (primitive/iadd d t1) e f g])))
+    (for [i 0 8] (set! (index (cast (ptr u32) (field s h)) i) (primitive/iadd (get (.h s) i) (get v i))))
+    0))
+
+(defn sha256-update! [(s (mut Sha256)) (bytes (slice u8))] (-> i64)
+  (for b (iter bytes)
+    (set! (index (cast (ptr u8) (field s block)) (.used s)) b)
+    (set! (.used s) (+ (.used s) 1))
+    (when (= (.used s) 64) (sha256-block! (mut s)) (set! (.used s) 0) 0))
+  (set! (.total s) (+ (.total s) (len bytes)))
+  0)
+
+;;; The digest, in lowercase hexadecimal.
+(defn sha256-finish [(s (mut Sha256))] (-> (slice u8))
+  (let [bits (* (.total s) 8)
+        (mut tail) (StrBuf::new (heap))
+        (mut out) (StrBuf::new (heap))]
+    (push! (mut tail) (: 0x80 u8))
+    (loop (when (= (% (+ (.used s) (len tail)) 64) 56) (break)) (push! (mut tail) (: 0 u8)))
+    (for i (range 0 8) (push! (mut tail) (cast u8 (& (>> bits (* 8 (- 7 i))) 0xff))))
+    (sha256-update! (mut s) (str tail))
+    (for word (iter (.h s)) (push-str! (mut out) (hex (cast i64 word) 8)))
+    (str out)))
+
+;;; The SHA-256 and size of the file at PATH, read a piece at a time.
+(defstruct FileDigest [(sha256 (slice u8)) (size i64)])
+
+(defn file-digest [(path (slice u8))] (-> FileDigest)
+  (let [(mut state) (sha256-new)
+        (mut c) (open-chunks path)
+        (mut size) 0]
+    (loop
+      (let [chunk (next-chunk! (mut c))]
+        (when (= (len chunk) 0) (break))
+        (sha256-update! (mut state) chunk)
+        (set! size (+ size (len chunk)))))
+    (close-chunks! (mut c))
+    (FileDigest :sha256 (sha256-finish (mut state)) :size size)))
+
+;; ---- gzip -------------------------------------------------------------------------
+;; DEFLATE is zlib's, linked by this package's Coil.toml (`[link] libs = ["z"]`).
+
+;;; zlib's `z_stream`, as laid out on LP64 targets.
+(defstruct ZStream
+  [(next-in (ptr u8)) (avail-in u32) (total-in u64)
+   (next-out (ptr u8)) (avail-out u32) (total-out u64)
+   (msg (ptr i8)) (state (ptr i8))
+   (zalloc (ptr i8)) (zfree (ptr i8)) (opaque (ptr i8))
+   (data-type i32) (adler u64) (reserved u64)])
+
+(extern zlibVersion :cc (cc/C) [] (-> (ptr i8)))
+(extern deflateInit2_ :cc (cc/C) [(ptr ZStream) i32 i32 i32 i32 i32 (ptr i8) i32] (-> i32))
+(extern deflate :cc (cc/C) [(ptr ZStream) i32] (-> i32))
+(extern deflateEnd :cc (cc/C) [(ptr ZStream)] (-> i32))
+(extern crc32 :cc (cc/C) [u64 (ptr u8) u32] (-> u64))
+
+(const Z-NO-FLUSH 0)
+(const Z-FINISH 4)
+(const Z-STREAM-END 1)
+(const Z-OK 0)
+(const Z-BUF-ERROR -5)
+
+;;; A gzip member being written, as Python's GzipFile(filename="", compresslevel=9,
+;;; mtime=…) writes one: a raw DEFLATE stream between a ten-byte header and the
+;;; CRC-32 and length of what went in.
+(defstruct Gzip
+  [(z (ptr ZStream))
+   (out (ArrayList u8))
+   (buffer (slice u8))
+   (crc u64)
+   (size u64)])
+
+(defn gzip-open [(z (ptr ZStream)) (mtime i64)] (-> Gzip)
+  (set! z (zeroed ZStream))
+  (unless (= (deflateInit2_ z 9 8 -15 8 0 (zlibVersion) (cast i32 (sizeof ZStream))) Z-OK)
+    (refuse "zlib could not start a DEFLATE stream"))
+  (let [(mut out) (ArrayList::new [u8] (heap))]
+    (for b (iter [(: 0x1f u8) 0x8b 8 0]) (push! (mut out) b))
+    (for i (range 0 4) (push! (mut out) (cast u8 (& (>> mtime (* 8 i)) 0xff))))
+    (push! (mut out) (: 2 u8))
+    (push! (mut out) (: 255 u8))
+    (Gzip :z z :out out
+          :buffer (match (alloc/alloc [u8] (heap) 65536) (Some [b] b) (None [] (panic "out of memory")))
+          :crc 0 :size 0)))
+
+;;; Run DEFLATE over what is pending with FLUSH, collecting its output, until it
+;;; has nothing more to say.
+(defn gzip-pump! [(g (mut Gzip)) (flush i32)] (-> i64)
+  (let [z (.z g)
+        buffer (.buffer g)]
+    (loop
+      (set! (.next-out z) (data buffer))
+      (set! (.avail-out z) (cast u32 (len buffer)))
+      (let [status (deflate z flush)
+            produced (- (len buffer) (cast i64 (.avail-out z)))]
+        (when (and (!= status Z-OK) (!= status Z-STREAM-END) (!= status Z-BUF-ERROR))
+          (refuse (cat "zlib failed to compress, status " (num (cast i64 status)))))
+        (extend! (mut (.out g)) (data buffer) produced)
+        (when (= status Z-STREAM-END) (break))
+        (when (and (!= flush Z-FINISH) (= (.avail-in z) 0) (!= (.avail-out z) 0)) (break))))
+    0))
+
+(defn gzip-write! [(g (mut Gzip)) (bytes (slice u8))] (-> i64)
+  (let [(mut at) 0
+        n (len bytes)]
+    (loop
+      (when (>= at n) (break))
+      (let [chunk (if (> (- n at) 1073741824) 1073741824 (- n at))
+            start (index (data bytes) at)]
+        (set! (.crc g) (crc32 (.crc g) start (cast u32 chunk)))
+        (set! (.next-in (.z g)) start)
+        (set! (.avail-in (.z g)) (cast u32 chunk))
+        (gzip-pump! (mut g) Z-NO-FLUSH)
+        (set! at (+ at chunk))))
+    (set! (.size g) (+ (.size g) (cast u64 n)))
+    0))
+
+;;; Finish the member; its bytes.
+(defn gzip-close! [(g (mut Gzip))] (-> (slice u8))
+  (set! (.next-in (.z g)) (cast (ptr u8) 0))
+  (set! (.avail-in (.z g)) (: 0 u32))
+  (gzip-pump! (mut g) Z-FINISH)
+  (deflateEnd (.z g))
+  (for i (range 0 4) (push! (mut (.out g)) (cast u8 (& (>> (.crc g) (cast u64 (* 8 i))) (: 0xff u64)))))
+  (for i (range 0 4) (push! (mut (.out g)) (cast u8 (& (>> (.size g) (cast u64 (* 8 i))) (: 0xff u64)))))
+  (slice::new (.data (.out g)) (len (.out g))))
+
+;; ---- tar --------------------------------------------------------------------------
+;; The archive is what Python's tarfile writes in its default (pax) format: ustar
+;; headers, and a pax extended header before any member whose name is not ASCII or
+;; is longer than 100 characters, or whose size or time a ustar field cannot hold.
+
+(const BLOCK 512)
+(const RECORD 10240)
+
+(defn zero-bytes [(n i64)] (-> (slice u8))
+  (let [b (match (alloc/alloc [u8] (heap) n) (Some [b] b) (None [] (panic "out of memory")))]
+    (for [i 0 n] (set! b i (: 0 u8)))
+    b))
+
+;;; Copy TEXT into HEADER at AT, at most WIDTH bytes of it.
+(defn put! [(header (slice u8)) (at i64) (text (slice u8)) (width i64)] (-> i64)
+  (let [n (if (< (len text) width) (len text) width)]
+    (for [i 0 n] (set! header (+ at i) (get text i)))
+    0))
+
+;;; N as a ustar number field of WIDTH bytes: octal digits and a NUL.
+(defn octal [(n i64) (width i64)] (-> (slice u8))
+  (let [(mut digits) (StrBuf::new (heap))
+        (mut v) n]
+    (for [_ 0 (- width 1)]
+      (push! (mut digits) (get "01234567" (& v 7)))
+      (set! v (>> v 3)))
+    (let [backwards (str digits)
+          (mut b) (StrBuf::new (heap))]
+      (for [i 0 (len backwards)] (push! (mut b) (get backwards (- (- (len backwards) 1) i))))
+      (push! (mut b) (: 0 u8))
+      (str b))))
+
+;;; NAME for an ASCII header field: each character that is not ASCII becomes "?".
+(defn ascii-replace [(name (slice u8))] (-> (slice u8))
+  (let [(mut b) (StrBuf::new (heap))]
+    (for cp (iter (code-points name)) (push! (mut b) (if (< cp 0x80) (cast u8 cp) #\?)))
+    (str b)))
+
+;;; One ustar header block.
+(defn ustar-header [(name (slice u8)) (mode i64) (size i64) (mtime i64) (type u8)] (-> (slice u8))
+  (let [h (zero-bytes BLOCK)]
+    (put! h 0 (ascii-replace name) 100)
+    (put! h 100 (octal mode 8) 8)
+    (put! h 108 (octal 0 8) 8)
+    (put! h 116 (octal 0 8) 8)
+    (put! h 124 (octal size 12) 12)
+    (put! h 136 (octal mtime 12) 12)
+    (put! h 148 "        " 8)
+    (set! h 156 type)
+    (put! h 257 "ustar\x0;00" 8)
+    (let [(mut sum) 0]
+      (for [i 0 BLOCK] (set! sum (+ sum (cast i64 (get h i)))))
+      (put! h 148 (octal sum 7) 7))
+    h))
+
+(const OCTAL-LIMIT-12 0o100000000000)
+
+;;; A Python pax record: "LENGTH KEY=VALUE\n", LENGTH counting itself.
+(defn pax-record [(key (slice u8)) (value (slice u8))] (-> (slice u8))
+  (let [base (+ (+ (len key) (len value)) 3)
+        (mut n) 0
+        (mut p) 0]
+    (loop
+      (set! n (+ base (len (num p))))
+      (when (= n p) (break))
+      (set! p n))
+    (cat3 (cat3 (num p) " " key) "=" (cat value "\n"))))
+
+;;; Every block of one member's headers: a pax header first when it needs one.
+(defn member-header [(name (slice u8)) (mode i64) (size i64) (mtime i64) (type u8)] (-> (slice u8))
+  (let [ascii (block :ascii
+                (for c (iter name) (when (>= c (: 128 u8)) (return-from :ascii false)))
+                true)
+        long-path (or (not ascii) (> (len (code-points name)) 100))
+        big (or (< size 0) (>= size OCTAL-LIMIT-12))
+        old (or (< mtime 0) (>= mtime OCTAL-LIMIT-12))
+        (mut records) "" ]
+    (when (and long-path (not (valid-utf8? name)))
+      (set! records (cat records "21 hdrcharset=BINARY\n")))
+    (when long-path (set! records (cat records (pax-record "path" name))))
+    (when big (set! records (cat records (pax-record "size" (num size)))))
+    (when old (set! records (cat records (pax-record "mtime" (num mtime)))))
+    (let [header (ustar-header name mode (if big 0 size) (if old 0 mtime) type)]
+      (if (= (len records) 0)
+          header
+          (cat3 (ustar-header "././@PaxHeader" 0 (len records) 0 #\x)
+                (padded records)
+                header)))))
+
+;;; BYTES followed by NULs to the next block boundary.
+(defn padded [(bytes (slice u8))] (-> (slice u8))
+  (let [over (% (len bytes) BLOCK)]
+    (if (= over 0) bytes (cat bytes (zero-bytes (- BLOCK over))))))
+
+;;; Archive the tree at ROOT into G: every path in sorted order, owned by root, with
+;;; time MTIME, a directory 0755 and a file 0755 or 0644 by its owner's execute
+;;; bit. A symbolic link, a second link to a file already archived, or anything
+;;; other than a file or directory is refused.
+(defn add-tree! [(g (mut Gzip)) (root (slice u8)) (mtime i64)] (-> i64)
+  (let [(mut written) 0
+        (mut inodes) (ArrayList::new [Status] (heap))]
+    (for name (iter (tree-paths root))
+      (let [path (cat3 root "/" name)
+            s (match (status path) (Some [s] s) (None [] (refuse (cat "cannot stat " path))))
+            type (file-type s)]
+        (when (= type S-IFLNK) (refuse (cat "release tree must not contain symlinks: " name)))
+        (let [hard-link (and (= type S-IFREG) (> (.links s) 1)
+                             (block :seen
+                               (for seen (iter inodes)
+                                 (when (and (= (.device seen) (.device s)) (= (.inode seen) (.inode s)))
+                                   (return-from :seen true)))
+                               false))]
+          (when (and (= type S-IFREG) (> (.links s) 1) (not hard-link)) (push! (mut inodes) s) 0)
+          (cond (= type S-IFDIR)
+                  (let [header (member-header (cat name "/") 0o755 0 mtime #\5)]
+                    (gzip-write! (mut g) header)
+                    (set! written (+ written (len header))))
+                (and (= type S-IFREG) (not hard-link))
+                  (let [header (member-header name (if (= (& (.mode s) 0o100) 0) 0o644 0o755)
+                                              (.size s) mtime #\0)
+                        (mut c) (open-chunks path)
+                        (mut copied) 0]
+                    (gzip-write! (mut g) header)
+                    (loop
+                      (let [chunk (next-chunk! (mut c))]
+                        (when (= (len chunk) 0) (break))
+                        (gzip-write! (mut g) chunk)
+                        (set! copied (+ copied (len chunk)))))
+                    (close-chunks! (mut c))
+                    (unless (= copied (.size s))
+                      (refuse (cat "release tree changed while it was archived: " name)))
+                    (let [over (% copied BLOCK)]
+                      (unless (= over 0) (gzip-write! (mut g) (zero-bytes (- BLOCK over))) 0))
+                    (set! written (+ (+ written (len header)) (* BLOCK (/ (+ copied (- BLOCK 1)) BLOCK)))))
+                :else (refuse (cat "release tree has unsupported file type: " name))))))
+    (let [end (zero-bytes (* 2 BLOCK))]
+      (gzip-write! (mut g) end)
+      (set! written (+ written (len end))))
+    (let [over (% written RECORD)]
+      (unless (= over 0) (gzip-write! (mut g) (zero-bytes (- RECORD over))) 0))
+    0))
+
+;; ---- package-toolchain ------------------------------------------------------------
+
+;;; The release target this host builds: `(host-target)` is the target triple, or
+;;; "" with the host's name in `(host-name)`.
+(defn host-target [] (-> Code)
+  (match (target-os)
+    (Darwin [] (match (target-arch) (Aarch64 [] `"aarch64-apple-darwin") (_ `"")))
+    (Linux [] (match (target-arch) (X86_64 [] `"x86_64-unknown-linux-gnu") (_ `"")))
+    (_ `"")))
+
+(defn host-system [] (-> Code)
+  (match (target-os) (Darwin [] `"Darwin") (Linux [] `"Linux") (_ `"unknown")))
+
+(defn host-machine [] (-> Code)
+  (match (target-arch)
+    (Aarch64 [] (match (target-os) (Darwin [] `"arm64") (_ `"aarch64")))
+    (X86_64 [] `"x86_64")
+    (_ `"unknown")))
+
+(defn package-command [] (-> Command)
+  (Command :name "package-toolchain"
+           :usage "[--compiler COMPILER] --output OUTPUT --commit COMMIT --sequence SEQUENCE [--published-at PUBLISHED_AT] [--signing-identity SIGNING_IDENTITY] [--notary-profile NOTARY_PROFILE]"
+           :options "--compiler --output --commit --sequence --published-at --signing-identity --notary-profile"
+           :required "--output --commit --sequence"
+           :positional ""
+           :positional-required 0))
+
+(defn hex-commit? [(commit (slice u8))] (-> bool)
+  (and (or (= (len commit) 40) (= (len commit) 64))
+       (block :hex
+         (for c (iter commit)
+           (unless (or (and (>= c #\0) (<= c #\9)) (and (>= c #\a) (<= c #\f))) (return-from :hex false)))
+         true)))
+
+(defn package-toolchain [(args (ArrayList (slice u8)))] (-> i64)
+  (let [c (package-command)
+        o (parse-options c args)
+        sequence (int-option c o "--sequence")
+        commit (lower (option-or o "--commit" ""))]
+    (unless (hex-commit? commit) (refuse "--commit must be a full lowercase hexadecimal commit ID"))
+    (when (< sequence 1) (refuse "--sequence must be positive"))
+    (let [published-at (match (option o "--published-at") (Some [t] t) (None [] (now-iso)))
+          output (normalize (absolute (option-or o "--output" "")))
+          _ (make-dirs! output)
+          target (if (= (len (host-target)) 0)
+                     (refuse (cat3 "unsupported release host: " (host-system) (cat "/" (host-machine))))
+                     (host-target))
+          artifact (cat3 output "/coil-" (cat target ".tar.gz"))
+          temporary (proc/scratch "coil-release")
+          tree (cat temporary "/toolchain")
+          destination (cat tree "/bin/coil")
+          identity (option-or o "--signing-identity" "")
+          notary (option-or o "--notary-profile" "")]
+      (build/install (option-or o "--compiler" "build/bin/coil") destination false false true)
+      (unless (= (len identity) 0)
+        (unless (= (host-system) "Darwin")
+          (refuse "Developer ID signing is only supported on macOS"))
+        (run-checked! "codesign" (words ["--force" "--options" "runtime" "--timestamp" "--sign" identity destination]))
+        (run-checked! "codesign" (words ["--verify" "--strict" "--verbose=2" destination]))
+        0)
+      (unless (= (len notary) 0)
+        (when (= (len identity) 0) (refuse "--notary-profile requires --signing-identity"))
+        (let [submission (cat temporary "/notarization.zip")]
+          (run-checked! "ditto" (words ["-c" "-k" "--keepParent" destination submission]))
+          (run-checked! "xcrun" (words ["notarytool" "submit" submission "--wait" "--keychain-profile" notary])))
+        0)
+      ; A release archive holds immutable toolchain content, never the developer's
+      ; warmed cache. Consumers build that unit locally on first use.
+      (remove-tree! (cat tree "/lib/coil/units"))
+      (remove-tree! (cat tree "/lib/coil/compiler/build"))
+      (let [share (cat tree "/share/coil")]
+        (when (proc/file? share) (refuse (cat share " already exists")))
+        (make-dirs! share)
+        (write-bytes! (cat share "/release.json")
+                      (cat (sorted-object [["channel" (json-string "nightly")]
+                                           ["commit" (json-string commit)]
+                                           ["published_at" (json-string published-at)]
+                                           ["schema" "1"]
+                                           ["sequence" (num sequence)]
+                                           ["target" (json-string target)]])
+                           "\n")))
+      (let [epoch (match (python-int (match (env-value "SOURCE_DATE_EPOCH") (Some [e] e) (None [] "0")))
+                    (Some [e] e)
+                    (None [] (refuse "SOURCE_DATE_EPOCH is not an integer")))
+            ; zlib's state points back at its stream and checks it on every call,
+            ; so the stream keeps this one address for its whole life.
+            z (primitive/alloc-stack ZStream)]
+        (when (or (< epoch 0) (> epoch 0xffffffff)) (refuse "SOURCE_DATE_EPOCH does not fit a gzip header"))
+        (let [(mut g) (gzip-open z epoch)]
+          (add-tree! (mut g) tree epoch)
+          (write-bytes! artifact (gzip-close! (mut g)))))
+      (let [packed (file-digest artifact)
+            descriptor (sorted-object [["artifact" (json-string (cat3 "coil-" target ".tar.gz"))]
+                                       ["commit" (json-string commit)]
+                                       ["published_at" (json-string published-at)]
+                                       ["sequence" (num sequence)]
+                                       ["sha256" (json-string (.sha256 packed))]
+                                       ["size" (num (.size packed))]
+                                       ["target" (json-string target)]])]
+        (write-bytes! (cat3 output "/" (cat target ".json")) (cat descriptor "\n"))
+        (println "{}" descriptor)
+        0))))
+
+;;; A JSON object of already-written VALUES under KEYS, in the order given (which
+;;; the callers give sorted, as json.dumps(sort_keys=True) writes them).
+(defn sorted-object [(members (slice (array (slice u8) 2)))] (-> (slice u8))
+  (let [(mut b) (StrBuf::new (heap))]
+    (push! (mut b) #\{)
+    (for [i 0 (len members)]
+      (when (> i 0) (push-str! (mut b) ", ") 0)
+      (push-json-string! (mut b) (get (get members i) 0))
+      (push-str! (mut b) ": ")
+      (push-str! (mut b) (get (get members i) 1)))
+    (push! (mut b) #\})
+    (str b)))
+
+;; ---- Gatekeeper -------------------------------------------------------------------
+
+;; ---- HTTP, through the curl program ----------------------------------------------
+;; Every request is the `curl` program's: a macOS and a GitHub Linux runner both have
+;; it, and this tool must build where no libcurl archive exists yet. Its options,
+;; headers (the bearer tokens among them) and URL go in a config file in this
+;; process's temporary directory, never on a command line, and the file is removed
+;; once the request is done.
+
+(defstruct Header [(name (slice u8)) (value (slice u8))])
+
+(defn header [(name (slice u8)) (value (slice u8))] (-> Header)
+  (Header :name name :value value))
+
+;;; What a request sends after its headers.
+(defsum Body
+  (NoBody)
+  ; these bytes, as the body of the request's method
+  (Data [(bytes (slice u8))])
+  ; the file at this path, streamed, as a PUT
+  (Upload [(path (slice u8))]))
+
+;;; A response: its status, its header block as received, and its body.
+(defstruct Response [(status i64) (headers (slice u8)) (body (slice u8))])
+
+;;; TEXT as a double-quoted string in a curl config file.
+(defn config-string [(text (slice u8))] (-> (slice u8))
+  (cat3 "\"" (proc/replace-all (proc/replace-all text "\\" "\\\\") "\"" "\\\"") "\""))
+
+;;; Append the config line KEY = "VALUE".
+(defn config-line! [(b (mut StrBuf)) (key (slice u8)) (value (slice u8))] (-> i64)
+  (push-str! (mut b) (cat3 key " = " (cat (config-string value) "\n"))))
+
+;;; One HTTP exchange: METHOD on URL with HEADERS and BODY, within SECONDS (0 for no
+;;; limit), following redirects when FOLLOW. A transport failure refuses, naming WHAT
+;;; was asked.
+(defn exchange [(what (slice u8)) (method (slice u8)) (url (slice u8)) (headers (ArrayList Header))
+                (body Body) (seconds i64) (follow bool)] (-> Response)
+  (let [dir (proc/scratch "http")
+        config (cat dir "/config")
+        (mut b) (StrBuf::new (heap))]
+    (push-str! (mut b) "silent\nshow-error\ngloboff\n")
+    (config-line! (mut b) "url" url)
+    (match body
+      (NoBody [] (unless (= method "GET") (config-line! (mut b) "request" method) 0))
+      (Data [bytes] (do (proc/write! (cat dir "/request") bytes)
+                        (config-line! (mut b) "request" method)
+                        (config-line! (mut b) "data-binary" (cat3 "@" dir "/request"))))
+      (Upload [path] (do (config-line! (mut b) "request" method)
+                         (config-line! (mut b) "upload-file" path))))
+    (for h (iter headers)
+      (when (or (proc/contains? (.value h) "\n") (proc/contains? (.value h) "\r"))
+        (refuse (cat3 what ": a header value holds a line break: " (.name h))))
+      ; "Name:" with nothing after it removes a header curl would add itself
+      (config-line! (mut b) "header" (cat3 (.name h) ":" (if (= (len (.value h)) 0) "" (cat " " (.value h))))))
+    (config-line! (mut b) "output" (cat dir "/body"))
+    (config-line! (mut b) "dump-header" (cat dir "/headers"))
+    (config-line! (mut b) "write-out" "%{http_code}")
+    (when (> seconds 0)
+      (config-line! (mut b) "max-time" (num seconds))
+      (config-line! (mut b) "connect-timeout" (num seconds))
+      0)
+    (when follow (push-str! (mut b) "location\n") 0)
+    (match (env-value "SSL_CERT_FILE")
+      (Some [bundle] (unless (= (len bundle) 0) (config-line! (mut b) "cacert" bundle) 0))
+      (None [] 0))
+    (proc/write! config (str b))
+    (let [out (proc/run "curl" (slice::new (.data (words ["-q" "--config" config])) 3) ""
+                        (if (> seconds 0) (+ seconds 60) 86400))
+          response (Response :status (match (python-int (.stdout out)) (Some [s] s) (None [] 0))
+                             :headers (proc/read (cat dir "/headers"))
+                             :body (proc/read (cat dir "/body")))]
+      (remove-tree! dir)
+      (unless (= (len (.failure out)) 0) (refuse (cat3 what " failed: " (.failure out))))
+      (unless (= (.code out) 0)
+        (refuse (cat3 what " failed: " (python-strip (decode-replace (.stderr out))))))
+      response)))
+
+;;; The response's header NAME (in any case), from its last header block, if any.
+(defn response-header [(r Response) (name (slice u8))] (-> (Option (slice u8)))
+  (let [(mut found) (None [(slice u8)])
+        want (cat (lower name) ":")]
+    (for raw (iter (str/split (heap) (.headers r) "\n"))
+      (let [line (str/trim raw)]
+        (cond (str/starts-with line "HTTP/") (set! found (None [(slice u8)]))
+              (str/starts-with (lower line) want)
+                (set! found (Some (str/trim (subslice line (len want) (len line)))))
+              :else 0)))
+    found))
+
+(defn success? [(status i64)] (-> bool) (and (>= status 200) (< status 300)))
+
+;;; A fresh GitHub OIDC token for AUDIENCE, from the environment a job with
+;;; `id-token: write` has.
+(defn oidc-token [(audience (slice u8))] (-> (slice u8))
+  (let [request-url (proc/env "ACTIONS_ID_TOKEN_REQUEST_URL")
+        bearer (proc/env "ACTIONS_ID_TOKEN_REQUEST_TOKEN")]
+    (when (or (= (len request-url) 0) (= (len bearer) 0))
+      (refuse "GitHub OIDC environment is unavailable; workflow needs id-token: write"))
+    (let [url (cat3 request-url (if (proc/contains? request-url "?") "&" "?")
+                    (cat "audience=" (quote-plus audience)))
+          (mut headers) (ArrayList::new [Header] (heap))]
+      (push! (mut headers) (header "Authorization" (cat "Bearer " bearer)))
+      (let [response (exchange "the OIDC token request" "GET" url headers (NoBody) 30 true)]
+        (unless (success? (.status response))
+          (refuse (cat "the OIDC token request failed with HTTP " (num (.status response)))))
+        (need-text (parse-json (.body response) "the OIDC token response")
+                   "value" "the OIDC token response")))))
+
+;;; BASE and PATH joined as urljoin(BASE.rstrip("/") + "/", PATH.lstrip("/")).
+(defn endpoint [(base (slice u8)) (path (slice u8))] (-> (slice u8))
+  (let [(mut end) (len base)
+        (mut start) 0]
+    (loop (if (and (> end 0) (= (get base (- end 1)) #\/)) (set! end (- end 1)) (break)))
+    (loop (if (and (< start (len path)) (= (get path start) #\/)) (set! start (+ start 1)) (break)))
+    (cat3 (subslice base 0 end) "/" (subslice path start (len path)))))
+
+;;; One JSON call to Gatekeeper. A rejection refuses with Gatekeeper's own words:
+;;; it is the only party that knows which of its rules a request broke.
+(defn ask [(base (slice u8)) (audience (slice u8)) (method (slice u8)) (path (slice u8))
+            (body (slice u8))] (-> Value)
+  (let [url (endpoint base path)
+        (mut headers) (ArrayList::new [Header] (heap))]
+    (push! (mut headers) (header "Authorization" (cat "Bearer " (oidc-token audience))))
+    (push! (mut headers) (header "Content-Type" "application/json"))
+    (let [response (exchange (cat3 method " " path) method url headers (Data body) 60 (= method "GET"))
+          status (.status response)
+          raw (.body response)]
+      (unless (success? status)
+        (refuse (cat3 (cat3 method " " path) (cat3 " failed with HTTP " (num status) ": ")
+                      (python-strip (decode-replace (head raw 500))))))
+      (parse-json (if (= (len raw) 0) "{}" raw) (cat3 "the answer to " method (cat " " path))))))
+
+;;; Is URL https with a host, as urlsplit reads it?
+(defn https-with-host? [(url (slice u8))] (-> bool)
+  (match (find url ":")
+    (None [] false)
+    (Some [colon]
+      (and (= (lower (subslice url 0 colon)) "https")
+           (str/starts-with (subslice url (+ colon 1) (len url)) "//")
+           (let [rest (subslice url (+ colon 3) (len url))
+                 (mut end) (len rest)]
+             (for [i 0 (len rest)]
+               (when (and (= end (len rest)) (or (= (get rest i) #\/) (= (get rest i) #\?) (= (get rest i) #\#)))
+                 (set! end i)
+                 0))
+             (let [netloc (subslice rest 0 end)
+                   (mut host-start) 0]
+               (for [i 0 (len netloc)] (when (= (get netloc i) #\@) (set! host-start (+ i 1)) 0))
+               (let [host (subslice netloc host-start (len netloc))]
+                 (if (str/starts-with host "[")
+                     (match (find host "]") (Some [close] (> close 1)) (None [] (> (len host) 1)))
+                     (match (find host ":") (Some [at] (> at 0)) (None [] (> (len host) 0)))))))))))
+
+;;; PUT the file at ARTIFACT to PATH.
+(defn upload [(base (slice u8)) (audience (slice u8)) (path (slice u8)) (artifact (slice u8))] (-> i64)
+  (let [url (endpoint base path)]
+    (unless (https-with-host? url) (refuse "publication base URL must be HTTPS"))
+    (let [(mut headers) (ArrayList::new [Header] (heap))]
+      (push! (mut headers) (header "Authorization" (cat "Bearer " (oidc-token audience))))
+      (push! (mut headers) (header "Content-Type" "application/octet-stream"))
+      ; curl would send `Expect: 100-continue` for a large body and wait for it; an
+      ; empty value turns that off, so the request is the plain PUT it was.
+      (push! (mut headers) (header "Expect" ""))
+      (let [response (exchange (cat "PUT " path) "PUT" url headers (Upload artifact) 1800 false)
+            status (.status response)]
+        (unless (success? status)
+          (refuse (cat3 "upload failed with HTTP " (num status)
+                        (cat ": " (python-bytes-repr (head (.body response) 500))))))
+        0))))
+
+(defn gatekeeper-command [] (-> Command)
+  (Command :name "gatekeeper"
+           :usage "--base-url BASE_URL --audience AUDIENCE METHOD PATH [BODY]"
+           :options "--base-url --audience"
+           :required "--base-url --audience"
+           :positional "METHOD PATH BODY"
+           :positional-required 2))
+
+;;; `gatekeeper`: one call, its answer printed as JSON with sorted keys.
+(defn gatekeeper [(args (ArrayList (slice u8)))] (-> i64)
+  (let [o (parse-options (gatekeeper-command) args)
+        p (.positional o)
+        answer (ask (option-or o "--base-url" "") (option-or o "--audience" "")
+                     (get p 0) (get p 1) (if (> (len p) 2) (get p 2) ""))]
+    (println "{}" (dumps answer true))
+    0))
+
+;; ---- plan-nightly -----------------------------------------------------------------
+;; A nightly release is a snapshot of one commit, so its identity is a function of
+;; that commit: the committer time is both the sequence and `published_at`, the same
+;; on a re-run. Gatekeeper owns the rule for what its channel accepts and is asked:
+;; `current` means the channel already publishes this commit (nothing to do), and
+;; `conflict` means the publication could never be accepted (a failure).
+
+(defn plan-command [] (-> Command)
+  (Command :name "plan-nightly"
+           :usage "--base-url BASE_URL --audience AUDIENCE --commit COMMIT [--channel CHANNEL]"
+           :options "--base-url --audience --commit --channel"
+           :required "--base-url --audience --commit"
+           :positional ""
+           :positional-required 0))
+
+;;; The commit's own committer time, in epoch seconds.
+(defn commit-timestamp [(commit (slice u8))] (-> i64)
+  (let [out (proc/run "git" (slice::new (.data (words ["show" "-s" "--format=%ct" commit])) 4) "" 600)]
+    (unless (= (len (.failure out)) 0) (refuse (.failure out)))
+    (unless (= (.code out) 0)
+      (refuse (cat3 (cat3 "cannot read commit " commit ": ") (python-strip (.stderr out)) "")))
+    (match (python-int (.stdout out))
+      (Some [t] t)
+      (None [] (refuse (cat3 "git gave no committer time for " commit (cat ": " (.stdout out))))))))
+
+(defn plan-nightly [(args (ArrayList (slice u8)))] (-> i64)
+  (let [o (parse-options (plan-command) args)
+        commit (option-or o "--commit" "")
+        channel (option-or o "--channel" "nightly")
+        sequence (commit-timestamp commit)
+        published-at (cat (utc-text sequence) "Z")
+        query (cat3 (cat "channel=" (quote-plus channel))
+                    (cat "&commit=" (quote-plus commit))
+                    (cat "&sequence=" (quote-plus (num sequence))))
+        answer (ask (option-or o "--base-url" "") (option-or o "--audience" "")
+                     "GET" (cat "/coil/v1/publications/preflight?" query) "")]
+    (unless (object? answer) (refuse "the preflight answer is not a JSON object"))
+    (let [verdict (member answer "verdict")
+          reason (match (member answer "reason") (Some [r] (python-str-value r)) (None [] ""))
+          said (match verdict (Some [v] v) (None [] (parse-json "null" "None")))]
+      (when (text-is? said "conflict")
+        (refuse (cat3 (cat3 "cannot publish " commit " to ") channel (cat ": " reason))))
+      (unless (or (text-is? said "publish") (text-is? said "current"))
+        (refuse (cat3 (cat "unrecognized preflight verdict " (python-repr-value said)) ": " reason)))
+      (println "build={}" (if (text-is? said "publish") "true" "false"))
+      (println "sequence={}" sequence)
+      (println "published_at={}" published-at)
+      (println "reason={}" reason)
+      0)))
+
+;; ---- publish-nightly --------------------------------------------------------------
+
+(defn publish-command [] (-> Command)
+  (Command :name "publish-nightly"
+           :usage "--base-url BASE_URL --audience AUDIENCE --input INPUT [--channel CHANNEL]"
+           :options "--base-url --audience --input --channel"
+           :required "--base-url --audience --input"
+           :positional ""
+           :positional-required 0))
+
+;;; The descriptors package-toolchain wrote in DIRECTORY: every `*.json` there,
+;;; hidden ones too, in name order.
+(defn descriptor-names [(directory (slice u8))] (-> (ArrayList (slice u8)))
+  (match (fs/Directory::list (heap) directory)
+    (Err [_] (ArrayList::new [(slice u8)] (heap)))
+    (Ok [all]
+      (let [(mut names) (ArrayList::new [(slice u8)] (heap))]
+        (for name (iter all)
+          (when (and (> (len name) 5) (= (subslice name (- (len name) 5) (len name)) ".json"))
+            (push! (mut names) name)
+            0))
+        (sort (slice::new (.data names) (len names)) (fnptr-of proc/name-cmp))
+        names))))
+
+;;; One target's place in the publication: TARGET and its digest and size as JSON.
+(defstruct Target [(target (slice u8)) (sha256 (slice u8)) (size (slice u8))])
+
+(defn release-identity [(d Value)] (-> (slice u8))
+  (cat3 (python-repr-value (need d "commit" "a target descriptor"))
+        (cat ", " (python-repr-value (need d "sequence" "a target descriptor")))
+        (cat ", " (python-repr-value (need d "published_at" "a target descriptor")))))
+
+(defn publish-nightly [(args (ArrayList (slice u8)))] (-> i64)
+  (let [o (parse-options (publish-command) args)
+        base (option-or o "--base-url" "")
+        audience (option-or o "--audience" "")
+        input (option-or o "--input" "")
+        channel (option-or o "--channel" "nightly")
+        (mut descriptors) (ArrayList::new [Value] (heap))]
+    (for name (iter (descriptor-names input))
+      (let [path (join input name)]
+        (push! (mut descriptors) (parse-json (read-bytes path) path))))
+    (when (= (len descriptors) 0) (refuse "no target descriptors found"))
+    (let [first (get descriptors 0)]
+      (for d (iter descriptors)
+        (unless (= (release-identity d) (release-identity first))
+          (refuse "target descriptors do not describe the same release")))
+      (let [commit (need-text first "commit" "a target descriptor")
+            published-at (need-text first "published_at" "a target descriptor")
+            (mut targets) (ArrayList::new [Target] (heap))]
+        (for d (iter descriptors)
+          (let [t (Target :target (need-text d "target" "a target descriptor")
+                          :sha256 (dumps (need d "sha256" "a target descriptor") false)
+                          :size (dumps (need d "size" "a target descriptor") false))
+                seen (block :seen
+                       (for [k 0 (len targets)]
+                         (when (= (.target (get targets k)) (.target t)) (return-from :seen k)))
+                       -1)]
+            (if (>= seen 0) (set! (mut targets) seen t) (push! (mut targets) t))))
+        (let [(mut body) (StrBuf::new (heap))]
+          (push-str! (mut body) "{\"schema\": 1, \"channel\": ")
+          (push-json-string! (mut body) channel)
+          (push-str! (mut body) ", \"release\": ")
+          (push-json-string! (mut body) (cat3 (cat "0.1.0-nightly." (proc/replace-all (python-prefix published-at 10) "-" ""))
+                                              "+g" (python-prefix commit 12)))
+          (push-str! (mut body) ", \"commit\": ")
+          (push-json-string! (mut body) commit)
+          (push-str! (mut body) ", \"sequence\": ")
+          (push-str! (mut body) (dumps (need first "sequence" "a target descriptor") false))
+          (push-str! (mut body) ", \"published_at\": ")
+          (push-json-string! (mut body) published-at)
+          (push-str! (mut body) ", \"targets\": {")
+          (for [k 0 (len targets)]
+            (let [t (get targets k)]
+              (when (> k 0) (push-str! (mut body) ", ") 0)
+              (push-json-string! (mut body) (.target t))
+              (push-str! (mut body) (cat3 ": {\"sha256\": " (.sha256 t) (cat3 ", \"size\": " (.size t) "}")))))
+          (push-str! (mut body) "}}")
+          (let [begin (ask base audience "POST" "/coil/v1/publications" (str body))
+                publication (python-str-value (need begin "publication" "the publication Gatekeeper began"))]
+            (for d (iter descriptors)
+              (let [artifact (join input (need-text d "artifact" "a target descriptor"))
+                    packed (file-digest artifact)
+                    size (python-repr-value (need d "size" "a target descriptor"))
+                    sha (need d "sha256" "a target descriptor")]
+                (unless (and (= size (num (.size packed))) (text-is? sha (.sha256 packed)))
+                  (refuse (cat "artifact changed after packaging: " artifact)))
+                (upload base audience
+                        (cat3 (cat3 "/coil/v1/publications/" publication "/")
+                              (python-str-value (need d "target" "a target descriptor")) "")
+                        artifact)))
+            (let [result (ask base audience "POST" (cat3 "/coil/v1/publications/" publication "/complete") "{}")]
+              (println "{}" (dumps result true))
+              0)))))))
+
+;; ---- nightly-triage ---------------------------------------------------------------
+;; Reads the run through the API (never trusting the event payload alone), writes
+;; the failed jobs' logs to --logs-dir, and writes to $GITHUB_OUTPUT:
+;;
+;;   proceed      "true" only if every check passed
+;;   notify       "true" when it stopped because the attempt budget is spent, which
+;;                the maintainer must hear about; other stops are routine
+;;   reason       why not, when proceed is false
+;;   attempt      the autofix attempt this would be (1 for a scheduled failure)
+;;   os           "linux" or "macos": the runner the agent reproduces on
+;;   failed_jobs  comma-separated failed job names
+;;   run_url      the failed run
+
+(defn triage-command [] (-> Command)
+  (Command :name "nightly-triage"
+           :usage "--run-id RUN_ID --max-attempts MAX_ATTEMPTS [--force {true,false}] --logs-dir LOGS_DIR"
+           :options "--run-id --max-attempts --force --logs-dir"
+           :required "--run-id --max-attempts --logs-dir"
+           :positional ""
+           :positional-required 0))
+
+(const NIGHTLY-PATH ".github/workflows/nightly.yml")
+
+;;; `gh api PATH`, as JSON.
+(defn api [(path (slice u8))] (-> Value)
+  (let [out (proc/run "gh" (slice::new (.data (words ["api" path])) 2) "" 600)]
+    (unless (= (len (.failure out)) 0) (refuse (.failure out)))
+    (unless (= (.code out) 0)
+      (refuse (cat3 (cat3 "gh api " path " failed (") (num (.code out))
+                    (cat "): " (python-strip (decode-replace (.stderr out)))))))
+    (parse-json (.stdout out) (cat "gh api " path))))
+
+;;; The job's raw log. Not through `gh api`: newer gh refuses output containing
+;;; terminal escapes, which CI logs are full of. The endpoint answers with a
+;;; redirect to a pre-signed URL that is fetched without the API token.
+(defn job-log [(repo (slice u8)) (job (slice u8))] (-> (slice u8))
+  (let [token (let [given (proc/env "GH_TOKEN")]
+                (if (> (len given) 0)
+                    given
+                    (let [out (proc/run "gh" (slice::new (.data (words ["auth" "token"])) 2) "" 60)]
+                      (unless (and (= (len (.failure out)) 0) (= (.code out) 0))
+                        (refuse (cat "`gh auth token` failed: " (proc/shown out))))
+                      (python-strip (.stdout out)))))
+        (mut headers) (ArrayList::new [Header] (heap))]
+    (push! (mut headers) (header "Authorization" (cat "Bearer " token)))
+    (push! (mut headers) (header "Accept" "application/vnd.github+json"))
+    (let [what (cat3 "job " job " logs")
+          response (exchange what "GET" (cat3 (cat3 "https://api.github.com/repos/" repo "/actions/jobs/") job "/logs")
+                             headers (NoBody) 600 false)
+          status (.status response)]
+      (when (success? status) (refuse (cat what ": expected a redirect")))
+      (unless (= status 302) (refuse (cat3 what ": HTTP " (num status))))
+      (let [location (match (response-header response "Location")
+                       (Some [l] l)
+                       (None [] (refuse (cat what ": the redirect has no Location"))))
+            fetched (exchange what "GET" location (ArrayList::new [Header] (heap)) (NoBody) 0 true)]
+        (unless (success? (.status fetched))
+          (refuse (cat3 what ": HTTP " (cat (num (.status fetched)) " from the log's location"))))
+        (.body fetched)))))
+
+;;; Append KEY=VALUE lines to $GITHUB_OUTPUT.
+(defn output! [(lines (slice (array (slice u8) 2)))] (-> i64)
+  (let [path (match (env-value "GITHUB_OUTPUT") (Some [p] p) (None [] (refuse "GITHUB_OUTPUT is not set")))
+        (mut b) (StrBuf::new (heap))]
+    (for line (iter lines)
+      (push-str! (mut b) (cat3 (get line 0) "=" (cat (get line 1) "\n"))))
+    (append! path (str b))))
+
+;;; Not attempting a fix, and why.
+(defn stop [(reason (slice u8)) (notify bool) (run-url (slice u8))] (-> i64)
+  (println "Not attempting a fix: {}" reason)
+  (output! [["proceed" "false"] ["notify" (if notify "true" "false")] ["reason" reason] ["run_url" run-url]])
+  0)
+
+;;; The attempt number in a run's name: the first "[autofix N]" in it, else 0.
+(defn previous-attempt [(title (slice u8))] (-> i64)
+  (let [(mut at) 0
+        marker "[autofix "]
+    (block :found
+      (loop
+        (match (find (subslice title at (len title)) marker)
+          (None [] (return-from :found 0))
+          (Some [offset]
+            (let [start (+ (+ at offset) (len marker))
+                  (mut end) start]
+              (loop (if (and (< end (len title)) (>= (get title end) #\0) (<= (get title end) #\9))
+                        (set! end (+ end 1))
+                        (break)))
+              (when (and (> end start) (< end (len title)) (= (get title end) #\]))
+                (match (python-int (subslice title start end))
+                  (Some [n] (return-from :found n))
+                  (None [] (refuse (cat "an attempt number too large to read: " title)))))
+              (set! at (+ (+ at offset) 1)))))))))
+
+(defn has? [(names (ArrayList (slice u8))) (want (slice u8))] (-> bool)
+  (block :has (for n (iter names) (when (= n want) (return-from :has true))) false))
+
+(defn nightly-triage [(args (ArrayList (slice u8)))] (-> i64)
+  (let [c (triage-command)
+        o (parse-options c args)
+        max-attempts (int-option c o "--max-attempts")
+        force (option-or o "--force" "false")
+        run-id (option-or o "--run-id" "")
+        logs-dir (option-or o "--logs-dir" "")]
+    (unless (or (= force "true") (= force "false"))
+      (bad-usage c (cat3 "argument --force: invalid choice: " (python-repr force) " (choose from 'true', 'false')")))
+    (let [repo (match (env-value "GITHUB_REPOSITORY") (Some [r] r) (None [] (refuse "GITHUB_REPOSITORY is not set")))
+          run (api (cat3 (cat3 "repos/" repo "/actions/runs/") run-id ""))
+          run-url (python-str-value (need run "html_url" "the run"))
+          path (need run "path" "the run")
+          head-repository (need run "head_repository" "the run")
+          branch (need run "head_branch" "the run")
+          event (need run "event" "the run")
+          conclusion (need run "conclusion" "the run")]
+      (block :triage
+        (unless (text-is? path NIGHTLY-PATH)
+          (return-from :triage
+            (stop (cat3 (cat3 "run " run-id " is ") (python-str-value path) ", not the nightly") false run-url)))
+        (unless (text-is? (need head-repository "full_name" "the run's head_repository") repo)
+          (return-from :triage (stop "run came from another repository" false run-url)))
+        (unless (text-is? branch "main")
+          (return-from :triage (stop (cat3 "run was on " (python-str-value branch) ", not main") false run-url)))
+        (unless (or (text-is? event "schedule") (text-is? event "workflow_dispatch"))
+          (return-from :triage (stop (cat "run was triggered by " (python-str-value event)) false run-url)))
+        ; Called from the nightly's own failure job, the run is still in progress;
+        ; its failed jobs (checked below) are what matter.
+        (when (and (text-is? (need run "status" "the run") "completed") (not (text-is? conclusion "failure")))
+          (return-from :triage (stop (cat "run concluded " (python-str-value conclusion)) false run-url)))
+        (let [previous (previous-attempt (need-text run "display_title" "the run"))
+              attempt (+ previous 1)]
+          (when (> attempt max-attempts)
+            (return-from :triage
+              (stop (cat3 (num previous) " autofix attempt(s) already made; the limit is " (num max-attempts))
+                    true run-url)))
+          ; Someone (or a previous autofix) has already started a newer nightly: that
+          ; run, not this one, says whether main is still broken.
+          (let [created (need-text run "created_at" "the run")
+                runs (need (api (cat3 "repos/" repo "/actions/workflows/nightly.yml/runs?branch=main&per_page=20"))
+                           "workflow_runs" "the nightly's runs")
+                (mut newer) ""]
+            (for [i 0 (child-count runs)]
+              (let [r (nth runs i)]
+                (when (and (= (len newer) 0)
+                           (> (str/cmp (need-text r "created_at" "a nightly run") created) 0)
+                           (or (text-is? (need r "event" "a nightly run") "schedule")
+                               (text-is? (need r "event" "a nightly run") "workflow_dispatch")))
+                  (set! newer (python-str-value (need r "html_url" "a nightly run")))
+                  0)))
+            (when (and (> (len newer) 0) (!= force "true"))
+              (return-from :triage (stop (cat "a newer nightly run already exists: " newer) false run-url))))
+          (let [jobs (need (api (cat3 (cat3 "repos/" repo "/actions/runs/") run-id "/jobs?per_page=100"))
+                           "jobs" "the run's jobs")
+                (mut failed) (ArrayList::new [Value] (heap))]
+            (for [i 0 (child-count jobs)]
+              (when (text-is? (need (nth jobs i) "conclusion" "a job") "failure") (push! (mut failed) (nth jobs i)) 0))
+            (when (= (len failed) 0)
+              (return-from :triage (stop "the run failed but no job reports failure" false run-url)))
+            (make-dirs! (normalize (absolute logs-dir)))
+            (let [(mut summary) (StrBuf::new (heap))
+                  (mut names) (ArrayList::new [(slice u8)] (heap))]
+              (for job (iter failed)
+                (let [name (need-text job "name" "a job")
+                      (mut steps) ""]
+                  (match (member job "steps")
+                    (None [] 0)
+                    (Some [all]
+                      (for [s 0 (child-count all)]
+                        (let [step (nth all s)]
+                          (when (text-is? (need step "conclusion" "a step") "failure")
+                            (set! steps (cat3 steps (if (= (len steps) 0) "" ", ") (need-text step "name" "a step")))
+                            0)))))
+                  (push! (mut names) name)
+                  (push-str! (mut summary)
+                             (cat3 (cat3 "- job `" name "` failed in step(s): ")
+                                   (if (= (len steps) 0) "unknown" steps)
+                                   "\n"))
+                  (write-bytes! (cat3 logs-dir "/" (cat name ".log"))
+                                (job-log repo (python-str-value (need job "id" "a job"))))))
+              (write-bytes! (cat logs-dir "/SUMMARY.md")
+                            (cat3 (cat3 "Failed nightly run: " run-url "\nCommit: ")
+                                  (python-str-value (need run "head_sha" "the run"))
+                                  (cat "\n\n" (str summary))))
+              (let [; Linux is the usual failure and the only runner that can reproduce it;
+                    ; a publish-only failure needs no particular host, so it also goes to Linux.
+                    host (if (and (has? names "macos") (not (has? names "linux"))) "macos" "linux")
+                    (mut joined) "" ]
+                (for [i 0 (len names)] (set! joined (cat3 joined (if (= i 0) "" ",") (get names i))))
+                (output! [["proceed" "true"] ["notify" "false"] ["reason" ""] ["attempt" (num attempt)]
+                          ["os" host] ["failed_jobs" joined] ["run_url" run-url]])
+                (println "Attempt {}: reproducing {} on {}" attempt (python-repr-list names) host)
+                0))))))))
