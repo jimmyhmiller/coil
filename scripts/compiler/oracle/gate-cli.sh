@@ -5140,7 +5140,9 @@ cat > "$PRD/rdr/natreader.coil" <<'PRD_EOF'
                    (Err [_] (primitive/error "natreader: no offset.txt beside the package manifest")))]
       (str/sb-push-str! (mut out) "(module rd.nat) (extern natlib_value :cc c [] (-> i64)) (defn value [] (-> i64) (+ (natlib_value) ")
       (str/sb-push-str! (mut out) offset)
-      (str/sb-push-str! (mut out) ")) (export value)")
+      (str/sb-push-str! (mut out) ")) (export value) (depends-on \"")
+      (str/sb-push-str! (mut out) (str/sb-str path))
+      (str/sb-push-str! (mut out) "\")")
       (primitive/code-read (str/sb-str out) context))))
 PRD_EOF
 cat > "$PRD/nat/Coil.toml" <<'PRD_EOF'
@@ -5178,6 +5180,13 @@ case "$(cat "$PRD/app/.coil/units/llvm/nat/unit.sources" 2>/dev/null)" in
   *"/nat/nat.num"*) ok "a unit records its non-.coil entry among its sources" ;;
   *) bad "a unit records its non-.coil entry" "nat.num is not in unit.sources" ;;
 esac
+# offset.txt is the reader's input, declared with (depends-on ...): editing it
+# must rebuild the unit rather than link the stale one.
+echo 6 > "$PRD/nat/offset.txt"
+printf '(module app)\n(import "rd.nat" :as nat)\n(defn main [] (-> i64) (if (= (nat/value) 48) 0 1))\n' > "$PRD/app/main.coil"
+prd_build true "prebuilt, after its depends-on input changed"
+echo 5 > "$PRD/nat/offset.txt"
+printf '(module app)\n(import "rd.nat" :as nat)\n(defn main [] (-> i64) (if (= (nat/value) 47) 0 1))\n' > "$PRD/app/main.coil"
 rm -rf "$PRD/app/.coil"; prd_build false "from source"
 # A unit directory that cannot be created makes prebuilding fail: the build
 # falls back to source, with a note, and must still succeed.
@@ -5186,6 +5195,15 @@ prd_build true "prebuild failed, fallback to source"
 case "$prd_out" in
   *"could not be prebuilt; compiling it from source"*) ok "the failed prebuild fell back to source, with a note" ;;
   *) bad "the failed prebuild fell back to source" "no fallback note: $prd_out" ;;
+esac
+# A reader module with a syntax error reports that error, in its file -- not
+# "[readers] provider module ... does not declare a reader-provider".
+echo ")" >> "$PRD/rdr/natreader.coil"
+rm -rf "$PRD/app/.coil"
+prd_bad=$(cd "$PRD/app" && "$COIL" build main.coil -o app 2>&1)
+case "$prd_bad" in
+  *"unexpected ')'"*"natreader.coil"*) ok "a reader module that does not read reports its syntax error" ;;
+  *) bad "a reader module that does not read reports its syntax error" "$prd_bad" ;;
 esac
 
 echo "== stdlib profiles: hermetic and core providers =="
