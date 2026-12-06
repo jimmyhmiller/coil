@@ -3,7 +3,10 @@
 # compiler by the reference's own oracle, one input or a set at a time; and
 # this repository's own diagnostic cases (tests/parity/*.coil), each checked
 # by the reference (`coil`) and by this compiler, whose output and exit
-# status must be the same, byte for byte.
+# status must be the same, byte for byte. A case with a STEM.expected beside
+# it is one this compiler says better than the reference by design (a type
+# said at the type, with what to write): its output and exit status must be
+# that file's, and the reference is not asked.
 # Usage: compiler-tests/golden.sh [compile|link|no-hang|parity|all] [STEM...]
 here=$(cd "$(dirname "$0")/.." && pwd)
 set_name=${1:-all}; shift
@@ -31,7 +34,11 @@ if [ "$set_name" = parity ] || [ "$set_name" = all ]; then
       for s in "$@"; do [ "$s" = "$stem" ] && wanted=1; done
       [ $wanted = 1 ] || continue
     fi
-    want=$(timeout 120 coil check "$f" 2>&1; echo "exit: $?")
+    if [ -f "$stem.expected" ]; then
+      want=$(cat "$stem.expected")
+    else
+      want=$(timeout 120 coil check "$f" 2>&1; echo "exit: $?")
+    fi
     got=$("$work/coil" check "$f" 2>&1; echo "exit: $?")
     if [ "$want" = "$got" ]; then
       passed=$((passed+1)); echo "ok   tests/parity/$f"
