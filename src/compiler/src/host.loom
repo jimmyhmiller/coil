@@ -35,6 +35,9 @@ extern fn rename_c(from: Ptr[i8], to: Ptr[i8]) -> i32 as "rename";
 extern fn memmem(big: Ptr[i8], big_len: u64, little: Ptr[i8], little_len: u64) -> Ptr[i8];
 extern fn uname(names: Ptr[i8]) -> i32;
 extern fn dl_address(address: Ptr[i8], info: Ptr[i8]) -> i32 as "dladdr";
+extern fn make_pipe(fds: Ptr[i32]) -> i32 as "pipe";
+extern fn write_bytes(fd: i32, bytes: Ptr[u8], count: u64) -> i64 as "write";
+extern fn poll_fds(fds: Ptr[i8], count: u64, timeout: i32) -> i32 as "poll";
 
 fn read_file(path: Text) -> Option[Text] { loom::read_file_whole(path) }
 
@@ -264,6 +267,16 @@ fn loaded_llvm_bin() -> Option[Text] {
   };
   free_bytes(info);
   found
+}
+
+// COIL_JIT_TRACE=1: the work each submission of a JIT session does, said
+// on standard error as it is done, a line each, "jit-work STAGE NAME", as
+// the reference's compiler-work! says it: begin, with the submission's
+// number; parse, check and emit of each definition it reads, checks and
+// compiles; and end, with accepted, rejected or aborted. What a submission
+// compiled is read from it (scripts/tests/jit-single-form.py).
+fn jit_work(stage: Text, name: Text) {
+  match env("COIL_JIT_TRACE") { Some(v) => if v == "1" { loom::print_error("jit-work {stage} {name}"); }, None => {} }
 }
 
 fn directory_of(path: Text) -> Text {
@@ -664,6 +677,101 @@ fn on_thread_with_stack(work: fn(Ptr[i8]) -> Ptr[i8], arg: Ptr[i8], stack: i64, 
 }
 
 record Guarded { work: fn(Ptr[i8]) -> Ptr[i8], arg: Ptr[i8], stack: i64 }
+
+// ---- the process's main thread, serving -------------------------------------
+//
+// The compiler runs on a thread of its own (on_thread_with_stack). While it
+// does, the process's main thread waits for it, and runs what the compiler
+// asks run there (main_begin!): what only a main thread may run, such as a
+// macOS app's run loop (repl.loom: the app REPL). Word main_service_word
+// holds the service's state, a block of words outside any value: the pipe
+// the main thread is asked on (two i32s), the pipe it answers on (two i32s),
+// and the work it is asked to run and that work's argument. 0: no thread
+// serves (the compiler is not the coil command line's).
+const main_service_word: i64 = 17;
+
+// WORK run with ARG on a thread whose stack is STACK bytes, as
+// on_thread_with_stack runs it, while this thread, the process's main
+// thread, runs what is asked of it until WORK is done.
+fn serving_main_while(work: fn(Ptr[i8]) -> Ptr[i8], arg: Ptr[i8], stack: i64, who: Text) {
+  let service = calloc(6, 8);
+  if make_pipe(service as Ptr[i32]) != 0 or make_pipe(((service as i64) + 8) as Ptr[i32]) != 0 { fail "{who}: no pipe for the main thread to be asked on"; }
+  loom::set_word(main_service_word, service as i64);
+  let g = Guarded { work: work, arg: arg, stack: stack };
+  let th = start_thread(`fnptr-of`(served_thread), (g as i64) as Ptr[i8], stack + faults::guard_bytes(), who);
+  var serving = true;
+  while serving {
+    match pipe_byte(service_fd(0)) {
+      Some(b) => if b == 'w' {
+        let run = (loom::peek(service as i64, 16, 8, false) as Ptr[u8]) as fn(Ptr[i8]) -> Ptr[i8];
+        let _ = run(loom::peek(service as i64, 24, 8, false) as Ptr[i8]);
+        put_pipe_byte(service_fd(3), 'w');
+      } else { serving = false; },
+      None => { serving = false; }
+    }
+  }
+  join_thread(th, who);
+  loom::set_word(main_service_word, 0);
+}
+
+// The guarded work, and then the main thread told it is done.
+fn served_thread(arg: Ptr[i8]) -> Ptr[i8] {
+  let out = guarded_thread(arg);
+  put_pipe_byte(service_fd(1), 'd');
+  out
+}
+
+// The service's pipe end I: 0 and 1, the pipe the main thread is asked on
+// (read, write); 2 and 3, the one it answers on.
+fn service_fd(i: i64) -> i32 { loom::peek(loom::word(main_service_word), i * 4, 4, true) as i32 }
+
+// Whether the process's main thread serves this one (serving_main_while).
+fn main_served?() -> bool { loom::word(main_service_word) != 0 and not on_main_thread?() }
+
+// WORK begun with ARG on the process's main thread, which runs it while
+// this thread goes on; main_end! waits for it. One at a time.
+fn main_begin!(work: fn(Ptr[i8]) -> Ptr[i8], arg: Ptr[i8]) {
+  if not main_served?() { fail "nothing serves the process's main thread: only the coil command line's compiler is served"; }
+  let service = loom::word(main_service_word);
+  loom::put_word!(service as Ptr[i64], 2, (work as Ptr[u8]) as i64);
+  loom::put_word!(service as Ptr[i64], 3, arg as i64);
+  put_pipe_byte(service_fd(1), 'w');
+}
+
+// What main_begin! began, done.
+fn main_end!() {
+  match pipe_byte(service_fd(2)) { Some(_) => {}, None => fail "the process's main thread stopped answering" }
+}
+
+// A byte read from the pipe FD, waiting for it; none at its end.
+fn pipe_byte(fd: i32) -> Option[u8] {
+  let cell = calloc(1, 8) as Ptr[u8];
+  var n = read_fd(fd, cell, 1);
+  // A signal may cut a wait short; it is waited for again.
+  while n < 0 { n = read_fd(fd, cell, 1); }
+  let byte = loom::deref(cell);
+  free_bytes(cell as Ptr[i8]);
+  if n == 1 { Some(byte) } else { None }
+}
+
+fn put_pipe_byte(fd: i32, b: u8) {
+  let t = loom::text_builder();
+  loom::add_byte(t, b);
+  let one = t.finish_text();
+  while write_bytes(fd, `data`(one) as Ptr[u8], 1) != 1 {}
+}
+
+// Whether there is something to read on FD within MS milliseconds; or that
+// FD is at its end or broken, which a read then says.
+fn readable_within?(fd: i32, ms: i64) -> bool {
+  // struct pollfd, one word: the fd (an i32, its low half), the events asked
+  // (an i16, POLLIN) and those that came (an i16, 0 until poll says).
+  let p = calloc(1, 8);
+  loom::put_word!(p as Ptr[i64], 0, (fd as i64) + 4294967296);
+  let n = poll_fds(p, 1, ms as i32);
+  free_bytes(p);
+  n > 0
+}
 
 fn guarded_thread(arg: Ptr[i8]) -> Ptr[i8] {
   let g = (arg as i64) as Guarded;

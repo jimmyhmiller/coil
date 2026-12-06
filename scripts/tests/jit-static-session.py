@@ -226,17 +226,19 @@ def main() -> None:
         unit = Path(given) if given else work / "sdk"
         if not given:
             # from the compiler's own library: an installed toolchain ships the
-            # SDK's sources beside it, and a checkout's compiler has the checkout
-            shipped = COMPILER.parent.parent / "lib/coil/compiler/jit_api.coil"
-            sdk = shipped if shipped.exists() else ROOT / "src/compiler/jit_api.coil"
-            run(COMPILER, "build-unit", sdk, "-o", unit,
-                "--backend", "llvm", f"--jit={JIT}", "-O3", "--quiet", timeout=1200)
+            # SDK's package beside it, and a checkout's compiler has the
+            # checkout's; built in that package, whose readers read the
+            # compiler's languages, as dev.py's warm_jit_units builds it
+            shipped = COMPILER.parent.parent / "lib/coil/compiler"
+            sdk = shipped if (shipped / "src/jit-api.loom").exists() else ROOT / "src/compiler"
+            run(COMPILER, "build-unit", "src/jit-api.loom", "-o", unit.resolve(),
+                "--backend", "llvm", f"--jit={JIT}", "-O3", "--quiet", cwd=sdk, timeout=1200)
         # The unit depends on the compiler and library files it read, each recorded
         # by its library-relative name so a copied or moved toolchain keeps the unit.
         sources = (unit / "unit.sources").read_text()
-        for name in ("<bundled compiler/frontend/check.coil>", "<bundled compiler/frontend/resolve.coil>",
-                     "<bundled var.coil>"):
-            assert name in sources, (name, sources)
+        recorded = {line.split(" ", 1)[1] for line in sources.splitlines() if " " in line}
+        for name in ("compiler/src/check.loom", "compiler/src/load.loom", "stdlib/var.coil"):
+            assert name in recorded, (name, sources)
         # Hosts are a few lines around calls into the -O3 unit, which does all the
         # JIT work, so they are built at -O0.
         flags = ["--unit", unit, "--backend", "llvm", f"--jit={JIT}", "-O0"]
