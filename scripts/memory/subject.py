@@ -411,7 +411,9 @@ class Subject:
                     continue
                 frames = [self.jit_name(f) or re.sub(r"^.*0x[0-9a-f]+ \([^)]*\) ", "", f.strip()).split("  ")[0] for f in line.split(" | ")]
                 # when the runtime is all there is, it is who asked
-                asked = [f for f in frames if f and not skip.match(f)] or [f for f in frames if f and not re.match(NOT_MAKERS, f)] or frames
+                # JIT code is named as the library's and the runtime's are, for what is skipped
+                bare = lambda f: f.removeprefix("jit ")
+                asked = [f for f in frames if f and not skip.match(bare(f))] or [f for f in frames if f and not re.match(NOT_MAKERS, bare(f))] or frames
                 who = " < ".join(reversed(asked[-3:]))
                 lo, hi = int(m[2], 16), int(m[3], 16)
                 for at in some:
