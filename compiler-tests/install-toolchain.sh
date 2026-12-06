@@ -3,7 +3,7 @@
 # installation is: PREFIX/bin/coil (and the tools it runs beside it), and
 # PREFIX/lib/coil with the standard library it is built against, the prelude,
 # and the compiler SDK a program that imports coil.jit links (this package,
-# with the declarative backend it depends on, at the path its Coil.toml names).
+# with the native backend it depends on, at the path its Coil.toml names).
 # Usage: compiler-tests/install-toolchain.sh PREFIX [BUILD]
 # BUILD holds the compiler to install: build/release (coil build --release,
 # the optimized compiler, as the reference installs its own) by default, else
@@ -51,13 +51,13 @@ cp "$here/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
 # coil guide's text is embedded in the compiler (library.loom: reference_text).
 rm -rf "$prefix/lib/coil/docs"
 # The SDK: the compiler's package (src/compiler, not what a build of it
-# left there) and, beside it where its Coil.toml names it (../declarative),
+# left there) and, beside it where its Coil.toml names it (../native-backend),
 # the backend, as dev.py install lays them out.
-rm -rf "$prefix/lib/coil/declarative"
+rm -rf "$prefix/lib/coil/native-backend"
 mkdir -p "$prefix/lib/coil/compiler"
 (cd "$here/src/compiler" && find . -path ./build -prune -o -type f -print | while read -r f; do
    mkdir -p "$prefix/lib/coil/compiler/$(dirname "$f")" && cp "$f" "$prefix/lib/coil/compiler/$f"; done)
-cp -R "$here/src/declarative" "$prefix/lib/coil/declarative"
+cp -R "$here/src/native-backend" "$prefix/lib/coil/native-backend"
 # The compiler SDK prebuilt as a unit (units.loom: shipped_unit), so a
 # program that imports coil.jit links it instead of compiling the compiler:
 # a release build's (LLVM) and, where the native backend writes for this

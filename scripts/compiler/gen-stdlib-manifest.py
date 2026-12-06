@@ -42,7 +42,7 @@ PRELUDE = ROOT / "src" / "compiler" / "prelude.coil"
 # The native backend, a package beside the SDK and shipped with it, whose modules
 # are mostly files in its own languages: its [modules] names them and its
 # [readers] reads them.
-BACKEND = ROOT / "src" / "declarative"
+BACKEND = ROOT / "src" / "native-backend"
 # The backend's own tests, a project of their own that the SDK does not ship.
 BACKEND_TESTS = BACKEND / "tests"
 TARGET = ROOT / "src" / "compiler" / "frontend" / "stdlib_manifest.coil"
@@ -142,7 +142,7 @@ def backend_manifest() -> dict:
 
 
 def bundled_name(path: Path) -> str:
-    """A shipped SDK file's name: `compiler/…` or `declarative/…` (bundled-path in
+    """A shipped SDK file's name: `compiler/…` or `native-backend/…` (bundled-path in
     loader.coil)."""
     return path.relative_to(SDK.parent).as_posix()
 
@@ -185,7 +185,7 @@ def collect_sdk() -> list[tuple[str, str]]:
 
 def sdk_file_list() -> list[str]:
     """The bundled name of every module file shipped under <lib>/compiler/ and
-    <lib>/declarative/: the compiler's Coil, and the backend's Coil and files in
+    <lib>/native-backend/: the compiler's Coil, and the backend's Coil and files in
     its languages."""
     return sorted([bundled_name(p) for p in sdk_sources()]
                   + [file for _, file in backend_modules()])
@@ -251,7 +251,7 @@ def render(entries: list[tuple[str, str]], sdk_entries: list[tuple[str, str]]) -
     add("        false))")
     add("")
     add("; The reader of an SDK file in one of the native backend's languages, by its")
-    add("; suffix: src/declarative/Coil.toml's [readers], which reads them for")
+    add("; suffix: src/native-backend/Coil.toml's [readers], which reads them for")
     add("; any build of the compiler as a project. A program that imports coil.jit")
     add("; reads the SDK from the toolchain instead, through these.")
     add("(defn sdk-reader-for-suffix [(suffix (slice u8))] (-> (slice u8))")

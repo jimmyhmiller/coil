@@ -475,7 +475,7 @@ shipped_unit() {
   cp "$rewrite" "$prefix/bin/coil"
   ln -s "$coil_root/src/stdlib" "$prefix/lib/coil/stdlib"
   ln -s "$coil_root/src/compiler" "$prefix/lib/coil/compiler"
-  ln -s "$coil_root/src/declarative" "$prefix/lib/coil/declarative"
+  ln -s "$coil_root/src/native-backend" "$prefix/lib/coil/native-backend"
   cp "$coil_root/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
   cp "$fixtures/repl_const_eval.coil" "$prefix/host.coil"
   # The library the prefix's own: a COIL_STDLIB the suite runs with would
@@ -507,7 +507,7 @@ other_compiler() {
   mkdir -p "$prefix/bin" "$prefix/lib/coil/compiler" "$work/other_host"
   cp "$rewrite" "$prefix/bin/coil"
   ln -s "$coil_root/src/stdlib" "$prefix/lib/coil/stdlib"
-  ln -s "$coil_root/src/declarative" "$prefix/lib/coil/declarative"
+  ln -s "$coil_root/src/native-backend" "$prefix/lib/coil/native-backend"
   cp "$coil_root/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
   (cd "$coil_root/src/compiler" && find . -path ./build -prune -o -type f -print | tar cf - -T -) | tar xf - -C "$prefix/lib/coil/compiler"
   model=$prefix/lib/coil/compiler/src/model.loom
@@ -744,7 +744,7 @@ without_unit() {
   local out=$work/results/without_unit lib=$work/apart/lib/coil status=0
   mkdir -p "$lib"
   cp -R "$coil_root/src/stdlib" "$lib/stdlib"
-  ln -s "$coil_root/src/declarative" "$lib/declarative"
+  ln -s "$coil_root/src/native-backend" "$lib/native-backend"
   cp "$coil_root/src/compiler/prelude.coil" "$lib/prelude.coil"
   ln -s "$coil_root/src/compiler" "$lib/compiler"
   if ! COIL_STDLIB=$lib/stdlib CAP_MB=6144 CAP_SECONDS=1200 "$cap" "$rewrite" build "$here/compiler-tests/jit/rejected_instances.coil" -o "$work/without-unit" $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
@@ -764,7 +764,7 @@ adopted_anywhere() {
   mkdir -p "$prefix/bin" "$prefix/lib/coil/compiler" "$host/other"
   cp "$rewrite" "$prefix/bin/coil"
   ln -s "$coil_root/src/stdlib" "$prefix/lib/coil/stdlib"
-  ln -s "$coil_root/src/declarative" "$prefix/lib/coil/declarative"
+  ln -s "$coil_root/src/native-backend" "$prefix/lib/coil/native-backend"
   cp "$coil_root/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
   (cd "$coil_root/src/compiler" && find . -path ./build -prune -o -type f -print | tar cf - -T -) | tar xf - -C "$prefix/lib/coil/compiler"
   cp "$here/compiler-tests/jit/adopted_anywhere.coil" "$host/app.coil"

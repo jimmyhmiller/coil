@@ -1376,8 +1376,8 @@ EOF
       "$COIL" run "$ROOT/tests/backend/static-literal-reads.coil" --backend native --no-debug --debug-checks
     expect_rc 0 "Stogir aggregate snapshots and zero-fill boundaries" \
       python3 "$ROOT/scripts/tests/stogir-runtime-bulk.py" "$COIL"
-    expect_rc 0 "a cached unit is keyed on the declarative backend's settings" \
-      python3 "$ROOT/scripts/tests/declarative-unit-settings.py" "$COIL"
+    expect_rc 0 "a cached unit is keyed on the native backend's settings" \
+      python3 "$ROOT/scripts/tests/native-backend-unit-settings.py" "$COIL"
     expect_rc 0 "loops calling memcmp reload only what a store can change (Stogir O3)" \
       "$COIL" run "$ROOT/tests/backend/stogir-readonly-library-calls.coil" --backend native -O3 --no-debug --debug-checks
     expect_rc 0 "a returned aggregate piece used on one path only is computed on every path (Stogir O3)" \

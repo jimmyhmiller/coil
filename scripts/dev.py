@@ -205,11 +205,11 @@ def install_library(prefix: Path) -> Path:
     # out of stdlib/ so ordinary programs never discover or link compiler modules.
     # The SDK is the compiler's package (src/compiler: its Coil.toml, src/ and
     # dsls/, not what a build of it left there) and, beside it where its
-    # manifest names it (../declarative), the native backend (src/declarative:
+    # manifest names it (../native-backend), the native backend (src/native-backend:
     # CIR, the assembler and the backend, in the languages its lang/ reads),
     # without the backend's own tests.
     for name, ignore in (("compiler", shutil.ignore_patterns("build")),
-                         ("declarative", shutil.ignore_patterns("tests"))):
+                         ("native-backend", shutil.ignore_patterns("tests"))):
         sdk_staged = libdir / f"{name}.incoming"
         shutil.rmtree(sdk_staged, ignore_errors=True)
         shutil.copytree(ROOT / "src" / name, sdk_staged, ignore=ignore)

@@ -1,7 +1,7 @@
 # Where the rewrite's copies came from (before the merge)
 
 Since the merge nothing is copied: the backend, library, prelude and docs the
-compiler reads are the files at coil's own paths (`src/declarative`,
+compiler reads are the files at coil's own paths (`src/native-backend`,
 `src/stdlib`, `src/compiler/prelude.coil`, `docs/reference`). What follows is
 how the rewrite carried copies of them while it was a repository of its own.
 
@@ -14,7 +14,7 @@ from `git archive COMMIT PATH` and record the commit here.
 
 | Here | There | What |
 |---|---|---|
-| `vendor/declarative/` | `src/declarative/` | the Stogir declarative backend: CIR, the a64 and x64 compilers, the object writers (its own LICENSE and NOTICE inside) |
+| `vendor/declarative/` | `src/native-backend/` | the Stogir native backend: CIR, the a64 and x64 compilers, the object writers (its own LICENSE and NOTICE inside) |
 | `lib/coil/stdlib/` | `src/stdlib/` | the standard library every Coil program reads |
 | `lib/coil/prelude.coil` | `src/compiler/prelude.coil` | `coil.core`, the prelude |
 | `vendor/coil-docs/reference/` | `docs/reference/` | the language guide and references `coil guide` and `coil doc` print |

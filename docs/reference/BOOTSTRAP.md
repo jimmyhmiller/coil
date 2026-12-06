@@ -10,9 +10,9 @@ compiler (and, for the LLVM backend, libLLVM) — in three flavors:
 | Full | `python3 scripts/dev.py build full` | `cc` + LLVM 21 | LLVM + native backends |
 
 The compiler includes the native backend (`NATIVE_BACKEND.md`): the
-`declarative` package at `src/declarative/`, which holds the backend, its IR (CIR)
+`native-backend` package at `src/native-backend/`, which holds the backend, its IR (CIR)
 and its assembler, from [coil-tpde](https://github.com/jimmyhmiller/coil-tpde)
-(`src/declarative/native/NOTICE` names the commit). It is a package of its own
+(`src/native-backend/native/NOTICE` names the commit). It is a package of its own
 (its modules are not `coil.compiler.*`), which the workspace depends on by path,
 and most of its files are in languages of its own that its `[readers]` make Coil
 as the compiler compiles. Stage zero runs outside the checkout so that it never

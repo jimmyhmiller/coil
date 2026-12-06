@@ -661,7 +661,7 @@ What is added: the `Persist` derive in the stdlib (~1,200 lines with its tests, 
 reusable by any program) and the `Env` type with its accept and read paths (well
 under the inheritance code it replaces).
 
-**Target:** the compiler (`src/compiler`, excluding the `native` and `declarative` packages) is
+**Target:** the compiler (`src/compiler`, excluding the `native-backend` package) is
 net smaller after step 3, by at least 1,000 lines, and smaller again after step 5.
 Every step's commit message reports lines added and removed in `src/compiler`, so
 the trend is visible as it happens. A step that adds a parallel path must delete

@@ -27,7 +27,7 @@ beside the workspace (whose member modules would be named `coil.<member>.*`):
 its `Coil.toml`, its sources in `src/compiler/src/` (`.loom`, `.logic`,
 `.judge`, `.prims`, `.syntax`, `.pretty`, `.object`, `.dwarf`, ...) and the
 languages' compilers in `src/compiler/dsls/`, beside the prelude
-(`src/compiler/prelude.coil`). `src/stdlib`, `src/declarative` and the rest of
+(`src/compiler/prelude.coil`). `src/stdlib`, `src/native-backend` and the rest of
 `src/` are the library, the backend, examples and tools, as before.
 
 - Put every decision about the behavior of Coil in `src/compiler/src/`, expressed in one of
@@ -240,7 +240,7 @@ Use this format:
   command; the rest is grouped by stage: `frontend/` (parser, loader, resolve, expander, check,
   mono), `meta/` (the metaprogram engine, the code operations and the bytecode
   interpreter), `backend/` (LLVM, wasm and native codegen; the native backend itself,
-  with its IR and assembler, is the package `src/declarative/`),
+  with its IR and assembler, is the package `src/native-backend/`),
   `object/` (instruction encoders, Mach-O/ELF/DWARF/wasm writers), `jit/` (with `session.coil`,
   a live session, and `terminal.coil`, the terminal REPL over one), `artifact/` (units and
   artifact identity), `cli/` (one module per command
@@ -248,13 +248,13 @@ Use this format:
   it, and nothing imports a command but `driver.coil`), `support/` and `selftest/`.
   Module names do not follow the folders: a module is found by its declared
   `(module coil.compiler.NAME)`, so moving a file changes no import.
-- `src/declarative/` — the native backend, CIR and the assembler: a package the
+- `src/native-backend/` — the native backend, CIR and the assembler: a package the
   workspace depends on. The languages it is written in (`lang/`), the files
   written in them (`backend/`, `a64/`, `x64/`, `*-direct/`, `cir/`, `native/`),
   the runtime (`rt/`) and the adapter from CIR (`adapter/`). Its `[readers]` make
   each file in a language Coil as the compiler compiles, so an edit is in the next
   build; nothing is generated. Its tests are `tests/`, a project of their own
-  (`scripts/tests/declarative.py` runs them). See `docs/reference/NATIVE_BACKEND.md`.
+  (`scripts/tests/native-backend.py` runs them). See `docs/reference/NATIVE_BACKEND.md`.
 - `tests/` — what the two test tiers run: `corpus` (the runtime programs), `diag`
   (diagnostic goldens), `cli`, `projects`, `stdlib`, `meta`, `readers`, `cabi`,
   `wasm`, `simd`, `jit`, `http`, `comprehensive`, plus `prop` and `fuzz` (property

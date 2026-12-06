@@ -1,13 +1,13 @@
 # The native backend
 
 `--backend native` is Coil's own code generator. It is written in small
-languages: it is `src/declarative/` (the languages in `lang/`, and the files
+languages: it is `src/native-backend/` (the languages in `lang/`, and the files
 written in them), a package the compiler depends on, whose readers make each of
 its files Coil as the compiler compiles (see [Files](#files)). It replaced
 both the tpde backend (a port of TPDE, which `--backend tpde`, `arm64` and `x64`
 named) and the earlier Stogir library, a port of IR; it was developed in the
 coil-stogir-declarative project before it moved here. That history, and the
-credits, are in `src/declarative/NOTICE`, git and `docs/benchmarks/`.
+credits, are in `src/native-backend/NOTICE`, git and `docs/benchmarks/`.
 The old names are errors that say to use `native`.
 
 It is the default of a debug build (`coil build` without `--release`: `-O0`
@@ -37,7 +37,7 @@ uses LLVM instead.
 ## Files
 
 - `src/compiler/backend/codegen_native.coil` — the lowering: the monomorphized
-  `Program` to CIR, one function at a time, then the declarative backend. It
+  `Program` to CIR, one function at a time, then the native backend. It
   mirrors the LLVM backend's lowering decisions (sum layout `{i32 tag, payload at
   8}`, or the payload alone at 0 for a sum with a niche, as LayoutDb's
   `sum-tag-form` says; slices `{ptr, i64}`, divergence, the C convention at every
@@ -53,13 +53,13 @@ uses LLVM instead.
   on: signatures, layouts and their natural C offsets (which compile-time readback
   walks), statics and their initializers, `export-c` thunks, argument
   classification, string interning, DWARF types, and the Mach-O object.
-- `src/declarative/` — the backend, CIR and the assembler: a package the
+- `src/native-backend/` — the backend, CIR and the assembler: a package the
   workspace's `Coil.toml` depends on, whose own `Coil.toml` gives each file type
   its language (`[readers]`) and each file its module (`[modules]`). Nothing is
   generated ahead of time: a compile that imports one of its modules runs the
   reader its extension names, as it would for any project's guest files, so an
   edit to a file here is in the next build. An installed toolchain ships it as
-  `<lib>/coil/declarative`, beside the compiler's sources, and a program that
+  `<lib>/coil/native-backend`, beside the compiler's sources, and a program that
   reads the SDK from source (one importing `coil.jit` with no unit for it) reads
   these files with the same readers (`sdk-reader-for-suffix`, generated with the
   SDK's tables by `scripts/compiler/gen-stdlib-manifest.py`):
@@ -220,11 +220,11 @@ Behavioral: runtime equality with the LLVM backend, not equality of code.
   full compiler on x86-64 Linux.
 - FAST's `cli/debuginfo` step sets a breakpoint by line in a debug build and reads
   parameters and locals; `cli/objects` runs the tail-call, wide-arithmetic and
-  frame tests at `-O1` and `-O3`; `scripts/tests/declarative-unit-settings.py`,
-  `declarative-threads.py` and `stogir-x86-sweep.py` cover settings, threads and a
+  frame tests at `-O1` and `-O3`; `scripts/tests/native-backend-unit-settings.py`,
+  `native-backend-threads.py` and `stogir-x86-sweep.py` cover settings, threads and a
   sweep against LLVM.
-- `scripts/tests/declarative.py COIL` (COMPREHENSIVE, and on the x86-64 host in
-  `x64/host`): from `src/declarative/tests`, every rewrite rule and fact against
+- `scripts/tests/native-backend.py COIL` (COMPREHENSIVE, and on the x86-64 host in
+  `x64/host`): from `src/native-backend/tests`, every rewrite rule and fact against
   the nodes' meanings, the toy calculator, an object linked in memory and by the
   system linker, calls with several results and every way of passing an
   argument, CIR's interpreter (made from `cir.ops`), and 2000 random programs

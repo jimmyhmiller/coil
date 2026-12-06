@@ -19,7 +19,7 @@ LOADED, ALONE = "loaded", "alone"
 ALONE_SAID = ", of keys nothing else has"
 CELLS = (RECORD, LIST, MAP)
 SYNTAX = (NODES, HEADER)
-OURS = ("loom.", "rewrite.", "coil.reader", "declarative.", "coil.compiler.")          # whose static words are the compiler's
+OURS = ("loom.", "rewrite.", "coil.reader", "native-backend.", "coil.compiler.")          # whose static words are the compiler's
 STORES = (ELEMENTS, KEYS, TABLE)
 
 

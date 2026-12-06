@@ -116,7 +116,7 @@ FAST are the Stogir rows of
 `scripts/tests/fast/cli.sh objects`, and `scripts/tests/stogir-x86-sweep.py`
 compares it with LLVM over the corpus, the demos, the stdlib suites and the
 examples at -O1, -O2 and -O3. Its own tests (rewrite rules, random programs
-interpreted against compiled, linking) are COMPREHENSIVE's `declarative` step.
+interpreted against compiled, linking) are COMPREHENSIVE's `native-backend` step.
 
 ### Diagnostics
 
@@ -156,7 +156,7 @@ nothing else heavy is running: the build steps peak near 10 GB.
 | `corpus/*-all`, `corpus/opt3` | every corpus program under `coil.safety`, `-O3` and the interpreted engine |
 | `guide-demos` | every `src/examples` demo builds and exits as `tests/demos.txt` says |
 | `regex-reference`, `prop`, `fuzz`, `simd` | breadth: regex conformance, property tests, the fuzz engine, SIMD in full |
-| `declarative` | the native backend's own tests, from `src/declarative/tests`: every rewrite rule and fact against the nodes' meanings, the languages' toy client, objects linked in memory and by the system linker, calls, CIR's interpreter, and 2000 random programs each through the compile from CIR and the whole pipeline (`scripts/tests/declarative.py`) |
+| `native-backend` | the native backend's own tests, from `src/native-backend/tests`: every rewrite rule and fact against the nodes' meanings, the languages' toy client, objects linked in memory and by the system linker, calls, CIR's interpreter, and 2000 random programs each through the compile from CIR and the whole pipeline (`scripts/tests/native-backend.py`) |
 | `freestanding` | every `src/examples/freestanding` program links bare-metal (aarch64, riscv32, ESP32-C3) with `ld.lld --gc-sections` and no undefined symbols, then boots under QEMU; needs `brew install lld qemu` |
 | `x64/host` | on the x86-64 Linux host over ssh: the Linux bootstrap, the corpus on LLVM, the C ABI checks, the native backend's x86-64 fixpoint and gates and its own tests, the LLVM-free Linux bootstrap, and an ELF object with more sections than its header counts |
 
@@ -185,7 +185,7 @@ on the native backend. The rest of COMPREHENSIVE runs locally.
   behaviour change to explain.
 - `scripts/tests/fuzz_targets.py` runs fuzz campaigns (`tests/fuzz`); they are
   local only.
-- `scripts/declarative/` holds the native backend's development tools: the
+- `scripts/native-backend/` holds the native backend's development tools: the
   compiler it builds rebuilding itself (`selfcheck.sh`), the same under far
   larger inlining limits (`stress.sh`), its run time against LLVM's
   (`runtime.sh`), bisecting a trial to the function it breaks (`bisect.sh`),

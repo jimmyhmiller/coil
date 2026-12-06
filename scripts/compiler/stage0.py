@@ -85,7 +85,7 @@ def run(compiler: Path, arguments: list[str]) -> int:
         library.mkdir(parents=True)
         (library / "stdlib").symlink_to(ROOT / "src/stdlib", target_is_directory=True)
         (library / "compiler").symlink_to(ROOT / "src/compiler", target_is_directory=True)
-        (library / "declarative").symlink_to(ROOT / "src/declarative", target_is_directory=True)
+        (library / "native-backend").symlink_to(ROOT / "src/native-backend", target_is_directory=True)
         prelude = ROOT / "src/compiler/prelude.coil"
         if primitive_bindings:
             (library / "prelude.coil").symlink_to(prelude)

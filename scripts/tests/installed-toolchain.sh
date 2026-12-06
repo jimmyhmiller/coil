@@ -137,7 +137,7 @@ EOF
   expect_rc 0 "a coil.jit program declaring libc functions with their C prototypes builds and runs" \
     bash -c 'cd "$1" && "$2" build c-externs.coil -o c-externs "${@:3}" && ./c-externs' \
     _ "$T/sdk" "$COIL" ${link[@]+"${link[@]}"}
-  # A package whose JIT is the native backend reaches the SDK's declarative
+  # A package whose JIT is the native backend reaches the SDK's native
   # backend sources through coil.jit; lint reads them with the toolchain's reader,
   # as a build does. (It compiles the backend, so it is no FAST check.)
   mkdir -p "$T/lint-native-jit/src"

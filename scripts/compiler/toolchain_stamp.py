@@ -22,7 +22,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 # The library, the compiler's package (with the prelude) and the backend.
-TREES = ("src/stdlib", "src/compiler", "src/declarative")
+TREES = ("src/stdlib", "src/compiler", "src/native-backend")
 
 
 def sources(root: Path) -> list[Path]:
