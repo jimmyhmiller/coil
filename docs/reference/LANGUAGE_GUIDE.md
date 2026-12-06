@@ -355,7 +355,7 @@ can't have it. A C function that does not return can be declared the same way,
   (println "{}" (move :scale 3 :x 1 :dx 2))
   (println "{} {}" (largest 3 9) (largest 2.5 1.0))
   (println "{}" (apply-twice (fn [n] (* n n)) 3))
-  (println "{}" (fold (fn [acc n] (+ acc n)) 0 (map (fn [n] (* n 2)) (range 0 4))))
+  (println "{}" (reduce (fn [acc n] (+ acc n)) 0 (map (fn [n] (* n 2)) (range 0 4))))
   0)
 ```
 
@@ -1106,6 +1106,12 @@ static, and the call inlines:
 A value whose type is a parameter bounded by `Callable` is called the same way:
 `(defn apply [(F (Callable i64 i64))] [(f F) (x i64)] (-> i64) (f x))`.
 
+Where a function is wanted, the name of a function, an operator or a macro
+stands for the function that calls it: `(apply inc 41)`, `(map even? xs)` and
+`(reduce + 0 xs)` pass `(fn [x] (inc x))`, `(fn [x] (even? x))` and
+`(fn [a b] (+ a b))`. A name is no value anywhere else: `(fnptr-of f)` is a
+function's address.
+
 `coil.var/Var` is a shared, updatable cell. A `Var` holding a function pointer is
 callable; the REPL builds hot reload on it. `coil.closure/defclosure`
 generates a callable closure type with a captured environment.
@@ -1494,7 +1500,7 @@ pop
     (println "len={} first={} last={}" (len xs) (get xs 0) (get xs 3))
 
     (let [evens (count (filter (fn [n] (even? n)) xs))
-          total (fold (fn [acc n] (+ acc n)) 0 (take 2 (skip 1 xs)))]
+          total (reduce (fn [acc n] (+ acc n)) 0 (take 2 (skip 1 xs)))]
       (println "evens={} total={}" evens total))
 
     (for (Indexed :index i :value n) (enumerate [10 20])
@@ -1522,9 +1528,10 @@ evens=3 total=10
   `(at xs i)` and `(for (ref x) xs)` lend it and `(move-out! xs i)` takes it (see
   Ownership). A list has `at` too.
 - Iterator adapters are lazy and never allocate: `map`, `filter`, `take`, `skip`,
-  `enumerate` (yielding `.index`/`.value` pairs), `chain`, `zip`, `range`. The
-  consumers are `fold`, `count`, `find`, `any?` and `all?`. The function or count
-  comes first, as in Clojure.
+  `enumerate` (yielding `.index`/`.value` pairs), `chain`, `zip`, `range`.
+  `(range 5)` counts 0 to 4 and `(range 2 5)` counts 2 to 4. The consumers are
+  `reduce`, `count`, `find`, `any?` and `all?`. The function or count comes first,
+  as in Clojure: `(reduce + 0 (range 100))`.
 - `collect` builds an owned collection from an array or slice, with the allocator
   explicit.
 - A fixed list never allocates or grows. `(FixedList::new storage)` uses a slice
@@ -1759,7 +1766,7 @@ again
   resolve where they were written.
 - `& (body Code)` collects the remaining arguments as one Code list.
 - `Code` is an immutable collection: `(len form)`, `(get form i)` and
-  `(for child form …)` walk it, and iterator consumers such as `any?` and `fold`
+  `(for child form …)` walk it, and iterator consumers such as `any?` and `reduce`
   accept it. To build a list, push onto a `CodeBuilder` from
   `primitive/code-list-new` and splice it with `~@`.
 - `coil dump-hygiene FILE` prints the expanded program with scope information, and

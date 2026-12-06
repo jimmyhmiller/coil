@@ -167,7 +167,7 @@ one that still fails.
 (import "coil.arraylist" :use *)
 
 (defn sum [(xs (ArrayList i64))] (-> i64)
-  (fold (fn [total x] (+ total x)) 0 xs))
+  (reduce (fn [total x] (+ total x)) 0 xs))
 
 (defprop sum-is-order-independent [(a (ArrayList i64)) (b (ArrayList i64))]
   (= (+ (sum a) (sum b)) (+ (sum b) (sum a))))
