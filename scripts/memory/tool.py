@@ -163,7 +163,7 @@ def look(what: str, edits: int, warm: int, compiler: Path, live: Path, short: bo
         runs, idle = [], None
         for heaps in (False, True):
             try:
-                subject.start()
+                subject.start(more={"COIL_TRACE_NAMES": "1"})
                 if heaps and not short:
                     idle = before_any(subject)
                 runs.append(sent(subject, warm, edits, heaps))
