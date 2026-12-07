@@ -27,9 +27,9 @@ The Coil side:
 (extern js_document :cc (cc/C) [] (-> externref))
 (extern js_set_title :cc (cc/C) [externref (ptr u8) i32] (-> void))
 
-(defn text-len [(s (slice u8))] (-> i32) (cast i32 (len s)))
+(defn text-len [(s String)] (-> i32) (cast i32 (len s)))
 
-(defn log [(s (slice u8))] (-> void)
+(defn log [(s String)] (-> void)
   (js_log (data s) (text-len s)))
 
 (defn add [(a i32) (b i32)] (-> i32) (+ a b))

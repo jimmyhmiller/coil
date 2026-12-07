@@ -22,10 +22,10 @@ Matching is linear in the haystack length and uses no runtime allocation. See
 ```coil
 (import "coil.regex" :as re)
 
-(defn valid-name? [(name (slice u8))] (-> bool)
+(defn valid-name? [(name String)] (-> bool)
   (re/is-match? "^[A-Za-z_][A-Za-z0-9_]*$" name))
 
-(defn status-code [(log-line (slice u8))] (-> (Option (slice u8)))
+(defn status-code [(log-line String)] (-> (Option String))
   (match (re/captures "\" (\\d{3}) " log-line)
     (Some [caps] (re/group-bytes caps log-line 1))
     (None [] (None))))

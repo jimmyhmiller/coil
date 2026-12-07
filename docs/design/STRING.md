@@ -1,6 +1,6 @@
 # Proper strings for Coil
 
-Status: partially implemented
+Status: partially implemented; immutable `String` is the text type (see Migration)
 
 **Renamed (December 2026):** the owned, growable UTF-8 buffer this document
 calls `String` is now `StringBuilder`. `String` is the built-in immutable text
@@ -451,6 +451,28 @@ allocation explicit.
   private representation after profiling.
 
 ## Migration
+
+### The move to immutable `String` (December 2026)
+
+Done on the `immutable-strings` branch, in stages:
+
+- A. `String` is a built-in type beside `(slice u8)`; a string literal is one.
+- B. The standard library takes and returns `String` for text (paths, names,
+  messages, format strings, keys, regex haystacks, serde text) and keeps
+  `(slice u8)` for bytes (`fs/read-file`, `fs/write-file-bytes`, `io/write-bytes`,
+  `StrBuf::push-bytes!`/`bytes`/`finish-bytes!`, serde bytes, HTTP bodies).
+  `fs/read-text` validates UTF-8.
+- B'. Tests, corpus programs and examples are written with `String`.
+- C. The compiler itself: Loom's `Text` lowers to `String`, and every DSL
+  bootstrap and the native backend take text as `String`.
+
+The compiler is **transitional** (`strings.logic: transitional?`): a `String`
+and a `(slice u8)` still convert to each other as the same bits wherever a value
+is read, so code written before `String` keeps compiling. A strict build
+(`transitional?` false) refuses the mixing; this repository's tests, examples,
+library, documentation examples and compiler all check under it, and it builds
+the compiler. Transitional mode ends once the projects that use Coil have moved;
+then a mix is a type error.
 
 ### TODO: annotation-driven text migration lint
 

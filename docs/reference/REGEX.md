@@ -9,7 +9,7 @@ in the executable, and the haystack expression is evaluated exactly once.
 (module example.regex)
 (import "coil.regex" :as re)
 
-(defn valid-username? [(username (slice u8))] (-> bool)
+(defn valid-username? [(username String)] (-> bool)
   (re/is-match? "^(?i:[a-z][a-z0-9_]{2,15})$" username))
 
 (defn main [] (-> i64)
@@ -47,7 +47,7 @@ word html
 | `(captures-at PATTERN HAYSTACK START)` | as `captures`, from byte offset START |
 | `(captures-iter PATTERN HAYSTACK)` | a `CapturesIter` over the groups of each match |
 
-`HAYSTACK` is a `(slice u8)`; pass `(bytes v)` for a `StringView`.
+`HAYSTACK` is a `String`; pass `(StringView::text v)` for a `StringView`, and `(cast String b)` for bytes known to be text.
 
 A `Span` is the half-open byte range `[start, end)`: read it with `.start` and
 `.end`, `(span-len s)`, or `(span-bytes haystack s)`. `Captures` is

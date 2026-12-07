@@ -79,7 +79,7 @@ area 10
 | Floats: `f32`, `f64` | `1.5`, `2e10` |
 | `bool` | `true`, `false` |
 | Characters (an integer byte value) | `#\a`, `#\space`, `#\newline`, `#\tab`, `#\u41` |
-| Strings: `(slice u8)`, UTF-8, static storage | `"hello\n"`, `"\x1f603;"` |
+| Strings: `String`, immutable, UTF-8, static storage | `"hello\n"`, `"\x1f603;"` |
 | C strings: `(ptr i8)`, NUL-terminated | `c"hello"` |
 | Keywords: `Keyword`; `{}` and `{:?}` print one as written | `:fast` |
 | `(ptr T)`, `(slice T)`, `(array T N)`, `(fnptr (cc/C) [Args…] R)` | |
@@ -152,7 +152,7 @@ any number of operands, folding left: `(+ a b c)` is `(+ (+ a b) c)`.
 
 ```coil
 (module example.control)
-(defn classify [(n i64)] (-> (slice u8))
+(defn classify [(n i64)] (-> String)
   (cond (< n 0) "negative"
         (= n 0) "zero"
         :else "positive"))
@@ -457,7 +457,7 @@ read them.
 
 ```coil
 (module example.annotations)
-(defsum Route (Get [(path (slice u8))]) (Post [(path (slice u8))]))
+(defsum Route (Get [(path String)]) (Post [(path String)]))
 (defannotation :http/route Route)
 
 (defn list-users :http/route (Get "/users") [] (-> i64) 0)
@@ -648,7 +648,7 @@ one:
     (Add [l r] (+ (eval l) (eval r)))
     (Negate [x] (- (eval x)))))
 
-(defn describe [(e Expr)] (-> (slice u8))
+(defn describe [(e Expr)] (-> String)
   (match e
     (Num [_] "a number")
     (_ "an operation")))
@@ -692,14 +692,14 @@ a whole arm may be a literal: an integer, a character, a string, `true` or
 
 (defsum Cell (Open [(cost i64)]) (Wall))
 
-(defn describe [(c (Option Cell))] (-> (slice u8))
+(defn describe [(c (Option Cell))] (-> String)
   (match c
     (Some [(Open [1])] "cheap")
     (Some [(Open [n])] (if (> n 5) "dear" "fair"))
     (Some [(Wall)] "blocked")
     (None [] "off the map")))
 
-(defn digit [(n i64)] (-> (slice u8))
+(defn digit [(n i64)] (-> String)
   (match n
     (0 "zero")
     (1 "one")
@@ -788,7 +788,7 @@ unwraps an `Ok` or returns the `Err`, and `(try? o)` does the same for `Option`:
 
 (defsum ParseError (Empty) (NotADigit [(at i64)]))
 
-(defn parse [(s (slice u8))] (-> (Result i64 ParseError))
+(defn parse [(s String)] (-> (Result i64 ParseError))
   (if (empty? s)
       (Err (Empty))
       (let [(mut n) 0 (mut bad) -1]
@@ -799,7 +799,7 @@ unwraps an `Ok` or returns the `Err`, and `(try? o)` does the same for `Option`:
                 (when (< bad 0) (set! bad i)))))
         (if (< bad 0) (Ok n) (Err (NotADigit bad))))))
 
-(defn add-strings [(a (slice u8)) (b (slice u8))] (-> (Result i64 ParseError))
+(defn add-strings [(a String) (b String)] (-> (Result i64 ParseError))
   (try (Ok (+ (try! (parse a)) (try! (parse b))))))
 
 (defn show [(r (Result i64 ParseError))] (-> void)
@@ -941,10 +941,10 @@ written through an alias as `alias/Type::name`.
 (module example.specialization)
 (defstruct Pair [A B] [(first A) (second B)])
 
-(deftrait Describe [Self] (describe [(x Self)] (-> (slice u8))))
+(deftrait Describe [Self] (describe [(x Self)] (-> String)))
 
-(impl [A B] Describe (Pair A B) (describe [(p (Pair A B))] (-> (slice u8)) "a pair"))
-(impl Describe (Pair i64 i64) (describe [(p (Pair i64 i64))] (-> (slice u8)) "two integers"))
+(impl [A B] Describe (Pair A B) (describe [(p (Pair A B))] (-> String) "a pair"))
+(impl Describe (Pair i64 i64) (describe [(p (Pair i64 i64))] (-> String) "two integers"))
 
 (impl [(T Eq)] Eq (Pair T T)
   (= [(a (Pair T T)) (b (Pair T T))] (-> bool)
@@ -1012,8 +1012,8 @@ area 9 12
 (derive Debug Eq Hash Clone Point)
 
 (defsum Event
-  (Login [(user (slice u8)) (token (slice u8))])
-  (Logout [(user (slice u8))]))
+  (Login [(user String) (token String)])
+  (Logout [(user String)]))
 (derive (Debug (variant Login (field token (skip)))) Event)
 
 (defn main [] (-> i64)
@@ -1047,12 +1047,12 @@ expected:
 ```coil
 (module example.speak)
 
-(deftrait Speak [Self] (speak [(self (ptr Self))] (-> (slice u8))))
+(deftrait Speak [Self] (speak [(self (ptr Self))] (-> String)))
 
 (defstruct Dog [(age i64)])
 (defstruct Cat [(lives i64)])
-(impl Speak Dog (speak [(self (ptr Dog))] (-> (slice u8)) "woof"))
-(impl Speak Cat (speak [(self (ptr Cat))] (-> (slice u8)) "meow"))
+(impl Speak Dog (speak [(self (ptr Dog))] (-> String) "woof"))
+(impl Speak Cat (speak [(self (ptr Cat))] (-> String) "meow"))
 
 (defn introduce [(animal (dyn Speak))] (-> i64)
   (println "{}" (speak animal))
@@ -1236,7 +1236,7 @@ passing it moves it:
 
 ```coil
 (module example.files)
-(defstruct File [(name (slice u8))])
+(defstruct File [(name String)])
 
 (impl Drop File
   (drop [(self (mut File))] (-> void)
@@ -1299,7 +1299,7 @@ closing a.txt
 
 ```coil
 (module example.someways)
-(defstruct File [(name (slice u8))])
+(defstruct File [(name String)])
 
 (impl Drop File
   (drop [(self (mut File))] (-> void)
@@ -1353,7 +1353,7 @@ closing later.txt
 
 ```coil
 (module example.lending)
-(defstruct File [(name (slice u8))])
+(defstruct File [(name String)])
 
 (impl Drop File
   (drop [(self (mut File))] (-> void)
@@ -1545,11 +1545,12 @@ evens=3 total=10
   value that owns something it is refused: `(get-ptr m k)` gives `(Some p)`, a
   pointer to the value where it lies, valid until the map is next edited.
   `(for-entries [k v (mut m)] …)` lends each key and value.
-- `HashMap` keys that are strings need key operations: coil.str's `(keyops)` copies
-  keys into the map, while `(keyops-borrowed)` borrows them. Key operations are
-  typed by their key, `(KeyOps K)`, so `(keyops)` is a `(KeyOps (slice u8))` and
-  giving it to a `HashMap[i64 V]` is a type error; integer keys take coil.hashmap's
-  `(i64-keyops)` or `(scalar-keyops [K])`.
+- `HashMap` keys that are strings need key operations: `(String::keyops)` copies
+  keys into the map, while `(String::keyops-borrowed)` borrows them (coil.str's
+  `(keyops)` and `(keyops-borrowed)` do the same for `(slice u8)` keys). Key
+  operations are typed by their key, `(KeyOps K)`, so `(String::keyops)` is a
+  `(KeyOps String)` and giving it to a `HashMap[i64 V]` is a type error; integer
+  keys take coil.hashmap's `(i64-keyops)` or `(scalar-keyops [K])`.
 - A collection's own operations are methods. A list has `(cap xs)`,
   `(elem xs i)` (a pointer to the live element), `(reserve! (mut xs) n)`,
   `(extend! (mut xs) p n)`, `(slice xs)`, `(into-slice (mut xs))`, `(clear! (mut xs))`
@@ -1849,7 +1850,7 @@ scope, whatever it is called.
 (module example.derive)
 (import "coil.primitive" :as primitive)
 
-(deftrait FieldNames [Self] (field-name [(x Self) (i i64)] (-> (slice u8))))
+(deftrait FieldNames [Self] (field-name [(x Self) (i i64)] (-> String)))
 
 (defderive FieldNames
   (struct [T]
@@ -1858,7 +1859,7 @@ scope, whatever it is called.
         (push! (mut arms) `~i)
         (push! (mut arms) `~(primitive/code-str (primitive/code-field-name T i))))
       `(impl FieldNames ~T
-         (field-name [(x ~T) (i i64)] (-> (slice u8))
+         (field-name [(x ~T) (i i64)] (-> String)
            (case i ~@arms "?"))))))
 
 (defstruct Point [(x i64) (y i64) (z i64)])
@@ -2123,7 +2124,7 @@ only what compiles. `coil lint` is `coil check --all-files --use coil.lint.defau
 
 ```
 ;;; Parse a decimal integer. Returns `(Err (Empty))` for an empty slice.
-(defn parse [(s (slice u8))] (-> (Result i64 ParseError)) …)
+(defn parse [(s String)] (-> (Result i64 ParseError)) …)
 
 ;; An ordinary comment; not documentation.
 ```

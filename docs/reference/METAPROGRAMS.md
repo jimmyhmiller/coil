@@ -107,7 +107,7 @@ using it pays that layout at each level; it is still correct. `code-copy` and
   `code-field-count` accepts, is mangled deterministically (`(Box i64)` → `Box__i64`)
   so `derive` can name a helper over a generic instance), `code-str` (same, yielding a
   string), `gensym` (fresh hygienic name).
-- **Bytes ↔ names:** `(primitive/int->str N)` → the integer's decimal as a `(slice u8)`, so a
+- **Bytes ↔ names:** `(primitive/int->str N)` → the integer's decimal as a `String`, so a
   name minted from a counter/index is one call; `(primitive/str-bytes S)` → a Code list of a
   string's byte values; `(primitive/bytes->str LIST)` → the inverse (list of ints → string).
 - **Reflect on types:** `code-type-shape` safely classifies a type, answering a
@@ -120,7 +120,7 @@ using it pays that layout at each level; it is still correct. `code-copy` and
   `code-field-count/name/kind/type`, `code-variant-*`
   (including `code-variant-field-name`/`-type`, which reflect a variant's
   PAYLOAD fields by `(SUM VARIANT-INDEX FIELD-INDEX)` — the type comes back
-  structured, e.g. `(coil.core.Option (slice u8))`, so a derive over an existing
+  structured, e.g. `(coil.core.Option String)`, so a derive over an existing
   sum sees real field types), `code-trait-*` (and value-form `field-count`,
   `struct?`, `field-name`, …).
   Kind tags: `0=int 1=float 2=bool 3=struct 4=sum 5=ptr 6=array 7=slice 8=other`.

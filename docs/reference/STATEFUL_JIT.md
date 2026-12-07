@@ -172,7 +172,7 @@ Linux x86-64 (as ELF); on any other target a `--jit=native` build has no backend
 | `(jit-prepare! s SOURCE)`, `(jit-prepare-with-entry! s SOURCE ENTRY)` | 0 or nonzero | Compile without publishing |
 | `(jit-commit-prepared! s)`, `(jit-abort-prepared! s)` | | Publish or discard the prepared candidate |
 | `(jit-symbol-address s NAME)` | `(ptr i8)` | Address of an `export-c` symbol; null if absent |
-| `(jit-symbol-at s ADDRESS START)` | `(slice u8)` | Name of the symbol whose code ADDRESS is in, with where it begins stored at START; `""` when the session loaded no code there. An `Llvm` session knows where a function is when its section holds a function the session exports, as every function of a Mach-O object's one code section does |
+| `(jit-symbol-at s ADDRESS START)` | `String` | Name of the symbol whose code ADDRESS is in, with where it begins stored at START; `""` when the session loaded no code there. An `Llvm` session knows where a function is when its section holds a function the session exports, as every function of a Mach-O object's one code section does |
 | `(jit-diagnostic s)`, `(jit-pending s)`, `(jit-status s)` | | Why the last submission failed (every located diagnostic of its compile); the pending candidate |
 | `(jit-diagnostic-count s)`, `(jit-diagnostic-text s I)`, `(jit-diagnostic-error? s I)` | | The same diagnostics one by one, each as `jit-diagnostic` prints it, error or warning. Of a submission that compiled, its warnings, while `jit-diagnostic` is empty |
 | `(jit-diagnostic-offset s I)` | `i64` | The byte of the raw submission diagnostic I points at, whatever its origins say; -1 when it points at nothing the submission wrote |

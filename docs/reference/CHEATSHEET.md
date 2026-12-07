@@ -72,8 +72,10 @@ norm2 32
 ```
 
 Types: `i8`…`i64`, `u8`…`u64`, `f32`, `f64`, `bool`, `(ptr T)`, `(slice T)`,
-`(array T N)`, `(fnptr (cc/C) [Args…] R)`. Strings are UTF-8 `(slice u8)`; `c"text"`
-is a C `(ptr i8)`.
+`(array T N)`, `(fnptr (cc/C) [Args…] R)`. A string literal is a `String`: UTF-8
+text nothing writes (`len`, `sub`, `find`, `split`, `trim`; build one with
+`StringBuilder`). `(slice u8)` is a byte buffer; `(cast String b)` and
+`(cast (slice u8) s)` cross between them. `c"text"` is a C `(ptr i8)`.
 
 ## Expressions
 
