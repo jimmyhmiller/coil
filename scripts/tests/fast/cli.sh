@@ -239,7 +239,7 @@ EOF
   } > "$T/compacted.in"
   out=$("$COIL" repl < "$T/compacted.in" 2>&1); rc=$?
   case "$out" in
-    *"has type (slice u8) but expected i64"*'(defn bad-mac [(c Code)] (-> Code) `(+ ~c "x"))'*"coil> 80"*)
+    *"has type String but expected i64"*'(defn bad-mac [(c Code)] (-> Code) `(+ ~c "x"))'*"coil> 80"*)
       ok "repl: after the state is compacted, an error is still shown where an early submission wrote it" ;;
     *) bad "repl: after the state is compacted, an error is still shown where an early submission wrote it" "exit $rc: $(tail -12 <<<"$out")" ;;
   esac

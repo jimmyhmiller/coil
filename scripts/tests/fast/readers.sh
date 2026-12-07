@@ -179,7 +179,7 @@ printf '(module rdc.main)\n(import "rdc.data" :as d)\n(defn main [] (-> i64) d/v
 line=$(grep -n '"not a number"' "$WORK/rdc/src/reader.coil" | cut -d: -f1)
 out=$(cd "$WORK/rdc" && "$COIL" check 2>&1); rc=$?
 case "$rc|$out" in
-  "1|"*"data.bad' with reader 'rdc.reader'"*"has type (slice u8) but expected i64"*"src/reader.coil:$line:"*)
+  "1|"*"data.bad' with reader 'rdc.reader'"*"has type String but expected i64"*"src/reader.coil:$line:"*)
     ok "a provider that does not compile is located in the provider" ;;
   *) bad "a provider that does not compile is located in the provider" "exit $rc: $out" ;;
 esac
@@ -201,7 +201,7 @@ sed -i.bak 's/(panic "rule failed")/(+ n "x")/' "$WORK/located/src/grammar.rules
 lcol=$(awk -v L="$lline" 'NR==L {print index($0, "\"x\"") }' "$WORK/located/src/grammar.rules")
 out=$(cd "$WORK/located" && "$COIL" check 2>&1); rc=$?
 case "$rc|$out" in
-  "1|"*"has type (slice u8) but expected i64"*"src/grammar.rules:$lline:$lcol"*) ok "located: a diagnostic in generated text is at the guest file's line" ;;
+  "1|"*"has type String but expected i64"*"src/grammar.rules:$lline:$lcol"*) ok "located: a diagnostic in generated text is at the guest file's line" ;;
   *) bad "located: a diagnostic in generated text is at the guest file's line" "exit $rc, want 1 at $lline:$lcol: $out" ;;
 esac
 

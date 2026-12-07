@@ -1676,8 +1676,11 @@ v-2
   buffer as text; neither copies. Write neither afterwards.
 - A map keyed by `String` takes `(String::keyops)`, which copies each key into the
   map, or `(String::keyops-borrowed)` for keys that outlive the map.
-- While code moves to `String`, a literal is still a `(slice u8)`, and the two
-  convert to each other where one is expected.
+- A string literal is a `String`. While code moves to `String`, a `String` also
+  serves where a `(slice u8)` is read: as an argument or a field, for a generic
+  `(slice T)`, and through the byte slice's methods and trait impls when the
+  `String` has none of its own. It is never lent as a buffer to write:
+  `(fill! (mut s))` is refused.
 
 ```coil
 (module example.unicode)
