@@ -217,7 +217,7 @@ class CoilEmitter {
 
   private emitNameFunction(name: string, values: Record<string, number>,
                            display: (key: string) => string = (key) => key): string[] {
-    const lines = [`(defn ${name} [(value i64)] (-> (slice u8))`, '  (case value'];
+    const lines = [`(defn ${name} [(value i64)] (-> String)`, '  (case value'];
     for (const [key, value] of Object.entries(values).sort((a, b) => a[1] - b[1])) {
       lines.push(`    ${value} ${coilString(display(key))}`);
     }
