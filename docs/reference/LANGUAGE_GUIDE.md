@@ -1570,12 +1570,12 @@ evens=3 total=10
 ```coil
 (module example.text)
 (import "coil.alloc" :use [malloc-allocator])
-(import "coil.str" :use [sv String])
+(import "coil.str" :use [sv StringBuilder])
 
 (defn main [] (-> i64)
   (println "{} {:?} {:x} {}" 42 "quoted" 255 1.5)
   (println "[{:>6}] [{:<6}] [{:06.2}]" "ab" "cd" 3.14159)
-  (let [(mut s) (String::from-view (malloc-allocator) (sv "hello"))]
+  (let [(mut s) (StringBuilder::from-view (malloc-allocator) (sv "hello"))]
     (write-view! (mut s) (sv ", world"))
     (println "{}" (bytes (as-string-view s)))
     (free! (mut s)))
@@ -1603,11 +1603,13 @@ true
 - Formatting evaluates each argument that is a form, in order, before anything is
   written, so a call that prints doesn't land mid-line. A name is read where it
   prints, and an owner is lent to its `Display` or `Debug` impl, not moved.
-- A string literal is `(slice u8)`, and byte strings compare with `=`.
+- `String` is text that nothing writes (see below). A `(slice u8)` is a byte
+  buffer, which may be written. Both compare with `=`.
 - `coil.str` adds validated UTF-8 types. `StringView` is a borrowed view (`(sv "…")`
-  for literals, `StringView::from-utf8` for untrusted bytes). `String` is an owned,
-  growable buffer. Iterating either yields `Rune`s; `coil.unicode.grapheme` gives
-  grapheme clusters.
+  for literals, `StringView::from-utf8` for untrusted bytes). `StringBuilder` is an
+  owned, growable buffer, and its `finish!` hands the text over as a `String`.
+  Iterating a `StringView` or a `StringBuilder` yields `Rune`s;
+  `coil.unicode.grapheme` gives grapheme clusters.
 - `coil.unicode` classifies a `Rune` by the Unicode 17 tables: `general-category`,
   `letter?`, `alphabetic?`, `numeric?`, `decimal-digit?`, `whitespace?`,
   `uppercase?`, `lowercase?` and more. `to-lower`, `to-upper`, `to-title` and
@@ -1621,6 +1623,61 @@ true
 
 `println` returns a `Result` carrying any I/O error. As a statement its value is
 discarded.
+
+### String
+
+A `String` is text that nothing writes: a literal, a piece of another `String`, or
+what a builder or `format` made. Its operations need no import.
+
+```coil
+(module example.strings)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :as str :use [StringBuilder])
+
+(defn main [] (-> i64)
+  (let [a (malloc-allocator)
+        line (: "  name=coil, kind=compiler  " String)
+        text (trim line)]
+    (println "{} {} {:?}" (len text) (starts-with? text "name=") (find text ","))
+    (for piece (split text ", ") (println "[{}]" piece))
+    (println "{}" (sub text 5 9))
+    (let [(mut b) (StringBuilder::from a "hello")]
+      (str/write-view! (mut b) (str/sv ", world"))
+      (let [done (finish! (mut b))]
+        (println "{}" done)
+        (String::free! a done)))
+    (let [made (str/format a "{}-{}" "v" 2)]
+      (println "{}" made)
+      (String::free! a made))
+    0))
+```
+
+```output
+24 true (Some 9)
+[name=coil]
+[kind=compiler]
+coil
+hello, world
+v-2
+```
+
+- `len`, `get` and `byte-at` read bytes. `sub` is a piece that shares the bytes.
+  `starts-with?`, `ends-with?`, `find`, `find-from` and `trim` read. `split` gives
+  the pieces one at a time. `bytes` gives the bytes, and `runes` (from `coil.str`)
+  gives the `Rune`s, with U+FFFD for a byte that starts no UTF-8 sequence.
+- A `String`'s bytes are usually UTF-8 but need not be; `String::from-utf8` checks
+  bytes and shares them.
+- Nothing writes a `String`. `(set! (mut s) 0 b)` is refused: copy it into a
+  `StringBuilder` to edit, with `(StringBuilder::from a s)`.
+- A `String` belongs to whatever made it. A literal is static. `String::copy`
+  copies bytes into memory from an allocator, as do `format` and a builder's
+  `finish!`; `String::free!` with that allocator gives the memory back.
+- `(cast (slice u8) s)` reads a `String` as bytes, and `(cast String buf)` takes a
+  buffer as text; neither copies. Write neither afterwards.
+- A map keyed by `String` takes `(String::keyops)`, which copies each key into the
+  map, or `(String::keyops-borrowed)` for keys that outlive the map.
+- While code moves to `String`, a literal is still a `(slice u8)`, and the two
+  convert to each other where one is expected.
 
 ```coil
 (module example.unicode)

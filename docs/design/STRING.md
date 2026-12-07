@@ -2,6 +2,12 @@
 
 Status: partially implemented
 
+**Renamed (December 2026):** the owned, growable UTF-8 buffer this document
+calls `String` is now `StringBuilder`. `String` is the built-in immutable text
+type: a string literal's type, laid out as `(slice u8)` is, with its operations
+in `coil.string` (see the language guide, "String"). Read `String` below as
+`StringBuilder` where it means the owned buffer.
+
 The first standard-library increment is implemented in `coil.str`: `StringView`,
 owned `String`, `Rune`, `StringIndex`, UTF-8 validation, scalar iteration, explicit
 clone/free/transfer, allocation-free trimming and splitting, and the `Text` and
