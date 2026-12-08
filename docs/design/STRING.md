@@ -16,8 +16,8 @@ clone/free/transfer, allocation-free trimming and splitting, and the `Text` and
 Unicode 17 general categories, the Alphabetic, Numeric, White_Space, Uppercase and
 Lowercase properties, and simple case mapping and folding for `Rune`s and whole
 texts. `(sv "...")` provides explicit literal construction while existing literals
-and `(slice u8)` APIs remain compatible. `coil.lint.string` implements the report-only annotation inventory;
-transactional cross-caller fixes remain future work described below.
+and `(slice u8)` APIs remain compatible. `coil.lint.string` moves a program to `String`
+(see Migration).
 
 ## Summary
 
@@ -474,44 +474,38 @@ library, documentation examples and compiler all check under it, and it builds
 the compiler. Transitional mode ends once the projects that use Coil have moved;
 then a mix is a type error.
 
-### TODO: annotation-driven text migration lint
+### Moving a program: `coil.lint.string`
 
-Build `coil lint --fix strings` as an opt-in, semantic migration rather than a
-global `(slice u8)` replacement. The first version should use a doc marker directly
-above a declaration:
-
-```coil
-;; string
-(defn greet [(name (slice u8))] (-> (slice u8)) ...)
+```sh
+coil check --all-files --use coil.lint.string --fix --verbose   # a package
+coil check widgets/w.coil --use coil.lint.string --fix          # a file outside it
 ```
 
-The marker declares that every marked `(slice u8)` position in that declaration is
-text. The lint should then:
+The lint checks the program with the transitional compiler, which notes each
+place a `String` and a `(slice u8)` meet, and proposes fixes round after round
+until none is left (`stringfix.loom` notes, `textfix.loom` proposes, the rules
+are in `strings.logic`):
 
-1. rewrite marked parameter, return, field, and local types to `StringView`;
-2. rewrite known byte-string operations to their text equivalents;
-3. inspect all statically resolved callers and insert conversions where the types
-   determine them unambiguously:
-   - literal or already-valid text -> `StringView` directly;
-   - `String` -> `(string-as-view value)`;
-   - arbitrary `(slice u8)` -> `(string-view-from-utf8 value)`, propagating or
-     explicitly handling the `Result` rather than assuming validity;
-4. propagate the text type through private functions when every use is textual;
-5. stop at public APIs, FFI, pointer arithmetic, byte mutation, serialization, and
-   mixed text/byte use unless those declarations are also marked;
-6. emit a precise remaining-work diagnostic at every ambiguous boundary instead of
-   applying a speculative edit.
+1. A `(slice u8)` the program wrote, as a parameter's, a result's or a field's
+   type, where text meets it, is text: it becomes `String`. A trait method's
+   signature changes with each impl's, all at once.
+2. A library call that has a `String` method is made one:
+   `(subslice s 0 2)` on a `String` becomes `(String::sub s 0 2)`.
+3. Once no declaration is left to change, the value is cast.
+4. A cast of text to the type it already has is dropped.
 
-The marker is migration scaffolding, not a permanent semantic comment. After a
-successful fix it should be removed because the resulting `StringView`/`String`
-types carry the intent. A later version may offer `;; string: params=[name] return`
-for mixed signatures, but the initial whole-declaration marker is deliberately
-simple.
+Bytes stay bytes: the first parameter of a function named with `!`, anything
+written through `(data x)` or by coil.mem, and what is lent `(mut …)` are buffers,
+whose declarations are never changed. A `(mut s) ""` variable is text: bytes stored
+in it are cast to `String`, and its value given where a written `(slice u8)` is
+wanted changes that declaration. Only the package's own Coil files are changed.
+A round that no longer compiles is reverted, and fixing stops.
 
-Before implementing fixes, add a report-only mode that classifies candidates as
-safe, propagation-required, validation-required, or ambiguous. Test it first on
-`src/compiler`, where many `(slice u8)` values intentionally remain raw source,
-object data, paths, or protocol bytes.
+`compiler-tests/string-fix.sh` runs the fixer on each case in
+`compiler-tests/string-fix/` (`CASE.coil` is fixed to `CASE.fixed`; with `STRICT=`
+a strict compiler, the result must also check there).
+
+### Earlier plan
 
 1. Add `Rune`, `StringView`, UTF-8 validation, byte/rune views, and explicit conversion
    while literals still coerce to `(slice u8)` for compatibility.
