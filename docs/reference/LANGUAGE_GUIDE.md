@@ -1546,21 +1546,20 @@ evens=3 total=10
   pointer to the value where it lies, valid until the map is next edited.
   `(for-entries [k v (mut m)] …)` lends each key and value.
 - `(HashMap::new [K V] a)` finds keys by `K`'s `Eq` and `Hash`, as Rust's
-  `HashMap::new` does: every integer type, `bool`, pointers, and structs and sums
-  that `(derive Eq Hash ...)`. Floats have no `Hash` (`-0.0` equals `0.0` and NaN
-  equals nothing), so a float key needs key operations of its own. A `String` or
-  slice key is refused there too: its contents lie outside the map, so
-  `new-with-keyops` says whether the map copies them or borrows them.
-- A negative impl, `(impl Trait Type :refused "why")`, says a type does not
-  implement a trait a more general impl would give it; a bound that asks it is
-  refused with the reason. coil.hashmap's `MapKey` is every `Eq` and `Hash` type
-  but `String` and slices.
-- `(HashMap::new-with-keyops [K V] a ops)` takes the key operations, a
-  `(ptr (KeyOps K))`. A string key says whether the map copies it,
-  `(String::keyops)`, or borrows it, `(String::keyops-borrowed)` (coil.str's
-  `(keyops)` and `(keyops-borrowed)` do the same for `(slice u8)` keys). Key
-  operations are typed by their key, so giving `(String::keyops)` to a
-  `HashMap[i64 V]` is a type error.
+  `HashMap::new` does: every integer type, `bool`, pointers, `String`, and structs
+  and sums that `(derive Eq Hash ...)`. Floats have no `Hash` (`-0.0` equals
+  `0.0` and NaN equals nothing), so a map of float keys is refused where it is
+  used. For other equality, key the map by a struct of your own with its own
+  `Eq` and `Hash`.
+- What a key holds is its type's, as in Rust. A `String` key is a view, like a
+  `&str` key: its text must outlive the map. An `OwnedString` key
+  (`(import "coil.string" :use [OwnedString])`) is the map's, like a Rust
+  `String` key: `(OwnedString::from a s)` copies `s` into `a`, and the map frees
+  it when the key is removed, replaced or freed with the map. A key that owns
+  something is dropped through its `Drop`.
+- A map is looked up by any type its key borrows as (the `Borrow` trait):
+  `get`, `get-ptr`, `get-key`, `contains?` and `remove!` on a map of
+  `OwnedString` keys take a `String`. A type borrows as one other type.
 - As in Rust, `(insert! (mut m) k v)` returns the value `k` held before, or
   `None`; `(reserve! (mut m) n)` makes room for `n` more keys, and
   `(capacity m)` is how many keys fit before the map grows.
@@ -1691,8 +1690,12 @@ v-2
   `finish!`; `String::free!` with that allocator gives the memory back.
 - `(cast (slice u8) s)` reads a `String` as bytes, and `(cast String buf)` takes a
   buffer as text; neither copies. Write neither afterwards.
-- A map keyed by `String` takes `(String::keyops)`, which copies each key into the
-  map, or `(String::keyops-borrowed)` for keys that outlive the map.
+- A map keyed by `String` holds views, whose text must outlive it; a map keyed
+  by `OwnedString` holds copies of its own, and is looked up by `String`.
+- `OwnedString` is text that owns its bytes, as Rust's `String`:
+  `(OwnedString::from a s)` copies, `(as-str o)` lends the `String`, and it gives
+  its bytes back to `a` when it is dropped. `os/get-env` and `os/current-dir`
+  return one.
 - A string literal is a `String`. While code moves to `String`, a `String` also
   serves where a `(slice u8)` is read: as an argument or a field, for a generic
   `(slice T)`, and through the byte slice's methods and trait impls when the

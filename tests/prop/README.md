@@ -155,7 +155,7 @@ collide never.
 | `hm-put-same-key-twice-overwrites` | the second value wins and `len` stays 1 — overwrite, not duplicate |
 | `hm-matches-model-under-put-remove-churn` | a random put/remove sequence agrees with an association list **after every single operation** |
 | `hm-for-visits-every-key-exactly-once` | iteration visits each live key exactly once with its current value, and nothing else, while the table carries tombstones |
-| `hm-string-keys-survive-their-buffers` | `keyops` deep-copies keys: lookups keep working after the caller's bytes are overwritten |
+| `hm-string-keys-survive-their-buffers` | `OwnedString` keys are the map's copies: lookups keep working after the caller's bytes are overwritten |
 
 `hm-matches-model-under-put-remove-churn` is the highest-value property in the
 file. Tombstones, probe-chain repair and the rehash-in-place that clears them
@@ -165,7 +165,8 @@ checking. Checking after *every* operation rather than at the end is what makes
 the shrunk counterexample name the first operation that diverged.
 
 `hm-string-keys-survive-their-buffers` scribbles `!` over the key bytes right
-after inserting them. A borrowing keyops would fail; the owning one must not.
+after inserting them. A map of borrowed `String` keys would fail; one of
+`OwnedString` keys must not.
 
 ### `coil.serde` (derived codecs)
 

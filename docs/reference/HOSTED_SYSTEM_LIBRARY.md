@@ -55,16 +55,12 @@ They keep system code linear:
 ```coil
 (import "coil.alloc" :as alloc)
 (import "coil.os" :as os)
-(import "coil.primitive" :as primitive)
 
 (defn main [] (-> i64)
   (try
     (let [a (alloc/malloc-allocator)
-          cwd (try-or! (os/current-dir a) 1)
-          (mut cwdp) (primitive/zeroed os/OwnedString)]
-      (store! cwdp cwd)
-      (println "{}" (slice cwd))
-      (os/OwnedString::free! a cwdp)
+          cwd (try-or! (os/current-dir a) 1)]
+      (println "{}" (as-str cwd))
       0)))
 ```
 
@@ -89,9 +85,9 @@ an overwrite flag; `unset-env!` succeeds for an absent variable. Empty names, na
 `PATH_MAX`. `change-dir` borrows its input for the call. Environment and cwd mutation
 are process-global: applications must synchronize them with other threads.
 
-Every `OwnedString` records its allocation capacity. `(slice s)` borrows its bytes.
-Store the returned value in a place and call `OwnedString::free!` with the same
-allocator. That operation clears the object and is idempotent for that object.
+An `OwnedString` (coil.string) records its allocation capacity and the allocator
+it came from. `(as-str s)` lends its bytes as a `String`, valid while the
+`OwnedString` is. It gives its bytes back to that allocator when it is dropped.
 
 `OsError` distinguishes `Syscall(code)`, `OutOfMemory`, and `InvalidInput`. Numeric
 errno is captured immediately and remains authoritative.

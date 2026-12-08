@@ -36,9 +36,9 @@
 ; (`set!`, `dissoc!`); one without returns a new map (`assoc`, `dissoc`), as in
 ; coil.pvec (`conj`, `assoc`, `pop`).
 ;
-; HASHING reuses `coil.hashmap`'s `KeyOps` capability (hash + eq), for the reasons
-; given there. Only non-owning ops are accepted: key storage is governed by
-; `Clone`/`Drop` here, so `owns = 1` would free a key twice. `PMap::new-with-keyops` rejects it.
+; KEYS are found by their type's `Eq` and `Hash`, as `coil.hashmap`'s are, and
+; placed by the same mixed hash (`key-hash`). A lookup takes any Q the key type
+; borrows as (Borrow): a map of `OwnedString` keys is read with a `String`.
 ;
 ; NOT THREAD SAFE: reference counts are plain integers, as in `coil.rc`.
 (import "coil.alloc" :as alloc :use *)
@@ -46,8 +46,7 @@
 (import "coil.result" :use *)
 (import "coil.mem" :use *)
 (import "coil.control" :use *)
-(import "coil.hashmap"
-        :use [KeyOps standard-keyops])
+(import "coil.hashmap" :use [key-hash])
 (import "coil.cc" :as cc)
 
 (export PMap PEntry PMapIter
@@ -75,8 +74,7 @@
 (defstruct PMap [K V]
   [(root (ptr (PNode K V)))
    (count i64)
-   (lease AllocatorLease)
-   (ops (ptr (KeyOps K)))])
+   (lease AllocatorLease)])
 
 (defn fail [(site (ptr i8))] (-> i64)
   (fail/freestanding-or
@@ -104,12 +102,16 @@
 (defn clone-at [(T Clone)] [(p (ref T))] (-> T)
   (clone p))
 
+;;; The Q a stored key lends, for a lookup by Q.
+(defn lent [Q (K (Borrow Q))] [(k (ref K))] (-> (ref Q))
+  (borrow k))
+
 ;;; Clone the pair at `src` into the uninitialized slot `dst`.
 (defn clone-pair [(K Clone) (V Clone)] [(dst (ptr (PEntry K V)))
                                         (src (ptr (PEntry K V)))] (-> i64)
   (set! (.hash dst) (.hash src))
-  (set! (.key dst) (clone-at [K] (field src key)))
-  (set! (.val dst) (clone-at [V] (field src val)))
+  (store! (field dst key) (clone-at [K] (field src key)))
+  (store! (field dst val) (clone-at [V] (field src val)))
   0)
 
 ;;; Drop the pair at `e`, leaving the slot uninitialized.
@@ -276,27 +278,48 @@
                     1)
               node)))))
 
-;;; Index of the pair in a collision node equal to the key at `key`, or -1.
-(defn node-find [K V] [(ops (ptr (KeyOps K)))
-                       (node (ptr (PNode K V)))
-                       (hash i64)
-                       (key (ptr K))] (-> i64)
-  (let [(mut found) -1]
-    (for [i 0 (.nentries node)]
-      (let [e (primitive/index (load (field node entries)) i)]
-        (when (and (< (load found) 0)
-                   (and (= (.hash e) hash)
-                        (key-eq ops (field e key) key)))
-          (set! found i)
-          0)))
-    (load found)))
+;;; The key of the pair at `e`, lent where it lies.
+(defn stored-key [K V] [(e (ref (PEntry K V)))] (-> (ref K))
+  (field e key))
 
-(defn entry-matches? [K V] [(ops (ptr (KeyOps K)))
-                            (e (ptr (PEntry K V)))
-                            (hash i64)
-                            (key (ptr K))] (-> bool)
+;;; Whether the pair at `e` is hashed `hash` and its key lends a Q equal to `q`:
+;;; how a lookup, by any type the key borrows as, finds a pair.
+(defn entry-matches? [(Q Eq) (K (Borrow Q)) V] [(e (ptr (PEntry K V)))
+                                               (hash i64)
+                                               (q (ref Q))] (-> bool)
   (and (= (.hash e) hash)
-       (key-eq ops (field e key) key)))
+       (= (lent [Q K] (field e key)) q)))
+
+;;; Whether the pair at `e` is hashed `hash` and its key equals `k`, by K's own
+;;; Eq: how an insert, or a diff, which hold a K, find a pair.
+(defn entry-holds? [(K Eq) V] [(e (ptr (PEntry K V)))
+                               (hash i64)
+                               (k (ref K))] (-> bool)
+  (and (= (.hash e) hash)
+       (= (stored-key [K V] e) k)))
+
+;;; Index of the pair among the `n` at `entries` whose key lends a Q equal to
+;;; `q`, or -1.
+(defn span-find [(Q Eq) (K (Borrow Q)) V] [(entries (ptr (PEntry K V)))
+                                           (n i64)
+                                           (hash i64)
+                                           (q (ref Q))] (-> i64)
+  (block :found
+    (for [i 0 n]
+      (when (entry-matches? [Q K V] (primitive/index entries i) hash q)
+        (break :found i)))
+    -1))
+
+;;; Index of the pair among the `n` at `entries` whose key equals `k`, or -1.
+(defn span-find-key [(K Eq) V] [(entries (ptr (PEntry K V)))
+                                (n i64)
+                                (hash i64)
+                                (k (ref K))] (-> i64)
+  (block :found
+    (for [i 0 n]
+      (when (entry-holds? [K V] (primitive/index entries i) hash k)
+        (break :found i)))
+    -1))
 
 ;;; Put `fresh` where the pair at `at` is. Owned: drop the old pair in place.
 ;;; Shared: derive a node with that slot reopened.
@@ -337,9 +360,8 @@
 ;;; `node` and everything above it has one reference: then `node` is consumed too
 ;;; and the result may be the same pointer. Otherwise `node` is left intact and
 ;;; the result is a new node the caller owns. `added` is set when the key is new.
-(defn node-assoc [(K Clone) (V Clone)] [(a (dyn Allocator))
-                                        (ops (ptr (KeyOps K)))
-                                        (node (ptr (PNode K V)))
+(defn node-assoc [(K Clone Eq) (V Clone)] [(a (dyn Allocator))
+                                           (node (ptr (PNode K V)))
                                         (owned bool)
                                         (shift i64)
                                         (fresh (ptr (PEntry K V)))
@@ -348,7 +370,7 @@
   (let [hash (.hash fresh)
         key (field fresh key)]
     (if (collision-level? shift)
-        (let [at (node-find ops node hash key)]
+        (let [at (span-find-key [K V] (load (field node entries)) (.nentries node) hash key)]
           (if (>= at 0)
               (node-replace a node owned at fresh)
               (let [grown
@@ -364,7 +386,7 @@
                   (let [at (rank (.datamap node) bit)
                         existing
                           (primitive/index (load (field node entries)) at)]
-                    (if (entry-matches? ops existing hash key)
+                    (if (entry-holds? [K V] existing hash key)
                         (node-replace a node owned at fresh)
                         ; Two keys share this fragment: both move one level down.
                         (let [displaced (primitive/alloc-stack (PEntry K V))
@@ -405,7 +427,6 @@
                         child-owned (and owned (= (.refs child) 1))
                         updated
                           (node-assoc a
-                                      ops
                                       child
                                       child-owned
                                       (primitive/iadd shift 5)
@@ -440,29 +461,28 @@
 ;;; nothing matches, `removed` stays 0 and `node` is returned untouched. A result
 ;;; holding a single pair and no children is folded into its parent by the caller,
 ;;; which keeps the trie canonical: equal maps have equal shapes.
-(defn node-dissoc [(K Clone) (V Clone)] [(a (dyn Allocator))
-                                         (ops (ptr (KeyOps K)))
-                                         (node (ptr (PNode K V)))
-                                         (owned bool)
-                                         (shift i64)
-                                         (hash i64)
-                                         (key (ptr K))
-                                         (removed (ptr i64))] (-> (ptr (PNode K
+(defn node-dissoc [(Q Eq) (K Clone (Borrow Q)) (V Clone)] [(a (dyn Allocator))
+                                                         (node (ptr (PNode K V)))
+                                                         (owned bool)
+                                                         (shift i64)
+                                                         (hash i64)
+                                                         (q (ref Q))
+                                                         (removed (ptr i64))] (-> (ptr (PNode K
                                                                               V)))
   (if (collision-level? shift)
-      (let [at (node-find ops node hash key)]
+      (let [at (span-find [Q K V] (load (field node entries)) (.nentries node) hash q)]
         (if (< at 0)
             node
             (do (set! removed 1) (node-remove-entry a node owned at))))
       (let [bit (fragment-bit hash shift)]
         (cond (!= (primitive/iand (.datamap node) bit) 0)
                 (let [at (rank (.datamap node) bit)]
-                  (if (entry-matches? ops
+                  (if (entry-matches? [Q K V]
                                       (primitive/index (load (field node
                                                                     entries))
                                                        at)
                                       hash
-                                      key)
+                                      q)
                       (let [shrunk (node-remove-entry a node owned at)]
                         (set! (.datamap shrunk)
                               (primitive/ixor (.datamap shrunk) bit))
@@ -475,13 +495,13 @@
                         (load (primitive/index (load (field node children)) at))
                       child-owned (and owned (= (.refs child) 1))
                       updated
-                        (node-dissoc a
-                                     ops
+                        (node-dissoc [Q K V]
+                                     a
                                      child
                                      child-owned
                                      (primitive/iadd shift 5)
                                      hash
-                                     key
+                                     q
                                      removed)]
                   (cond (= (load removed) 0) node
                         ; `updated` is now uniquely ours: either new, or edited in place
@@ -532,37 +552,33 @@
 
 ; ---- the map ------------------------------------------------------------------
 
-;;; The pair under `node` whose key equals the key at `key`, or null. `shift` is
-;;; `node`'s level, so a lookup can start anywhere in a trie.
-(defn node-lookup [K V] [(ops (ptr (KeyOps K)))
-                         (start (ptr (PNode K V)))
-                         (start-shift i64)
-                         (hash i64)
-                         (key (ptr K))] (-> (ptr (PEntry K V)))
+;;; The pairs under a node that a key hashed `hash` could be: `count` of them
+;;; at `entries`. None, one in a bitmap node's slot, or a collision node's all.
+(defstruct PSpan [K V] [(entries (ptr (PEntry K V))) (count i64)])
+
+;;; Where under `start` a key hashed `hash` would be. `start-shift` is `start`'s
+;;; level, so a lookup can start anywhere in a trie.
+(defn node-reach [K V] [(start (ptr (PNode K V)))
+                        (start-shift i64)
+                        (hash i64)] (-> (PSpan K V))
   (let [(mut node) start
         (mut shift) start-shift
-        (mut found) (primitive/cast (ptr (PEntry K V)) 0)]
+        (mut found) (PSpan :entries (primitive/cast (ptr (PEntry K V)) 0) :count 0)]
     (loop (cond (= (load node) (no-node [K V])) (break)
                 (collision-level? (load shift))
-                  (let [at (node-find ops (load node) hash key)]
-                    (when (>= at 0)
-                      (set! found
-                            (primitive/index (load (field (load node) entries))
-                                             at))
-                      0)
+                  (do
+                    (set! found (PSpan :entries (load (field (load node) entries))
+                                       :count (.nentries (load node))))
                     (break))
                 :else
                   (let [bit (fragment-bit hash (load shift))
                         current (load node)]
                     (cond (!= (primitive/iand (.datamap current) bit) 0)
-                            (let [e
-                                    (primitive/index (load (field current
-                                                                  entries))
-                                                     (rank (.datamap current)
-                                                           bit))]
-                              (when (entry-matches? ops e hash key)
-                                (set! found e)
-                                0)
+                            (do
+                              (set! found
+                                    (PSpan :entries (primitive/index (load (field current entries))
+                                                                     (rank (.datamap current) bit))
+                                           :count 1))
                               (break))
                           (!= (primitive/iand (.nodemap current) bit) 0)
                             (do
@@ -576,75 +592,66 @@
                           :else (break)))))
     (load found)))
 
-;;; Constructors and what a map answers and does besides the collection traits.
-;;; Both key and value types must implement Clone (see the module comment).
-;;; An empty map whose keys are found by their type's Eq and Hash, as HashMap::new.
-(impl [(K Clone Eq Hash) (V Clone)] (PMap K V)
-  (new [(lease AllocatorLease)] (-> (PMap K V))
-    (PMap::new-with-keyops [K V] lease (standard-keyops [K]))))
+;;; The pair under `start` whose key lends a Q equal to `q`, or null.
+(defn node-lookup [(Q Eq) (K (Borrow Q)) V] [(start (ptr (PNode K V)))
+                                             (start-shift i64)
+                                             (hash i64)
+                                             (q (ref Q))] (-> (ptr (PEntry K V)))
+  (let [span (node-reach [K V] start start-shift hash)
+        at (span-find [Q K V] (.entries span) (.count span) hash q)]
+    (if (< at 0)
+        (primitive/cast (ptr (PEntry K V)) 0)
+        (primitive/index (.entries span) at))))
 
-(impl [(K Clone) (V Clone)] (PMap K V)
-  ;;; An empty map allocating through `lease`, hashing and comparing keys with
-  ;;; `ops`. `ops` must not own its keys (see the module comment).
-  (new-with-keyops [(lease AllocatorLease) (ops (ptr (KeyOps K)))] (-> (PMap K V))
-    (unless (valid? ops) (fail c"PMap::new-with-keyops: invalid KeyOps vtable") 0)
-    (when (owns? ops)
-      (fail c"PMap::new-with-keyops: owning KeyOps are not supported; key storage follows Clone/Drop")
-      0)
+;;; The pair under `start` whose key equals `k`, or null.
+(defn node-lookup-key [(K Eq) V] [(start (ptr (PNode K V)))
+                                  (start-shift i64)
+                                  (hash i64)
+                                  (k (ref K))] (-> (ptr (PEntry K V)))
+  (let [span (node-reach [K V] start start-shift hash)
+        at (span-find-key [K V] (.entries span) (.count span) hash k)]
+    (if (< at 0)
+        (primitive/cast (ptr (PEntry K V)) 0)
+        (primitive/index (.entries span) at))))
+
+;;; Constructors and what a map answers and does besides the collection traits.
+(impl [K V] (PMap K V)
+  ;;; An empty map allocating through `lease`, its keys found by K's Eq and Hash,
+  ;;; as HashMap::new.
+  (new [(lease AllocatorLease)] (-> (PMap K V))
     (PMap
       :root (no-node [K V])
       :count 0
-      :lease lease
-      :ops ops))
-
+      :lease lease))
 
   ;;; Do two maps share their whole structure? True after `clone` and until either
   ;;; side is edited; it is identity of storage, not equality of contents.
   (same? [(left (ref (PMap K V))) (right (ref (PMap K V)))] (-> bool)
     (= (load (field left root)) (load (field right root))))
 
-  ;;; A borrowed pointer to the value stored under `key`. It is valid while this map,
-  ;;; or any map sharing that node, is alive and the node is not edited in place.
-  ;;; Like `get`, a lookup takes its key by value.
-  (get-ptr [(m (ref (PMap K V))) (key K)] (-> (Option (ptr V)))
-    (let [ops (load (field m ops))
-          key-slot (primitive/alloc-stack K)
-          key-stored (set! key-slot key)
-          e
-            (node-lookup ops
-                         (load (field m root))
-                         0
-                         (key-hash ops key-slot)
-                         key-slot)]
-      (let [spent (take! [K] key-slot)] 0)
+  ;;; A borrowed pointer to the value stored under the key lending `q`. It is
+  ;;; valid while this map, or any map sharing that node, is alive and the node
+  ;;; is not edited in place.
+  (get-ptr [(Q Eq Hash) (K (Borrow Q))] [(m (ref (PMap K V))) (q Q)] (-> (Option (ptr V)))
+    (let [e (node-lookup [Q K V] (load (field m root)) 0 (key-hash q) q)]
       (if (= e (primitive/cast (ptr (PEntry K V)) 0))
           (None [(ptr V)])
           (Some (field e val)))))
 
-  (contains? [(m (ref (PMap K V))) (key K)] (-> bool)
-    (match (get-ptr m key) (Some [_] true) (None [] false)))
+  ;;; Whether a key lending a Q equal to `q` is in the map.
+  (contains? [(Q Eq Hash) (K (Borrow Q))] [(m (ref (PMap K V))) (q Q)] (-> bool)
+    (match (get-ptr m q) (Some [_] true) (None [] false))))
 
-  ;;; Remove `key`, editing in place wherever this map is the only owner. Returns 1
-  ;;; when a pair was removed and 0 when the key was absent.
-  (dissoc! [(m (mut (PMap K V))) (key K)] (-> i64)
+(impl [(K Clone) (V Clone)] (PMap K V)
+  ;;; Remove the key lending `q`, editing in place wherever this map is the only
+  ;;; owner. Returns 1 when a pair was removed and 0 when the key was absent.
+  (dissoc! [(Q Eq Hash) (K (Borrow Q))] [(m (mut (PMap K V))) (q Q)] (-> i64)
     (let [root (load (field m root))
-          key-slot (primitive/alloc-stack K)
-          removed (primitive/alloc-stack i64)]
-      (set! key-slot key)
-      (set! removed 0)
+          (mut removed) 0]
       (unless (= root (no-node [K V]))
         (let [a (allocator-lease-borrow (field m lease))
-              ops (load (field m ops))
-                  owned (= (.refs root) 1)
-              updated
-                (node-dissoc a
-                             ops
-                             root
-                             owned
-                             0
-                             (key-hash ops key-slot)
-                             key-slot
-                             removed)]
+              owned (= (.refs root) 1)
+              updated (node-dissoc [Q K V] a root owned 0 (key-hash q) q removed)]
           (when (= (load removed) 1)
             (unless owned (node-release! a root) 0)
             (set! (.root m)
@@ -656,22 +663,23 @@
             0)
           0)
         0)
-      (let [spent (take! [K] key-slot)] 0)
       (load removed)))
 
+  ;;; A new map without the key lending `q`. `m` is unchanged.
+  (dissoc [(Q Eq Hash) (K (Borrow Q))] [(m (ref (PMap K V))) (q Q)] (-> (PMap K V))
+    (let [(mut next) (clone m)]
+      (dissoc! (mut next) q)
+      next)))
+
+(impl [(K Clone Eq Hash) (V Clone)] (PMap K V)
   ;;; A new map with `key` bound to `value`. `m` is unchanged and shares every node
   ;;; off the path to `key` with the result.
   (assoc [(m (ref (PMap K V))) (key K) (value V)] (-> (PMap K V))
     (let [(mut next) (clone m)]
       (set! (mut next) key value)
-      next))
+      next)))
 
-  ;;; A new map without `key`. `m` is unchanged.
-  (dissoc [(m (ref (PMap K V))) (key K)] (-> (PMap K V))
-    (let [(mut next) (clone m)]
-      (dissoc! (mut next) key)
-      next))
-
+(impl [(K Eq) V] (PMap K V)
   ;;; Call `visit` for every key on which `before` and `after` differ: `(context,
   ;;; before-pair, after-pair)`, with a null pair on the side that lacks the key. A
   ;;; key in both is reported only when `same`, given pointers to the two values,
@@ -679,8 +687,8 @@
   ;;;
   ;;; Subtrees the two maps SHARE are skipped without being read, so diffing a map
   ;;; against one derived from it costs what the edits between them cost, not what
-  ;;; the maps hold. Both maps must use the same `KeyOps`. Pairs are borrowed: valid
-  ;;; during the call, while both maps are alive.
+  ;;; the maps hold. Pairs are borrowed: valid during the call, while both maps
+  ;;; are alive.
   (diff [(before (ref (PMap K V)))
          (after (ref (PMap K V)))
          (same (fnptr (cc/C) [(ptr i8) (ptr i8)] bool))
@@ -689,7 +697,6 @@
         (-> i64)
     (let [(mut d)
             (PMapDiff
-              :ops (load (field before ops))
               :same same
               :visit visit
               :context context
@@ -704,26 +711,24 @@
 (impl [K V] Len (PMap K V)
   (len [(m (ref (PMap K V)))] (-> i64) (.count m)))
 
-;;; The value stored under `key`, cloned out of the map, or None. Like `get-ptr`,
-;;; a lookup takes its key by value.
-(impl [(K Clone) (V Clone)] Get (PMap K V)
-  (get [(m (ref (PMap K V))) (key K)] (-> (Option V))
-    (match (get-ptr m key)
+;;; The value stored under the key lending `q`, cloned out of the map, or None.
+(impl [(Q Eq Hash) (K (Borrow Q)) (V Clone)] Get (PMap K V)
+  (get [(m (ref (PMap K V))) (q Q)] (-> (Option V))
+    (match (get-ptr m q)
       (Some [value] (Some (clone-at [V] value)))
       (None [] (None [V])))))
 
 ;;; Insert or replace, editing in place wherever this map is the only owner.
 ;;; Returns 1 when the key is new and 0 when its value was replaced.
-(impl [(K Clone) (V Clone)] Set (PMap K V)
+(impl [(K Clone Eq Hash) (V Clone)] Set (PMap K V)
   (set! [(m (mut (PMap K V))) (key K) (value V)] (-> i64)
     (let [a (allocator-lease-borrow (field m lease))
-          ops (load (field m ops))
           fresh (primitive/alloc-stack (PEntry K V))
           added (primitive/alloc-stack i64)]
-      (set! (.key fresh) key)
-      (set! (.val fresh) value)
+      (store! (field fresh key) key)
+      (store! (field fresh val) value)
       (set! (.hash fresh)
-            (key-hash ops (field fresh key)))
+            (key-hash [K] (field fresh key)))
       (set! added 0)
       (let [root (load (field m root))]
         (set! (.root m)
@@ -735,7 +740,7 @@
                     (set! added 1)
                     node)
                   (let [owned (= (.refs root) 1)
-                        updated (node-assoc a ops root owned 0 fresh added)]
+                        updated (node-assoc a root owned 0 fresh added)]
                     (unless owned (node-release! a root) 0)
                     updated))))
       (set! (.count m) (primitive/iadd (.count m) (load added)))
@@ -751,8 +756,7 @@
            (PMap
              :root root
              :count (.count self)
-             :lease (clone (field self lease))
-             :ops (load (field self ops))))))
+             :lease (clone (field self lease))))))
 
 ; The lease field is dropped after this body, so the allocator outlives the nodes.
 (impl [K V] Drop (PMap K V)
@@ -771,8 +775,7 @@
 ;;; side, null where that side has no such key. Both non-null means the key is in
 ;;; both maps with values the caller's `same` said differ.
 (defstruct PMapDiff [K V]
-  [(ops (ptr (KeyOps K)))
-   (same (fnptr (cc/C) [(ptr i8) (ptr i8)] bool))
+  [(same (fnptr (cc/C) [(ptr i8) (ptr i8)] bool))
    (visit (fnptr (cc/C) [(ptr i8) (ptr (PEntry K V)) (ptr (PEntry K V))] i64))
    (context (ptr i8))
    (nodes i64)])
@@ -813,17 +816,17 @@
 
 ;;; One side holds the single pair `lone` where the other holds the subtree
 ;;; `node` (at level `shift`). `lone-is-before` says which side is which.
-(defn diff-lone [K V] [(d (ptr (PMapDiff K V)))
+(defn diff-lone [(K Eq) V] [(d (ptr (PMapDiff K V)))
                        (lone (ptr (PEntry K V)))
                        (node (ptr (PNode K V)))
                        (shift i64)
                        (lone-is-before bool)] (-> i64)
   (let [twin
-          (node-lookup (.ops d)
-                       node
-                       shift
-                       (.hash lone)
-                       (field lone key))]
+          (node-lookup-key [K V]
+                           node
+                           shift
+                           (.hash lone)
+                           (field lone key))]
     (if (= twin (no-entry [K V]))
         (if lone-is-before
             (primitive/call-ptr (.visit d)
@@ -839,7 +842,7 @@
             (diff-pair d twin lone)))
     (diff-all d node lone-is-before twin)))
 
-(defn diff-nodes [K V] [(d (ptr (PMapDiff K V)))
+(defn diff-nodes [(K Eq) V] [(d (ptr (PMapDiff K V)))
                         (before (ptr (PNode K V)))
                         (after (ptr (PNode K V)))
                         (shift i64)] (-> i64)
@@ -856,10 +859,11 @@
             (for [i 0 (.nentries before)]
               (let [e (primitive/index (load (field before entries)) i)
                     at
-                      (node-find (.ops d)
-                                 after
-                                 (.hash e)
-                                 (field e key))]
+                      (span-find-key [K V]
+                                     (load (field after entries))
+                                     (.nentries after)
+                                     (.hash e)
+                                     (field e key))]
                 (if (< at 0)
                     (primitive/call-ptr (.visit d)
                                         (.context d)
@@ -871,10 +875,11 @@
                                                 at)))))
             (for [i 0 (.nentries after)]
               (let [e (primitive/index (load (field after entries)) i)]
-                (when (< (node-find (.ops d)
-                                    before
-                                    (.hash e)
-                                    (field e key))
+                (when (< (span-find-key [K V]
+                                        (load (field before entries))
+                                        (.nentries before)
+                                        (.hash e)
+                                        (field e key))
                          0)
                   (primitive/call-ptr (.visit d)
                                       (.context d)
@@ -910,10 +915,10 @@
                     below (primitive/iadd shift 5)]
                 (cond (and (!= b-entry (no-entry [K V]))
                            (!= a-entry (no-entry [K V])))
-                        (if (entry-matches? (.ops d)
-                                            a-entry
-                                            (.hash b-entry)
-                                            (field b-entry key))
+                        (if (entry-holds? [K V]
+                                          a-entry
+                                          (.hash b-entry)
+                                          (field b-entry key))
                             (diff-pair d b-entry a-entry)
                             (do
                               (primitive/call-ptr (.visit d)
