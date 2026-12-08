@@ -1495,7 +1495,7 @@ pop
 (defn main [] (-> i64)
   (let [a (malloc-allocator)
         (mut xs) (collect [(ArrayList i64)] a [5 2 8 1])
-        (mut ages) (HashMap::new-scalar [i64 i64] a)]
+        (mut ages) (HashMap::new [i64 i64] a)]
     (set! (mut xs) 0 50)
     (println "len={} first={} last={}" (len xs) (get xs 0) (get xs 3))
 
@@ -1545,12 +1545,19 @@ evens=3 total=10
   value that owns something it is refused: `(get-ptr m k)` gives `(Some p)`, a
   pointer to the value where it lies, valid until the map is next edited.
   `(for-entries [k v (mut m)] …)` lends each key and value.
-- `HashMap` keys that are strings need key operations: `(String::keyops)` copies
-  keys into the map, while `(String::keyops-borrowed)` borrows them (coil.str's
+- `(HashMap::new [K V] a)` finds keys by `K`'s `Eq` and `Hash`, as Rust's
+  `HashMap::new` does: every integer type, `bool`, pointers, and structs and sums
+  that `(derive Eq Hash ...)`. Floats have no `Hash` (`-0.0` equals `0.0` and NaN
+  equals nothing), so a float key needs key operations of its own.
+- `(HashMap::new-with-keyops [K V] a ops)` takes the key operations, a
+  `(ptr (KeyOps K))`. A string key says whether the map copies it,
+  `(String::keyops)`, or borrows it, `(String::keyops-borrowed)` (coil.str's
   `(keyops)` and `(keyops-borrowed)` do the same for `(slice u8)` keys). Key
-  operations are typed by their key, `(KeyOps K)`, so `(String::keyops)` is a
-  `(KeyOps String)` and giving it to a `HashMap[i64 V]` is a type error; integer
-  keys take coil.hashmap's `(i64-keyops)` or `(scalar-keyops [K])`.
+  operations are typed by their key, so giving `(String::keyops)` to a
+  `HashMap[i64 V]` is a type error.
+- As in Rust, `(insert! (mut m) k v)` returns the value `k` held before, or
+  `None`; `(reserve! (mut m) n)` makes room for `n` more keys, and
+  `(capacity m)` is how many keys fit before the map grows.
 - A collection's own operations are methods. A list has `(cap xs)`,
   `(elem xs i)` (a pointer to the live element), `(reserve! (mut xs) n)`,
   `(extend! (mut xs) p n)`, `(slice xs)`, `(into-slice (mut xs))`, `(clear! (mut xs))`
