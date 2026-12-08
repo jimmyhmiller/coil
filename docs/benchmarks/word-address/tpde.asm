@@ -249,7 +249,7 @@ Disassembly of section __TEXT,__text:
      388:      	ldp	x29, x30, [sp], #0xb0
      38c:      	ret
 
-0000000000000390 <_coil.io.print-str>:
+0000000000000390 <_coil.io.write-str>:
      390:      	stp	x29, x30, [sp, #-0xf0]!
      394:      	mov	x29, sp
      398:      	str	x1, [x29, #0xa0]
@@ -261,20 +261,20 @@ Disassembly of section __TEXT,__text:
      3b0:      	mov	x1, x2
      3b4:      	str	x8, [x29, #0xd0]
      3b8:      	str	x9, [x29, #0xd8]
-     3bc:      	bl	0x3bc <_coil.io.print-str+0x2c>
+     3bc:      	bl	0x3bc <_coil.io.write-str+0x2c>
      3c0:      	ldr	x1, [x29, #0xa0]
      3c4:      	ldr	x2, [x29, #0xa8]
      3c8:      	mov	x9, x0
      3cc:      	mov	x0, x1
      3d0:      	mov	x1, x2
      3d4:      	str	x9, [x29, #0xe0]
-     3d8:      	bl	0x3d8 <_coil.io.print-str+0x48>
+     3d8:      	bl	0x3d8 <_coil.io.write-str+0x48>
      3dc:      	add	x8, x29, #0xb0
      3e0:      	mov	x9, x0
      3e4:      	ldr	x0, [x29, #0xd8]
      3e8:      	ldr	x1, [x29, #0xe0]
      3ec:      	mov	x2, x9
-     3f0:      	bl	0x3f0 <_coil.io.print-str+0x60>
+     3f0:      	bl	0x3f0 <_coil.io.write-str+0x60>
      3f4:      	ldr	x0, [x29, #0xd0]
      3f8:      	ldr	q0, [x29, #0xb0]
      3fc:      	str	q0, [x0]

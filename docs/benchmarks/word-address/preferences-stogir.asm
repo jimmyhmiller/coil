@@ -390,7 +390,7 @@ Disassembly of section __TEXT,__text:
      5bc:      	add	sp, sp, #0x20
      5c0:      	ret
 
-00000000000005c4 <_coil.io.print-str>:
+00000000000005c4 <_coil.io.write-str>:
      5c4:      	sub	sp, sp, #0x20
      5c8:      	str	x29, [sp]
      5cc:      	str	x30, [sp, #0x8]
@@ -401,7 +401,7 @@ Disassembly of section __TEXT,__text:
      5e0:      	mov	x19, sp
      5e4:      	mov	x20, x8
      5e8:      	mov	x8, x19
-     5ec:      	bl	0x5ec <_coil.io.print-str+0x28>
+     5ec:      	bl	0x5ec <_coil.io.write-str+0x28>
      5f0:      	ldr	x0, [x19]
      5f4:      	str	x0, [x20]
      5f8:      	ldr	x0, [x19, #0x8]

@@ -114,13 +114,7 @@ cat > "$WORK/cabi.coil" <<'KEOF'
 
 (defn note! [(fb (ptr i64)) (n i64) (got i64) (want i64)] (-> i64)
   (unless (= got want)
-          (print-str (stderr) "cabi: check ")
-          (print-int (stderr) n)
-          (print-str (stderr) " got ")
-          (print-int (stderr) got)
-          (print-str (stderr) " want ")
-          (print-int (stderr) want)
-          (print-str (stderr) "\n")
+          (eprintln "cabi: check {n} got {got} want {want}")
           (when (= (load fb) 0) (store! fb n) 0)
           0)
   0)
@@ -176,7 +170,7 @@ cat > "$WORK/cabi.coil" <<'KEOF'
     (note! fb 16 (c_mix_over 1.0 2.0 3.0 4.0 5.0 6.0 7.0 1 2 3 4 5 6 (load m)) 31)
 
     (if (= (load fb) 0)
-        (do (print-str w "cabi: all checks passed\n") 0)
+        (do (write-str w "cabi: all checks passed\n") 0)
         (load fb))))
 KEOF
 

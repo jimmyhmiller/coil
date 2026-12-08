@@ -33,7 +33,7 @@ def harness(definitions: int, edits: int) -> str:
         '(module compiler.benchmarks.jit-edit-cycle)',
         '(import "coil.alloc" :use [malloc-allocator])',
         '(import "coil.io" :use *)',
-        '(import "coil.fmt" :use [print-i print-nl])',
+        '(import "coil.fmt" :use [fmt])',
         '(import "coil.time" :as time)',
         '(import "coil.jit" :as jit)',
         '(defn now [] (-> i64)',
@@ -51,8 +51,7 @@ def harness(definitions: int, edits: int) -> str:
             '      (when (!= (jit/jit-compile-with-entry! (mut session) '
             f'                 {json.dumps(source)} "(coil.repl/publish)") 0)'
             '        (return-from :done 2))',
-            '      (print-i w (- (now) started))',
-            '      (print-nl w))',
+            '      (fmt w "{}\\n" (- (now) started)))',
         ])
     lines.extend([
         '    (when (!= (jit/jit-reset! (mut session)) 0) (return-from :done 3))',

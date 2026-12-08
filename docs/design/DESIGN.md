@@ -353,7 +353,7 @@ general-purpose rather than IO/alloc-specific:
   tests (`(icmp-eq (cast :i64 p) 0)`), packing an fd into a vtable `ctx`, MMIO,
   tagged pointers. The `cast` op now spans int↔int, ptr↔ptr, and int↔ptr.
 - **String literals** — `"…"` lowers to a private NUL-terminated `[N x i8]`
-  global and has type `(ptr i8)` (C-string compatible), so `(print-str w "hi")`
+  global and has type `(ptr i8)` (C-string compatible), so `(write-str w "hi")`
   and any libc string call just work.
 
 ---
@@ -671,7 +671,7 @@ Lowering: `add` → `ccc` function; `add-fast` → `naked` thunk marshalling
   - **IO as a capability value. ✅ done in userland.** The same move for IO: a
     `Writer`/`Reader` is a vtable value `{ fn-ptr, ctx }` threaded in, so doing
     IO shows in a function's type — no ambient stdout. `src/stdlib/io.coil` ships
-    `write-all`/`print-int`/`print-str` over a `Writer` with `stdout`/`stderr`, a
+    `write-all`/`write-str` and the `fmt` macro over a `Writer` with `stdout`/`stderr`, a
     `null` sink, and a fixed-buffer sink (and a `Reader` with `stdin`); errors are
     a sum type (`(Result :i64 IoError)`). It composes with allocation — a `Writer`
     formats into an allocator-provided buffer (`src/examples/io.coil` → `answer=42`).

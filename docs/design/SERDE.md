@@ -403,7 +403,7 @@ test restructure of 2026-10-12; the variant-reflection harness step went then.
     (to-json u (stdout))
     ; and back: parse + typed decode in one call
     (match (from-json [User] a "{\"age\": 36, \"email\": \"ada@example.com\", \"name\": \"ada\"}")
-      (Ok  [u2] (do (print-str (stdout) (load (field u2 name))) 0))   ; field order didn't matter
+      (Ok  [u2] (do (write-str (stdout) (load (field u2 name))) 0))   ; field order didn't matter
       (Err [e]  1))))
 ```
 

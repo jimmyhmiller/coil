@@ -49,7 +49,7 @@ const HELLO = `(module hello)
 (import "coil.primitive" :as primitive)
 (import "coil.io" :use *)
 (defn main [] (-> i64)
-  (print-str (stdout) "hello from wasm\\n")
+  (write-str (stdout) "hello from wasm\\n")
   0)`;
 
 const ANSWER = `(module answer)

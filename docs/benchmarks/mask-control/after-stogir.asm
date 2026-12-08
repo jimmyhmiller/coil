@@ -73,7 +73,7 @@ Disassembly of section __TEXT,__text:
 1000006c8:     	mov	x0, x23
 1000006cc:     	mov	x1, x22
 1000006d0:     	mov	x2, #0x1                ; =1
-1000006d4:     	bl	0x100000950 <_coil.io.print-str>
+1000006d4:     	bl	0x100000950 <_coil.io.write-str>
 1000006d8:     	movz	x0, #0x0, lsl #48
 1000006dc:     	sub	sp, x29, #0x0
 1000006e0:     	ldr	x19, [sp, #0x10]
@@ -235,7 +235,7 @@ Disassembly of section __TEXT,__text:
 100000948:     	add	sp, sp, #0x10
 10000094c:     	ret
 
-0000000100000950 <_coil.io.print-str>:
+0000000100000950 <_coil.io.write-str>:
 100000950:     	sub	sp, sp, #0x20
 100000954:     	str	x29, [sp]
 100000958:     	str	x30, [sp, #0x8]
@@ -503,12 +503,12 @@ Disassembly of section __TEXT,__text:
 100000d58:     	ldr	x8, [x29, #0x18]
 100000d5c:     	mov	x23, x0
 100000d60:     	mov	x0, x22
-100000d64:     	bl	0x100000950 <_coil.io.print-str>
+100000d64:     	bl	0x100000950 <_coil.io.write-str>
 100000d68:     	ldr	x8, [x29, #0x28]
 100000d6c:     	mov	x0, x22
 100000d70:     	ldr	x1, [x29, #0x10]
 100000d74:     	ldr	x2, [x29, #0x58]
-100000d78:     	bl	0x100000950 <_coil.io.print-str>
+100000d78:     	bl	0x100000950 <_coil.io.write-str>
 100000d7c:     	ldr	x0, [x29, #0x20]
 100000d80:     	mov	x1, x22
 100000d84:     	mov	x2, x23
@@ -528,12 +528,12 @@ Disassembly of section __TEXT,__text:
 100000dbc:     	ldr	x8, [x29, #0x48]
 100000dc0:     	mov	x2, x0
 100000dc4:     	mov	x0, x22
-100000dc8:     	bl	0x100000950 <_coil.io.print-str>
+100000dc8:     	bl	0x100000950 <_coil.io.write-str>
 100000dcc:     	ldr	x8, [x29, #0x50]
 100000dd0:     	mov	x0, x22
 100000dd4:     	ldr	x1, [x29, #0x10]
 100000dd8:     	mov	x2, x24
-100000ddc:     	bl	0x100000950 <_coil.io.print-str>
+100000ddc:     	bl	0x100000950 <_coil.io.write-str>
 100000de0:     	ldr	x0, [x29, #0x20]
 100000de4:     	mov	x1, x22
 100000de8:     	mov	x2, x23
@@ -595,12 +595,12 @@ Disassembly of section __TEXT,__text:
 100000ec8:     	mov	x2, x1
 100000ecc:     	mov	x1, x0
 100000ed0:     	mov	x0, x22
-100000ed4:     	bl	0x100000950 <_coil.io.print-str>
+100000ed4:     	bl	0x100000950 <_coil.io.write-str>
 100000ed8:     	ldr	x8, [x29, #0x38]
 100000edc:     	mov	x0, x22
 100000ee0:     	ldr	x1, [x29, #0x10]
 100000ee4:     	mov	x2, x24
-100000ee8:     	bl	0x100000950 <_coil.io.print-str>
+100000ee8:     	bl	0x100000950 <_coil.io.write-str>
 100000eec:     	ldr	x0, [x19]
 100000ef0:     	sub	x19, x0, x25
 100000ef4:     	movn	x0, #0x0, lsl #48
@@ -957,7 +957,7 @@ Disassembly of section __TEXT,__text:
 100001460:     	mov	x0, x1
 100001464:     	mov	x1, x2
 100001468:     	fmov	x2, d31
-10000146c:     	bl	0x100000950 <_coil.io.print-str>
+10000146c:     	bl	0x100000950 <_coil.io.write-str>
 100001470:     	movz	x0, #0x0, lsl #48
 100001474:     	sub	sp, x29, #0x0
 100001478:     	ldr	x29, [sp]

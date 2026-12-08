@@ -18,7 +18,7 @@ did; one is fixed and one is a documented cost:
 - A hand-written `Debug` impl mentions `Writer`, which lives in `coil.io`, so
   such a file needs `(import "coil.io" :as io)` and an `(io/Writer)` in the
   signature. `coil.prop` deliberately does not reexport `coil.io`: it would put
-  `print-str`, `stdout` and a dozen other everyday names into every property
+  `write-str`, `stdout` and a dozen other everyday names into every property
   file's scope and collide with anyone who imports `coil.io` themselves.
 
 The other files in this directory test `coil.prop`'s own machinery (the tape,

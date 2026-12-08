@@ -33,9 +33,7 @@ const SHOWCASE = `(module shapes)
     (Rect [w h]    (primitive/imul w h))))
 
 (defn main [] (-> i64)
-  (print-str (stdout) "area of a 6x7 rectangle: ")
-  (print-int (stdout) (area (Rect 6 7)))
-  (write-byte (stdout) (primitive/cast u8 10))
+  (println "area of a 6x7 rectangle: {}" (area (Rect 6 7)))
   0)`;
 
 async function waitFor(fn, what, timeoutMs = 20000) {

@@ -109,9 +109,9 @@ through the same `derive` with nothing registered anywhere:
 (defn Describe [(tname Code)] (-> Code)
   `(impl Describe ~tname
      (describe [(x ~tname)] (-> i64)
-       (print-str (stdout) ~(primitive/code-str "(" tname))
+       (write-str (stdout) ~(primitive/code-str "(" tname))
        ~@(desc--fields tname `x 0 (primitive/code-field-count tname))
-       (print-str (stdout) ")\n")
+       (write-str (stdout) ")\n")
        0)))
 
 (defstruct Point [(x i64) (y i64)])
