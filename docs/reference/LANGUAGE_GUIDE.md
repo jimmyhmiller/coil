@@ -1548,7 +1548,13 @@ evens=3 total=10
 - `(HashMap::new [K V] a)` finds keys by `K`'s `Eq` and `Hash`, as Rust's
   `HashMap::new` does: every integer type, `bool`, pointers, and structs and sums
   that `(derive Eq Hash ...)`. Floats have no `Hash` (`-0.0` equals `0.0` and NaN
-  equals nothing), so a float key needs key operations of its own.
+  equals nothing), so a float key needs key operations of its own. A `String` or
+  slice key is refused there too: its contents lie outside the map, so
+  `new-with-keyops` says whether the map copies them or borrows them.
+- A negative impl, `(impl Trait Type :refused "why")`, says a type does not
+  implement a trait a more general impl would give it; a bound that asks it is
+  refused with the reason. coil.hashmap's `MapKey` is every `Eq` and `Hash` type
+  but `String` and slices.
 - `(HashMap::new-with-keyops [K V] a ops)` takes the key operations, a
   `(ptr (KeyOps K))`. A string key says whether the map copies it,
   `(String::keyops)`, or borrows it, `(String::keyops-borrowed)` (coil.str's
