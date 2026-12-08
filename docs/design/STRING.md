@@ -501,6 +501,33 @@ in it are cast to `String`, and its value given where a written `(slice u8)` is
 wanted changes that declaration. Only the package's own Coil files are changed.
 A round that no longer compiles is reverted, and fixing stops.
 
+Fix a workspace package by package, dependencies first: in each package's
+directory, run the command again until a run changes nothing. A run in a
+directory edits every package below it, so run it in the root package last.
+
+What the fixer does not do yet, found moving coil-factory, hl and pi-coil, each
+done by hand:
+
+- A round is all or nothing: one fix that does not compile reverts the whole
+  round, so in a large package one such place stops every fix. The reverted
+  round's errors (with `--verbose`) name the places.
+- An impl in another package is not changed with the trait it implements, and a
+  trait method's parameter can change without its impls' (`signature doesn't
+  match the trait`).
+- An explicit type argument, `(push! [(slice u8)] list x)` or
+  `(None [(slice u8)])`, holds the list or option it types at bytes. `push!`
+  needs none; write `[String]` elsewhere.
+- A cast's written type, `(slice::new (cast (ptr (slice u8)) 0) 0)` where a
+  `(slice String)` is wanted, is not changed.
+- A field whose address is passed where a `(ptr String)` is wanted is not
+  changed, nor are text fields filled in a `const` initializer.
+- A `(slice (slice u8))` or `(ArrayList (slice u8))` written as a result or a
+  field is changed only when a String list meets it directly.
+- Generated code (an hl `.rules` module, a reader's output) is not edited: its
+  generator is.
+- The starting tree must compile: an unrelated error stops the fixer before
+  its first round.
+
 `compiler-tests/string-fix.sh` runs the fixer on each case in
 `compiler-tests/string-fix/` (`CASE.coil` is fixed to `CASE.fixed`; with `STRICT=`
 a strict compiler, the result must also check there).
