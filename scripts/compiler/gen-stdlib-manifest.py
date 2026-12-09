@@ -68,7 +68,6 @@ INTERNAL_NAMESPACES = {
     "coil.source.cli",
     "coil.source.diagnostic",
     "coil.source.edit",
-    "coil.text",
     "coil.http.parser.generated",
     "coil.meta-runtime",
     # coil.prop's engine room. Importable, but `coil.prop` re-exports everything a

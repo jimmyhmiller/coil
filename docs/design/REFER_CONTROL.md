@@ -75,15 +75,15 @@ outright — Clojure's `:refer-clojure` rule. No merging, no stacking.
 (module app)
 (import "coil.core" :use * :exclude [len get])   ; everything but len/get
 (import "coil.core" :use [Eq Ord Option Result]) ; whitelist ( = Clojure's :only )
-(import "coil.core" :use [])                     ; NO core. primitives + special forms only
-(import "coil.core" :as core :use [])            ; no bare names; core/Option stays reachable
+(import "coil.core")                     ; NO core. primitives + special forms only
+(import "coil.core" :as core)            ; no bare names; core/Option stays reachable
 ```
 
 ### 3.2 Two new modifiers, on *every* import
 
 ```lisp
 (import "coil.slice" :use * :exclude [get set!])
-(import "coil.str"   :use * :rename [[len str-len] [get str-get]])
+(import "coil.string"   :use * :rename [[len str-len] [get str-get]])
 ```
 
 - `:exclude [a b]` — subtract from what `:use *` refers. Only legal with `:use *`; with
@@ -119,7 +119,7 @@ Parser-level forms are not names and are unaffected: `module` `import` `export` 
 `impl` `deftest` `meta` `comptime`. Same as Clojure, where `(:refer-clojure :only [])`
 still leaves you `def`/`if`/`let*` because they're special forms, not vars.
 
-So `(import "coil.core" :use [])` leaves a module with special forms, its own imports,
+So `(import "coil.core")` leaves a module with special forms, its own imports,
 and `(import "coil.primitive" :as primitive)`. That's a usable freestanding dialect —
 it's how `prelude.coil` itself is written.
 
@@ -248,7 +248,7 @@ test restructure of 2026-10-12, which deleted them with that gate:
 | Fixture | Asserts |
 |---|---|
 | `refer_control.coil` | `:exclude` + `:rename` + everything core still refers, run for real |
-| `refer_no_core.coil` | `(import "coil.core" :use [])` compiles and runs |
+| `refer_no_core.coil` | `(import "coil.core")` compiles and runs |
 | `refer_core_qualified.coil` | `(import "coil.core" :as core)` — alias works, nothing bare |
 | `refer_exclude_value_rejected.coil` | surface 1: resolver |
 | `refer_exclude_macro_rejected.coil` | surface 2: macro expander |

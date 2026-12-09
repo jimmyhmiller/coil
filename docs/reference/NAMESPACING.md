@@ -18,8 +18,8 @@ names), `f65ab9213` (trait methods + the undefined-reference check).
 (import "coil.control" :use *)        ; refer ALL of control's exported names
 (import "coil.slice"   :use [subslice sort])  ; refer just these
 (import "coil.io"      :as io)        ; qualified access only: (io/print …)
-(import "coil.str"     :use * :exclude [trim])      ; all but these
-(import "coil.str"     :use * :rename [[trim strip]])  ; refer under a local name
+(import "coil.string"     :use * :exclude [trim])      ; all but these
+(import "coil.string"     :use * :rename [[trim strip]])  ; refer under a local name
 (export foo Bar)                          ; what THIS module exposes (default: all public)
 ```
 
@@ -105,8 +105,8 @@ no stacking. This is Clojure's `:refer-clojure` rule.
 ```lisp
 (import "coil.core" :use * :exclude [len get])   ; everything but these two
 (import "coil.core" :use [Eq Ord Option Result]) ; a whitelist ( = `:refer-clojure :only`)
-(import "coil.core" :use [])                     ; no core at all
-(import "coil.core" :as core :use [])            ; nothing bare; `core/Option` still works
+(import "coil.core")                     ; no core at all
+(import "coil.core" :as core)            ; nothing bare; `core/Option` still works
 ```
 
 An `:exclude`/`:use` entry matches a **definition name**, a **trait name**, or a **method
@@ -121,7 +121,7 @@ Parser-level forms are not names and are unaffected by any of this: `module` `im
 `export` `defn` `def` `let` `if` `loop` `break` `continue` `block` `do` `defstruct`
 `defsum` `deftrait` `impl` `deftest` `meta` `comptime`. Same as Clojure, where
 `(:refer-clojure :only [])` still leaves you `def`/`if`/`let*`. So a module with
-`(import "coil.core" :use [])` still has the special forms, its own imports and
+`(import "coil.core")` still has the special forms, its own imports and
 `(import "coil.primitive" :as primitive)` — a usable freestanding dialect, and how
 `prelude.coil` itself is written.
 

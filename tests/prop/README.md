@@ -108,11 +108,11 @@ off-by-one in the element address passes the first half and dies on the second.
 Sortedness alone is satisfied by a function that writes zeros, which is why the
 multiset half is there.
 
-### `coil.str`
+### `coil.string`
 
 | Property | Claim |
 |---|---|
-| `str-substr-halves-concat-to-whole` | cutting a string anywhere and concatenating the halves gives it back |
+| `str-halves-format-to-whole` | cutting bytes anywhere and formatting the halves side by side with `{}{}` gives them back |
 | `str-equal-strings-hash-equally` | equal content ⇒ equal `hash` and `cmp = 0`, for strings that share no storage |
 | `str-cmp-is-antisymmetric-and-agrees-with-eq` | `sign(cmp a b) = -sign(cmp b a)`, and `cmp = 0` exactly when `=` |
 | `str-find-returns-first-occurrence` | `find` finds the needle where it says, and there is no earlier occurrence — checked against an independent scan, on the `None` answers too |
@@ -131,7 +131,7 @@ random needle or a random separator essentially never matches, and a search that
 never finds anything proves nothing.
 
 `str-parse-int-agrees-with-hand-parser` only claims the *value* for inputs of 18
-digits or fewer: `coil.str` documents itself as having no overflow check, so
+digits or fewer: `parse-int` documents itself as having no overflow check, so
 past that the two parsers agree only on the wrap, which is not a law worth
 pinning. The accept/reject judgement is claimed for every input.
 
@@ -155,7 +155,7 @@ collide never.
 | `hm-put-same-key-twice-overwrites` | the second value wins and `len` stays 1 — overwrite, not duplicate |
 | `hm-matches-model-under-put-remove-churn` | a random put/remove sequence agrees with an association list **after every single operation** |
 | `hm-for-visits-every-key-exactly-once` | iteration visits each live key exactly once with its current value, and nothing else, while the table carries tombstones |
-| `hm-string-keys-survive-their-buffers` | `OwnedString` keys are the map's copies: lookups keep working after the caller's bytes are overwritten |
+| `hm-string-keys-survive-their-buffers` | keys copied in through `get-or-put!` are the map's own: lookups keep working after the caller's bytes are overwritten |
 
 `hm-matches-model-under-put-remove-churn` is the highest-value property in the
 file. Tombstones, probe-chain repair and the rehash-in-place that clears them
@@ -165,8 +165,8 @@ checking. Checking after *every* operation rather than at the end is what makes
 the shrunk counterexample name the first operation that diverged.
 
 `hm-string-keys-survive-their-buffers` scribbles `!` over the key bytes right
-after inserting them. A map of borrowed `String` keys would fail; one of
-`OwnedString` keys must not.
+after inserting them. A map holding the caller's `String` keys would fail; one
+whose keys were copied in when `get-or-put!` found them new must not.
 
 ### `coil.serde` (derived codecs)
 

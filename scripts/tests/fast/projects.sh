@@ -185,7 +185,7 @@ for variant in plain cc; do
   printf '\n[run]\nargs = ["from manifest", "x;y"]\n' >> "$ARGV/Coil.toml"
   cat > "$ARGV/src/main.coil" <<'EOF'
 (module pfargv.main)
-(import "coil.str" :use [from-cstr])
+(import "coil.string" :use [from-cstr])
 (defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
   (for [i 1 (cast i64 argc)] (println "[{}]" (from-cstr (load (index argv i)))))
   0)
@@ -262,7 +262,7 @@ printf '[package]\nname = "pfptr"\n' > "$P/app/Coil.toml"
 printf 'sample\n' > "$P/test/sample.txt"
 cat > "$P/app/src/main.coil" <<'EOF'
 (module pfptr.main)
-(import "coil.str" :use [from-cstr])
+(import "coil.string" :use [from-cstr])
 (extern access :cc (coil.cc.C) [(ptr i8) i32] (-> i32))
 (defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
   (for [i 1 (cast i64 argc)]

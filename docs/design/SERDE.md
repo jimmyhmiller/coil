@@ -51,7 +51,7 @@ flagged inline below with ⚠.
   specialization, inherent methods, and first-class **`(dyn Trait)`** two-word
   trait objects (methods must take `(self (ptr Self))`, no `Self` elsewhere).
 - **IO** — `Writer` capability (`coil.io`): fd, buffered, null, and `FixBuf`
-  sinks; `coil.fmt` printers; `StrBuf` in `coil.str`.
+  sinks; `coil.fmt` printers; `StringBuilder` in `coil.string`.
 - **Errors** — `Result`/`Option` in the prelude, `try!`/`try` macros (`coil.try`).
 - **Allocation** — the `(dyn Allocator)` threading convention.
 
@@ -276,7 +276,7 @@ which exists today:
 - integers via `fmt/print-i` / `print-u` (already correct).
 
 Works with every existing sink: fd, `BufferedWriter`, `FixBuf`. Add a small
-`StrBuf`-backed growable `Writer` adapter to `coil.str` for the "to string"
+`StringBuilder`-backed growable `Writer` adapter to `coil.string` for the "to string"
 convenience (the one missing sink).
 
 **Deserializer** — a cursor over the existing token tape: `{(doc Doc)

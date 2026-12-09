@@ -67,7 +67,7 @@ compiler keyword.
 ### Streaming and resource behavior
 
 - Parse a complete slice, one value from a prefix, and repeated JSON/NDJSON values.
-- Serialize to `StrBuf` or any `Writer` without building an intermediate tree.
+- Serialize to `StringBuilder` or any `Writer` without building an intermediate tree.
 - Explicit ownership: borrowed tape strings live as long as the input; owned dynamic
   and typed strings live in the caller's allocator; every owning document/value has a
   matching free operation.

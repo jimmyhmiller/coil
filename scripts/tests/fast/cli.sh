@@ -1242,10 +1242,10 @@ open(sys.argv[1], "w").write(
   # The authored-source view (coil.meta's source-modules, imports, references and
   # their bindings): import-aliases plans a qualification and suggests it as one
   # group.
-  printf '(module star-probe)\n(import "coil.str" :use *)\n(defn main [] (-> i64)\n  (if (starts-with "hello" "he") 0 1))\n' > "$T/star-probe.coil"
+  printf '(module star-probe)\n(import "coil.string" :use *)\n(defn main [] (-> i64)\n  (if (blank? (: 32 u8)) 0 1))\n' > "$T/star-probe.coil"
   diff_out=$("$COIL" lint "$T/star-probe.coil" --use coil.lint.import-aliases --diff 2>&1); rc=$?
   case "$diff_out" in
-    *'+(import "coil.str" :as str)'*'+  (if (str/starts-with "hello" "he") 0 1))'*)
+    *'+(import "coil.string" :as string)'*'+  (if (string/blank? (: 32 u8)) 0 1))'*)
       ok "import-aliases qualifies a wildcard import's references" ;;
     *) bad "import-aliases qualifies a wildcard import's references" "exit $rc: $diff_out" ;;
   esac

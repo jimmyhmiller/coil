@@ -134,7 +134,7 @@ rebootstrap fixpoint and both gates pass untouched.
 **The payoff** — `arbitrary.coil` / `arbitrary_test.coil` (run.sh mechanism 4): a
 macro that builds a generic `ArrayList`, looks up a compile-time string-keyed
 `HashMap` (through `fnptr-of` KeyOps — exactly where the interpreter dies), calls
-**libc `strlen` at expansion time**, and builds binder names with `StrBuf`. The
+**libc `strlen` at expansion time**, and builds binder names with `StringBuilder`. The
 interpreter cannot run any of it; the compiled engine runs all of it, because it is
 just a program.
 

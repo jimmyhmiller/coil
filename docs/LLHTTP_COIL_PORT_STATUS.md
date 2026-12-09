@@ -162,7 +162,7 @@ Span callback error handling matches the upstream wrapper contract: `-1` becomes
 - parsing with a null settings pointer; and
 - callback pause, error position, and resume.
 
-Generated llparse sequence matching now emits numeric byte cases rather than using byte strings, and test requests use `StrBuf` with explicit byte values 13 and 10. This avoids depending on Coil source-string escape interpretation for CRLF. All nine current runtime tests pass.
+Generated llparse sequence matching now emits numeric byte cases rather than using byte strings, and test requests use `StringBuilder` with explicit byte values 13 and 10. This avoids depending on Coil source-string escape interpretation for CRLF. All nine current runtime tests pass.
 
 [`tests/llhttp_differential_test.coil`](../tests/llhttp_differential_test.coil)
 compares structured native and Coil results for focused request/response framing

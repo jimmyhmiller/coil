@@ -76,18 +76,16 @@ error binder is used, the match contains domain logic and is deliberately untouc
 
 ## `coil.os`
 
-`(os/get-env allocator name)` returns `Result (Option OwnedString) OsError`. The value
-is copied before returning and survives later environment changes. `set-env!` supports
+`(os/get-env allocator name)` returns `Result (Option String) OsError`. The value
+is copied into `allocator` before returning, survives later environment changes, and
+is given back with `(String::free! allocator s)`. `set-env!` supports
 an overwrite flag; `unset-env!` succeeds for an absent variable. Empty names, names with
 `=`, and embedded NUL bytes are `InvalidInput`.
 
 `(os/current-dir allocator)` grows its buffer until `getcwd` succeeds; it does not assume
-`PATH_MAX`. `change-dir` borrows its input for the call. Environment and cwd mutation
+`PATH_MAX`. It returns the directory as a `String` copied into `allocator`, which
+`String::free!` gives back. `change-dir` borrows its input for the call. Environment and cwd mutation
 are process-global: applications must synchronize them with other threads.
-
-An `OwnedString` (coil.string) records its allocation capacity and the allocator
-it came from. `(as-str s)` lends its bytes as a `String`, valid while the
-`OwnedString` is. It gives its bytes back to that allocator when it is dropped.
 
 `OsError` distinguishes `Syscall(code)`, `OutOfMemory`, and `InvalidInput`. Numeric
 errno is captured immediately and remains authoritative.

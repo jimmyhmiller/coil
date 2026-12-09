@@ -27,19 +27,14 @@ def provider_source(units: int) -> str:
     facade = "(module generated.memory.facade) (defn main [] (-> i64) 0)"
     return (
         '(module generated.memory.reader) (import "coil.meta" :as meta) '
-        '(import "coil.str" :use *) (import "coil.slice" :use *) (import "coil.alloc" :use *) '
+        '(import "coil.string" :use *) (import "coil.slice" :use *) (import "coil.alloc" :use *) '
         '(import "coil.primitive" :as p) '
-        '(defn sconcat [(a (dyn Allocator)) (x (slice u8)) (y (slice u8))] (-> (slice u8)) '
-        '(match (concat a x y) (Some [v] v) (None [] (p/error "out of memory")))) '
-        '(defn sconcat3 [(a (dyn Allocator)) (x (slice u8)) (y (slice u8)) (z (slice u8))] (-> (slice u8)) '
-        '(sconcat a x (sconcat a y z))) '
         '(defn read-source [(context Code)] (-> Code) '
         f'(let [a (meta/expansion-allocator)] (for [i 0 {units}] '
-        '(let [index (p/int->str i) name (sconcat a "generated.memory.unit" index) '
-        'symbol (sconcat a "value" index) declaration (sconcat3 a "(module " name ") ") '
-        'interface (sconcat a declaration (sconcat3 a "(extern " symbol " :cc (coil.cc.C) [] (-> i64)) ")) '
-        'exported (sconcat a interface (sconcat3 a "(export " symbol ")")) '
-        'body (sconcat a declaration (sconcat a (sconcat3 a "(defn " symbol " [] (-> i64) ") (sconcat a index ")")))] '
+        '(let [name (format a "generated.memory.unit{}" i) '
+        'symbol (format a "value{}" i) declaration (format a "(module {}) " name) '
+        'exported (format a "{}(extern {} :cc (coil.cc.C) [] (-> i64)) (export {})" declaration symbol symbol) '
+        'body (format a "{}(defn {} [] (-> i64) {})" declaration symbol i)] '
         '(meta/generated-unit! name exported body)) 0)) '
         + f" (p/code-read {json.dumps(facade)} context)) "
         + '(reader-provider "generated.memory.reader" read-source)')

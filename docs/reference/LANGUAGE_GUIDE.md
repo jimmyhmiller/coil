@@ -1551,15 +1551,21 @@ evens=3 total=10
   `0.0` and NaN equals nothing), so a map of float keys is refused where it is
   used. For other equality, key the map by a struct of your own with its own
   `Eq` and `Hash`.
-- What a key holds is its type's, as in Rust. A `String` key is a view, like a
-  `&str` key: its text must outlive the map. An `OwnedString` key
-  (`(import "coil.string" :use [OwnedString])`) is the map's, like a Rust
-  `String` key: `(OwnedString::from a s)` copies `s` into `a`, and the map frees
-  it when the key is removed, replaced or freed with the map. A key that owns
-  something is dropped through its `Drop`.
-- A map is looked up by any type its key borrows as (the `Borrow` trait):
-  `get`, `get-ptr`, `get-key`, `contains?` and `remove!` on a map of
-  `OwnedString` keys take a `String`. A type borrows as one other type.
+- A map keeps a key as it is given, as Zig's maps do. A `String` key's text must
+  outlive the map: the map neither copies it nor frees it. To keep keys that
+  come from a buffer you reuse, copy each one in when the map finds it new, with
+  `(get-or-put! (mut m) k)`. It returns the slot's `key` and `value` pointers and
+  whether the key was `found`; a new slot holds `k`, and its value is zeroed
+  until you store one. `(get-key m k)` finds the map's own key, so you can free
+  your copy when you remove it.
+
+  ```coil
+  (let [slot (get-or-put! (mut counts) word)]
+    (unless (.found slot)
+      (store! (.key slot) (String::copy a (cast (slice u8) word)))
+      0)
+    (store! (.value slot) (+ (load (.value slot)) 1)))
+  ```
 - As in Rust, `(insert! (mut m) k v)` returns the value `k` held before, or
   `None`; `(reserve! (mut m) n)` makes room for `n` more keys, and
   `(capacity m)` is how many keys fit before the map grows.
@@ -1583,14 +1589,14 @@ evens=3 total=10
 ```coil
 (module example.text)
 (import "coil.alloc" :use [malloc-allocator])
-(import "coil.str" :use [sv StringBuilder])
+(import "coil.string" :use [StringBuilder])
 
 (defn main [] (-> i64)
   (println "{} {:?} {:x} {}" 42 "quoted" 255 1.5)
   (println "[{:>6}] [{:<6}] [{:06.2}]" "ab" "cd" 3.14159)
-  (let [(mut s) (StringBuilder::from-view (malloc-allocator) (sv "hello"))]
-    (write-view! (mut s) (sv ", world"))
-    (println "{}" (bytes (as-string-view s)))
+  (let [(mut s) (StringBuilder::from (malloc-allocator) "hello")]
+    (push-str! (mut s) ", world")
+    (println "{}" (as-str s))
     (free! (mut s)))
   (println "{}" (= "abc" "abc"))
   0)
@@ -1621,11 +1627,11 @@ true
   prints, and an owner is lent to its `Display` or `Debug` impl, not moved.
 - `String` is text that nothing writes (see below). A `(slice u8)` is a byte
   buffer, which may be written. Both compare with `=`.
-- `coil.str` adds validated UTF-8 types. `StringView` is a borrowed view (`(sv "…")`
-  for literals, `StringView::from-utf8` for untrusted bytes). `StringBuilder` is an
-  owned, growable buffer, and its `finish!` hands the text over as a `String`.
-  Iterating a `StringView` or a `StringBuilder` yields `Rune`s;
-  `coil.unicode.grapheme` gives grapheme clusters.
+- `StringBuilder` (from `coil.string`) is text being built: a growable buffer.
+  `push-str!`, `push!` (a byte), `push-rune!` and `format!` append to it,
+  `as-str` lends its text, and `finish!` hands the text over as a `String`.
+  `(runes s)` gives a `String`'s `Rune`s, and `coil.unicode.grapheme` gives its
+  grapheme clusters.
 - `coil.unicode` classifies a `Rune` by the Unicode 17 tables: `general-category`,
   `letter?`, `alphabetic?`, `numeric?`, `decimal-digit?`, `whitespace?`,
   `uppercase?`, `lowercase?` and more. `to-lower`, `to-upper`, `to-title` and
@@ -1648,7 +1654,7 @@ what a builder or `format` made. Its operations need no import.
 ```coil
 (module example.strings)
 (import "coil.alloc" :use [malloc-allocator])
-(import "coil.str" :as str :use [StringBuilder])
+(import "coil.string" :as str :use [StringBuilder])
 
 (defn main [] (-> i64)
   (let [a (malloc-allocator)
@@ -1658,7 +1664,7 @@ what a builder or `format` made. Its operations need no import.
     (for piece (split text ", ") (println "[{}]" piece))
     (println "{}" (sub text 5 9))
     (let [(mut b) (StringBuilder::from a "hello")]
-      (str/write-view! (mut b) (str/sv ", world"))
+      (push-str! (mut b) ", world")
       (let [done (finish! (mut b))]
         (println "{}" done)
         (String::free! a done)))
@@ -1678,9 +1684,14 @@ v-2
 ```
 
 - `len`, `get` and `byte-at` read bytes. `sub` is a piece that shares the bytes.
-  `starts-with?`, `ends-with?`, `find`, `find-from` and `trim` read. `split` gives
-  the pieces one at a time. `bytes` gives the bytes, and `runes` (from `coil.str`)
+  `starts-with?`, `ends-with?`, `contains?`, `find`, `find-from` and `trim` read.
+  `split` gives the pieces one at a time. `bytes` gives the bytes, and `runes`
   gives the `Rune`s, with U+FFFD for a byte that starts no UTF-8 sequence.
+  `cmp` orders two texts by their bytes, and `parse-int` reads a decimal integer.
+- Positions are byte offsets, as in Rust. `sub`, `rune-at` and a builder's
+  `truncate!` and `remove!` panic at an offset inside a character;
+  `char-boundary?` says whether an offset is a boundary, and `next-boundary`
+  finds the next one.
 - A `String`'s bytes are usually UTF-8 but need not be; `String::from-utf8` checks
   bytes and shares them.
 - Nothing writes a `String`. `(set! (mut s) 0 b)` is refused: copy it into a
@@ -1690,12 +1701,10 @@ v-2
   `finish!`; `String::free!` with that allocator gives the memory back.
 - `(cast (slice u8) s)` reads a `String` as bytes, and `(cast String buf)` takes a
   buffer as text; neither copies. Write neither afterwards.
-- A map keyed by `String` holds views, whose text must outlive it; a map keyed
-  by `OwnedString` holds copies of its own, and is looked up by `String`.
-- `OwnedString` is text that owns its bytes, as Rust's `String`:
-  `(OwnedString::from a s)` copies, `(as-str o)` lends the `String`, and it gives
-  its bytes back to `a` when it is dropped. `os/get-env` and `os/current-dir`
-  return one.
+- A map keyed by `String` keeps each key as it is given; copy keys in with
+  `get-or-put!` when the map should keep its own (see "Collections and iteration").
+- `os/get-env` and `os/current-dir` return a `String` copied into the allocator
+  you pass, which `String::free!` gives back.
 - A string literal is a `String`. While code moves to `String`, a `String` also
   serves where a `(slice u8)` is read: as an argument or a field, for a generic
   `(slice T)`, and through the byte slice's methods and trait impls when the
@@ -1705,17 +1714,17 @@ v-2
 ```coil
 (module example.unicode)
 (import "coil.alloc" :use [malloc-allocator])
-(import "coil.str" :use [sv])
 (import "coil.unicode" :as u)
 
 (defn main [] (-> i64)
-  (let [text (sv "Ἀθῆναι, Москва & Zürich")
+  (let [text "Ἀθῆναι, Москва & Zürich"
         (mut letters) 0]
-    (for r text
+    (for r (runes text)
       (when (u/letter? r) (set! letters (+ letters 1))))
-    (let [(mut folded) (u/string-case-fold (malloc-allocator) text)]
-      (println "{} letters: {}" letters (bytes (as-string-view folded)))
-      (free! (mut folded)))
+    (let [a (malloc-allocator)
+          folded (u/string-case-fold a text)]
+      (println "{} letters: {}" letters folded)
+      (String::free! a folded))
     0))
 ```
 

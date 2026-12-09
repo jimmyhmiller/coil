@@ -289,7 +289,7 @@ indentation."
   (coil-test-with-buffer "\
 (module scope)
 (import \"coil.primitive\" :as primitive)
-(import \"coil.str\" :use *)
+(import \"coil.string\" :use *)
 (import \"coil.hashmap\" :use [HashMap for-entries])
 (import \"coil.slice\" :use * :exclude [subslice])
 (import \"coil.io\" :as io :use * :rename [[write io-write] [read io-read]])
@@ -299,7 +299,7 @@ indentation."
       ;; coil.core is implicit in every module.
       (should (cl-find "coil.core" imports :key #'coil-import-namespace
                        :test #'equal))
-      (let ((str (cl-find "coil.str" imports :key #'coil-import-namespace
+      (let ((str (cl-find "coil.string" imports :key #'coil-import-namespace
                           :test #'equal)))
         (should (eq (coil-import-use str) t)))
       (let ((hm (cl-find "coil.hashmap" imports :key #'coil-import-namespace
@@ -326,7 +326,7 @@ indentation."
   (skip-unless (coil-test--available-p))
   (coil-test-with-buffer "\
 (module scope)
-(import \"coil.str\" :use *)
+(import \"coil.string\" :use *)
 (import \"coil.hashmap\" :use [HashMap])
 (import \"coil.slice\" :use * :exclude [subslice])
 (import \"coil.primitive\" :as primitive)
@@ -334,7 +334,7 @@ indentation."
 (defstruct Point [(x i64) (y i64)])
 "
     (let ((scope (coil-buffer-scope)))
-      (should (assoc "concat" scope))           ; :use *
+      (should (assoc "from-cstr" scope))           ; :use *
       (should (assoc "HashMap" scope))          ; named in :use
       (should-not (assoc "for-entries" scope))  ; not named
       (should-not (assoc "subslice" scope))     ; excluded
@@ -345,9 +345,9 @@ indentation."
 (ert-deftest coil-test-lookup-resolves-an-explicit-namespace ()
   (skip-unless (coil-test--available-p))
   (coil-test-with-buffer "(module m)\n"
-    (let ((def (coil-lookup "coil.str/concat")))
+    (let ((def (coil-lookup "coil.string/from-cstr")))
       (should def)
-      (should (equal (coil-def-name def) "concat"))
+      (should (equal (coil-def-name def) "from-cstr"))
       (should (string-match-p "slice u8" (coil-def-signature def))))))
 
 

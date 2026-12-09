@@ -1819,7 +1819,7 @@ COIL
 (import "coil.arraylist" :as al)
 (import "coil.primitive" :as p)
 (import "coil.slice" :as slice)
-(import "coil.str" :as str)
+(import "coil.string" :as str)
 (import "coil.alloc" :use [Allocator malloc-allocator])
 (import "coil.cc" :as cc)
 (defstruct Entry [(value i64) (ready bool)])
@@ -1852,7 +1852,7 @@ COIL
         value (untag (tag 42))]
     (and enabled (= value 42))))
 (defn buffer-ok? [(a (dyn Allocator))] (-> bool)
-  (let [(mut buffer) (str/StrBuf::new a)
+  (let [(mut buffer) (str/StringBuilder::new a)
         (mut flags) (al/ArrayList::new [bool] a)]
     (push! (mut flags) false)
     (push! (mut flags) true)

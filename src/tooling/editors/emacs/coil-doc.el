@@ -16,7 +16,7 @@
 ;; buffer's own `(import …)' forms decide what is in scope and under which
 ;; alias, `coil.core' is implicit unless the buffer imports it explicitly, and
 ;; `:use *' / `:use [names]' / `:as' / `:exclude' / `:rename' are each
-;; honoured.  Completing inside a file that imports `coil.str' as `s' offers
+;; honoured.  Completing inside a file that imports `coil.string' as `s' offers
 ;; `s/concat', and not `i64-keyops' from a namespace nobody imported.
 
 ;;; Code:

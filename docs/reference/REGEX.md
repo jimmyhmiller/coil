@@ -47,7 +47,7 @@ word html
 | `(captures-at PATTERN HAYSTACK START)` | as `captures`, from byte offset START |
 | `(captures-iter PATTERN HAYSTACK)` | a `CapturesIter` over the groups of each match |
 
-`HAYSTACK` is a `String`; pass `(StringView::text v)` for a `StringView`, and `(cast String b)` for bytes known to be text.
+`HAYSTACK` is a `String`; pass `(as-str sb)` for a `StringBuilder`'s text, and `(cast String b)` for bytes known to be text.
 
 A `Span` is the half-open byte range `[start, end)`: read it with `.start` and
 `.end`, `(span-len s)`, or `(span-bytes haystack s)`. `Captures` is
