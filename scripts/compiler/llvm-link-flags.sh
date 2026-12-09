@@ -15,18 +15,10 @@
 # /opt/homebrew/opt/llvm/src/stdlib/libLLVM.dylib and will not run on a machine without
 # it.
 #
-# STATIC links the LLVM component archives instead, the way rustc and zig ship
-# LLVM (rustc statically links it into a ~200MB librustc_driver; there is no
-# system libLLVM anywhere in a rustup toolchain). The result is ~92MB versus
-# ~3.5MB, and depends only on macOS system libraries in /usr/lib — no Homebrew.
-# Two details make that possible:
-#   * z3. Homebrew's `llvm-config --system-libs` reports libz3.dylib regardless of
-#     which components you ask for, because Homebrew builds LLVM with
-#     LLVM_ENABLE_Z3_SOLVER. z3 is used by clang's static analyzer, not by codegen,
-#     so the components below do not reference it and it is deliberately omitted.
-#     Passing it would reintroduce a Homebrew dependency for nothing.
-#   * zstd. Homebrew's libzstd has no /usr/lib copy, so `-lzstd` resolves to a
-#     Homebrew dylib. Link the static archive by full path instead when it exists.
+# STATIC links LLVM's component archives, so the compiler depends on system
+# libraries only. The compiler's own package says how
+# (src/compiler/llvm-link.sh, which Coil.toml runs under COIL_LLVM_LINK=static);
+# this mode passes those flags on.
 set -uo pipefail
 
 MODE="${1:-dynamic}"
@@ -39,20 +31,7 @@ command -v "$LLVM_CONFIG" >/dev/null 2>&1 || {
 # reports somewhere else.
 LIBDIR="${COIL_LLVM_LIBDIR:-$("$LLVM_CONFIG" --libdir)}"
 
-# the components the Coil backend actually calls into (see src/compiler/support/ffi.coil):
-# IR construction + the three targets it can emit for + the O3 pass pipeline.
-COMPONENTS="core target analysis passes executionengine mcjit orcjit jitlink aarch64 x86 riscv webassembly"
-
 emit() { for f in "$@"; do printf -- '--link-flag %s ' "$f"; done; }
-
-# The LLVM C entry points the shipped coil.jit unit reaches and the compiler's own
-# code never calls, declared in ONE place: src/compiler/jit/orc.coil, the typed C
-# boundary to LLVM's object linker. Derived rather than listed here so the two
-# cannot drift as that boundary grows.
-jit_boundary_symbols() {
-  sed -n 's/^(extern \(LLVM[A-Za-z0-9_]*\).*/\1/p' \
-    "$(dirname "$0")/../../src/compiler/jit/orc.coil" | sort -u
-}
 
 case "$MODE" in
   dynamic)
@@ -71,31 +50,9 @@ case "$MODE" in
     fi
     ;;
   static)
-    emit "-L$LIBDIR"
     # shellcheck disable=SC2046
-    emit $("$LLVM_CONFIG" --link-static --libs $COMPONENTS)
-    emit -lm -lz
-    if [ "$(uname -s)" = Darwin ]; then
-      ZSTD_A="$(brew --prefix zstd 2>/dev/null)/lib/libzstd.a"
-      if [ -f "$ZSTD_A" ]; then emit "$ZSTD_A"; else emit -lzstd; fi
-      emit -lxml2 -lc++
-      # The shipped coil.jit unit is a dylib whose LLVM references are left
-      # undefined (`-Wl,-undefined,dynamic_lookup`) and resolved in the flat
-      # namespace when the compiler dlopens it. A DYNAMIC build finds them in
-      # libLLVM.dylib. A STATIC build has to find them in the compiler executable
-      # itself, and every executable is linked `-dead_strip`: an archive member is
-      # pulled in to satisfy the JIT SDK's references, then the functions are
-      # deleted again because nothing reachable from `main` calls them (main.coil
-      # imports coil.compiler.jit_api for the module graph, not for a call). ld
-      # neither keeps nor exports a dead-stripped symbol, so loading the unit died
-      # on `symbol not found in flat namespace '_LLVMGetFirstUse'`. `-u` makes each
-      # one an undefined symbol of the link, which is both a dead-strip root and an
-      # export.
-      for sym in $(jit_boundary_symbols); do emit "-Wl,-u,_$sym"; done
-    else
-      emit $($LLVM_CONFIG --link-static --system-libs $COMPONENTS)
-      emit -lstdc++ -lpthread -ldl
-    fi
+    emit $(LLVM_CONFIG="$LLVM_CONFIG" COIL_LLVM_LINK=static \
+             sh "$(dirname "$0")/../../src/compiler/llvm-link.sh") || exit 1
     ;;
   *)
     echo "llvm-link-flags: unknown mode '$MODE' (want: static | dynamic)" >&2; exit 1

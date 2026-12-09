@@ -40,6 +40,21 @@ Coil is a "lisp" that is as low level as C. The lisp here is in scare quotes to 
 
 While being as low level as c in terms of control of memory, Coil borrows many features from more modern languages like rust and takes some inspiration from zig as well. As you can see above, Coil has a trait system inspired by rust as well as proper sum types. It is a statically typed language as well. Macros are normal functions that take things of type `Code` and return `Code`.  Macros are one of the metaprogramming features of Coil, but not the most powerful ones. Like zig, coil has explicit allocators. Though, Coil's flexibility makes this truly a choice.
 
+## Install
+Prebuilt toolchains for macOS (Apple silicon, macOS 26.5 or newer) and Linux (x86-64, glibc 2.38 or newer, such as Ubuntu 24.04 or Debian 13) are on the [releases page](https://github.com/jimmyhmiller/coil/releases). Unpack one anywhere and put its `bin` on your `PATH`; the compiler finds its standard library beside itself. Linking a program needs a C toolchain (`cc`): the Xcode command line tools on macOS, gcc or clang on Linux.
+
+```sh
+mkdir -p ~/.coil
+# macOS
+curl -L https://github.com/jimmyhmiller/coil/releases/latest/download/coil-aarch64-apple-darwin.tar.gz | tar xz -C ~/.coil
+# Linux
+curl -L https://github.com/jimmyhmiller/coil/releases/latest/download/coil-x86_64-unknown-linux-gnu.tar.gz | tar xz -C ~/.coil
+export PATH="$HOME/.coil/bin:$PATH"
+coil --version
+```
+
+The binaries are not signed: download them with `curl` as above, not a browser, or macOS will quarantine them.
+
 ## Benchmarks
 Benchmarks are all awful. There is no fair way to benchmark across languages. Do not take any of these results as indicative of general performance but only giving you an idea of what Coil is capable of. All graphs below are normalized with C (using clang) being 1. Lower than 1 means faster.
 

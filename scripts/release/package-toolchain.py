@@ -56,6 +56,8 @@ def main() -> None:
     parser.add_argument("--output", required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--sequence", required=True, type=int)
+    # nightly: the private channel's builds; release: a tagged GitHub release.
+    parser.add_argument("--channel", choices=["nightly", "release"], default="nightly")
     parser.add_argument("--published-at")
     parser.add_argument("--signing-identity")
     parser.add_argument("--notary-profile")
@@ -103,7 +105,7 @@ def main() -> None:
         release_metadata.parent.mkdir(parents=True)
         release_metadata.write_text(json.dumps({
             "schema": 1,
-            "channel": "nightly",
+            "channel": args.channel,
             "commit": commit,
             "sequence": args.sequence,
             "published_at": published_at,
