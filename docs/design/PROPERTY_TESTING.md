@@ -1082,7 +1082,7 @@ this system automates.
    is built with `code-symbol` *and* be seen by a later `(transform …)`.
 5. **Seed plumbing.** The synthesized `main` in `assert.coil` takes no argv.
    Seeds/settings arrive via environment (`--seed`, `--cases`,
-   `COIL_PBT_DB`) using `coil.os/getenv`, with `coil test` flags setting them —
+   `COIL_PBT_DB`) using `coil.os/get-env`, with `coil test` flags setting them —
    or the transform is extended to synthesize an argv-taking `main`.
 6. **Float shrinking.** `f64`'s `=` is IEEE equality (`NaN` is unequal to
    itself, `0.0` equals `-0.0`), so it cannot order choices; the shrinker

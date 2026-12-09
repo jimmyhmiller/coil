@@ -114,7 +114,7 @@ EOF
   # project configuration coil applied to itself.
   mkdir -p "$T/run-env/src"
   printf '[package]\nname = "runenv"\nentry = "src/main.coil"\n' > "$T/run-env/Coil.toml"
-  printf '(module runenv.main)\n(import "coil.os" :as os)\n(defn main [] (-> i64) (if (= (cast i64 (os/getenv c"COIL_PACKAGE_NAME")) 0) 0 3))\n' > "$T/run-env/src/main.coil"
+  printf '(module runenv.main)\n(import "coil.libc" :as libc)\n(defn main [] (-> i64) (if (= (cast i64 (libc/getenv c"COIL_PACKAGE_NAME")) 0) 0 3))\n' > "$T/run-env/src/main.coil"
   expect_rc 0 "run does not hand a project's configuration to its program" bash -c 'cd "$1" && "$2" run' _ "$T/run-env" "$COIL"
   expect_rc 3 "run hands its program what the user set" env COIL_PACKAGE_NAME=mine "$COIL" run "$T/run-env/src/main.coil"
   expect_rc 7 "run passes the program's exit status through" "$COIL" run "$T/seven.coil"

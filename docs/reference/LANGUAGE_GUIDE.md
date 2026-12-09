@@ -2163,6 +2163,13 @@ only what compiles. `coil lint` is `coil check --all-files --use coil.lint.defau
 
 - `(extern name :cc (cc/C) [ArgTypes…] (-> R))` declares a C function; `...` marks
   varargs. `:as "symbol"` binds a different linker name.
+- `coil.libc` declares the C library functions the standard library uses
+  (`read`, `write`, `open`, `close`, `memcpy`, `getenv`, `fork`, `waitpid`,
+  `mkdir` with the target's `mode_t`, …): `(import "coil.libc" :as libc)`, then
+  `(libc/getpid)`. `coil.os`, `coil.fs`, `coil.io`, `coil.mem` and `coil.temp`
+  export only their Coil APIs, such as `os/get-env`, `os/current-dir`,
+  `fs/create-dir`, `fs/rename` and `os/exit`. A program that declares one of
+  libc's functions itself gives it the same prototype.
 - An extern of `setjmp`, `_setjmp`, `sigsetjmp`, `__sigsetjmp`, `savectx`,
   `vfork` or `getcontext` (by linker name, the list C compilers know) can
   return more than once, and the function that calls it is compiled for that: it
