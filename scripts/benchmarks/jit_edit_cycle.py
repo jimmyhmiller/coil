@@ -36,8 +36,8 @@ def harness(definitions: int, edits: int) -> str:
         '(import "coil.fmt" :use [fmt])',
         '(import "coil.time" :as time)',
         '(import "coil.jit" :as jit)',
-        '(defn now [] (-> i64)',
-        '  (match (time/monotonic-now-ms) (Ok [value] value) (Err [error] 0)))',
+        '(defn ms-since [(t time/Instant)] (-> i64)',
+        '  (time/Duration::as-millis (time/Instant::elapsed t)))',
         '(defn main [] (-> i64) (block :done',
         '  (let [(mut session) (jit/jit-session-new (malloc-allocator)) w (stdout)]',
         '    (when (!= (jit/jit-compile-with-entry! (mut session) '
@@ -47,11 +47,11 @@ def harness(definitions: int, edits: int) -> str:
     for edit in range(edits):
         source = f'(defn value000000 [] (-> i64) {definitions + edit})'
         lines.extend([
-            '    (let [started (now)]',
+            '    (let [started (time/Instant::now)]',
             '      (when (!= (jit/jit-compile-with-entry! (mut session) '
             f'                 {json.dumps(source)} "(coil.repl/publish)") 0)'
             '        (return-from :done 2))',
-            '      (fmt w "{}\\n" (- (now) started)))',
+            '      (fmt w "{}\\n" (ms-since started)))',
         ])
     lines.extend([
         '    (when (!= (jit/jit-reset! (mut session)) 0) (return-from :done 3))',

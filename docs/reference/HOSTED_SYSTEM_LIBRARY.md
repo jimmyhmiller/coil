@@ -97,12 +97,19 @@ deadlines, and adjustable wall time. `Duration::seconds`, `Duration::millis`,
 `Duration::micros` and `Duration::nanos` construct one, and `(Duration::new sec nsec)`
 normalizes to seconds plus `0 <= nsec < 1e9`.
 
-Use `monotonic-now` and `(Instant::from-now duration)` for timeouts; `(remaining
-deadline)` is what is left of one, and `(add instant duration)` moves an instant.
-`wall-now` is for timestamps. A `TimeError`'s `(code e)` is an errno-like number.
-`sleep` uses `nanosleep` and resumes the reported remainder after `EINTR`;
-`sleep-until` uses a monotonic deadline. The older `wall-now-ms` and
-`monotonic-now-ms` remain convenient compatibility functions.
+`(Instant::now)` reads the monotonic clock and `(SystemTime::now)` the wall clock;
+each returns the time, and panics if the clock cannot be read. Measure elapsed
+time with an Instant: `(Instant::elapsed start)` is the Duration since `start`,
+and `(Instant::duration-since later earlier)` the one between two, zero when
+`earlier` is the later. `(Instant::from-now duration)` is a deadline,
+`(remaining deadline)` what is left of one, zero once it has passed, and `(add
+instant duration)` moves an instant. Instants and Durations compare with `<` and
+the rest. A SystemTime is for timestamps: `(SystemTime::duration-since t
+(SystemTime::unix-epoch))` is the time since 1970, `(Err (TimeBackwards))` if the
+clock was set before it. `as-secs`, `as-millis`, `as-micros`, `as-nanos`,
+`as-secs-f64`, `subsec-millis` and `subsec-nanos` read a Duration. A `TimeError`'s
+`(code e)` is an errno-like number. `sleep` uses `nanosleep` and resumes the
+reported remainder after `EINTR`; `sleep-until` uses a monotonic deadline.
 
 ## `coil.selectors`
 

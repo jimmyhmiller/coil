@@ -1,7 +1,7 @@
 # `coil.prop` throughput — measured
 
 Source: `src/benchmarks/prop_bench.coil`. Self-timing, one process, `coil.time`'s
-monotonic clock (`monotonic-now`, nanosecond resolution) — not hyperfine, because
+monotonic clock (`Instant::now`, nanosecond resolution) — not hyperfine, because
 the per-unit costs here span 1 ns to 3 ms and process startup would drown the
 small end.
 

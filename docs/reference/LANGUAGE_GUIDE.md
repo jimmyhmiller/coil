@@ -1778,6 +1778,41 @@ v-2
   its newline, which is how a program refuses a line that is too long.
   `(Take::remaining (mut t))` says how many bytes are left.
 
+### Time
+
+```coil
+(module example.timing)
+(import "coil.time" :use [Instant SystemTime Duration])
+(import "coil.cc" :as cc)
+
+;;; Run `work` and say how long it took, in milliseconds.
+(defn timed [(work (fnptr (cc/C) [] i64))] (-> i64)
+  (let [start (Instant::now)
+        result (work)]
+    (println "{} ms" (Duration::as-millis (Instant::elapsed start)))
+    result))
+
+;;; Seconds since 1970, by the wall clock.
+(defn unix-seconds [] (-> i64)
+  (match (SystemTime::duration-since (SystemTime::now) (SystemTime::unix-epoch))
+    (Ok [since] (Duration::as-secs since))
+    (Err [_] 0)))
+```
+
+- `coil.time` is Rust's `std::time`. `(Instant::now)` reads the monotonic clock,
+  for elapsed time and deadlines; `(SystemTime::now)` reads the wall clock, for
+  timestamps, and that clock can be set back. Both return the time and panic if
+  the clock cannot be read.
+- `(Instant::elapsed start)` and `(Instant::duration-since later earlier)` give a
+  `Duration`, zero rather than negative. `(SystemTime::duration-since t earlier)`
+  is a `Result`, `(Err (TimeBackwards))` when `earlier` is the later.
+- `Duration::seconds`, `millis`, `micros` and `nanos` make a Duration (a `Result`:
+  a negative count is an error); `as-secs`, `as-millis`, `as-micros`, `as-nanos`,
+  `as-secs-f64`, `subsec-millis` and `subsec-nanos` read one. Instants and
+  Durations compare with `<` and the rest.
+- `(Instant::from-now d)` is a deadline, `(remaining deadline)` what is left of
+  it, `(sleep d)` and `(sleep-until deadline)` wait.
+
 ## Modules
 
 ```
