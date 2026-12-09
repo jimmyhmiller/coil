@@ -4,10 +4,13 @@
 (import "coil.cc" :as cc)
 
 ; ScratchSegment is public because ScratchArena's layout names it.
-(export ScratchArena ScratchMark ScratchSegment ScratchObserver)
+(export ScratchArena ScratchMark ScratchSegment ScratchLarge ScratchObserver)
 
 ;;; An owned segmented bump allocator for request/turn/compiler-pass scratch memory.
-;;; Individual free is deliberately a no-op; reset/close release whole segments.
+;;; Individual free of a small block is deliberately a no-op; reset/close release
+;;; whole segments. A large block (`large-request?`) is not bumped: it is an
+;;; allocation of the parent's of its own, freed when it is given back and moved
+;;; by the parent when it grows, so a list that doubles leaves no dead copies.
 (defstruct ScratchSegment
   [(previous (ptr ScratchSegment))
    (data (ptr i8))
@@ -17,9 +20,23 @@
    ; and cannot be subtracted from the arena's requested-byte live counter.
    (live i64)])
 
+;;; What a large block is preceded by: the blocks are a list, newest first, and
+;;; each has a number one more than the one made before it, which a mark keeps.
+;;; MAGIC says the block is one (`large-of`).
+(defstruct ScratchLarge
+  [(magic i64)
+   (older (ptr ScratchLarge))
+   (newer (ptr ScratchLarge))
+   (number i64)
+   (bytes i64)
+   (pad i64)])
+
 (defstruct ScratchArena
   [(parent (dyn alloc/Allocator))
    (current (ptr ScratchSegment))
+   ; the newest large block, or null; and the number of the last one made
+   (large (ptr ScratchLarge))
+   (large-made i64)
    (initial-cap i64)
    (closed bool)
    ; Monotonic bytes handed out (allocs + in-place growth), never decremented by
@@ -57,6 +74,8 @@
   [(segment (ptr ScratchSegment))
    (off i64)
    (segment-live i64)
+   ; the number of the last large block made when the mark was taken
+   (large-made i64)
    ; the observer's length when the mark was taken
    (observed i64)])
 
@@ -136,6 +155,159 @@
                                 (primitive/iadd (load (field arena reserved))
                                                 cap))
                         (Some segment)))))))))
+
+;;; Whether a request is for a large block: 64 KiB or more, aligned to 16 bytes or
+;;; less (the parent's alignment after the 48-byte ScratchLarge). Which a block is
+;;; is decided by its size alone, so a block never changes kind in place: a resize
+;;; across the line moves it.
+(defn large-request? [(request alloc/AllocRequest)] (-> bool)
+  (and (>= (load (field request bytes)) 65536)
+       (<= (load (field request align)) 16)))
+
+(defn no-large [] (-> (ptr ScratchLarge))
+  (primitive/cast (ptr ScratchLarge) 0))
+
+(defn large-magic [] (-> i64) 6003374400573993291)
+
+(defn large-request-of [(bytes i64)] (-> alloc/AllocRequest)
+  (match (alloc/bytes-request (primitive/iadd (primitive/sizeof ScratchLarge) bytes) 16)
+    (Some [r] r)
+    (None [] (alloc/misuse-at c"coil.scratch: a large block of no size"))))
+
+(defn large-data [(node (ptr ScratchLarge))] (-> (ptr i8))
+  (primitive/index (primitive/cast (ptr i8) node) (primitive/sizeof ScratchLarge)))
+
+;;; The large block whose memory is DATA, which the caller says is BYTES long; a hard
+;;; error if it is not one of this arena's or not that long.
+(defn large-of [(data (ptr i8)) (bytes i64)] (-> (ptr ScratchLarge))
+  (let [node (primitive/cast (ptr ScratchLarge)
+                             (primitive/isub (primitive/cast i64 data) (primitive/sizeof ScratchLarge)))]
+    (unless (= (load (field node magic)) (large-magic))
+      (alloc/misuse-at c"coil.scratch: a large block given back or resized was not made by a scratch arena"))
+    (unless (= (load (field node bytes)) bytes)
+      (alloc/misuse-at c"coil.scratch: a large block given back or resized with a size other than its own"))
+    node))
+
+(defn note-growth! [(arena (ptr ScratchArena)) (more i64)] (-> i64)
+  (when (> more 0)
+    (store! (field arena total) (primitive/iadd (load (field arena total)) more))
+    0)
+  (store! (field arena live) (primitive/iadd (load (field arena live)) more))
+  (when (> (load (field arena live)) (load (field arena peak)))
+    (store! (field arena peak) (load (field arena live)))
+    0)
+  0)
+
+;;; Makes a large block. An observer is told of it as of any block; it is not told
+;;; when the block is given back or moved, so what it charges overstates until the
+;;; next rewind or clear.
+(defn large-alloc! [(arena (ptr ScratchArena)) (bytes i64)] (-> (Option (ptr i8)))
+  (if (load (field arena closed))
+      (None)
+      (match (alloc/raw-alloc (load (field arena parent)) (large-request-of bytes))
+        (None [] (None))
+        (Some [memory]
+              (let [node (primitive/cast (ptr ScratchLarge) memory)
+                    newest (load (field arena large))
+                    number (primitive/iadd (load (field arena large-made)) 1)]
+                (store! (field node magic) (large-magic))
+                (store! (field node older) newest)
+                (store! (field node newer) (no-large))
+                (store! (field node number) number)
+                (store! (field node bytes) bytes)
+                (store! (field node pad) 0)
+                (unless (= (primitive/cast i64 newest) 0)
+                  (store! (field newest newer) node)
+                  0)
+                (store! (field arena large) node)
+                (store! (field arena large-made) number)
+                (store! (field arena reserved)
+                        (primitive/iadd (load (field arena reserved))
+                                        (primitive/iadd (primitive/sizeof ScratchLarge) bytes)))
+                (note-growth! arena bytes)
+                (let [block (large-data node)
+                      o (load (field arena observer))]
+                  (unless (= (primitive/cast i64 o) 0)
+                    (primitive/call-ptr (load (field o record)) (load (field o cx)) block bytes)
+                    0)
+                  (Some block)))))))
+
+;;; NODE, now at MOVED: what points at it is pointed at MOVED.
+(defn large-moved! [(arena (ptr ScratchArena)) (moved (ptr ScratchLarge))] (-> i64)
+  (let [older (load (field moved older))
+        newer (load (field moved newer))]
+    (unless (= (primitive/cast i64 older) 0)
+      (store! (field older newer) moved)
+      0)
+    (if (= (primitive/cast i64 newer) 0)
+        (store! (field arena large) moved)
+        (store! (field newer older) moved))
+    0))
+
+(defn large-free! [(arena (ptr ScratchArena)) (node (ptr ScratchLarge))] (-> i64)
+  (let [older (load (field node older))
+        newer (load (field node newer))
+        bytes (load (field node bytes))]
+    (unless (= (primitive/cast i64 older) 0)
+      (store! (field older newer) newer)
+      0)
+    (if (= (primitive/cast i64 newer) 0)
+        (store! (field arena large) older)
+        (store! (field newer older) older))
+    (store! (field arena live) (primitive/isub (load (field arena live)) bytes))
+    (store! (field node magic) 0)
+    (alloc/raw-free (load (field arena parent))
+                    (primitive/cast (ptr i8) node)
+                    (large-request-of bytes))
+    0))
+
+;;; Frees the large blocks made after the one numbered AFTER.
+(defn large-free-after! [(arena (ptr ScratchArena)) (after i64)] (-> i64)
+  (loop (let [newest (load (field arena large))]
+          (if (or (= (primitive/cast i64 newest) 0)
+                  (<= (load (field newest number)) after))
+              (break)
+              (large-free! arena newest))))
+  0)
+
+;;; A large block to OLD-BYTES from NEW-BYTES, both large: in place if MAY-MOVE is
+;;; false, otherwise where the parent puts it. Its address, or None.
+(defn large-resize! [(arena (ptr ScratchArena)) (data (ptr i8)) (old-bytes i64) (new-bytes i64)
+                     (may-move bool)] (-> (Option (ptr i8)))
+  (if (load (field arena closed))
+      (None)
+      (let [node (large-of data old-bytes)
+            parent (load (field arena parent))
+            old (large-request-of old-bytes)
+            new (large-request-of new-bytes)
+            moved (if may-move
+                      (alloc/raw-remap parent (primitive/cast (ptr i8) node) old new)
+                      (if (alloc/raw-resize parent (primitive/cast (ptr i8) node) old new)
+                          (Some (primitive/cast (ptr i8) node))
+                          (None)))]
+        (match moved
+          (None [] (None))
+          (Some [memory]
+                (let [at (primitive/cast (ptr ScratchLarge) memory)]
+                  (store! (field at bytes) new-bytes)
+                  (large-moved! arena at)
+                  (store! (field arena reserved)
+                          (primitive/iadd (load (field arena reserved))
+                                          (if (> new-bytes old-bytes) (primitive/isub new-bytes old-bytes) 0)))
+                  (note-growth! arena (primitive/isub new-bytes old-bytes))
+                  (Some (large-data at))))))))
+
+;;; A resize or remap: large to large is the parent's; across the line it is
+;;; refused, so the block moves (alloc/sized-reallocate); small to small is in place.
+(defn resized [(arena (ptr ScratchArena)) (data (ptr i8)) (old alloc/AllocRequest) (new alloc/AllocRequest)
+               (may-move bool)] (-> (Option (ptr i8)))
+  (let [old-large (large-request? old)
+        new-large (large-request? new)]
+    (cond (and old-large new-large)
+          (large-resize! arena data (load (field old bytes)) (load (field new bytes)) may-move)
+          (or old-large new-large) (None)
+          (resize-in-place arena data old new) (Some data)
+          :else (None))))
 
 (defn bump [(arena (ptr ScratchArena)) (request alloc/AllocRequest)] (-> (Option (ptr i8)))
   (let [size (load (field request bytes))
@@ -235,24 +407,31 @@
 (impl alloc/Allocator ScratchArena
   (allocate [(self (ptr ScratchArena)) (request (ref alloc/AllocRequest))]
             (-> (Option (ptr i8)))
-            (bump self request))
+            (if (large-request? request)
+                (large-alloc! self (load (field request bytes)))
+                (bump self request)))
   (resize [(self (ptr ScratchArena))
            (memory (ptr i8))
            (old (ref alloc/AllocRequest))
            (new (ref alloc/AllocRequest))]
           (-> bool)
-          (resize-in-place self memory old new))
+          (match (resized self memory old new false)
+            (Some [_] true)
+            (None [] false)))
   (remap [(self (ptr ScratchArena))
           (memory (ptr i8))
           (old (ref alloc/AllocRequest))
           (new (ref alloc/AllocRequest))]
          (-> (Option (ptr i8)))
-         (if (resize-in-place self memory old new) (Some memory) (None)))
+         (resized self memory old new true))
+  ; A small block is not freed by itself (see ScratchArena); a large one is.
   (deallocate [(self (ptr ScratchArena))
                (memory (ptr i8))
                (request (ref alloc/AllocRequest))]
               (-> i64)
-              0))
+              (if (and (large-request? request) (not (load (field self closed))))
+                  (large-free! self (large-of memory (load (field request bytes))))
+                  0)))
 
 ;;; Initialize caller-owned storage with `ScratchArena::init` (or
 ;;; `init-with-capacity`), allocate through its `allocator`, and give memory back
@@ -265,6 +444,8 @@
                        (initial-cap i64)] (-> (ptr ScratchArena))
     (store! (field arena parent) parent)
     (store! (field arena current) (primitive/cast (ptr ScratchSegment) 0))
+    (store! (field arena large) (no-large))
+    (store! (field arena large-made) 0)
     (store! (field arena initial-cap) (if (< initial-cap 256) 256 initial-cap))
     (store! (field arena closed) false)
     (store! (field arena total) 0)
@@ -300,6 +481,14 @@
                   (if (and (>= address base) (< address end))
                       (do (store! found true) (break))
                       (store! segment (load (field (load segment) previous)))))))
+      (let [(mut node) (load (field arena large))]
+        (loop (if (or (load found) (= (primitive/cast i64 (load node)) 0))
+                  (break)
+                  (let [base (primitive/cast i64 (large-data (load node)))
+                        end (primitive/iadd base (load (field (load node) bytes)))]
+                    (if (and (>= address base) (< address end))
+                        (store! found true)
+                        (store! node (load (field (load node) older))))))))
       (load found)))
 
   (mark [(arena (ptr ScratchArena))] (-> ScratchMark)
@@ -312,6 +501,7 @@
               (if (= (primitive/cast i64 segment) 0)
                   0
                   (load (field segment live))))
+      (store! (field mark large-made) (load (field arena large-made)))
       (let [o (load (field arena observer))]
         (store! (field mark observed)
                 (if (= (primitive/cast i64 o) 0)
@@ -323,6 +513,7 @@
   ;;; invalid when their segment is released by an earlier reset.
   (reset-to! [(arena (ptr ScratchArena)) (mark ScratchMark)] (-> i64)
     (unless (load (field arena closed))
+      (large-free-after! arena (load (field mark large-made)))
       (let [target (load (field mark segment))]
         (loop (if (= (load (field arena current)) target)
                   (break)
@@ -350,6 +541,7 @@
       (loop (if (= (primitive/cast i64 (load (field arena current))) 0)
                 (break)
                 (release-current! arena)))
+      (large-free-after! arena 0)
       (observer-clear! arena))
     0)
 
@@ -368,6 +560,7 @@
           (loop (if (= (primitive/cast i64 (load (field arena current))) 0)
                     (break)
                     (release-current! arena)))
+          (large-free-after! arena 0)
           (store! (field keep off) 0)
           (store! (field keep live) 0)
           (alloc/asan-poison! (load (field keep data)) (load (field keep cap)))
@@ -410,6 +603,14 @@
                         (primitive/iadd (load total)
                                         (load (field (load segment) cap))))
                   (set! segment (load (field (load segment) previous))))))
+      (let [(mut node) (load (field arena large))]
+        (loop (if (= (primitive/cast i64 (load node)) 0)
+                  (break)
+                  (do
+                    (set! total (primitive/iadd (load total)
+                                                (primitive/iadd (primitive/sizeof ScratchLarge)
+                                                                (load (field (load node) bytes)))))
+                    (set! node (load (field (load node) older)))))))
       (load total)))
 
   (reserved-total [(arena (ptr ScratchArena))] (-> i64)
