@@ -70,7 +70,7 @@ A String has no default unit of iteration. Each unit is asked for by name:
 - Boundaries: `char-boundary?`, `next-boundary`.
 - Searching: `find`, `find-from`, `contains?`, `starts-with?`, `ends-with?`, and
   `starts-with-at?`, which compares bytes at any offset, for a lexer.
-- Cutting: `sub`, `trim`, `split`. `split` is an iterator whose pieces share the
+- Cutting: `sub`, `trim`, `trim-end`, `split`. `split` is an iterator whose pieces share the
   text's bytes; an empty separator gives the text whole.
 - Comparing: `=`, `<` and the rest by bytes; `cmp` gives -1, 0 or 1; `hash`.
 - Converting: `from-utf8` checks bytes, and `parse-int` reads a decimal integer.

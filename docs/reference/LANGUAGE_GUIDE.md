@@ -1732,6 +1732,52 @@ v-2
 18 letters: ἀθῆναι, москва & zürich
 ```
 
+### Reading input
+
+```coil
+(module example.lines)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.io" :as io :use [Reader BufferedInput IoError])
+(import "coil.math" :use [max])
+(import "coil.string" :use [StringBuilder])
+
+;;; How many lines `input` holds, and the longest, its newline aside.
+(defn measure [(input (ptr Reader))] (-> (Result i64 IoError))
+  (let [(mut buffered) (zeroed BufferedInput)
+        lines (BufferedInput::init (mut buffered) input)
+        (mut line) (StringBuilder::new (malloc-allocator))
+        (mut count) 0
+        (mut longest) 0]
+    (defer (free! (mut line)))
+    (block :read
+      (loop
+        (clear! (mut line))
+        (match (io/read-line lines (mut line))
+          (Err [e] (return-from :read (Err e)))
+          (Ok [0] (break))
+          (Ok [_]
+              (set! count (+ count 1))
+              (set! longest (max longest (len (trim-end (as-str line))))))))
+      (println "{} lines, the longest {} bytes" count longest)
+      (Ok count))))
+```
+
+- `(io/read-line r (mut line))` appends the next line to a `StringBuilder`, its
+  newline included, and returns how many bytes it appended: `(Ok 0)` is the end
+  of the input. Clear the builder to reuse it for the next line; `trim-end`
+  drops the newline. Bytes that are not UTF-8 are `(Err (NotText offset))`, and
+  the builder is left as it was.
+- Read lines through a `BufferedInput` (or any `BufferedReader`): over a bare
+  file or socket `read-line` must read a byte per call so as not to read past
+  the newline.
+- `(io/read-to-end r (mut bytes))` appends everything left to an
+  `(ArrayList u8)`, and `(io/read-to-string a r)` returns it as a `String` the
+  caller frees, or `NotText` if it is not UTF-8.
+- `Take` bounds a reader: `(Take::init (mut t) r n)` is a Reader of at most `n`
+  bytes of `r`. A line read through it that reaches the limit comes back without
+  its newline, which is how a program refuses a line that is too long.
+  `(Take::remaining (mut t))` says how many bytes are left.
+
 ## Modules
 
 ```

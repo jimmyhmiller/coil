@@ -18,13 +18,14 @@
 (import "coil.result" :use *)
 (import "coil.fmt" :use [fmt Display display-fmt Formatter])
 (import "coil.cc" :as cc)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :as slice)
+(import "coil.string" :use [StringBuilder Utf8Error])
 
 (export IoError
         Eof
         Errno
-        LineTooLong
         OutOfMemory
-        InvalidLimit
         WriteZero
         BufferFull
         NotText
@@ -47,16 +48,16 @@
         read-fill
         read-exact
         read-line
-        OwnedBytes
-        read-line-alloc
         read-to-end
+        read-to-string
+        Take
         fd-retry?
         stdin
         BufferedReader
         BufferedInput
         read
         write
-        strlen memcpy memchr fill-buffer take-buffered buffered? read-line-buffered read-line-alloc-buffered)
+        strlen memcpy memchr fill-buffer take-buffered buffered?)
 
 (extern write :cc (cc/C) [i32 (ptr i8) isize] (-> isize))  ; ssize_t write(int fd, const void*, size_t)
 
@@ -72,9 +73,7 @@
   (Eof)
   ; the operating system reported this errno
   (Errno [(code i64)])
-  (LineTooLong)
   (OutOfMemory)
-  (InvalidLimit)
   ; a write accepted no bytes
   (WriteZero)
   ; a fixed-capacity sink had no room left
@@ -92,9 +91,7 @@
       (match e
         (Eof [] (write-str w "unexpected end of input"))
         (Errno [code] (write-os-error w code))
-        (LineTooLong [] (write-str w "line too long"))
         (OutOfMemory [] (write-str w "out of memory"))
-        (InvalidLimit [] (write-str w "invalid limit"))
         (WriteZero [] (write-str w "write accepted no bytes"))
         (BufferFull [] (write-str w "buffer full"))
         (NotText [offset] (fmt w "not UTF-8 text, at byte {offset}"))))
@@ -414,167 +411,58 @@
     (Err [e] (Err e))
     (Ok [n] (if (= n len) (Ok n) (Err (Eof))))))
 
-;;; Read one line into `buf` (up to `cap` bytes): stop after a newline (consumed, NOT
-;;; stored), at `cap`, or at EOF. Returns the number of content bytes stored. `(Err (Eof))`
-;;; iff the stream ended before ANY byte was read (so a caller can loop until Eof; a final
-;;; line with no trailing newline is returned once, then the next call reports Eof).
-;;; Over a reader from `BufferedReader::init` it copies whole runs out of the buffer; over
-;;; any other reader it must read a byte at a time, one call each, so that it never
-;;; consumes past the newline. Wrap a file or socket in a BufferedReader to read lines
-;;; from it.
-(defn read-line [(r (ptr Reader)) (buf (ptr i8)) (cap i64)] (-> (Result i64
-                                                                           IoError))
-  (if (buffered? r)
-      (read-line-buffered (primitive/cast (ptr BufferedReader) (load (field r ctx))) buf cap)
-      (let [(mut i) 0
-            one (primitive/alloc-stack u8)]
-        (block :done
-                 (loop (if (>= (load i) cap)
-                           (return-from :done (Ok (load i)))
-                           0)
-                   (match (read-some r (primitive/cast (ptr i8) one) 1)
-                     (Err [e] (return-from :done (Err e)))
-                     (Ok [n]
-                         (if (<= n 0)
-                             (return-from :done
-                                            (if (= (load i) 0)
-                                                (Err (Eof))
-                                                (Ok (load i))))  ; EOF
-                             (let [c (load one)]
-                               (if (= (primitive/cast i64 c) (cast i64 #\newline))
-                                   (return-from :done (Ok (load i)))
-                                   (do
-                                     (store! (primitive/index buf (load i))
-                                             (primitive/cast i8 c))
-                                     (store! i (primitive/iadd (load i) 1)))))))))))))
+;;; Append one line from `r` to `line`, its newline included: the bytes through the
+;;; next newline, or to the end of the stream. Returns how many bytes it appended,
+;;; which is 0 only at the end of the stream, so a caller reads until `(Ok 0)`; a last
+;;; line with no newline is returned once without one. Bytes that are not UTF-8 are
+;;; `(Err (NotText offset))`, at the first of them counted from where the line began.
+;;; On an error `line` is as it was. Over a reader from `BufferedReader::init` it
+;;; copies whole runs out of the buffer; over any other it reads a byte per call, so
+;;; that it never consumes past the newline: wrap a file or socket in a BufferedInput
+;;; to read lines from it. To bound a line's length, read it through a `Take`, which
+;;; keeps the runs when what it takes from is buffered.
+(defn read-line [(r (ptr Reader)) (line (mut StringBuilder))] (-> (Result i64 IoError))
+  (let [start (len line)
+        appended (cond
+                   (buffered? r)
+                     (append-line-buffered (buffer-of r) (mut (field line bytes)) 9223372036854775807)
+                   (taking-buffered? r)
+                     (let [t (primitive/cast (ptr Take) (load (field r ctx)))
+                           got (append-line-buffered (buffer-of (load (field t inner)))
+                                                     (mut (field line bytes))
+                                                     (load (field t remaining)))]
+                       (match got
+                         (Ok [n] (store! (field t remaining) (- (load (field t remaining)) n)))
+                         (Err [_] 0))
+                       got)
+                   :else (append-line-bytewise r (mut (field line bytes))))]
+    (match appended
+      (Err [e]
+           (do
+             (store! (field (field line bytes) len) start)
+             (Err e)))
+      (Ok [n]
+          (match (String::from-utf8 (slice/subslice (StringBuilder::as-bytes line) start (+ start n)))
+            (Ok [_] (Ok n))
+            (Err [bad]
+                 (do
+                   (store! (field (field line bytes) len) start)
+                   (Err (NotText (Utf8Error::offset bad))))))))))
 
-;;; An allocator-owned line whose capacity is retained so every allocator, including an
-;;; arena, can release it with the exact size it received. The byte slice excludes the
-;;; consumed newline. `OwnedBytes::free` is idempotent for one object.
-(defstruct OwnedBytes
-  [(bytes (slice u8))
-   (capacity i64)])
-
-(defn make-owned-bytes [(data (ptr i8)) (len i64) (capacity i64)] (-> OwnedBytes)
-  (let [out (primitive/alloc-stack OwnedBytes)]
-    (store! (field out bytes) (slice::new (primitive/cast (ptr u8) data) len))
-    (store! (field out capacity) capacity)
-    (load out)))
-
-(impl OwnedBytes
-  ;;; Return the owned line's bytes as a slice view. The view remains valid until free.
-  (slice [(bytes OwnedBytes)] (-> (slice u8))
-    (load (field bytes bytes)))
-
-  ;;; Release an OwnedBytes allocation. The caller must not use its slice afterward.
-  (free [(a (dyn alloc/Allocator)) (bytes (ptr OwnedBytes))] (-> i64)
-    (let [capacity (load (field bytes capacity))]
-      (if (> capacity 0)
-          (alloc/free [i8]
-                      a
-                      (slice::new (primitive/cast (ptr i8)
-                                                  (data (load (field bytes
-                                                                     bytes))))
-                                  capacity))
-          0)
-      (store! (field bytes bytes) (slice::new (primitive/cast (ptr u8) 0) 0))
-      (store! (field bytes capacity) 0)
-      0)))
-
-;;; Read one newline-terminated line into allocator-owned storage. The newline is
-;;; consumed and omitted. A final unterminated line is returned once, then the next call
-;;; returns Eof. `max-bytes` limits content bytes, not the newline. Like `read-line`, it
-;;; reads a byte per call unless `r` comes from `BufferedReader::init`.
-(defn read-line-alloc [(a (dyn alloc/Allocator))
-                       (r (ptr Reader))
-                       (max-bytes i64)] (-> (Result OwnedBytes IoError))
-  (cond
-    (< max-bytes 0) (Err (InvalidLimit))
-    (buffered? r)
-      (read-line-alloc-buffered a (primitive/cast (ptr BufferedReader) (load (field r ctx))) max-bytes)
-    :else
-      (let [(mut buffer) (primitive/cast (ptr i8) 0)
-            (mut len) 0
-            (mut capacity) 0
-            one (primitive/alloc-stack i8)]
-        (block :done
-                 (loop (match (read-some r one 1)
-                         (Err [e]
-                              (do
-                                (if (> (load capacity) 0)
-                                    (alloc/free [i8]
-                                                a
-                                                (slice::new (load buffer)
-                                                            (load capacity)))
-                                    0)
-                                (return-from :done (Err e))))
-                         (Ok [n]
-                             (if (<= n 0)
-                                 (return-from :done
-                                                (if (= (load len) 0)
-                                                    (Err (Eof))
-                                                    (Ok (make-owned-bytes (load buffer)
-                                                                          (load len)
-                                                                          (load capacity)))))
-                                 (let [c (load one)]
-                                   (if (= (primitive/cast i64 c)
-                                          (cast i64 #\newline))
-                                       (return-from :done
-                                                      (Ok (make-owned-bytes (load buffer)
-                                                                            (load len)
-                                                                            (load capacity))))
-                                       (if (>= (load len) max-bytes)
-                                           (do
-                                             (if (> (load capacity)
-                                                    0)
-                                                 (alloc/free [i8]
-                                                             a
-                                                             (slice::new (load buffer)
-                                                                         (load capacity)))
-                                                 0)
-                                             (return-from :done
-                                                            (Err (LineTooLong))))
-                                           (do
-                                             (when (>= (load len)
-                                                       (load capacity))
-                                               (let [new-cap
-                                                       (if (= (load capacity)
-                                                              0)
-                                                           (if (< max-bytes
-                                                                  64)
-                                                               max-bytes
-                                                               64)
-                                                           (if (> (load capacity)
-                                                                  (primitive/idiv max-bytes
-                                                                                  2))
-                                                               max-bytes
-                                                               (primitive/imul (load capacity)
-                                                                               2)))]
-                                                 (match (alloc/reallocate [i8]
-                                                                          a
-                                                                          (slice::new (load buffer)
-                                                                                      (load capacity))
-                                                                          new-cap)
-                                                   (None []
-                                                         (do
-                                                           (alloc/free [i8]
-                                                                       a
-                                                                       (slice::new (load buffer)
-                                                                                   (load capacity)))
-                                                           (return-from :done
-                                                                          (Err (OutOfMemory)))))
-                                                   (Some [memory]
-                                                         (do
-                                                           (store! buffer
-                                                                   (data memory))
-                                                           (store! capacity
-                                                                   new-cap))))))
-                                             (store! (primitive/index (load buffer)
-                                                                      (load len))
-                                                     c)
-                                             (store! len
-                                                     (primitive/iadd (load len)
-                                                                     1))))))))))))))
+;;; `read-line` over any reader: a byte per call, through the newline.
+(defn append-line-bytewise [(r (ptr Reader)) (out (mut (ArrayList u8)))] (-> (Result i64 IoError))
+  (let [(mut n) 0
+        one (primitive/alloc-stack u8)]
+    (block :done
+      (loop
+        (match (read-some r (primitive/cast (ptr i8) one) 1)
+          (Err [e] (return-from :done (Err e)))
+          (Ok [got]
+              (do
+                (when (<= got 0) (return-from :done (Ok n)))
+                (push! (mut out) (load one))
+                (set! n (+ n 1))
+                (when (= (load one) (: 10 u8)) (return-from :done (Ok n))))))))))
 
 ;;; fd-backed, and blocking like `write-fd`.
 (defn read-fd [(ctx (ptr i8)) (buf (ptr i8)) (len i64)] (-> (Result i64
@@ -588,26 +476,88 @@
                     (unless (fd-retry? fd code (: 1 i16))
                       (return-from :done (Err (Errno code)))))))))))
 
-;;; Read `r` to its end into allocator-owned storage (free it with
-;;; `OwnedBytes::free`). Empty input is `(Ok …)` with no bytes, not `Eof`.
-(defn read-to-end [(a (dyn alloc/Allocator)) (r (ptr Reader))] (-> (Result OwnedBytes IoError))
-  (let [(mut data) (primitive/cast (ptr i8) 0)
-        (mut len) 0
-        (mut capacity) 0
-        run 65536]
+;;; Append everything left in `r` to `out`, reading straight into its spare
+;;; capacity. Returns how many bytes it appended; empty input is `(Ok 0)`. On an
+;;; error the bytes read before it stay in `out`.
+(defn read-to-end [(r (ptr Reader)) (out (mut (ArrayList u8)))] (-> (Result i64 IoError))
+  (let [(mut n) 0]
     (block :done
       (loop
-        (unless (grow-line a (mut data) (mut capacity) (+ len run) 9223372036854775807)
-          (return-from :done (Err (OutOfMemory))))
-        (match (read-some r (primitive/index (load data) len) (- capacity len))
-          (Err [e]
-               (do
-                 (when (> capacity 0) (alloc/free [i8] a (slice::new (load data) capacity)))
-                 (return-from :done (Err e))))
+        (let [used (load (field out len))]
+          (when (< (- (load (field out cap)) used) 4096)
+            (reserve! (mut out) (+ used (if (> used 65536) used 65536))))
+          (match (read-some r
+                            (primitive/cast (ptr i8) (primitive/index (load (field out data)) used))
+                            (- (load (field out cap)) used))
+            (Err [e] (return-from :done (Err e)))
+            (Ok [got]
+                (do
+                  (when (<= got 0) (return-from :done (Ok n)))
+                  (store! (field out len) (+ used got))
+                  (set! n (+ n got))))))))))
+
+;;; Everything left in `r` as text: a String the caller owns (`String::free!` it
+;;; with `a`). Bytes that are not UTF-8 are `(Err (NotText offset))`, at the first
+;;; of them, and nothing is kept.
+(defn read-to-string [(a (dyn alloc/Allocator)) (r (ptr Reader))] (-> (Result String IoError))
+  (let [(mut bytes) (ArrayList::new [u8] a)]
+    (match (read-to-end r (mut bytes))
+      (Err [e]
+           (do
+             (free! (mut bytes))
+             (Err e)))
+      (Ok [_]
+          (match (String::from-utf8 (slice bytes))
+            (Ok [_] (Ok (cast String (into-slice (mut bytes)))))
+            (Err [bad]
+                 (do
+                   (free! (mut bytes))
+                   (Err (NotText (Utf8Error::offset bad))))))))))
+
+; ============================ Take ==========================================
+;;; A reader of at most `limit` bytes of another, which reports the end of the stream
+;;; past them. It bounds what `read-line` and `read-to-end` take: a line that reaches
+;;; the limit comes back without its newline. Instantiate it in the caller's frame or
+;;; storage; `Take::init` returns its Reader.
+(defstruct Take
+  [(inner (ptr Reader))
+   (remaining i64)
+   (reader Reader)])
+
+(defn read-take [(ctx (ptr i8)) (dst (ptr i8)) (len i64)] (-> (Result i64 IoError))
+  (let [t (primitive/cast (ptr Take) ctx)
+        left (load (field t remaining))
+        want (if (< len left) len left)]
+    (if (<= want 0)
+        (Ok 0)
+        (match (read-some (load (field t inner)) dst want)
+          (Err [e] (Err e))
           (Ok [n]
-              (if (<= n 0)
-                  (return-from :done (Ok (make-owned-bytes (load data) len capacity)))
-                  (set! len (+ len n)))))))))
+              (do
+                (store! (field t remaining) (- left n))
+                (Ok n)))))))
+
+(impl Take
+  ;;; Initialize `t` to read at most `limit` bytes of `inner`, and return its Reader.
+  ;;; A negative limit is a mistake, and panics.
+  (init [(t (ptr Take)) (inner (ptr Reader)) (limit i64)] (-> (ptr Reader))
+    (when (< limit 0)
+      (panic "Take::init: the limit {} is negative" limit))
+    (store! (field t inner) inner)
+    (store! (field t remaining) limit)
+    (store! (field (field t reader) read-fn) (primitive/fnptr-of read-take))
+    (store! (field (field t reader) ctx) (primitive/cast (ptr i8) t))
+    (field t reader))
+
+  ;;; How many more bytes `t` may read.
+  (remaining [(t (ptr Take))] (-> i64)
+    (load (field t remaining))))
+
+;;; Whether `r` was made by `Take::init` over a reader from `BufferedReader::init`.
+(defn taking-buffered? [(r (ptr Reader))] (-> bool)
+  (and (= (primitive/cast (ptr i8) (load (field r read-fn)))
+          (primitive/cast (ptr i8) (primitive/fnptr-of read-take)))
+       (buffered? (load (field (primitive/cast (ptr Take) (load (field r ctx))) inner)))))
 
 (impl Reader
   ;;; caller-owned, for the same reason as `Writer::from-fd`.
@@ -624,7 +574,7 @@
 ; ============================ BufferedReader ================================
 ; Buffered input, the mirror of BufferedWriter: caller-owned state over
 ; caller-owned storage. `BufferedReader::init` returns an ordinary `(ptr Reader)`, so
-; every Reader function works on it, and `read-line`/`read-line-alloc` recognize it
+; every Reader function works on it, and `read-line` recognizes it
 ; and take whole runs of bytes out of the buffer instead of one byte per call.
 (defstruct BufferedReader
   [(inner (ptr Reader))
@@ -696,78 +646,30 @@
         -1
         (- (primitive/cast i64 hit) (primitive/cast i64 from)))))
 
-;;; `read-line` over a BufferedReader: the same results, copied a run at a time.
-(defn read-line-buffered [(b (ptr BufferedReader)) (buf (ptr i8)) (cap i64)] (-> (Result i64 IoError))
-  (let [(mut stored) 0]
+;;; The BufferedReader behind a reader from `BufferedReader::init`.
+(defn buffer-of [(r (ptr Reader))] (-> (ptr BufferedReader))
+  (primitive/cast (ptr BufferedReader) (load (field r ctx))))
+
+;;; `read-line` over a BufferedReader: the same results, copied a run at a time, and
+;;; at most `limit` bytes of them.
+(defn append-line-buffered [(b (ptr BufferedReader)) (out (mut (ArrayList u8))) (limit i64)]
+  (-> (Result i64 IoError))
+  (let [(mut n) 0]
     (block :done
       (loop
-        (when (>= stored cap) (return-from :done (Ok stored)))
+        (when (>= n limit) (return-from :done (Ok n)))
         (match (fill-buffer b)
           (Err [e] (return-from :done (Err e)))
           (Ok [avail]
-              (if (= avail 0)
-                  (return-from :done (if (= stored 0) (Err (Eof)) (Ok stored)))
-                  (let [room (- cap stored)
-                        window (if (< avail room) avail room)
-                        newline (find-newline b window)]
-                    (if (>= newline 0)
-                        (do
-                          (take-buffered b (primitive/index buf stored) newline)
-                          (set! (.start b) (+ (.start b) 1))  ; the newline
-                          (return-from :done (Ok (+ stored newline))))
-                        (set! stored (+ stored (take-buffered b (primitive/index buf stored) window))))))))))))
-
-;;; Grow `data`'s allocation to hold at least `need` bytes, doubling up to `limit`.
-;;; Returns false, having freed it, when the allocator fails.
-(defn grow-line [(a (dyn alloc/Allocator)) (buffer (mut (ptr i8))) (capacity (mut i64)) (need i64) (limit i64)] (-> bool)
-  (if (<= need capacity)
-      true
-      (let [doubled (if (= capacity 0) 64 (* capacity 2))
-            wanted (if (> doubled need) doubled need)
-            new-cap (if (> wanted limit) limit wanted)]
-        (match (alloc/reallocate [i8] a (slice::new (load buffer) (load capacity)) new-cap)
-          (None []
-                (do
-                  (when (> capacity 0) (alloc/free [i8] a (slice::new (load buffer) (load capacity))))
-                  false))
-          (Some [memory]
-                (do
-                  (set! buffer (data memory))
-                  (set! capacity new-cap)
-                  true))))))
-
-;;; `read-line-alloc` over a BufferedReader: the same results, copied a run at a time.
-(defn read-line-alloc-buffered [(a (dyn alloc/Allocator))
-                                (b (ptr BufferedReader))
-                                (max-bytes i64)] (-> (Result OwnedBytes IoError))
-  ; `(load data)` names the pointer the cell holds; `data` alone is the cell
-  (let [(mut data) (primitive/cast (ptr i8) 0)
-        (mut len) 0
-        (mut capacity) 0]
-    (block :done
-      (loop
-        (match (fill-buffer b)
-          (Err [e]
-               (do
-                 (when (> capacity 0) (alloc/free [i8] a (slice::new (load data) capacity)))
-                 (return-from :done (Err e))))
-          (Ok [avail]
-              (if (= avail 0)
-                  (return-from :done
-                    (if (= len 0) (Err (Eof)) (Ok (make-owned-bytes (load data) len capacity))))
-                  (let [newline (find-newline b avail)
-                        run (if (>= newline 0) newline avail)]
-                    (when (> (+ len run) max-bytes)
-                      ; consumed through the first byte past the limit, as read a byte at a time
-                      (set! (.start b) (+ (.start b) (+ (- max-bytes len) 1)))
-                      (when (> capacity 0) (alloc/free [i8] a (slice::new (load data) capacity)))
-                      (return-from :done (Err (LineTooLong))))
-                    (unless (grow-line a (mut data) (mut capacity) (+ len run) max-bytes)
-                      (return-from :done (Err (OutOfMemory))))
-                    (set! len (+ len (take-buffered b (primitive/index (load data) len) run)))
-                    (when (>= newline 0)
-                      (set! (.start b) (+ (.start b) 1))  ; the newline
-                      (return-from :done (Ok (make-owned-bytes (load data) len capacity))))))))))))
+              (do
+                (when (= avail 0) (return-from :done (Ok n)))
+                (let [window (if (< avail (- limit n)) avail (- limit n))
+                      newline (find-newline b window)
+                      run (if (>= newline 0) (+ newline 1) window)]
+                  (extend! (mut out) (primitive/cast (ptr u8) (primitive/index (.data b) (.start b))) run)
+                  (set! (.start b) (+ (.start b) run))
+                  (set! n (+ n run))
+                  (when (>= newline 0) (return-from :done (Ok n)))))))))))
 
 ; A fixed-capacity BufferedReader with its own 64 KiB buffer, the mirror of
 ; BufferedOutput. Instantiate it in the caller's frame or storage.
