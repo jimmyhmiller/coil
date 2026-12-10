@@ -109,6 +109,23 @@ run "$APP" "$COIL" build --release
 expect 0 "wrote build/release/pfapp" "--release builds into build/release"
 run "$APP" ./build/release/pfapp overflow
 expect 0 "-9223372036854775807" "a release build wraps on overflow"
+# A profile that starts from release and says nothing more builds what
+# --release builds: the same backend and level, so the same instructions
+# (only addresses differ, where the profile's name is laid out).
+run "$APP" "$COIL" build --profile lean
+expect 0 "build/lean/pfapp" "--profile lean builds into build/lean"
+release_code=$(objdump -d --no-show-raw-insn "$APP/build/release/pfapp" 2>&1)
+release_code=$(awk -F'\t' 'NF > 1 { split($2, w, " "); print w[1] }' <<<"$release_code")
+lean_code=$(objdump -d --no-show-raw-insn "$APP/build/lean/pfapp" 2>&1)
+lean_code=$(awk -F'\t' 'NF > 1 { split($2, w, " "); print w[1] }' <<<"$lean_code")
+case "$release_code" in
+  *ret*) if [ "$release_code" = "$lean_code" ]; then
+           ok "a profile that inherits release compiles as --release does"
+         else
+           bad "a profile that inherits release compiles as --release does" "$(diff <(printf '%s\n' "$release_code") <(printf '%s\n' "$lean_code") | head -20)"
+         fi ;;
+  *) bad "a profile that inherits release compiles as --release does" "no code disassembled: $release_code" ;;
+esac
 
 echo "== app: profiles, install"
 run "$APP" "$COIL" build --profile safe
