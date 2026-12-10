@@ -223,7 +223,7 @@ if [ "$rc" != 0 ] && [ "$n" = 1 ] && [ "$seen" = 1 ]; then ok "transform: a repo
 else bad "transform: a report is printed beside the error of a program that does not check" "exit $rc, $n reports (want 1), check error seen $seen: $out"; fi
 # Asking for a generic's drops elaborates a copy of its checked body; the
 # program that then runs is the original, its trait calls included.
-expect_stdout "checker: the drops elaboration inserts, by form and by name, a generic's abstract" \
+expect_stdout "checker: the drops elaboration inserts, by form and by name, a generic's abstract; a module's impls, a macro's among them" \
   "mk:
 eat: mt_drops_target.Res-0
 toss: T-0
@@ -240,6 +240,7 @@ impl: mt_drops_target.Res-0 mt_drops_target.pair-Holder-0
 main: mt_drops_target.Res-0 mt_drops_target.Res-0 mt_drops_target.Res-0
 by-name: mt_drops_target.Two-1
 nowhere: unknown
+impls: Drop Feed Counts
 fed 2" "$COIL" run $M/drops_target.coil
 
 # A file edited while lint --fix analyses it is the editor's. The rule appends a
