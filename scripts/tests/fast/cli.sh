@@ -1558,6 +1558,16 @@ section_cross() {
   # LLVM makes COFF objects for Windows alone, and ends the process at another system's.
   expect_out "a COFF object is made for Windows alone" "a COFF object for another system than Windows is refused" \
     "$COIL" emit-obj "$T/xframes.coil" --target x86_64-unknown-linux-coff -o "$T/xcoff.o"
+  # The thread pointer is read where the target's ABI says where it is: Linux's on
+  # AArch64 (TPIDR_EL0) and x86-64 (the %fs base) through LLVM; a target whose
+  # thread pointer the compiler does not read refuses it at the call.
+  printf '(module xtp)\n(import "coil.primitive" :as primitive)\n(defn main [] (-> i64) (primitive/cast i64 (primitive/thread-pointer)))\n' > "$T/xtp.coil"
+  local tir
+  tir=$("$COIL" emit-ir --backend llvm --target aarch64-unknown-linux-gnu "$T/xtp.coil" 2>&1)
+  if [[ "$tir" == *"target datalayout"* && "$tir" == *"@llvm.thread.pointer()"* ]]; then ok "aarch64 Linux reads its thread pointer as LLVM's llvm.thread.pointer"
+  else bad "aarch64 Linux reads its thread pointer as LLVM's llvm.thread.pointer" "$(head -c 300 <<<"$tir")"; fi
+  expect_out "has no thread pointer this compiler reads" "a target without a thread pointer read refuses primitive/thread-pointer" \
+    "$COIL" emit-obj "$T/xtp.coil" --target x86_64-apple-macosx11.0.0 -o "$T/xtp.o"
   # A module's own definition shadows a core macro of the same name under any
   # target: a cross build expands the program's runtime definitions as written.
   printf '(module xshadow)\n(defn scope [(n i64)] (-> i64) (+ n 1))\n(defn main [] (-> i32) (cast i32 (scope 41)))\n' > "$T/xshadow.coil"

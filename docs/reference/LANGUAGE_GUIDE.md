@@ -2400,6 +2400,22 @@ wherever the cell is wanted:
   runtime routine instead (`native-backend.rt.thread-local`), allocated when the
   thread first asks.
 
+`(primitive/thread-pointer)` is the running thread's thread pointer as the target's
+ABI defines it, a `(ptr i8)` that is the same each time a thread asks and another in
+each thread, read in one or two instructions with no call:
+
+- On Apple AArch64 it is the base of the thread's pthread-specific data
+  (`TPIDRRO_EL0`, its low three bits clear): the word at `key * 8` from it holds the
+  value the thread gave pthread key `key`, as libpthread's own inline reads find it.
+  A per-thread root kept in a key's slot is read so with a load, where a
+  thread-local's address on Darwin costs a call of the TLV descriptor's routine.
+- On Linux it is the pointer ELF thread-local storage is laid out from
+  (`TPIDR_EL0` on AArch64, the `%fs` base on x86-64).
+- A target the compiler reads none of (x86-64 macOS, wasm) refuses it at the call.
+
+What lies at the pointer is the platform's, not Coil's: code that reads it chooses
+per operating system (`os-pick`).
+
 ### Target-specific code
 
 `(target-arch)` is the architecture being compiled for, a `coil.core.Arch`:
