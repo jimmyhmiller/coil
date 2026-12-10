@@ -1997,6 +1997,60 @@ EOF
     bad "a C program compiles against --emit-header" "build --lib --emit-header or cc failed"
   fi
 
+  # A function export-c names is one function under each of its names: C's
+  # address for it is fnptr-of's, and its statics are the ones Coil's calls
+  # reach. (C itself may assume two names are two functions, so the names
+  # are compared through Coil, not with each other.)
+  mkdir -p "$T/same"
+  cat > "$T/same/same.coil" <<'EOF'
+(module same)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(defn cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+(defn named [] (-> (ptr i64)) (primitive/alloc-static i64 :as "same_named_storage"))
+(defn answer :cc (cc/C) [(x i64)] (-> i64) (+ x 1))
+(defn coil-cell [] (-> (ptr i64)) (cell))
+(defn coil-named [] (-> (ptr i64)) (named))
+(defn coil-answer [] (-> (ptr i8)) (primitive/cast (ptr i8) (primitive/fnptr-of answer)))
+(defn echo :cc (cc/C) [(p (ptr i8))] (-> (ptr i8)) p)
+(defn coil-echo [] (-> (ptr i8)) (primitive/cast (ptr i8) (primitive/fnptr-of echo)))
+(defn narrow :cc (cc/C) [(x i32)] (-> i32) (- x 1))
+(defn coil-narrow [] (-> (ptr i8)) (primitive/cast (ptr i8) (primitive/fnptr-of narrow)))
+(export-c [cell :as "same_cell"] [cell :as "same_cell_too"] [named :as "same_named"]
+          [answer :as "same_answer"] [answer :as "same_answer_too"]
+          [echo :as "same_echo"] [coil-echo :as "same_coil_echo"]
+          [narrow :as "same_narrow"] [coil-narrow :as "same_coil_narrow"]
+          [coil-cell :as "same_coil_cell"] [coil-named :as "same_coil_named"] [coil-answer :as "same_coil_answer"])
+EOF
+  cat > "$T/same/same.c" <<'EOF'
+#include <stdint.h>
+int64_t *same_cell(void); int64_t *same_cell_too(void); int64_t *same_named(void);
+int64_t same_answer(int64_t); int64_t same_answer_too(int64_t);
+int64_t *same_coil_cell(void); int64_t *same_coil_named(void); void *same_coil_answer(void);
+void *same_echo(void *); void *same_coil_echo(void);
+int32_t same_narrow(int32_t); void *same_coil_narrow(void);
+int main(void) {
+  int bad = 0;
+  if (same_cell() != same_coil_cell() || same_cell_too() != same_cell()) bad |= 1;
+  if (same_named() != same_coil_named()) bad |= 2;
+  if (same_coil_answer() != (void *)same_answer) bad |= 4;
+  if (same_answer(41) != 42) bad |= 8;
+  if (same_coil_echo() != (void *)same_echo || same_echo((void *)&bad) != (void *)&bad) bad |= 16;
+  if (same_coil_narrow() != (void *)same_narrow || same_narrow(-5) != -6) bad |= 32;
+  return bad;
+}
+EOF
+  for flags in "" "--release"; do
+    if (cd "$T/same" && "$COIL" build same.coil --lib $flags -o same.a >/dev/null 2>&1) \
+       && (cd "$T/same" && cc same.c same.a -o same 2>/dev/null); then
+      (cd "$T/same" && ./same); rc=$?
+      [ "$rc" = 0 ] && ok "an exported function is one function with one set of statics${flags:+ ($flags)}" \
+                    || bad "an exported function is one function with one set of statics${flags:+ ($flags)}" "C saw a difference: mask $rc"
+    else
+      bad "an exported function is one function${flags:+ ($flags)}" "build --lib or cc failed"
+    fi
+  done
+
   # export-c on the arm64 backend: scalars and a struct return directly; a struct
   # parameter by value through a C-ABI thunk.
   cat > "$T/arm.coil" <<'EOF'

@@ -3,15 +3,16 @@
 
     scripts/tests/x64-host.py [--host HOST]      (default $COIL_X64_HOST or computer.jimmyhmiller.com)
 
-Copies this working tree's tracked files to the host, then there: bootstraps the
-LLVM Linux compiler from the committed seed (no install), runs the runtime corpus
-on it with the LLVM backend and the command line's `check` section, installs it into a private prefix there and runs the
-coil.jit sessions and the REPL with that toolchain, through LLVM ORC and through
-the native backend alone (`--jit=native`), the C ABI checks and the SIMD tests, self-hosts
-through the native backend (fixpoint, the corpus on `--backend native`, the SysV C ABI against
-gcc, the encoder against llvm-mc), bootstraps the LLVM-free Linux compiler, and
-checks the ELF writer and the ELF reader's section count. The host needs LLVM 21, a C compiler, python3 and node.
-
+Copies this working tree's tracked files to the host, then there: builds the
+Linux compiler from the committed seed as `dev.py build full` does (its fixpoint
+is its native-backend object), runs the runtime corpus on it with the LLVM
+backend and with the native backend, and the command line's `check` section,
+installs it into a private prefix there and runs the coil.jit sessions and the
+REPL with that toolchain, through LLVM ORC and through the native backend alone
+(`--jit=native`), the C ABI checks (LLVM and native against each other, and the
+SysV eightbyte rules against gcc), the SIMD tests, the ELF writer's gate, the
+native backend's own tests and the ELF reader's section count. The host needs
+LLVM 21, a C compiler, python3 and node.
 When the host is unreachable this fails and says so: an x64 run that silently
 did nothing would read as a pass. Run `dev.py test comprehensive --no-x64` to
 leave it out deliberately.
@@ -35,10 +36,12 @@ REMOTE_SCRIPT = """
 set -eu
 cd {dir}/coil
 echo "== bundled libcurl"; scripts/native/build-curl.sh >/dev/null
-echo "== bootstrap the LLVM Linux compiler (no install)"
-COIL_SKIP_INSTALL=1 python3 scripts/dev.py build linux
+echo "== build the Linux compiler from the committed seed, its native-backend fixpoint checked (no install)"
+python3 scripts/dev.py build full --no-install
 echo "== runtime corpus on Linux, LLVM backend"
 python3 scripts/oracle.py corpus llvm --compiler build/bin/coil
+echo "== runtime corpus on Linux, native backend"
+python3 scripts/oracle.py corpus native --compiler build/bin/coil
 echo "== the command line's check section on Linux: compile-time failures on the ELF loader and a --wrap-linked dylib"
 COIL=build/bin/coil scripts/tests/fast/cli.sh check
 echo "== install into a private prefix: a coil.jit program's source graph reads the toolchain's coil.jit unit"
@@ -48,16 +51,13 @@ python3 scripts/tests/jit-static-session.py "$HOME/{dir}/prefix/bin/coil"
 python3 scripts/tests/jit-static-session.py "$HOME/{dir}/prefix/bin/coil" --jit=native
 python3 scripts/tests/jit-single-form.py "$HOME/{dir}/prefix/bin/coil"
 python3 scripts/tests/jit-single-form.py "$HOME/{dir}/prefix/bin/coil" --backend native
-echo "== the C ABI on Linux: LLVM and native, each against the other"
+echo "== the C ABI on Linux: LLVM and native, each against the other, and the SysV eightbyte rules against gcc"
 python3 scripts/tests/c-abi.py --compiler build/bin/coil
+scripts/compiler/oracle/x64/gate-cabi.sh build/bin/coil
 echo "== SIMD semantics and differential tests, as CI's Linux job runs them"
 python3 scripts/tests/comprehensive.py --compiler build/bin/coil --only simd
-echo "== self-host through the native backend: fixpoint, corpus, C ABI, encoder"
-python3 scripts/dev.py build x64
-echo "== the LLVM-free Linux bootstrap"
-python3 scripts/dev.py build nollvm-linux
 echo "== ELF output"
-scripts/compiler/oracle/x64/gate-elf.sh build/bin/coil-x64
+scripts/compiler/oracle/x64/gate-elf.sh build/bin/coil
 echo "== the native backend's own tests: rules, linking, calls, CIR, the fuzzers"
 python3 scripts/tests/native-backend.py build/bin/coil
 echo "== an LLVM -O0 object with more sections than e_shnum counts still links"

@@ -234,6 +234,8 @@ boom:
 arm:
 part: mt_drops_target.Two-1
 some: mt_drops_target.Res-0
+pair-drops: mt_drops_target.Res-0
+pair-keeps:
 main: mt_drops_target.Res-0 mt_drops_target.Res-0 mt_drops_target.Res-0
 by-name: mt_drops_target.Two-1
 nowhere: unknown

@@ -233,11 +233,11 @@ Behavioral: runtime equality with the LLVM backend, not equality of code.
   `native-quick`.
 - `scripts/tests/c-abi.py` links native and LLVM objects together and against C;
   `scripts/compiler/oracle/x64/gate-cabi.sh` checks the System V eightbyte rules
-  against **gcc**, `gate-elf.sh` the ELF writer.
-- `python3 scripts/dev.py build nollvm` / `nollvm-linux` build the LLVM-free
-  compiler through the native backend, prove it links no libLLVM, reach a
-  stage2 == stage3 fixpoint, and run the corpus; `build x64` does the same for the
-  full compiler on x86-64 Linux.
+  against **gcc**, `gate-elf.sh` the ELF objects the native backend writes.
+  COMPREHENSIVE's x64 step (`scripts/tests/x64-host.py`) runs all three on the
+  x86-64 Linux host.
+- `python3 scripts/dev.py build full` reaches its stage2 == stage3 fixpoint
+  through the native backend, on macOS arm64 and on x86-64 Linux.
 - FAST's `cli/debuginfo` step sets a breakpoint by line in a debug build and reads
   parameters and locals; `cli/objects` runs the tail-call, wide-arithmetic and
   frame tests at `-O1` and `-O3`; `scripts/tests/native-backend-unit-settings.py`,

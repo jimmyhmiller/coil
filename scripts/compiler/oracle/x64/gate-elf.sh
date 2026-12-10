@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Object-writer gate for the x86-64 backend: elf.coil must emit an object that
-# the SYSTEM toolchain accepts, not merely one that looks right.
+# Object-writer gate for the x86-64 backend: the native backend's ELF objects
+# must be ones the SYSTEM toolchain accepts, not merely ones that look right.
 #
-# src/compiler/selftest/elf_selftest.coil hand-assembles
+# The native backend compiles
 #     int main(void) { puts("elf ok"); return 42; }
-# and writes it through elf.coil. Here we:
+# written in Coil, to an object. Here we:
 #   1. check readelf can parse it and reports the right class/type/machine;
 #   2. check the symbol table obeys ELF's local-before-global rule (sh_info);
-#   3. check both relocations are present with the right types;
+#   3. check the call to puts is relocated through the PLT;
 #   4. LINK it with cc and RUN it — the end-to-end proof. A bad section header,
 #      a wrong sh_info, or a mis-signed addend shows up here as a link error or
 #      a wrong exit code.
@@ -25,8 +25,8 @@ BIN=${1:?usage: gate-elf.sh <coil-binary>}
 [ -x "$BIN" ] || { echo "GATE FAIL: binary not executable: $BIN"; exit 2; }
 
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
-OBJ="$WORK/elf_selftest.o"
-EXE="$WORK/elf_selftest"
+OBJ="$WORK/elf_ok.o"
+EXE="$WORK/elf_ok"
 fail=0
 check() {  # check <description> <condition-output> <expected-substring>
   if grep -q "$3" <<<"$2"; then
@@ -37,8 +37,15 @@ check() {  # check <description> <condition-output> <expected-substring>
   fi
 }
 
-"$BIN" run src/compiler/selftest/elf_selftest.coil -- "$OBJ" >/dev/null || {
-  echo "GATE FAIL: elf_selftest.coil did not run"; exit 2; }
+cat > "$WORK/elf_ok.coil" <<'EOF'
+(module elf-ok)
+(extern puts [(ptr i8)] (-> i32))
+(defn main [] (-> i32)
+  (puts c"elf ok")
+  42)
+EOF
+"$BIN" emit-obj "$WORK/elf_ok.coil" --backend native -o "$OBJ" >/dev/null || {
+  echo "GATE FAIL: the native backend did not write elf_ok.o"; exit 2; }
 [ -f "$OBJ" ] || { echo "GATE FAIL: no object written"; exit 2; }
 
 # ---- 1. header ----
@@ -61,8 +68,7 @@ fi
 
 # ---- 3. relocations ----
 rels=$(readelf -rW "$OBJ" 2>&1)
-check "PC32 reloc for the string"  "$rels" "R_X86_64_PC32"
-check "PLT32 reloc for puts"       "$rels" "R_X86_64_PLT32"
+check "PLT32 reloc for puts"       "$rels" "R_X86_64_PLT32.*puts"
 
 # ---- 4+5. the real test: link it and run it, with no linker warnings ----
 lnk=$(cc "$OBJ" -o "$EXE" 2>&1); lrc=$?

@@ -161,9 +161,14 @@ def codegen(coil: str, work: Path) -> None:
     bindir = Path(run([config, "--bindir"], "llvm-config --bindir").stdout.strip())
     library = work / ("probe.dylib" if platform.system() == "Darwin" else "probe.so")
     run([coil, "build", SIMD / "codegen.coil", "--shared", "--release", "-o", library, "--quiet"], "build codegen.coil")
-    assembly = run([bindir / "llvm-objdump", "--disassemble", library], "disassemble").stdout
+    # By the exported names: an export is its function under a second name, and
+    # a listing of the whole library labels each address with only one of them.
+    names = ("simd_lookup16", "simd_lookup32", "simd_lookup64", "simd_classify16", "simd_scan16")
+    prefix = "_" if platform.system() == "Darwin" else ""
+    symbols = ",".join(prefix + name for name in names)
+    assembly = run([bindir / "llvm-objdump", f"--disassemble-symbols={symbols}", library], "disassemble").stdout
     functions = dict(re.findall(r"^[0-9a-f]+ <_?(simd_\w+)>:\n(.*?)(?=\n\n|\Z)", assembly, re.M | re.S))
-    for name in ("simd_lookup16", "simd_lookup32", "simd_lookup64", "simd_classify16", "simd_scan16"):
+    for name in names:
         if not functions.get(name):
             raise Failed(f"codegen: no disassembly for {name}")
     if re.search(r"\t(?:j[a-z]+|b(?:\.[a-z]+)?|bl|cbn?z|tbn?z|callq?)\s", functions["simd_scan16"]):

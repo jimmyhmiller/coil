@@ -447,17 +447,21 @@ EOF
 run "$W/hermetic" "$COIL" check
 expect 1 "'pfhermetic.main.main' calls 'coil.alloc.malloc-allocator', and namespace 'coil.alloc' is unavailable under stdlib profile 'hermetic'" "the hermetic profile refuses code of a host namespace that can run"
 # What runs only while compiling may use the whole library: a macro's lists,
-# and an import whose code nothing at run time reaches.
+# a String (whose library code is written against the full profile's ambient
+# names, panic among them), and an import whose code nothing at run time
+# reaches.
 cat > "$W/hermetic/src/main.coil" <<'EOF'
 (module pfhermetic.main)
 (import "coil.alloc" :as alloc)
 (import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
 (import "coil.io" :as io)
 
 (defn forty-two [] (-> Code)
-  (let [(mut parts) (ArrayList::new [i64] (alloc/malloc-allocator))]
+  (let [(mut parts) (ArrayList::new [i64] (alloc/malloc-allocator))
+        digits (sub (str/format (alloc/malloc-allocator) "{}{}" 40 2) 0 1)]
     (push! (mut parts) 40)
-    (push! (mut parts) 2)
+    (push! (mut parts) (+ (len digits) 1))
     `~(+ (get parts 0) (get parts 1))))
 
 (defn main [] (-> i64)
