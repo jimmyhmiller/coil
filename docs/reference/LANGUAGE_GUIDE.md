@@ -374,8 +374,10 @@ can't have it. A C function that does not return can be declared the same way,
   all positional or all named, and Coil evaluates arguments left to right as
   written.
 - `(fn [x] body)` is an anonymous function. Its parameter types come from the
-  expected function-pointer type or `Callable` bound. It cannot capture locals; use
-  `coil.closure/defclosure` when you need an environment.
+  expected function-pointer type or `Callable` bound; a parameter may also be
+  written with its type, as a `defn`'s is, `(fn [(x i64)] body)`, which must agree
+  with it. It cannot capture locals; use `coil.closure/defclosure` when you need an
+  environment.
 - `(fnptr-of name)` takes a named function's address; `(fnptr-of Type::method)`
   takes an inherent method's. You call a value of `fnptr`
   type like a function. For a generic function, write the type arguments as a call
