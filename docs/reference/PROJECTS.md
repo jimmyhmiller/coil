@@ -63,7 +63,7 @@ inputs and metaprograms as a bare `coil build`, and writes
 | `[project]` | `path` | Point this directory at a package or workspace in another one (the only section) |
 | `[dependencies]` | `NAME = { path … }` or `{ git … }` | Other Coil packages |
 | `[build]` | `out`, `optimization`, `target`, `debug`, `jit` | Defaults for the package executable |
-| `[profile.NAME]` | `inherits`, `optimization`, `debug`, `debug-checks`, `single-module`, `jit`, `use` | A named build configuration (`--profile NAME`) |
+| `[profile.NAME]` | `inherits`, `optimization`, `debug`, `debug-checks`, `single-module`, `align-functions`, `align-loops`, `jit`, `use` | A named build configuration (`--profile NAME`) |
 | `[run]` | `args` | Arguments `coil run` passes to the program |
 | `[artifacts.NAME]` | `kind`, `entry`, `out`, `optimization`, link keys | Extra objects and executables |
 | `[link]` | `libs`, `frameworks`, `search-paths`, `objects`, `flags` | Native link inputs |
@@ -350,6 +350,24 @@ the code it produces is about 12% faster.
 [profile.dist]
 inherits = "release"
 single-module = true          # slowest to build, fastest code
+```
+
+`align-functions = N` (`--align-functions=N`) starts every function at a
+multiple of N bytes, and `align-loops = N` (`--align-loops=N`) the first
+instruction of every loop of optimized code, N a power of two up to 4096. Code
+then keeps its alignment when unrelated code is added or moved, so a benchmark's
+timing moves less with changes that do not touch it; the price is the padding.
+Both backends honour them: LLVM aligns loops where it places blocks (-O1 and
+up), the native backend in the code it optimizes (-O2 and up), padding with
+no-ops and starting each function at the loop alignment too. Code compiled in
+C (a `[cc]` source) is aligned by its own compiler's flags
+(`-falign-functions=N`).
+
+```toml
+[profile.bench]
+inherits = "release"
+align-functions = 64
+align-loops = 64
 ```
 
 ```sh

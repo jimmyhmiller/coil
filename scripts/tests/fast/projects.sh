@@ -115,6 +115,13 @@ run "$APP" "$COIL" build --profile safe
 expect 0 "build/safe/pfapp" "--profile safe builds into build/safe"
 run "$APP" "$COIL" build --profile safe src/main.coil
 expect 0 "wrote build/safe/main" "--profile safe builds a named file into build/safe too"
+# The safe profile's align-functions = 64: the entry LLVM writes starts at a multiple of 64.
+entry=$(nm "$APP/build/safe/pfapp" 2>&1)
+entry=$(awk '$2 == "T" && $3 ~ /^_?main$/ { print tolower(substr($1, length($1) - 1)) }' <<<"$entry")
+case "$entry" in
+  00|40|80|c0) ok "a profile's align-functions starts each function at that multiple" ;;
+  *) bad "a profile's align-functions starts each function at that multiple" "main ends in '$entry'" ;;
+esac
 run "$APP" ./build/safe/pfapp overflow
 [ "$RC" -ge 128 ] && case "$OUT" in *"panic: integer overflow"*) true ;; *) false ;; esac \
   && ok "the safe profile's coil.safety traps the overflow" \
@@ -163,6 +170,8 @@ manifest_error "dependency must specify either path, or git together with exactl
   "$PKG\n[dependencies]\nfoo = { git = \"https://example.invalid/foo.git\" }\n"
 manifest_error "Coil.toml:6: [profile] single-module must be true or false" \
   "a profile's single-module is a boolean" "$PKG\n[profile.a]\nsingle-module = 1\n" --profile a
+manifest_error "Coil.toml:6: [profile] align-loops must be a power of two of bytes, from 1 to 4096" \
+  "a profile's align-loops is a power of two" "$PKG\n[profile.a]\nalign-loops = 48\n" --profile a
 manifest_error "profile 'a' inherits from itself" "a profile inheritance cycle is an error" \
   "$PKG\n[profile.a]\ninherits = \"b\"\n\n[profile.b]\ninherits = \"a\"\n" --profile a
 cp "$W/Coil.app.toml" "$APP/Coil.toml"

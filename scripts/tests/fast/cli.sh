@@ -1529,6 +1529,46 @@ EOF
     bad "the native backend starts each function at a multiple of 16 bytes" "build --backend native failed"
   fi
 
+  # --align-functions=N starts each function at a multiple of N bytes, and
+  # --align-loops=N the first instruction of each loop of optimized code (LLVM's
+  # llvm.loop.align on its latches; the native backend pads before it), so timings
+  # move less with unrelated code. A value that is no power of two up to a page is
+  # refused.
+  printf '%s\n' '(module spread)' '(defn one [(x i64)] (-> i64) (+ x 1))' '(defn two [(x i64)] (-> i64) (* x 3))' \
+    '(defn three [(x i64)] (-> i64) (- x 7))' '(export-c one two three)' '(defn main [] (-> i64) 0)' > "$T/spread.coil"
+  printf '%s\n' '(module looping)' '(extern rand [] (-> i32))' \
+    '(defn main [] (-> i64) (let [(mut s) 0 (mut i) 0] (while (< (load i) 1000) (store! s (+ (load s) (cast i64 (rand)))) (store! i (+ (load i) 1))) (if (> (load s) 0) 0 1)))' \
+    > "$T/looping.coil"
+  local backend dis backs
+  for backend in llvm native; do
+    if "$COIL" emit-obj "$T/spread.coil" --backend "$backend" --release --align-functions=64 -o "$T/spread-$backend.o" >/dev/null 2>&1; then
+      placed=$(nm "$T/spread-$backend.o" 2>&1)
+      placed=$(awk '$2 == "T" && $3 ~ /^_?(one|two|three)$/ { print $1, $3 }' <<<"$placed")
+      unaligned=$(awk '{ d = tolower(substr($1, length($1) - 1)); if (d != "00" && d != "40" && d != "80" && d != "c0") print $2 }' <<<"$placed")
+      if [ "$(wc -l <<<"$placed")" -eq 3 ] && [ -z "$unaligned" ]; then ok "--align-functions=64 starts each function at a multiple of 64 bytes ($backend)"
+      else bad "--align-functions=64 starts each function at a multiple of 64 bytes ($backend)" "placed: $placed"; fi
+    else
+      bad "--align-functions=64 starts each function at a multiple of 64 bytes ($backend)" "emit-obj failed"
+    fi
+    # A loop's first instruction is where a branch back goes: each such target is at
+    # a multiple of 64 in the section of code, which starts at one (a call to a
+    # symbol not yet placed targets itself). objdump writes a target's address
+    # before its name, with 0x (LLVM's) or without (GNU's).
+    if "$COIL" emit-obj "$T/looping.coil" --backend "$backend" --release --align-loops=64 -o "$T/looping-$backend.o" >/dev/null 2>&1; then
+      dis=$(objdump -d "$T/looping-$backend.o" 2>&1)
+      backs=$(awk 'match($0, /[ \t](0x)?[0-9a-f]+ <[^>]*>$/) { at = $1; sub(/:$/, "", at); to = substr($0, RSTART + 1, RLENGTH - 1); sub(/ <.*/, "", to); sub(/^0x/, "", to)
+                   a = 0; t = 0; for (k = 1; k <= length(at); k++) a = a * 16 + index("0123456789abcdef", substr(at, k, 1)) - 1
+                   for (k = 1; k <= length(to); k++) t = t * 16 + index("0123456789abcdef", substr(to, k, 1)) - 1
+                   if (t < a) print t % 64 }' <<<"$dis")
+      if [ -n "$backs" ] && [ -z "$(grep -v '^0$' <<<"$backs")" ]; then ok "--align-loops=64 starts each loop at a multiple of 64 bytes ($backend)"
+      else bad "--align-loops=64 starts each loop at a multiple of 64 bytes ($backend)" "branch-back targets mod 64: $(tr '\n' ' ' <<<"$backs")"; fi
+    else
+      bad "--align-loops=64 starts each loop at a multiple of 64 bytes ($backend)" "emit-obj failed"
+    fi
+  done
+  expect_out "--align-loops= takes a power of two of bytes, from 1 to 4096" "an alignment that is no power of two is refused" \
+    "$COIL" build "$T/looping.coil" --align-loops=48 -o "$T/looping"
+
   local opt
   for opt in -O0 -O2; do
     expect_rc 87 "a literal wider than 128 bits keeps its value ($opt; 1111 mod 256)" \

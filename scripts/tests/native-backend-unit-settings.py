@@ -62,7 +62,10 @@ structure = re.search(r'\(defstruct Settings\s*\[(.*?)\]\)', source, re.S)
 assert structure, 'Settings structure not found'
 fields = re.findall(r'\(([a-z-]+) [^()]*?(?:\([^()]*\))?\)', structure.group(1))
 UNKEYED = {'check', 'show', 'threads', 'times'}
-keyed = [f for f in fields if f not in UNKEYED]
+# What the compilation asks for rather than the environment: a unit key records
+# it on a line of its own (units.logic: key_lines' align line).
+ASKED = {'align-loops'}
+keyed = [f for f in fields if f not in UNKEYED and f not in ASKED]
 assert len(keyed) >= 7, fields
 VARIABLES = {f: 'DECLARATIVE_' + f.upper().replace('-', '_') for f in keyed}
 for variable in VARIABLES.values():
