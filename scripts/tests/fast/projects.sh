@@ -436,9 +436,36 @@ esac
   && ok "the core provider was linked as a unit" \
   || bad "the core provider was linked as a unit" "$(ls -R "$W/hermetic-unit/.coil" 2>&1 | head -20)"
 cp "$W/hermetic/src/main.coil" "$W/hermetic-main.coil"
-printf '(module pfhermetic.main)\n\n(import "coil.io" :as io)\n\n(defn main [] (-> i64)\n  0)\n' > "$W/hermetic/src/main.coil"
+cat > "$W/hermetic/src/main.coil" <<'EOF'
+(module pfhermetic.main)
+(import "coil.alloc" :as alloc)
+
+(defn main [] (-> i64)
+  (alloc/malloc-allocator)
+  0)
+EOF
 run "$W/hermetic" "$COIL" check
-expect 1 "namespace 'coil.io' is unavailable under stdlib profile 'hermetic'" "the hermetic profile refuses a host namespace"
+expect 1 "'pfhermetic.main.main' calls 'coil.alloc.malloc-allocator', and namespace 'coil.alloc' is unavailable under stdlib profile 'hermetic'" "the hermetic profile refuses code of a host namespace that can run"
+# What runs only while compiling may use the whole library: a macro's lists,
+# and an import whose code nothing at run time reaches.
+cat > "$W/hermetic/src/main.coil" <<'EOF'
+(module pfhermetic.main)
+(import "coil.alloc" :as alloc)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.io" :as io)
+
+(defn forty-two [] (-> Code)
+  (let [(mut parts) (ArrayList::new [i64] (alloc/malloc-allocator))]
+    (push! (mut parts) 40)
+    (push! (mut parts) 2)
+    `~(+ (get parts 0) (get parts 1))))
+
+(defn main [] (-> i64)
+  (assert-eq (forty-two) (platform-answer))
+  (forty-two))
+EOF
+run "$W" "$COIL" run hermetic
+expect 42 "" "compile-time code of a hermetic package may use the whole library"
 cp "$W/hermetic-main.coil" "$W/hermetic/src/main.coil"
 run "$W/hermetic" "$COIL" build --target wasm32-unknown-unknown -o "$W/hermetic.wasm"
 magic=$(head -c 4 "$W/hermetic.wasm" 2>/dev/null | od -An -tx1 | tr -d ' \n')
