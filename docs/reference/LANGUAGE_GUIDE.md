@@ -2333,6 +2333,7 @@ true
 | Overflow | `iadd-overflow? isub-overflow? imul-overflow?`; `coil.integer` has `overflowing-add` and friends |
 | Places | `load`, `store!`, `field`, `index` (pointer arithmetic) |
 | Uninitialized storage | `alloc-stack` (frame lifetime), `alloc-stack-bytes`, `alloc-static` (a global cell, with an optional initializer, `:as "symbol"`, or sparse `:elements`) |
+| Storage for each thread | `alloc-thread-local` (a cell for each thread, with an optional constant initializer or sparse `:elements`; see below) |
 | Aliasing | `alias-load`/`alias-store!` promise type-based non-aliasing (TBAA) |
 | Inline IR | `llvm-ir` |
 | Machine code | `machine-code`, a function's whole body (see below) |
@@ -2352,6 +2353,52 @@ grows the stack on every iteration. Prefer an initialized `(mut x)` local: a
 `(mut x)` is frame storage with an address, and `(mut x)` passed to a function taking
 `(ptr T)` is that address. `coil lint --fix` turns a stack cell into such a local when
 every use allows it and its type owns nothing (a cell never runs `Drop`).
+
+`(primitive/alloc-thread-local T [init])` is `alloc-static` with one cell for each
+thread: each thread's begins as the initializer (zeroed without one), and its value
+is the calling thread's cell, the same address every time that thread asks. Write it
+in a function that gives the address, as you would a static, and call the function
+wherever the cell is wanted:
+
+```coil
+(module example.thread-local)
+(import "coil.primitive" :as primitive)
+(import "coil.thread" :as thread)
+
+(defn calls [] (-> (ptr i64))
+  (primitive/alloc-thread-local i64 100))
+
+(defn count-calls [(arg (ptr i8))] (-> (ptr i8))
+  (for _ (range 0 3) (store! (calls) (+ (load (calls)) 1)))
+  (store! (cast (ptr i64) arg) (load (calls)))
+  arg)
+
+(defn main [] (-> i64)
+  (store! (calls) 7)
+  (let [(mut worker) (zeroed thread/Thread)
+        (mut seen) 0]
+    (thread/Thread::spawn (mut worker) (fnptr-of count-calls) (cast (ptr i8) (mut seen)))
+    (join (mut worker))
+    (println "{} {}" seen (load (calls)))
+    0))
+```
+
+```output
+103 7
+```
+
+- The initializer is a constant, laid out with the program, as a static's is; a
+  `(comptime …)` computes one. It cannot hold a thread-local's address (each
+  thread's differs), and neither can a static's initializer or a `def`'s value.
+- There is no `:as`: no C symbol names a thread's cell.
+- A cell is the thread's until the thread ends, and nothing in it is dropped then.
+  Code that must clean up at thread exit registers it itself (for instance with a
+  `pthread_key_create` destructor).
+- Compiled into a program, a cell is the platform's own thread-local storage (a
+  Mach-O TLV descriptor, ELF's `.tdata`), which the system sets up for each thread;
+  a wasm module, with one thread, has one cell. Compile-time code and the JIT find a thread's cell through a small
+  runtime routine instead (`native-backend.rt.thread-local`), allocated when the
+  thread first asks.
 
 ### Target-specific code
 

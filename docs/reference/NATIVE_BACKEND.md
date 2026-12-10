@@ -106,6 +106,15 @@ uses LLVM instead.
   (no debug map, no `dsymutil`). The address of a symbol not local to the object
   is loaded from its GOT entry (`R_X86_64_REX_GOTPCRELX`).
 - **`frem` is a libm call** (`fmod`/`fmodf`) on x86-64; the driver links `-lm`.
+- **Thread-local storage** (`alloc-thread-local`) is each format's own. An AArch64
+  object's access function loads the cell's Mach-O TLV descriptor (`adrp`/`ldr`
+  with `ARM64_RELOC_TLVP_LOAD_PAGE21`/`PAGEOFF12`, the bytes under
+  `NAME$tlv$init` in `__thread_data`) and jumps to the routine it names. An
+  x86-64 object's uses ELF's general-dynamic sequence (`R_X86_64_TLSGD`, then
+  `__tls_get_addr`), which a linker relaxes in an executable and keeps in a
+  shared library. Code loaded into the compiler's own process has no system
+  loader to set either up: its access functions call `rt/thread_local.coil`'s
+  `address` with a descriptor the compiler lays out beside the cell's template.
 
 ## Settings
 

@@ -1,0 +1,141 @@
+;;; Thread-local storage of code this process loads itself (a JIT session's,
+;;; compile-time code mapped into memory), which no loader of the system's
+;;; gives any. Each storage is a descriptor the compiler lays out beside a
+;;; template of what the storage begins as (rewrite.lower: in_process_access),
+;;; and its access function calls `address` with the descriptor, as a
+;;; library's thread-local storage is found through a descriptor of the
+;;; system loader's. A thread is given its copy of a storage the first time it
+;;; asks for it; the copies go when the thread ends.
+(module native-backend.rt.thread-local)
+(import "coil.primitive" :as primitive)
+(import "coil.atomic" :as atomic)
+(import "coil.os" :as os)
+(import "coil.cc" :as cc)
+
+;;; What the compiler lays out for a storage, forty bytes: this routine, the
+;;; storage's number among this process's (0 until a thread first asks), its
+;;; template, and its size and alignment.
+(defstruct Descriptor [(routine (ptr i8)) (number i64) (template (ptr u8)) (size i64) (align i64)])
+
+;;; A thread's copies, by number less one: room for how many, and where each is
+;;; (0 for one it has not asked for).
+(defstruct Copies [(room i64) (at (ptr (ptr u8)))])
+
+(extern native-backend.rt.thread-local.malloc :as "malloc" :cc (cc/C) [isize] (-> (ptr i8)))
+(extern native-backend.rt.thread-local.calloc :as "calloc" :cc (cc/C) [isize isize] (-> (ptr i8)))
+(extern native-backend.rt.thread-local.free :as "free" :cc (cc/C) [(ptr i8)] (-> void))
+(extern native-backend.rt.thread-local.memalign :as "posix_memalign" :cc (cc/C) [(ptr (ptr i8)) isize isize] (-> i32))
+(extern native-backend.rt.thread-local.sched-yield :as "sched_yield" :cc (cc/C) [] (-> i32))
+
+;;; The key of the operating system's each thread's copies are under, the
+;;; pthread functions declared as loom.region declares them (one C symbol has
+;;; one signature in a program): pthread_key_t is unsigned long on Darwin and
+;;; unsigned int on Linux.
+(defn key-forms [(key Code)] (-> Code)
+  (let [create (primitive/syntax->datum `c-key-create)
+        get (primitive/syntax->datum `c-getspecific)
+        set (primitive/syntax->datum `c-setspecific)]
+    `(do
+       (extern ~create :as "pthread_key_create" :cc (cc/C) [(ptr ~key) (ptr i8)] (-> i32))
+       (extern ~get :as "pthread_getspecific" :cc (cc/C) [~key] (-> (ptr i8)))
+       (extern ~set :as "pthread_setspecific" :cc (cc/C) [~key (ptr i8)] (-> i32))
+       (defn ~(primitive/syntax->datum `key-create) [(out (ptr i64)) (destructor (ptr i8))] (-> i32)
+         (let [(mut made) (primitive/zeroed ~key)
+               status (~create (mut made) destructor)]
+           (primitive/store! out (primitive/cast i64 (primitive/load made)))
+           status))
+       (defn ~(primitive/syntax->datum `getspecific) [(k i64)] (-> (ptr i8))
+         (~get (primitive/cast ~key k)))
+       (defn ~(primitive/syntax->datum `setspecific) [(k i64) (value (ptr i8))] (-> i32)
+         (~set (primitive/cast ~key k) value)))))
+
+(defn keys [] (-> Code)
+  (os/os-pick-with-none (key-forms `u32) (key-forms `u64) (key-forms `u32) (key-forms `u64)))
+
+(keys)
+
+;;; The key, once made: its state (0 none, 1 being made, 2 made) and itself.
+(defn key-state [] (-> (ptr i64)) (primitive/alloc-static i64))
+(defn key-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+
+;;; How many numbers have been given to storages.
+(defn numbered [] (-> (ptr i64)) (primitive/alloc-static i64))
+
+;;; The key, made by the first thread to ask; the others wait for it.
+(defn the-key [] (-> i64)
+  (when (!= (atomic/read (key-state)) 2)
+    (if (= (atomic/cas (key-state) 0 1) 0)
+        (do
+          (when (!= (key-create (key-cell) (primitive/cast (ptr i8) (fnptr-of thread-ended))) 0)
+            (panic "no key of the operating system's is left for a JIT session's thread-local storage"))
+          (atomic/store (key-state) 2))
+        (while (!= (atomic/read (key-state)) 2)
+          (native-backend.rt.thread-local.sched-yield))))
+  (load (key-cell)))
+
+;;; A thread that had copies ended: they go.
+(defn thread-ended [(arg (ptr i8))] (-> void)
+  (let [copies (primitive/cast (ptr Copies) arg)]
+    (for i (range 0 (.room copies))
+      (let [at (load (index (.at copies) i))]
+        (when (!= (primitive/cast i64 at) 0)
+          (native-backend.rt.thread-local.free (primitive/cast (ptr i8) at)))))
+    (native-backend.rt.thread-local.free (primitive/cast (ptr i8) (.at copies)))
+    (native-backend.rt.thread-local.free arg)))
+
+;;; The storage's number, given it the first time any thread asks.
+(defn number-of [(d (ptr Descriptor))] (-> i64)
+  (let [had (atomic/read (field d number))]
+    (if (!= had 0)
+        had
+        (let [mine (+ (atomic/add (numbered) 1) 1)
+              before (atomic/cas (field d number) 0 mine)]
+          (if (= before 0) mine before)))))
+
+;;; This thread's copies, made the first time it asks for any.
+(defn copies-of-thread [(key i64)] (-> (ptr Copies))
+  (let [had (getspecific key)]
+    (if (!= (primitive/cast i64 had) 0)
+        (primitive/cast (ptr Copies) had)
+        (let [made (primitive/cast (ptr Copies) (native-backend.rt.thread-local.calloc (primitive/cast isize 1) (primitive/cast isize 16)))]
+          (when (= (primitive/cast i64 made) 0) (panic "no memory for a thread's thread-local storage"))
+          (when (!= (setspecific key (primitive/cast (ptr i8) made)) 0)
+            (panic "cannot keep a thread's thread-local storage under its key"))
+          made))))
+
+;;; Room in COPIES for the storage numbered N.
+(defn make-room! [(copies (ptr Copies)) (n i64)] (-> void)
+  (when (> n (.room copies))
+    (let [room (if (> n (* 2 (.room copies))) n (* 2 (.room copies)))
+          at (primitive/cast (ptr (ptr u8)) (native-backend.rt.thread-local.calloc (primitive/cast isize room) (primitive/cast isize 8)))]
+      (when (= (primitive/cast i64 at) 0) (panic "no memory for a thread's thread-local storage"))
+      (for i (range 0 (.room copies))
+        (store! (index at i) (load (index (.at copies) i))))
+      (native-backend.rt.thread-local.free (primitive/cast (ptr i8) (.at copies)))
+      (set! (.at copies) at)
+      (set! (.room copies) room))))
+
+;;; A copy of what D begins as, at a multiple of its alignment.
+(defn new-copy [(d (ptr Descriptor))] (-> (ptr u8))
+  (let [size (if (= (.size d) 0) 1 (.size d))
+        (mut at) (primitive/cast (ptr i8) 0)]
+    (if (<= (.align d) 16)
+        (set! at (native-backend.rt.thread-local.malloc (primitive/cast isize size)))
+        (when (!= (native-backend.rt.thread-local.memalign (mut at) (primitive/cast isize (.align d)) (primitive/cast isize size)) 0)
+          (set! at (primitive/cast (ptr i8) 0))))
+    (when (= (primitive/cast i64 at) 0) (panic "no memory for a thread's thread-local storage"))
+    (let [bytes (primitive/cast (ptr u8) at)]
+      (for i (range 0 (.size d))
+        (store! (index bytes i) (load (index (.template d) i))))
+      bytes)))
+
+;;; The address of this thread's copy of the storage DESCRIPTOR describes.
+(defn address [(descriptor (ptr i8))] (-> (ptr i8))
+  (let [d (primitive/cast (ptr Descriptor) descriptor)
+        n (number-of d)
+        copies (copies-of-thread (the-key))]
+    (make-room! copies n)
+    (let [slot (index (.at copies) (- n 1))]
+      (when (= (primitive/cast i64 (load slot)) 0)
+        (store! slot (new-copy d)))
+      (primitive/cast (ptr i8) (load slot)))))

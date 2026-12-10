@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[3]
 WASM = ROOT / "tests" / "wasm"
 EXPECTED_EXPORTS = ("arraylist_record=6", "dyn_aggregate_return=42", "externref_roundtrip=7",
                     "use_stack=5", "aliased=42", "aliased_too=42", "wide_arith=-5961364165845032648",
-                    "niche_layout=8107")
+                    "niche_layout=8107", "thread_local=43")
 EXTERNREF_ERRORS = {
     "externref_misuse.coil": ("cast target: externref cannot be behind a pointer or reference",
                               "type ascription: externref cannot be an array, slice or vec element",
@@ -181,7 +181,7 @@ def wasm32_program(coil: str, work: Path) -> None:
     ran = run(["node", WASM / "run.mjs", module, *EXPECTED_EXPORTS], "run wasm32.wasm", expect_ok=False)
     if ran.returncode != 0:
         raise Failed(f"wasm32.wasm exports returned the wrong values:\n{ran.stdout}{ran.stderr[-3000:]}")
-    print("ok   wasm32: layout, dyn returns, externref, shadow stack, aliased import, 32-bit size_t")
+    print("ok   wasm32: layout, dyn returns, externref, shadow stack, aliased import, 32-bit size_t, thread-local storage")
 
 
 def wasm32_safety(coil: str, work: Path) -> None:
