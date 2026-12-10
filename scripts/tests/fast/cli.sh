@@ -1513,6 +1513,22 @@ EOF
     bad "a native object imports each undefined symbol once" "emit-obj --backend native failed"
   fi
 
+  # Each function the native backend writes starts at a multiple of 16 bytes, in the
+  # program the system linker makes too (its section of code says so).
+  printf '%s\n' '(module aligned)' '(defn one :inline (Never) [(x i64)] (-> i64) (+ x 1))' \
+    '(defn two :inline (Never) [(x i64)] (-> i64) (* (one x) 3))' '(defn three :inline (Never) [(x i64)] (-> i64) (- (two x) 1))' \
+    '(defn main [] (-> i64) (three 4))' > "$T/aligned.coil"
+  local placed unaligned
+  if "$COIL" build --quiet "$T/aligned.coil" --backend native --release -o "$T/aligned" >/dev/null 2>&1; then
+    placed=$(nm "$T/aligned" 2>&1)
+    placed=$(awk '$2 ~ /^[tT]$/ && $3 ~ /aligned\.(one|two|three)$/ { print $1, $3 }' <<<"$placed")
+    unaligned=$(awk '{ if (substr($1, length($1)) != "0") print $2 }' <<<"$placed")
+    if [ "$(wc -l <<<"$placed")" -eq 3 ] && [ -z "$unaligned" ]; then ok "the native backend starts each function at a multiple of 16 bytes"
+    else bad "the native backend starts each function at a multiple of 16 bytes" "placed: $placed"; fi
+  else
+    bad "the native backend starts each function at a multiple of 16 bytes" "build --backend native failed"
+  fi
+
   local opt
   for opt in -O0 -O2; do
     expect_rc 87 "a literal wider than 128 bits keeps its value ($opt; 1111 mod 256)" \
