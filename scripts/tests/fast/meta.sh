@@ -86,8 +86,8 @@ case "$rc|$out|$sem_err" in
   *) bad "run: a semantic checker fails the run, located in the loaded file" "exit $rc, stdout [$out], stderr: $sem_err" ;;
 esac
 
-expect_stdout "run: a method's declaration record names its type's module, generic or not; a binding list declares nothing; a field's, binder's or definition's own name is no reference to what another name of its spelling declares; a call through a trait object is its trait's method" \
-  '((mt_runcmmethods mt_runcmmethods.steps) (level mt_runcmmethods.level) (level unresolved) (level unresolved) (level unresolved) (level unresolved) (level unresolved) (level mt_runcmmethods.level) (coil.arraylist coil.arraylist.new) (coil.alloc coil.alloc.malloc-allocator) (coil.arraylist coil.arraylist.push!) (mt_runcmmethods mt_runcmmethods.peek) (coil.arraylist coil.arraylist.free!) (mt_runcmmethods mt_runcmmethods.use-pipe) (mt_runcmmethods mt_runcmmethods.value))' \
+expect_stdout "run: a method's declaration record names its type's module, generic or not, and its impl's function; a binding list declares nothing; a field's, binder's or definition's own name is no reference to what another name of its spelling declares; a call through a trait object is its trait's method" \
+  '((mt_runcmmethods mt_runcmmethods.steps) (mt_runcmmethods mt_runcmmethods.steps) (mt_runcmmethods mt_runcmmethods.steps-of) (level mt_runcmmethods.level) (level unresolved) (level unresolved) (level unresolved) (level unresolved) (level unresolved) (level mt_runcmmethods.level) (coil.arraylist inherent$coil.arraylist.ArrayList$new) (coil.alloc coil.alloc.malloc-allocator) (coil.arraylist coil.core.Push$coil.arraylist.ArrayList$push!) (mt_runcmmethods inherent$mt_runcmmethods.Cell$peek) (coil.arraylist inherent$coil.arraylist.ArrayList$free!) (mt_runcmmethods mt_runcmmethods.use-pipe) (mt_runcmmethods inherent$mt_runcmmethods.Plain$value))' \
   "$COIL" run $M/run_code_main_decls.coil $M/run_code_main_methods.coil
 
 # Source text spells an identifier as written: a macro's template made the
@@ -100,9 +100,12 @@ expect_stdout "run: code-source spells a template's identifier as written; code-
 # What a definition depends on is what the checker looked up while checking it:
 # the functions and methods it calls (a method under its function's name), the
 # types it names and where, the fields it reads; and the other way round. A
-# struct whose array length names a constant depends on the constant.
-expect_stdout "run: a definition's dependencies, and a type's and a field's dependents" \
-  '((main ((trait coil.alloc.Allocator body) (struct coil.alloc.Allocator-dyn body) (function coil.alloc.malloc-allocator body) (struct coil.arraylist.ArrayList body) (macro coil.binding.let body) (trait coil.core.Push body) (function coil.core.Push$coil.arraylist.ArrayList$push! body) (function inherent$coil.arraylist.ArrayList$free! body) (function inherent$coil.arraylist.ArrayList$new body) (function inherent$mt_runcmmethods.Cell$peek body) (function inherent$mt_runcmmethods.Plain$value body) (struct mt_runcmmethods.Cell body) (struct mt_runcmmethods.Fd body) (struct mt_runcmmethods.Plain body) (function mt_runcmmethods.use-pipe body))) (Fd ((mt_runcmmethods.main struct body) (mt_runcmmethods.use-pipe struct declaration body))) (Fd.open ((mt_runcmmethods.use-pipe field body))) (Cell ((inherent$mt_runcmmethods.Cell$peek struct declaration body) (mt_runcmmethods.main struct body))) (WIDTH ((mt_runcmmethods.Row const declaration))))' \
+# struct whose array length names a constant depends on the constant. What runs
+# without a call the definition writes is a dependency too: the methods a trait
+# object's table holds, those a generic reaches through its bounds at the types
+# it is called with, and a dropped value's Drop. So is each primitive it calls.
+expect_stdout "run: a definition's dependencies, and a type's and a field's dependents; the impl methods a trait object, a generic's bound and a drop reach; the primitives a definition calls; a module's definitions, its impls' methods among them" \
+  '((main ((trait coil.alloc.Allocator body) (struct coil.alloc.Allocator-dyn body) (function coil.alloc.malloc-allocator body) (struct coil.arraylist.ArrayList body) (macro coil.binding.let body) (trait coil.core.Push body) (function coil.core.Push$coil.arraylist.ArrayList$push! body) (function inherent$coil.arraylist.ArrayList$free! body) (function inherent$coil.arraylist.ArrayList$new body) (function inherent$mt_runcmmethods.Cell$peek body) (function inherent$mt_runcmmethods.Plain$value body) (struct mt_runcmmethods.Cell body) (struct mt_runcmmethods.Fd body) (struct mt_runcmmethods.Plain body) (function mt_runcmmethods.use-pipe body))) (Fd ((mt_runcmmethods.main struct body) (mt_runcmmethods.use-pipe struct declaration body))) (Fd.open ((mt_runcmmethods.use-pipe field body))) (Cell ((inherent$mt_runcmmethods.Cell$peek struct declaration body) (mt_runcmmethods.main struct body))) (WIDTH ((mt_runcmmethods.Row const declaration))) (dyn-steps ((macro coil.binding.let body) (primitive coil.primitive.make-dyn body) (struct mt_runcmmethods.Plain declaration body) (trait mt_runcmmethods.Steps body) (function mt_runcmmethods.Steps$mt_runcmmethods.Plain$steps body) (struct mt_runcmmethods.Steps-dyn body))) (steps-of ((trait mt_runcmmethods.Steps declaration body))) (plain-steps ((struct mt_runcmmethods.Plain declaration) (function mt_runcmmethods.Steps$mt_runcmmethods.Plain$steps body) (function mt_runcmmethods.steps-of body))) (leased ((macro coil.binding.let body) (function coil.core.Drop$mt_runcmmethods.Lease$drop body) (struct mt_runcmmethods.Lease body) (field mt_runcmmethods.Lease n body))) (raw-read ((primitive coil.primitive.load body))) (definitions (mt_runcmmethods.dyn-steps mt_runcmmethods.steps-of mt_runcmmethods.plain-steps mt_runcmmethods.leased mt_runcmmethods.raw-read mt_runcmmethods.level mt_runcmmethods.gauge-level mt_runcmmethods.global-level mt_runcmmethods.use-pipe mt_runcmmethods.main inherent$mt_runcmmethods.Cell$peek inherent$mt_runcmmethods.Plain$value mt_runcmmethods.Steps$mt_runcmmethods.Plain$steps coil.core.Drop$mt_runcmmethods.Lease$drop mt_runcmmethods.Cell mt_runcmmethods.Plain mt_runcmmethods.Steps-vtable mt_runcmmethods.Steps-dyn mt_runcmmethods.Lease mt_runcmmethods.Fd mt_runcmmethods.Row mt_runcmmethods.Gauge mt_runcmmethods.Steps mt_runcmmethods.WIDTH)))' \
   "$COIL" run $M/run_code_main_deps.coil $M/run_code_main_methods.coil
 
 # ... and a struct a constant sizes depends on it after a transform over the checked
@@ -223,7 +226,7 @@ if [ "$rc" != 0 ] && [ "$n" = 1 ] && [ "$seen" = 1 ]; then ok "transform: a repo
 else bad "transform: a report is printed beside the error of a program that does not check" "exit $rc, $n reports (want 1), check error seen $seen: $out"; fi
 # Asking for a generic's drops elaborates a copy of its checked body; the
 # program that then runs is the original, its trait calls included.
-expect_stdout "checker: the drops elaboration inserts, by form and by name, a generic's abstract; a module's impls, a macro's among them" \
+expect_stdout "checker: the drops elaboration inserts, by form and by name, a generic's abstract; a module's impls, a macro's among them; an impl method's defining form" \
   "mk:
 eat: mt_drops_target.Res-0
 toss: T-0
@@ -241,6 +244,7 @@ main: mt_drops_target.Res-0 mt_drops_target.Res-0 mt_drops_target.Res-0
 by-name: mt_drops_target.Two-1
 nowhere: unknown
 impls: Drop Feed Counts
+method-forms: impl two-fns
 fed 2" "$COIL" run $M/drops_target.coil
 
 # A file edited while lint --fix analyses it is the editor's. The rule appends a

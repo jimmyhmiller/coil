@@ -582,8 +582,13 @@ count is read by  ()
 ```
 
 A dependency is `(KIND NAME WHERE…)`: KIND is `function`, `struct`, `sum`,
-`variant`, `const`, `trait` or `macro`, and a field is
-`(field STRUCT FIELD WHERE…)`. A `macro` is one that ran on the definition's
+`variant`, `const`, `trait`, `macro` or `primitive`, and a field is
+`(field STRUCT FIELD WHERE…)`. A `primitive` is one the definition's code calls,
+named `coil.primitive.NAME` however the call spells it. A `function` is also code
+that runs without a call the definition writes: each impl method a conversion to
+`(dyn Trait)` puts in the trait object's table, each one a generic it calls may
+reach through its bounds at the types it calls it with, and the `Drop` method of
+each value it drops. A `macro` is one that ran on the definition's
 code, or on a call that the code came from: when the macro changes, the
 definition has to be expanded again, not only checked. `(const S (comptime
 (f 6)))` depends on `coil.core.comptime` and on the macro `comptime` hoisted
@@ -620,9 +625,8 @@ What the facts cover, and what they do not:
 - **What this session, or this build, checked.** The toolchain's prebuilt
   library keeps no facts about its own definitions, so a library function has no
   recorded dependencies, though a program's uses of the library are recorded.
-- **In a build**, facts are recorded only when the program registers a checker
-  or transform, or is run as a Code-to-Code program, since nothing else could
-  ask. A session always records them. Recording costs about 1% of a check.
+- **Every check records them**, a build's as a session's. Recording costs about
+  1% of a check.
 
 The facts are saved and loaded with the state.
 
