@@ -205,10 +205,10 @@ expect "metaprogram: the same code at compile time and at run time" 0 'ALL IDENT
   "$COIL" run $M/samecode_test.coil
 out=$("$COIL" run $M/borrowlike_bad.coil 2>&1); rc=$?
 uses=$(printf '%s\n' "$out" | grep -c "use after my-free")
-if [ "$rc" != 0 ] && [ "$uses" = 2 ]; then
-  ok "checker: binding identity tells a shadowed local from its namesake"
+if [ "$rc" != 0 ] && [ "$uses" = 3 ]; then
+  ok "checker: binding identity tells a shadowed local from its namesake, and a (field x f)'s base is x's"
 else
-  bad "checker: binding identity tells a shadowed local from its namesake" "exit $rc, $uses errors (want 2): $out"
+  bad "checker: binding identity tells a shadowed local from its namesake, and a (field x f)'s base is x's" "exit $rc, $uses errors (want 3): $out"
 fi
 # A transform reports in every round: a report each round repeats is printed
 # once, and a transform's reports are printed when its program does not check.
