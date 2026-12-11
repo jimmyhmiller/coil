@@ -198,7 +198,8 @@ first multiple of 7: 7
   or a list, `x` is a copy of each element; `(for (ref x) coll)` lends each one
   where it lies instead (see Ownership).
   `while`, `loop` with `(break value)` and `(continue)`, and labelled
-  `(block :name … (return-from :name value))` cover everything else.
+  `(block :name … (return-from :name value))` cover everything else, and
+  `labels` with `goto` (below) covers what no nesting of them says.
 - There is no `return`; a function's value is its last expression.
 - `(comment …)` discards its body, which is read but never resolved or run: a
   place to keep forms you send to the REPL one at a time. It is `(do)` wherever it
@@ -211,8 +212,8 @@ A form whose value nothing uses is a statement, so `when`, loops, and `if` or
 of a function, `let`, `do`, `loop`, `block` or match arm, or of anything that
 expands to one, such as `when`, `for` and `try`. Once control has reached the
 `defer`, `cleanup` runs whenever control leaves that body: by falling off the end,
-by `return-from`, by `break` or `continue` to a loop outside it, or through a macro
-such as `try!` that leaves it. `scope` is a `block` to hang defers on.
+by `return-from`, by `break` or `continue` to a loop outside it, by `goto` to a
+label outside it, or through a macro such as `try!` that leaves it. `scope` is a `block` to hang defers on.
 
 ```coil
 (module example.defer)
@@ -260,6 +261,54 @@ missing 2
   it is an error, as is one in a value position such as an `if` branch.
 - A cleanup cannot `break` or `continue` out of itself, and cannot move an owner;
   it may read one, provided the body has not moved it first.
+
+### labels and goto
+
+`(labels …)` is a body of statements with labels among them: the keywords. Control
+runs the statements in order, past each label, and `(goto :label)` sends it to a
+label of a `labels` form around the goto, forward or back, from anywhere inside
+the form: a nested `let`, a loop, a match arm. A `labels` form has no value; it
+gives `never` when its last statements never end.
+
+```coil
+(module example.labels)
+
+(defn trace [(start-odd bool) (n i64)] (-> i64)
+  (let [(mut i) 0
+        (mut out) 0]
+    (labels
+      (when start-odd (goto :odd))
+      :even
+      (set! out (+ (* out 10) 2))
+      (set! i (+ i 1))
+      (when (>= i n) (goto :done))
+      :odd
+      (set! out (+ (* out 10) 1))
+      (set! i (+ i 1))
+      (when (< i n) (goto :even))
+      :done)
+    out))
+
+(defn main [] (-> i64)
+  (println "{} {}" (trace false 4) (trace true 3))
+  0)
+```
+
+```output
+2121 121
+```
+
+- A goto can leave anything it is in, as a `break` can: the owners bound inside
+  are dropped and the cleanups of the `defer`s it leaves run. It can never enter
+  one, since a label stands only at the top of its `labels` form, so no binding is
+  ever skipped.
+- A label reaches nothing but `goto`, and `break` and `continue` go past it to the
+  loop around. An inner `labels` form's label hides an outer one of its name.
+- An owner is in the same state on every way into a label: moved on all of them or
+  on none, as at a loop's beginning.
+- A `defer` cannot stand directly in a `labels` form, where a goto could jump past
+  it or back over it: put it and what it guards in a `scope`. A goto cannot leave a
+  cleanup, and one in a `fn` cannot reach the labels around the `fn`.
 
 ### Panics and never
 
