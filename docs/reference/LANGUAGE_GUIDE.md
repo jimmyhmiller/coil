@@ -96,6 +96,21 @@ A string's escapes are `\n \t \r \0 \" \\` and `\xHEX;`, hex digits closed by
 `;` naming a Unicode scalar (written as UTF-8; in a `c"…"` string at most one
 byte). Any other escape is an error.
 
+A string literal also fills an array of bytes, `(array u8 N)` or `(array i8 N)`,
+where one is wanted and `N` is exactly its length in bytes. Nothing is added, so
+a terminator is written as `\0`. A `"…"` string gives its UTF-8 bytes; a `c"…"`
+string can give any byte, since `\x80;` there is the byte 0x80. In a `def` the
+bytes are the data the program starts with.
+
+```coil
+(module example.bytes)
+(def MAGIC (array u8 4) "COIL")
+(def RAW (array u8 3) c"\x80;\xff;\0")
+(defn main [] (-> i64)
+  (println "{} {}" (get MAGIC 0) (get RAW 1))   ; 67 255
+  0)
+```
+
 `(: EXPR TYPE)` states a type where context doesn't supply one:
 
 ```coil
