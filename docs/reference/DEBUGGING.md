@@ -313,7 +313,9 @@ which boundary it crossed.
 inclusive milliseconds to two places (spans are measured in microseconds), share of
 wall time, call count, nested by phase. Spans under 0.01 ms are summarized, not
 listed. Times are inclusive of the phases nested under them, and the parallel
-backend's worker rows run concurrently, so they can exceed the wall total. The flag works on any command that compiles. `COIL_TRACE=1` remains the raw
+backend's worker rows run concurrently, so they can exceed the wall total. Inside
+`frontend.load`, `meta.readers` is the time spent reading files through a project's
+`[readers]`: compiling each reader and running it. The flag works on any command that compiles. `COIL_TRACE=1` remains the raw
 begin/end event stream.
 
 ## Environment variables
@@ -323,12 +325,7 @@ begin/end event stream.
 | `COIL_CRASH_REPORT=PATH` | Also write `--debug-runtime` crash reports to PATH |
 | `COIL_CC=PATH` | C driver used to link (and to link sanitized builds) |
 | `LLVM_CONFIG=PATH` | Which `llvm-config` names the clang used for sanitizer builds |
-| `COIL_TRACE=1` | Compiler phase timings and memory events |
-| `COIL_TRACE_PHASES=1` | In a cross build, list each module and function left to the build machine and why every other module is in the program |
-| `COIL_MTRACE=rounds\|forms\|diff\|mem` | Trace metaprogram transform rounds; `mem` prints per-metaprogram allocation |
-| `COIL_META_ARENA=0\|poison` | Disable per-expansion metaprogram arenas, or fill released arena memory with `0xDD` |
-| `COIL_WORKER_STACK_SIZE`, `COIL_WORKER_GUARD_SIZE` | Compiler worker-thread stack and guard size, in bytes |
-| `COIL_LLVM_WORKER_STACK_SIZE` | Stack size of parallel LLVM code-generation workers, in bytes |
+| `COIL_TRACE=1` | Compiler counts and memory events on standard error, among them `reader.kept`: for each file a project's `[readers]` read, how many more bytes the compiler's malloc holds after reading it than before, so a reader that leaks is seen at the file it leaked on |
 | `COIL_PERF_MAP=1` | Append `START SIZE NAME` for every JIT-compiled function (metaprograms, `coil.jit` sessions) to `/tmp/perf-<pid>.map`, the map Linux `perf` reads |
 | `COIL_META_JIT=0` | Run metaprograms from symbolized dylibs instead of in-memory code, so macOS `sample` and Instruments can name their frames |
 

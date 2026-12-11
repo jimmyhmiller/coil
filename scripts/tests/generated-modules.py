@@ -44,7 +44,6 @@ with tempfile.TemporaryDirectory(prefix="coil-generated-tests-", dir=os.environ.
     temporaries = directory / "tmp"
     temporaries.mkdir()
     environment["TMPDIR"] = str(temporaries)
-    environment["COIL_META_ARENA"] = "poison"
     environment.pop("COIL_MODULE_MAP", None)
     environment.pop("COIL_READERS", None)
     base = [str(COMPILER)]

@@ -222,10 +222,9 @@ error: <bundled fs.coil> needs an operating system, …; `coil.fs` is in the
 program because a template in `probe.exists-call` uses `fs/exists?` at run time
 ```
 
-`COIL_TRACE_PHASES=1` prints, for a cross build, each module and function left to
-the host and why every other module is in the program. The phases are inferred,
-so a macro that builds a name from a string (`code-symbol`) instead of writing it
-gets a resolve error in a cross build rather than the module it meant.
+The phases are inferred, so a macro that builds a name from a string
+(`code-symbol`) instead of writing it gets a resolve error in a cross build rather
+than the module it meant.
 
 A macro can use what another generates: one that calls `fs/write-file` needs the
 `O_CREAT` that `coil.fs`'s own top-level macro produces. A top-level macro runs once its

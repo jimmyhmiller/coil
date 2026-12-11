@@ -44,7 +44,7 @@ def main() -> int:
         source.write_text("a guest input\n")
         env = os.environ.copy()
         env["COIL_NAMESPACE_ROOTS"] = str(work)
-        for name in ("COIL_MODULE_MAP", "COIL_READERS", "COIL_META_INTERP", "COIL_META_ARENA"):
+        for name in ("COIL_MODULE_MAP", "COIL_READERS", "COIL_META_INTERP"):
             env.pop(name, None)
         options = ["-O0", "--meta-opt=2"]
         publish = [compiler, "build-provider", "rd.artifact", "read-source", "-o", str(output), *options]
