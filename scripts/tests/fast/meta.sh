@@ -231,6 +231,9 @@ expect_stdout "checker: the drops elaboration inserts, by form and by name, a ge
 eat: mt_drops_target.Res-0
 toss: T-0
 keep:
+unwrap:
+lent: unknown
+choose: T-0 T-0
 hand: T-0-given
 finish: F-0 mt_drops_target.Res-0
 boom:
