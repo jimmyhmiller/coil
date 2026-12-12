@@ -1344,8 +1344,11 @@ closing a.txt
   the function is called: the function must give it a value (`(set! slot v)`)
   before reading it or returning. The caller passes `(mut place)` for a variable,
   or a part of one, that holds nothing -- whose value was moved, or made with
-  `(let [x (uninit [T])] …)` -- and it holds a value once the call returns. A
-  variable made with `uninit` is not read, nor dropped, until it is given one.
+  `(let [x (uninit [T])] …)` -- and it holds a value once the call returns.
+  An owner must be empty on every path to the call. Borrowing a live owner
+  under another name still leaves it full. Use `set!` to replace a value
+  and drop the old one. A variable made with `uninit` is not read, nor
+  dropped, until it is given one.
   It is storage for as long as its `let` lasts. After that its room in the frame
   is another such variable's, so a pointer to it must not be kept.
 - `(mut x)` and `(ref x)` lend x without giving it up, so they can't fill a
@@ -2147,6 +2150,10 @@ Checkers run after type checking, so they can ask what the compiler decided:
 
 - `(primitive/type-of node)` is the inferred type, a `primitive/TypeAnswer`:
   `(TypeIs t)`, or `(TypeUnknown)` for a node the checker gave none.
+- `(primitive/code-dyn-coercion? node)` tells whether Coil implicitly converted
+  a pointer or borrow to a trait object at that node. `type-of` gives the
+  resulting trait object type in that case. A generic call that already
+  returns a trait object gives `false` for this query.
 - `(primitive/code-decl call)` is exactly which definition or impl method a call
   resolved to, even among same-named functions in several modules, a
   `primitive/DeclAnswer`: `(Declared MODULE KIND NAME SIGNATURE)` with a

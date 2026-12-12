@@ -239,6 +239,11 @@ finish: F-0 mt_drops_target.Res-0
 boom:
 arm:
 part: mt_drops_target.Two-1
+partial: mt_drops_target.Two-0
+take-two: mt_drops_target.Two-2
+either-way: mt_drops_target.Two-2
+skipped: mt_drops_target.Two-0
+refill: mt_drops_target.Res-0
 some: mt_drops_target.Res-0
 pair-drops: mt_drops_target.Res-0
 pair-keeps:
