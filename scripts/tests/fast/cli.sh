@@ -2458,11 +2458,25 @@ EOF
   fi
   cat > "$T/ubsan.coil" <<'EOF'
 (module ubsan-overflow)
+(import "coil.hashmap" :as map)
+(defstruct Point [(x i64) (y i64)])
+(derive Hash Point)
+(defsum Token (End) (Lit [(v i64)]))
+(derive Hash Token)
 (defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
-  (coil.primitive/iadd 9223372036854775807 (cast i64 argc)))
+  (if (= argc 1)
+      (do (println "{} {} {} {} {} {}"
+                   (hash "a") (hash (String::sub "0123456789abcdef" 1 14))
+                   (hash (: "abc" (slice u8))) (map/key-hash 42)
+                   (hash (Point :x 3 :y 4)) (hash (Lit 42)))
+          0)
+      (coil.primitive/iadd 9223372036854775807 (cast i64 argc))))
 EOF
   if build "$T/ubsan.coil" "$T/ubsan" --sanitize=undefined -O1; then
-    expect_out 'undefined behavior: signed integer overflow' "--sanitize=undefined reports a signed overflow" "$T/ubsan"
+    # Only the byte-slice hash is part of a persistent format.
+    expect_rc_out 0 '^(-?[0-9]+ ){2}-1792535898324117685( -?[0-9]+){3}$' \
+      "--sanitize=undefined permits modular arithmetic in standard and derived hashes" "$T/ubsan"
+    expect_crash_or_fail 'undefined behavior: signed integer overflow' "--sanitize=undefined reports a signed overflow" "$T/ubsan" overflow
   fi
   expect_rc_out 1 'requires the LLVM backend' "a sanitizer with --backend native is rejected" \
     "$COIL" build "$T/seven.coil" -o "$T/san-arm64" --sanitize=address --backend native
