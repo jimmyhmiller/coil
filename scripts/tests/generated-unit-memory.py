@@ -33,7 +33,7 @@ def provider_source(units: int) -> str:
         f'(let [a (meta/expansion-allocator)] (for [i 0 {units}] '
         '(let [name (format a "generated.memory.unit{}" i) '
         'symbol (format a "value{}" i) declaration (format a "(module {}) " name) '
-        'exported (format a "{}(extern {} :cc (coil.cc.C) [] (-> i64)) (export {})" declaration symbol symbol) '
+        'exported (format a "{}(extern {} :cc (coil.cc.NativeCc/C) [] (-> i64)) (export {})" declaration symbol symbol) '
         'body (format a "{}(defn {} [] (-> i64) {})" declaration symbol i)] '
         '(meta/generated-unit! name exported body)) 0)) '
         + f" (p/code-read {json.dumps(facade)} context)) "

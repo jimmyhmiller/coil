@@ -207,10 +207,10 @@ def main():
              '(module backend.stogir-frame-split)',
              '(import "coil.primitive" :as primitive)',
              '(import "coil.cc" :as cc)',
-             '(extern exit :cc (cc/C) [i32] (-> never))',
+             '(extern exit :cc (cc/NativeCc/C) [i32] (-> never))',
              '',
              ';; add x0, x0, #7; movz x1..x17; fmov d0..d7, d16..d31 from x1; cmp x1, #1; ret',
-             '(defn clob :cc (cc/C) [(x i64)] (-> i64)',
+             '(defn clob :cc (cc/NativeCc/C) [(x i64)] (-> i64)',
              '  (primitive/machine-code (Aarch64) %s))' % clobber_bytes(), '']
     for k, body in enumerate(bodies):
         lines.append('(defn f%d :inline (Never) [(a i64) (b i64) (c i64) (d i64)] (-> i64)' % k)

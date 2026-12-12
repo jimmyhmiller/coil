@@ -51,7 +51,7 @@ through module scope:
 | Kind | Example | Notes |
 |---|---|---|
 | Functions | `app.helper` | `main` is never renamed (the entry point) |
-| Structs / sums | `app.Point`, `app.Some` | variant constructors too |
+| Structs / sums | `app.Point`, `app.Option` | a variant is its sum's: `app.Option/Some` |
 | **Macros** | `coil.control.when` | a bare `(when …)` expands only if `when` is a macro visible here |
 | **Trait names** | `coil.core.Eq`, `app.Show` | you can define your own `Eq` without colliding |
 | **Trait methods** | `=`, `show` | name→all declaring traits; a call picks the one in scope |
@@ -69,8 +69,17 @@ In order:
 3. A **`:use`d** module's *exported* name → `target.name`.
 4. **`coil.core`** — the lowest-precedence tier, referred by every module implicitly →
    `coil.core.name`.
-5. Otherwise: for a **call**, a hard "undefined function" error (see gating below);
+5. A **variant** of a sum in scope (one M defines, `:use`s or gets from core), when
+   exactly one such sum has a variant of that name; more than one is an error that
+   asks for `Sum/name`. Where the place expects a sum (an argument of that type, a
+   `match` arm, `:cc`, `:inline`, …), that sum's variant comes first of all.
+6. Otherwise: for a **call**, a hard "undefined function" error (see gating below);
    for other positions, left bare for a later pass.
+
+A variant is never a name of its module: it is `Sum/Variant`, the sum spelled as
+any type is (`Option/Some`, `io/IoError/Errno`, `coil.core.Option/Some`). So
+`:use [Some]` and `(export Some)` are errors (name the sum), and two sums of a
+module may share a variant name.
 
 Steps 3 and 4 both go through one predicate, `use-refers` in `src/compiler/frontend/loader.coil`,
 which is where `:use`/`:exclude`/`:rename` are interpreted. Core sits at step 4 rather

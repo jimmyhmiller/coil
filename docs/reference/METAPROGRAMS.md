@@ -348,11 +348,11 @@ New API this project added (all shipped):
 - **Phase selection.** The two-item registrations keep their semantic behavior: they
   run after expansion and have access to the checked model. A phase is a value of
   `coil.phase.Phase`, written under `(import "coil.phase" :as phase)`. Add
-  `:phase (phase/BeforeExpand)` to run on the loaded surface syntax instead:
-  `(checker raw-depth :phase (phase/BeforeExpand))` or `(transform surface-pass :phase
-  (phase/BeforeExpand))`. Syntax transforms
+  `:phase (phase/Phase/BeforeExpand)` to run on the loaded surface syntax instead:
+  `(checker raw-depth :phase (phase/Phase/BeforeExpand))` or `(transform surface-pass :phase
+  (phase/Phase/BeforeExpand))`. Syntax transforms
   reach a fixpoint before syntax checkers run; their output then undergoes normal macro
-  expansion. A transform may instead use `(transform lower :phase (phase/AfterExpand))` to
+  expansion. A transform may instead use `(transform lower :phase (phase/Phase/AfterExpand))` to
   see the result of ordinary macro expansion exactly once, before resolution and
   typechecking. Its output goes directly into the semantic pipeline and is not expanded
   again, so it must not rely on newly emitted macro calls. Semantic reflection is empty
@@ -363,10 +363,10 @@ New API this project added (all shipped):
   toolchain's library state, where the library is compiled already, and those
   modules are not there to hand over: a registration that reads every module makes
   the compile start again from source, so it sees them. One that reads and changes
-  only the program's own modules says so with `:modules (phase/OwnModules)`, a
-  `coil.phase.Modules` value (the default is `(phase/AllModules)`), and runs on the
+  only the program's own modules says so with `:modules (phase/Modules/OwnModules)`, a
+  `coil.phase.Modules` value (the default is `(phase/Modules/AllModules)`), and runs on the
   state, handed the program's modules alone: `(transform add-test-main :phase
-  (phase/AfterExpand) :modules (phase/OwnModules))`. The promise is the
+  (phase/Phase/AfterExpand) :modules (phase/Modules/OwnModules))`. The promise is the
   registration's to keep; a transform that rewrites library code must not make it.
 - **`(primitive/binding-of NODE)` → the local-binding identity** a reference resolves to (an
   i64; 0 = a global const/function), recorded by the type-checker per reference.
@@ -425,7 +425,7 @@ New API this project added (all shipped):
 - **`(primitive/model-status)` → a `primitive/ModelStatus`**: `(ModelComplete)`,
   `(ModelPartial)` or `(NoModel)` — whether the model the transform is reading is of
   a program that fully checks, one that partly checks, or no model at all. A
-  transform that must only see valid programs matches `primitive/ModelComplete`.
+  transform that must only see valid programs matches `primitive/ModelStatus/ModelComplete`.
 - **`(primitive/check-error NODE)` → a `primitive/CheckOutcome`**: `(FailsAt MESSAGE)`
   with the checker's message, a string, for the error located exactly at NODE in a
   partial model, or `(ChecksClean)`. A dialect transform uses it to find the

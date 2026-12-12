@@ -288,7 +288,7 @@ esac
 # A compile builds on the toolchain's library state, which holds the standard
 # library compiled. A transform reading every module is still handed the library's:
 # the compile starts again from source, and sees what one without the state sees.
-# One registered `:modules (phase/OwnModules)` runs on the state, handed the
+# One registered `:modules (phase/Modules/OwnModules)` runs on the state, handed the
 # program's modules alone.
 mkdir -p "$WORK/count"
 count_transform() {
@@ -301,7 +301,7 @@ on=$("$COIL" check "$WORK/count/counted.coil" 2>&1 | grep -m1 "transform saw")
 off=$(COIL_LIBRARY_STATE=0 "$COIL" check "$WORK/count/counted.coil" 2>&1 | grep -m1 "transform saw")
 if [ -n "$on" ] && [ "$on" = "$off" ]; then ok "a transform reading every module is handed the library's on the library state too"
 else bad "a transform reading every module is handed the library's on the library state too" "with the state: $on; without: $off"; fi
-count_transform " :modules (phase/OwnModules)"
+count_transform " :modules (phase/Modules/OwnModules)"
 own=$("$COIL" check "$WORK/count/counted.coil" 2>&1 | grep -m1 "transform saw")
 own_n=${own//[^0-9]/}; off_n=${off//[^0-9]/}
 if [ -n "$own_n" ] && [ -n "$off_n" ] && [ "$own_n" -lt "$off_n" ]; then
