@@ -231,6 +231,14 @@ expect_stdout "checker: the drops elaboration inserts, by form and by name, a ge
 eat: mt_drops_target.Res-0
 toss: T-0
 keep:
+unpack: mt_drops_target.Packet-1
+tag-of: mt_drops_target.Packet-0
+overwrite: T-0
+overwrite-copy:
+replace-item:
+fill:
+refill-live: unknown
+refill-moved:
 unwrap:
 lent: unknown
 choose: T-0 T-0
