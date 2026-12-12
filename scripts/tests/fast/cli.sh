@@ -2469,6 +2469,8 @@ EOF
                    (hash "a") (hash (String::sub "0123456789abcdef" 1 14))
                    (hash (: "abc" (slice u8))) (map/key-hash 42)
                    (hash (Point :x 3 :y 4)) (hash (Lit 42)))
+          (println "{} {}" (: -9223372036854775808 i64)
+                           (: -170141183460469231731687303715884105728 i128))
           0)
       (coil.primitive/iadd 9223372036854775807 (cast i64 argc))))
 EOF
@@ -2476,6 +2478,8 @@ EOF
     # Only the byte-slice hash is part of a persistent format.
     expect_rc_out 0 '^(-?[0-9]+ ){2}-1792535898324117685( -?[0-9]+){3}$' \
       "--sanitize=undefined permits modular arithmetic in standard and derived hashes" "$T/ubsan"
+    expect_rc_out 0 '^-9223372036854775808 -170141183460469231731687303715884105728$' \
+      "--sanitize=undefined formats minimum signed integers" "$T/ubsan"
     expect_crash_or_fail 'undefined behavior: signed integer overflow' "--sanitize=undefined reports a signed overflow" "$T/ubsan" overflow
   fi
   expect_rc_out 1 'requires the LLVM backend' "a sanitizer with --backend native is rejected" \
