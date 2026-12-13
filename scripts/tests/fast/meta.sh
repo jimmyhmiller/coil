@@ -256,7 +256,10 @@ some: mt_drops_target.Res-0
 pair-drops: mt_drops_target.Res-0
 pair-keeps:
 impl: mt_drops_target.Res-0 mt_drops_target.pair-Holder-0
+unused:
 main: mt_drops_target.Res-0 mt_drops_target.Res-0 mt_drops_target.Res-0
+hoisted\$0: T-0
+hoisted\$1: U-0
 by-name: mt_drops_target.Two-1
 nowhere: unknown
 impls: Drop Feed Counts
