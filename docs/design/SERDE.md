@@ -508,7 +508,7 @@ test restructure of 2026-10-12; the variant-reflection harness step went then.
 
 (defn version-of [(a (dyn Allocator)) (src (slice u8))] (-> i64)
   (match (from-json [JVal] a src)          ; any valid JSON decodes
-    (Ok [v] (match (jv-get v "version") (JNum [n] n) (_ -1)))
+    (Ok [v] (match (get v "version") (JNum [n] n) (_ -1)))
     (Err [_] -1)))
 ```
 

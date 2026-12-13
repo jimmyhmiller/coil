@@ -1924,7 +1924,7 @@ v-2
   is an error there: an import passes a name on only with `:reexport`.
 - An unknown name that a module you could import defines and exports gets a
   hint naming that module and the import to add, such as
-  `(import "coil.prop.stateful" :use [sm-new])`, or the alias to write it
+  `(import "coil.prop.stateful" :use [StateMachine])`, or the alias to write it
   through when the module is imported without `:use` naming it.
 
 Two modules may declare the same C `extern`. A C symbol is global to the linker,

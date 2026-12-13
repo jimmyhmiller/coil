@@ -721,7 +721,7 @@ it turns out not to need one, because two pieces already exist:
    -fsanitize-coverage=trace-pc-guard -O1 - -o fuzz-bin`, entirely outside the
    compiler. Verified: instrumented, linked, ran.
 2. **The SanitizerCoverage callbacks can be written in Coil.** `(export-c
-   [cov-guard :as "__sanitizer_cov_trace_pc_guard"])` and its `_init` sibling are
+   [guard :as "__sanitizer_cov_trace_pc_guard"])` and its `_init` sibling are
    ordinary Coil functions over a `primitive/alloc-static` bitmap. That means an ORDINARY
    build still links — the symbols exist, nothing calls them, coverage queries
    return zero — and only the instrumented build has real edges. No C file, no
@@ -1142,7 +1142,7 @@ Example: `src/examples/property-testing.coil`. Benchmarks:
 - **Recursive generators bound depth as well as fuel.** Fuel bounds how many
   recursive nodes a value has; a linear chain of N nodes spends N fuel and
   recurses N native frames, so a large size budget overflows the C stack long
-  before it runs out of fuel. `src-depth` exists so a generator can treat "too
+  before it runs out of fuel. `depth` exists so a generator can treat "too
   deep" as "out of fuel".
 - **The `Deserialize`→`Arbitrary` bridge (§4.4) is not built.** The reflection
   path covers the derive case; the bridge's real payoff was corpus interop, which
@@ -1175,7 +1175,7 @@ round-trip property, shrunk to exactly `n = i64::MIN`, and fixed by printing the
 magnitude through the unsigned path. That is the whole argument for this system
 in one bug. Write-up: `tests/prop/FOUND_BUGS.md`.
 
-**In this system itself.** `source-new` handed its caller's `Allocator` to
+**In this system itself.** `Source::new` handed its caller's `Allocator` to
 `arena-over-buffer`, which rewrites the struct it is given rather than building a
 new one — so the Source's per-case arena and the process-wide malloc allocator
 were the same three words. The tape, replay buffer and span table were then

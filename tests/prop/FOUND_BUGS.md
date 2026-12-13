@@ -67,8 +67,8 @@ bytes: `-0`.
 
 Both serde backends route integers through `print-i`:
 
-- `src/stdlib/serde_json.coil:109` — `(js-io (print-i (load (field s w)) v))`
-- `src/stdlib/serde_sexp.coil:105` — `(sx-io (print-i (load (field s w)) v))`
+- `src/stdlib/serde_json.coil:109` — `(io (print-i (load (field s w)) v))`
+- `src/stdlib/serde_sexp.coil:105` — `(io (print-i (load (field s w)) v))`
 
 so the display bug becomes an encoding bug.
 
