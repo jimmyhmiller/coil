@@ -30,9 +30,10 @@ RUN_DIR=$(mktemp -d /tmp/coil-emit-linux-ir.XXXXXX)
 cleanup() { rm -rf "$RUN_DIR"; }
 trap cleanup EXIT
 
-read -r -a LINK <<<"$(scripts/compiler/llvm-link-flags.sh dynamic)"
-python3 scripts/compiler/stage0.py "$STAGE0" build src/compiler/main.coil -o "$RUN_DIR/coil-emitter" --release "${LINK[@]}"
-"$RUN_DIR/coil-emitter" emit-ir src/compiler/main.coil --target x86_64-unknown-linux-gnu > "$RUN_DIR/coil-linux.ll"
+# The compiler is the package src/compiler; its Coil.toml links libLLVM through
+# llvm-link.sh, which takes LLVM_CONFIG. Built and emitted as rebootstrap.sh builds it.
+(cd src/compiler && "$STAGE0" build . --release -o "$RUN_DIR/coil-emitter" --quiet)
+(cd src/compiler && "$RUN_DIR/coil-emitter" emit-ir . --target x86_64-unknown-linux-gnu) > "$RUN_DIR/coil-linux.ll"
 "$LLVM_BINDIR/llvm-as" "$RUN_DIR/coil-linux.ll" -o /dev/null \
   || { echo "emit-linux-ir: LLVM $("$LLVM_CONFIG" --version) cannot parse the emitted IR" >&2; exit 1; }
 "$LLVM_BINDIR/clang" --target=x86_64-unknown-linux-gnu -c "$RUN_DIR/coil-linux.ll" -o "$RUN_DIR/coil-linux.o"

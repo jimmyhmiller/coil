@@ -5,14 +5,14 @@ LLVM IR of the Coil self-hosted compiler (and two smoke-test programs) for
 Linux toolchain: the normal path is the committed ELF seed
 (`bootstrap/seeds/native/coil-seed-linux-x86_64`) via `python3 scripts/dev.py build linux`; if that
 seed's libLLVM (21) doesn't match your system, rebuild a stage0 from this IR against
-your installed libLLVM. The current artifact declares 235 LLVM C-API symbols and is
+your installed libLLVM. The current artifact declares 65 LLVM C-API symbols and is
 verified with LLVM 21; check parser and C-API compatibility before using another major.
 
 ## Artifacts (xz-compressed textual IR)
 
 | file | program | notes |
 |------|---------|-------|
-| `coil-linux.ll.xz` | the compiler (`src/compiler/main.coil`) | links with NO extra shims |
+| `coil-linux.ll.xz` | the compiler (the package `src/compiler`) | links with NO extra shims |
 | `fib-linux.ll.xz`  | `src/examples/fib.coil` (exit code 55) | libc-only smoke test |
 | `io-linux.ll.xz`   | `src/examples/io.coil` (prints `answer=42`) | strings + write(2) smoke test |
 
@@ -41,19 +41,21 @@ stage1, and needs cmake as well as a C compiler.
 Regenerate with `scripts/compiler/emit-linux-ir.sh` from a clean, committed tree.
 It builds a compiler linked against the Linux CI's LLVM major (LLVM 21, via
 `LLVM_CONFIG`; Homebrew's `llvm@21` on macOS), emits
-`coil emit-ir src/compiler/main.coil --target x86_64-unknown-linux-gnu` with it,
+`coil emit-ir . --target x86_64-unknown-linux-gnu` in `src/compiler` with it,
 and refuses to write the artifact unless that same LLVM's `llvm-as` parses the text
 and its clang compiles it for x86_64-linux. The printing LLVM must match the parsing
 one: an IR written by LLVM 22 carries `nocreateundeforpoison` on intrinsic
 declarations, which LLVM 21 rejects as an "unterminated attribute group", and that is
 exactly how the Linux CI job's IR fallback broke after the seeds went stale.
 
-Current artifact: emitted at commit `a0b22467` (2026-11-28) by a compiler built from
-that commit and linked against LLVM 21.1.8 (Homebrew `llvm@21` on macOS arm64);
-parsed by LLVM 21 `llvm-as` and compiled by LLVM 21 clang for
-x86_64-unknown-linux-gnu. It was refreshed while the x86_64 host was unreachable,
-so the ELF seeds still name `9bd4719b` and cannot compile this tree: the Linux CI
-job links this IR and runs it as its stage0, which is its first test on Linux.
+Current artifact: emitted at commit `7e55e7eb8` (2026-12-13; the source of
+`6acfcc293`) by a compiler built from that commit and linked against LLVM 21.1.8
+(Homebrew `llvm@21` on macOS arm64); parsed by LLVM 21 `llvm-as` and compiled by
+LLVM 21 clang for x86_64-unknown-linux-gnu. It is the stage0 the Linux ELF seed was
+refreshed from (`scripts/compiler/build-linux-ir-stage0.sh`, then
+`STAGE0=… scripts/compiler/refresh-seed.sh` on the x86_64 host): from e4a7da193 the
+compiler's own metaprograms write variants named by their sums, which no earlier
+compiler accepts, so no older Linux binary could build the tree.
 
 ## Rebuilding a stage0 from this IR
 
@@ -81,21 +83,21 @@ spelling; pre-21 parsers want `nocapture`. The sed is semantically inert.
 
 ## External link surface
 
-libLLVM (C API), bundled libcurl/mbedTLS, and libc/libm/libpthread/libdl. **No referenced Darwin-only symbols** — the historical
+libLLVM (C API) and libc/libm/libpthread/libdl. **No referenced Darwin-only symbols** — the historical
 `dispatch_semaphore_*` (now pthread mutex+condvar in `metaengine.coil`) and
 `sys_icache_invalidate` (now resolved via `dlsym` at runtime in `jit.coil`, null and
 skipped on ELF hosts) are gone from the link surface.
 
-Re-checked on this emission: 364 unique `declare`s, including 235 LLVM C-API symbols.
-The non-LLVM surface is bundled curl plus libc/libm/pthread/dl — `_exit abort access
-atexit atoi calloc ceil ceilf chdir clock_gettime close
-closedir creat dladdr dlclose dlerror dlopen dlsym dprintf dup2 execvp exit fabs fclose fcntl fflush floor
-floorf fma fmaf fmod fmodf fopen fork free ftruncate fwrite getcwd getpagesize getenv getpid getppid gettid isatty
-kill malloc memchr memcmp memcpy memmove memset mkdir mkdtemp mkstemp mmap mprotect
-munmap nanosleep open opendir pipe poll posix_memalign posix_spawnp pow printf pthread_*
-putchar puts qsort read readdir realloc realpath remove rename rmdir setenv setpgid snprintf
-sqrt sqrtf strcmp strlen strtod strtol system trunc truncf unlink unsetenv waitpid write`,
-plus the `curl_easy_*`, `curl_multi_*`, and `curl_slist_*` API used by `coil update`.
+Re-checked on this emission: 172 unique `declare`s, including 65 LLVM C-API symbols
+and 18 LLVM intrinsics.
+The non-LLVM surface is libc/libm/pthread/dl (it declares no curl symbol) — `__clear_cache
+__cxa_atexit _exit abort access backtrace backtrace_symbols_fd calloc clock_gettime close
+closedir dl_iterate_phdr dladdr dlclose dlerror dlopen dlsym dup dup2 execvp exit fclose
+fileno fopen fork fread free getcwd getenv getpagesize getpid getrusage lseek madvise
+mallinfo2 malloc memcmp memcpy memmem memset mkdir mmap mprotect munmap nanosleep open
+opendir pipe poll posix_memalign qsort raise read readdir readlink realloc realpath rename
+rmdir sched_getaffinity sched_yield sigaction sigaltstack sigemptyset signal sigprocmask
+strerror strlen strtod sysconf system uname unlink waitpid write pthread_*`.
 Worth re-running that scan after any
 cross-emission, since a Darwin-only extern creeping back in is invisible on the emitting
 host and only shows up as a link failure on the target.
