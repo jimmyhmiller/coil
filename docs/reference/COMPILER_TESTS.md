@@ -180,9 +180,10 @@ on the native backend. The rest of COMPREHENSIVE runs locally.
 
 - `scripts/tests/pipeline-differential.py REFERENCE CANDIDATE` compares
   `dump-checked` and `dump-mono` over the compiler, the examples, the corpus,
-  the diagnostic inputs and the stdlib suites. Use it when a change to expansion,
-  resolution or checking must not change meaning; anything but `0 differ` is a
-  behaviour change to explain.
+  the diagnostic inputs and the stdlib suites. Both compiler binaries read
+  the same checkout's manifests and stdlib, so library-only changes are
+  invisible here. Use it to compare compiler changes to expansion, resolution
+  or checking. Anything but `0 differ` is a behaviour change to explain.
 - `scripts/tests/fuzz_targets.py` runs fuzz campaigns (`tests/fuzz`); they are
   local only.
 - `scripts/native-backend/` holds the native backend's development tools: the

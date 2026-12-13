@@ -8,6 +8,9 @@ commit before the change:
 
     python3 scripts/tests/pipeline-differential.py REFERENCE CANDIDATE [--jobs N]
 
+Both compilers see this checkout's stdlib and manifests. This isolates changes
+to the compiler. A change in the library alone is invisible to the comparison.
+
 The corpus is deterministic: the compiler itself, then every file in
 src/examples, the runtime corpus (tests/corpus), the diagnostic inputs
 (tests/diag) and the stdlib suites (tests/stdlib), in sorted order. Both dumps
@@ -32,12 +35,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "compiler"))
-import stage0  # noqa: E402
+import project_config  # noqa: E402
 DUMPS = ("dump-checked", "dump-mono")
-COMPILER = ROOT / "src/compiler/main.coil"
+PACKAGE = ROOT / "src/compiler"
+COMPILER = PACKAGE / tomllib.loads((PACKAGE / "Coil.toml").read_text())["package"]["entry"]
 
 
 def corpus():
@@ -46,16 +51,6 @@ def corpus():
                     "tests/stdlib/*.coil"):
         files.extend(sorted(ROOT.glob(pattern)))
     return files
-
-
-def project_graph():
-    """The source graph scripts/compiler/stage0.py builds the compiler with (its
-    sources, the library, and the native backend with its readers), so a
-    reference compiler whose bundled manifest predates a new compiler module
-    still finds it; and the rest of the tree, for the corpus."""
-    environment, uses = stage0.project_graph()
-    roots = [environment["COIL_NAMESPACE_ROOTS"], *(str(ROOT / r) for r in ("src", "tests", "scripts"))]
-    return {**environment, "COIL_NAMESPACE_ROOTS": ":".join(roots)}, uses
 
 
 def failure_report(result):
@@ -73,9 +68,9 @@ def failure_report(result):
 
 
 def dump(compiler, command, path):
-    graph, uses = project_graph()
-    env = {**os.environ, **graph, "COIL_STRICT_BUNDLE": "0"}
-    result = subprocess.run([str(compiler), command, str(path), *uses], cwd=ROOT, env=env,
+    # Let Coil read the input's own manifest. The compiler package has
+    # different readers and source roots from the enclosing workspace.
+    result = subprocess.run([str(compiler), command, str(path)], cwd=ROOT,
                             capture_output=True, timeout=900)
     if result.returncode not in (0, 1):
         raise RuntimeError(
@@ -84,7 +79,8 @@ def dump(compiler, command, path):
     # Two compilers that both fail to load the compiler agree on nothing but the
     # failure; the comparison the corpus leads with would never run. A dump that
     # exits 0 while reporting an error is no program either.
-    if path == COMPILER and (result.returncode != 0 or re.search(rb"(^|\n)error: ", result.stderr)):
+    if path == COMPILER and (result.returncode != 0 or not result.stdout.strip()
+                             or re.search(rb"(^|\n)error: ", result.stderr)):
         raise RuntimeError(
             f"{compiler} {command} {path}: the compiler does not check\n"
             + failure_report(result))
@@ -165,13 +161,10 @@ def pair_with_checkout(prefix, compiler):
     check.
     """
     bindir = prefix / "bin"
-    library = prefix / "lib/coil"
+    # PREFIX is below ROOT/build. Use the checkout layout a candidate
+    # finds there. Symlinking the compiler package here would expose each
+    # of its reader namespaces twice, under two paths.
     bindir.mkdir(parents=True)
-    library.mkdir(parents=True)
-    (library / "stdlib").symlink_to(ROOT / "src/stdlib", target_is_directory=True)
-    (library / "compiler").symlink_to(ROOT / "src/compiler", target_is_directory=True)
-    (library / "native-backend").symlink_to(ROOT / "src/native-backend", target_is_directory=True)
-    (library / "prelude.coil").symlink_to(ROOT / "src/compiler/prelude.coil")
     native = ROOT / "build/bin/native"
     if native.is_dir():
         (bindir / "native").symlink_to(native, target_is_directory=True)
@@ -187,6 +180,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) // 2))
     parser.add_argument("--output-dir", type=Path, help="preserve both raw dumps for every mismatch")
     args = parser.parse_args()
+    project_config.clear()
     reference = Path(args.reference).resolve()
     candidate = Path(args.candidate).resolve()
     files = corpus()
