@@ -2022,6 +2022,10 @@ again
 
 - Macros are hygienic. The template's `tmp` is not the caller's `tmp`: names
   resolve where they were written.
+- `'x` (quote) is plain data, as in Clojure: a quoted name has no scope of its
+  own. Spliced into code it binds by its spelling where it lands, so
+  `` `(let [~'it ~v] ~@body) `` binds an `it` the caller's body can use. Use
+  quasiquote for a name that should mean what it means where the macro is written.
 - `& (body Code)` collects the remaining arguments as one Code list.
 - `Code` is an immutable collection: `(len form)`, `(get form i)` and
   `(for child form …)` walk it, and iterator consumers such as `any?` and `reduce`

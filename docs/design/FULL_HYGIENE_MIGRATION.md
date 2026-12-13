@@ -478,6 +478,15 @@ Pinned by `tests/compiler/hygiene/quote_identity.coil` (one quoted identifier
 reused, caller left alone, exits 42) and `quote_capture.coil` (two independent
 evaluations must not connect), on both engines.
 
+**Reversed (2026-12-13):** `'name` is data again, as Clojure's quote is: a quoted
+form is copied as written, its names given no scope and no home module
+(`meta.loom: host_meta_quote`). A quoted name in generated code binds by its
+spelling where it lands, so `~'it` is a deliberate capture, and two `'name`s
+connect. Quasiquote keeps the hygiene this section describes; a name that must not
+capture is written in a template or made with `fresh-identifier`. The hygiene
+tests pin the new contract (`tests/meta/hygiene_identity.coil`: an anaphoric
+`~'it`; `hygiene_capture.coil` keeps the two template captures).
+
 ## `name#` was not needed
 
 The plan proposed `name#` as sugar for a fresh identifier local to one template.

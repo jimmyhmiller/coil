@@ -7,10 +7,11 @@
 #     declaration records of method calls on generic and plain types, the
 #     dependency facts of a function and of a type and a field, and the
 #     diagnostics for a wrong input count or a target that does not exist;
-#   * hygiene in both directions: identifiers that must connect (quote, a shared
-#     fresh identifier, an alias-qualified template name, a semantic transform's
-#     own binder, the trait a `derive` names, a reflected type) and ones that
-#     must not (three captures reported in one run, a module's own trait named
+#   * hygiene in both directions: identifiers that must connect (a quoted name,
+#     by its spelling, a shared fresh identifier, an alias-qualified template
+#     name, a semantic transform's own binder, the trait a `derive` names, a
+#     reflected type) and ones that must not (two template captures reported in
+#     one run, a module's own trait named
 #     like core's, a reflected type of a module not imported),
 #     plus a checker suggestion whose replacement must not capture once it is
 #     flattened into source text;
@@ -151,9 +152,9 @@ expect "hygiene: a reflected type of a module not imported is not in scope" 1 \
 out=$("$COIL" check $M/hygiene_capture.coil 2>&1); rc=$?
 case "$rc|$out" in
   *'$scope'*|*'$datum'*) bad "hygiene: captures report no internal scope key" "$out" ;;
-  "1|"*"unbound variable 'state'"*"unbound variable 'hidden'"*"unbound variable 'total'"*"3 errors"*)
-    ok "hygiene: three captures, each reported, in one run" ;;
-  *) bad "hygiene: three captures, each reported, in one run" "exit $rc: $out" ;;
+  "1|"*"unbound variable 'state'"*"unbound variable 'total'"*"2 errors"*)
+    ok "hygiene: two captures, each reported, in one run" ;;
+  *) bad "hygiene: two captures, each reported, in one run" "exit $rc: $out" ;;
 esac
 
 # A suggestion's replacement is flattened into the author's file, where scope no
