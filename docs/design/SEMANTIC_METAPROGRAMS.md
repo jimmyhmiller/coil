@@ -269,7 +269,7 @@ rebootstrap fixpoint, in the established style.
 
 - **S0 — node identity — ✅ SHIPPED.** A non-dumped `node-id : i64` on `Sexp` and `Expr`,
   assigned by a monotonic counter (`ast.coil` `next-node-id`) in the central constructors
-  `mk-sexp`/`mk-sexp-src` (every node — source-read and macro-generated — gets a unique
+  `Sexp::new`/`Sexp::like` (every node — source-read and macro-generated — gets a unique
   id); `parse-expr` copies `Sexp.node-id` → `Expr.node-id` (`mk-expr-node-id`; synthesized exprs get
   `-1`). The canonical dumpers emit only the span, never `node-id`, so the oracle stays
   byte-exact; assignment is deterministic, so the rebootstrap fixpoint holds. **`type-of`
