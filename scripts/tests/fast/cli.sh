@@ -2643,7 +2643,7 @@ EOF
     (match (load (deep-copy r a)) (Link [_] 0) (End [] 1))))
 EOF
   build "$T/ring.coil" "$T/ring" --debug-checks \
-    && expect_crash 'persist-clone: a pointer reaches itself' "--debug-checks stops a deep copy at a cycle" "$T/ring"
+    && expect_crash 'deep-copy: a pointer reaches itself' "--debug-checks stops a deep copy at a cycle" "$T/ring"
   # Off, the checks are not compiled in: the subslice keeps its (wrong) length.
   if build "$T/dbg.coil" "$T/dbg-off"; then
     "$T/dbg-off" subslice >/dev/null 2>&1
