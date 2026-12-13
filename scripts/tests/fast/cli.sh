@@ -2640,7 +2640,7 @@ EOF
   (let [a (malloc-allocator)
         r (box! a Ring (End))]
     (store! r (Link r))
-    (match (load (persist-clone r a)) (Link [_] 0) (End [] 1))))
+    (match (load (deep-copy r a)) (Link [_] 0) (End [] 1))))
 EOF
   build "$T/ring.coil" "$T/ring" --debug-checks \
     && expect_crash 'persist-clone: a pointer reaches itself' "--debug-checks stops a deep copy at a cycle" "$T/ring"

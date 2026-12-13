@@ -64,18 +64,18 @@ runner.
 Every type stored in an `Env` derives `Persist`, a new derive alongside `Clone`,
 `Serialize` and `Deserialize`. For a type T it generates:
 
-- `persist-clone [(x (ref T)) (a (dyn Allocator))] (-> T)`: a deep copy into A;
+- `deep-copy [(x (ref T)) (a (dyn Allocator))] (-> T)`: a deep copy into A;
 - `Serialize` and `Deserialize` impls, through `coil.serde` (msgpack for saving),
   added in step 4 where saving needs them.
 
 What makes this the whole mechanism is how `Persist` treats fields:
 
-| Field type | Treated as | `persist-clone` |
+| Field type | Treated as | `deep-copy` |
 |---|---|---|
 | integers, floats, bool, enums | values | copied |
 | `(slice u8)`, `(slice T)` | owned by the record | new allocation in A, contents copied |
 | `(ptr T)` | an owned box | new T in A, deep-copied |
-| `ArrayList T`, `HashMap K V`, `Option T`, sums, structs | owned values | element-wise `persist-clone` |
+| `ArrayList T`, `HashMap K V`, `Option T`, sums, structs | owned values | element-wise `deep-copy` |
 | `(ptr i8)`, `dyn`, `fnptr`, `Rc`, `Arc`, allocators | **refused** | the derive is a compile error |
 
 So **the derive is the enforcement**: a persistent record cannot hold an opaque
@@ -92,7 +92,7 @@ qualified name or ID**, never by pointer. Coil's declarations already do this: a
 type names its struct, a call names its function. A shared subtree (for example,
 the same `Type` reached from two places) is simply duplicated by the copy. That is
 correct because types are values; interning them is a later optimization, not a
-requirement. A cycle would make `persist-clone` loop, so debug builds
+requirement. A cycle would make `deep-copy` loop, so debug builds
 (`--debug-checks`) keep a visited set and stop at the first repeat with the field
 path.
 
@@ -100,14 +100,14 @@ path.
 
 The `Env`'s tables only grow. A compile records each table's length when it
 starts. When the submission is accepted, the records it appended (in scratch) are
-`persist-clone`d into the `Env`'s memory, and the scratch arena is freed. Cost:
+`deep-copy`d into the `Env`'s memory, and the scratch arena is freed. Cost:
 proportional to what the submission declared, kilobytes and microseconds.
 
 - **Reject:** nothing was copied, so freeing scratch is the whole rollback.
 - **Redefinition:** `coil.repl`'s policy (a new `Var` value for a same-signature
   `defn`) appends a new record that shadows the old one. The compiler still never
   replaces code (AGENTS.md "Live code").
-- **Copy a session:** `persist-clone` of the whole `Env`.
+- **Copy a session:** `deep-copy` of the whole `Env`.
 - **Save and load:** derived `Serialize` / `Deserialize` of the whole `Env`. A save
   is tied to the toolchain that wrote it, keyed by the toolchain digest.
 
@@ -223,7 +223,7 @@ the same series (`refresh-seed.sh all` plus the Linux pair).
   arena and every resource except the executable images and interpreters its
   metaprograms were loaded as, which become the session's.
 - Envs live in pools. An `Env` built on another goes into its pool with
-  `persist-clone-sharing`, which reuses every record the base already has there,
+  `copy-sharing`, which reuses every record the base already has there,
   so an accept copies what is new plus the list buffers that changed. Once a pool
   is twice the size of its last full copy, the next `Env` is copied whole into a
   new pool and the old pool is freed with its last `Env`.
@@ -267,7 +267,7 @@ compaction grows 33 KB per submission, and the rest is the JIT's code.
 
 - Define `Env` as one struct holding the persistent fields of the table above,
   deriving `Persist`. Each table records its length when a compile starts.
-- Accept: `persist-clone` what the compile appended into the `Env`'s memory, then
+- Accept: `deep-copy` what the compile appended into the `Env`'s memory, then
   leave the unit (freeing its arena).
 - The next compile builds its working `LS`, `Program`, `AstUnitState` and semantic
   maps by copying headers whose contents point into the `Env`, never into another
@@ -344,7 +344,7 @@ Memory is named by whoever holds it, never inferred from resident size:
 - Sites: `COIL_MEMORY_SITES=NAME,…` (or `all`) charges each block to the stack
   that allocated it, and the report lists the `COIL_MEMORY_SITES_TOP` (8) largest; an arena observing an account (`ScratchArena::observe!`)
   charges every allocation it carves, exactly, through mark rewinds and resets.
-- `persist-footprint`: what a value owns by field path, from the Persist derive.
+- `footprint`: what a value owns by field path, from the Persist derive.
 - `coil repl`'s `:memory` prints the tree and the compiler state's footprint;
   under `COIL_TRACE` each accept counts every account (`memory.<name>`) and
   `memory.env.owned`, and `repl-growth.py` reports the slope of each and bounds
@@ -377,7 +377,7 @@ tables become persistent maps and vectors whose nodes live in the Env's pool. A
 compile's checker, loader and registries start as the Env's tables themselves (a
 header copy, O(1)) and register into them: an edit copies the path from the root
 to the changed node into the compile's arena and leaves the Env's nodes as they
-were. Lookups are one level. Accept is `persist-clone-sharing` of the compile's
+were. Lookups are one level. Accept is `copy-sharing` of the compile's
 tables into the pool, which copies exactly the nodes the compile made and shares
 the rest. The per-table append and copy code in `env.coil` goes with the
 fallbacks.
@@ -511,7 +511,7 @@ JIT suites, `build full`, nollvm and x64, and a measured line count:
   - Declarations: see D below.
   - The table diff between a compile's two views (the strict resolve and the
     macro context): it now looks only past the leaves the lists share
-    (`avec-shared-prefix`). The metaprogram view no longer re-adds its shim
+    (`shared-prefix`). The metaprogram view no longer re-adds its shim
     module's 38 names every compile.
   - Compile-time units: their positions are renumbered only when their sources
     moved.
@@ -560,7 +560,7 @@ JIT suites, `build full`, nollvm and x64, and a measured line count:
   by value, copying the leaf of the session's module copied 32 entries of ~500
   bytes. Taking the transaction's entry out of the table moves the names after
   it and pops (`AVec` has `pop!` now) instead of rebuilding the module's list.
-  A view's copy of a table it may add to is an `avec-edit`: a plain header copy
+  A view's copy of a table it may add to is an `edit`: a plain header copy
   shares the tag, as two handles on one transient do. Deleted: `ls-copy-imports`,
   `ls-copy-exports`, `env-loader-over`, `env-list-over`, `env-imports-over`,
   `env-exports-over`, `env-tail-onto!`. A one-line submission carves 41 KB of the
@@ -698,7 +698,7 @@ the path it replaces in the same series; no step leaves both.
 
 ## What this plan does not do
 
-- No snapshot, relocation or generated visitor. `persist-clone` is a derived
+- No snapshot, relocation or generated visitor. `deep-copy` is a derived
   function over a type, written once in the stdlib, like `Clone` and `Serialize`.
 - No change to the language's live-code policy: the compiler and JIT still never
   replace code; `coil.repl` stays the policy.

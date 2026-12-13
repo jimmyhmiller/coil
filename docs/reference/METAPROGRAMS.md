@@ -365,7 +365,7 @@ New API this project added (all shipped):
   the compile start again from source, so it sees them. One that reads and changes
   only the program's own modules says so with `:modules (phase/OwnModules)`, a
   `coil.phase.Modules` value (the default is `(phase/AllModules)`), and runs on the
-  state, handed the program's modules alone: `(transform tr-run :phase
+  state, handed the program's modules alone: `(transform add-test-main :phase
   (phase/AfterExpand) :modules (phase/OwnModules))`. The promise is the
   registration's to keep; a transform that rewrites library code must not make it.
 - **`(primitive/binding-of NODE)` → the local-binding identity** a reference resolves to (an
