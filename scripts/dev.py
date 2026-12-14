@@ -106,11 +106,18 @@ def build(args: argparse.Namespace) -> None:
 
     host = (sys.platform, platform.machine().lower())
     variant = args.variant
-    # The compiler links libLLVM for its LLVM backend (Coil.toml's
-    # [native-dependencies]): it has no build without LLVM, and its fixpoint is
-    # its native-backend object, on either host the native backend writes for.
+    # The compiler's fixpoint is its native-backend object, on either host the
+    # native backend writes for.
     if host not in (("darwin", "arm64"), ("linux", "x86_64")):
-        raise SystemExit(f"full bootstrap is unsupported on {host[0]}/{host[1]}")
+        raise SystemExit(f"{variant} bootstrap is unsupported on {host[0]}/{host[1]}")
+    # nollvm: the compiler built --jit=native, which links no LLVM, verified and
+    # left at build/bin/coil-nollvm (or --output); it is never installed.
+    if variant == "nollvm":
+        command = ["scripts/compiler/rebootstrap-nollvm.sh"]
+        if args.output:
+            command.append(args.output)
+        execute(*command)
+        return
     command = ["scripts/compiler/rebootstrap.sh"]
     if args.output:
         command.append(args.output)
@@ -647,7 +654,7 @@ def parser() -> argparse.ArgumentParser:
     commands = result.add_subparsers(dest="command", required=True)
 
     command = commands.add_parser("build", help="build a compiler candidate or rebuild and verify the compiler")
-    command.add_argument("variant", choices=("candidate", "full"), nargs="?", default="full")
+    command.add_argument("variant", choices=("candidate", "full", "nollvm"), nargs="?", default="full")
     command.add_argument("--output")
     command.add_argument(
         "--no-install",

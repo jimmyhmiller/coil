@@ -7,8 +7,8 @@
 #   llvm-link-flags.sh static    # link LLVM's component archives (fat, self-contained)
 #
 # There is a third build that needs none of this: scripts/compiler/rebootstrap-nollvm.sh
-# builds src/compiler/main_a64.coil, which has no LLVM backend at all and links
-# only libSystem. See the table in rebootstrap.sh.
+# builds the compiler --jit=native, which links no LLVM at all. See
+# docs/reference/BOOTSTRAP.md.
 #
 # DYNAMIC is the historical default and what the committed seed expects. The
 # resulting compiler carries a hard dependency on

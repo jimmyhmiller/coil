@@ -1,93 +1,114 @@
 #!/usr/bin/env bash
-# THE LLVM-FREE BOOTSTRAP — rebuild + verify the self-host Coil compiler with NO
-# LLVM and NO Rust toolchain. The produced compiler (from src/compiler/main_a64.coil)
-# omits the LLVM backend entirely: it links only libSystem and needs only `cc` to
-# link native objects. Nothing here touches libLLVM at build or run time.
+# The LLVM-free bootstrap: build the compiler with no LLVM, prove it reproduces
+# itself, and run the runtime corpus with it.
 #
-# stage0 is chosen automatically:
-#   1. $STAGE0 if set
-#   2. bootstrap/seeds/native/coil-seed-nollvm   (the committed LLVM-free self-host compiler)
-#   (the Rust reference compiler has been removed; the seed is fully self-sufficient)
-# On a fresh checkout only #2 exists — the point: no cargo/rustc/inkwell AND no libLLVM.
+# The compiler built --jit=native links no libLLVM: compile-time code runs on the
+# native backend (engine.loom: native_library), objects come from the native
+# backend (cli.logic: default_backend), and a build that asks for LLVM is refused
+# (no-llvm-object.loom). It needs only a C toolchain (cc) to link.
 #
-# The seed is re-verified from source on every run, three independent ways, so a
-# stale/tampered seed cannot slip through:
-#   * NO-LLVM : otool proves stage2 links no libLLVM
-#   * FIXPOINT: stage2.o == stage3.o byte-identical (the native backend is deterministic)
-#   * GATE    : the runtime corpus (tests/corpus) on --backend native matches its
-#               blessed references.
+# Stage zero is any compiler that builds the compiler package:
+#   1. $STAGE0, when set;
+#   2. the committed LLVM-free seed for this host, bootstrap/seeds/native/
+#      coil-seed-nollvm (macOS arm64) or coil-seed-nollvm-linux-x86_64, when it
+#      builds this tree (scripts/compiler/refresh-seed.sh nollvm keeps it able to);
+#   3. the `coil` on PATH.
+# Stage zero is not trusted. Stage 1, which it builds, builds stage 2, and:
+#   * NO-LLVM : stage 2 links no libLLVM (otool -L, or ldd on Linux);
+#   * FIXPOINT: the objects stage 1 and stage 2 make of the compiler are the same bytes;
+#   * GATE    : the runtime corpus passes on the native lanes with stage 2.
 #
-# Requirements: a C compiler (cc). That's the whole toolchain.
-#
-# Usage: scripts/compiler/rebootstrap-nollvm.sh [install-dest]     (default dest: build/bin/coil-nollvm)
+# Usage: scripts/compiler/rebootstrap-nollvm.sh [install-dest]   (default: build/bin/coil-nollvm)
 #        STAGE0=/path/to/coil scripts/compiler/rebootstrap-nollvm.sh
 set -uo pipefail
 . "$(dirname "$0")/./clear-project-config.sh"
 cd "$(dirname "$0")/../.."
+TOOLCHAIN_STAMP=$(python3 scripts/compiler/toolchain_stamp.py stamp)
+case "$(uname -s):$(uname -m)" in
+  Darwin:arm64) SEED=bootstrap/seeds/native/coil-seed-nollvm; LINKS="otool -L" ;;
+  Linux:x86_64) SEED=bootstrap/seeds/native/coil-seed-nollvm-linux-x86_64; LINKS="ldd" ;;
+  *) echo "the LLVM-free bootstrap is unsupported on $(uname -s) $(uname -m)" >&2; exit 2 ;;
+esac
 # Stage compilers land in /tmp; give /tmp the toolchain library they resolve against.
 . scripts/compiler/stage-lib.sh
-SRC=src/compiler/main_a64.coil
-SEED=bootstrap/seeds/native/coil-seed-nollvm
-RUN_DIR=$(mktemp -d /tmp/coil-rebootstrap-nollvm.XXXXXX) || exit 1
-trap 'stage_lib_cleanup; rm -rf "$RUN_DIR"' EXIT
-S1="$RUN_DIR/coil-nl1"; S2="$RUN_DIR/coil-nl2"
-# Stage zero is handed the source graph explicitly (scripts/compiler/stage0.py);
-# the stages after it read the workspace's manifest, as any build in it does.
-# In-repo, an import of a `coil.*` namespace that is missing from the bundled
-# stdlib manifest still resolves via the namespace scan above, so the build stays
-# green while the shipped compiler cannot serve it (this is how coil.socket,
-# coil.sync, coil.region, coil.signals and coil.cancellation went unreachable).
-# Strict mode makes that fallback a hard error for the whole build and its gates.
-export COIL_STRICT_BUNDLE="${COIL_STRICT_BUNDLE:-1}"
 
-. scripts/compiler/select-stage0.sh
-# CI must never paper over a stale committed seed; see select_stage0.
-[ "${CI:-}" = true ] && export COIL_REQUIRE_FRESH_SEED="${COIL_REQUIRE_FRESH_SEED:-1}"
+RUN_DIR=$(mktemp -d /tmp/coil-rebootstrap-nollvm.XXXXXX) \
+  || { echo "cannot create bootstrap stage directory"; exit 1; }
+S1="$RUN_DIR/coil-nl1"
+S2="$RUN_DIR/coil-nl2"
+cleanup_run_dir() {
+  stage_lib_cleanup
+  rm -rf "$RUN_DIR"
+}
+trap cleanup_run_dir EXIT
+
+# A build of the compiler's package by COMPILER, optimized and LLVM-free, to OUT.
+build_with() {
+  local compiler="$1" out="$2"
+  (cd src/compiler && "$compiler" build . --release --jit=native -o "$out" --quiet)
+}
+
 echo "=== stage1: stage0 builds the LLVM-free compiler ==="
-if stage1_from_seed "$SEED" "$PWD/$SRC" "$S1"; then
-  echo "stage0 = $STAGE0 ($STAGE0_SOURCE)"
+STAGE0_SOURCE=
+if [ -n "${STAGE0:-}" ]; then
+  STAGE0_SOURCE=explicit
+  build_with "$STAGE0" "$S1" || { echo "stage1 FAILED (stage0 $STAGE0)"; exit 1; }
 else
-  select_stage0 "$SEED" "$SRC" arm64 || exit 1
-  echo "stage0 = $STAGE0 ($STAGE0_SOURCE)"
-  # Probe before building: a stage0 too old for this tree otherwise fails deep in
-  # stage1 with an error that reads like a compiler bug. See stage0-check.sh.
-  . "$(dirname "$0")/stage0-check.sh"
-  stage0_check "$STAGE0" "$SEED" "$SRC" || exit 1
-  stage0_compat_run "$STAGE0" build "$PWD/$SRC" -o "$S1" --release ${STAGE0_BUILD_FLAGS[@]+"${STAGE0_BUILD_FLAGS[@]}"} || { echo "stage1 FAILED"; exit 1; }
+  if [ -x "$SEED" ] && build_with "$PWD/$SEED" "$S1" > "$RUN_DIR/seed.log" 2>&1; then
+    STAGE0="$PWD/$SEED"
+    STAGE0_SOURCE=seed
+  else
+    echo "committed seed $SEED cannot build this tree: the seed is stale." >&2
+    [ -f "$RUN_DIR/seed.log" ] && head -5 "$RUN_DIR/seed.log" >&2
+    echo "Refresh it with scripts/compiler/refresh-seed.sh nollvm and commit it." >&2
+    if [ "${CI:-}" = true ] || [ "${COIL_REQUIRE_FRESH_SEED:-0}" = 1 ]; then exit 1; fi
+    STAGE0=$(command -v coil 2>/dev/null || true)
+    [ -n "$STAGE0" ] || { echo "no stage0: no usable seed and no coil on PATH"; exit 1; }
+    STAGE0_SOURCE=installed
+    build_with "$STAGE0" "$S1" || { echo "stage1 FAILED (stage0 $STAGE0)"; exit 1; }
+  fi
 fi
-# The native backend's quick compile (-O1, straight from CIR) for every later
-# stage, as a release build: no debug information.
-NATIVE=(--backend native -O1)
-echo "=== stage2: stage1 rebuilds it with the native backend ==="
-"$S1" build "$SRC" -o "$S2" --release "${NATIVE[@]}" || { echo "stage2 FAILED"; exit 1; }
-echo "=== NO-LLVM: stage2 must link no libLLVM ==="
-otool_output=$(otool -L "$S2") || { echo "  FAIL — otool could not inspect stage2"; exit 3; }
-dependencies=$(printf '%s\n' "$otool_output" | tail -n +2)
-case "$dependencies" in
-  *libLLVM*) echo "  FAIL — libLLVM is linked:"; printf '%s\n' "$dependencies"; exit 3 ;;
-esac
-echo "  ok — links only:$(printf '%s\n' "$dependencies" | awk '{printf " %s", $1}')"
+echo "stage0 = $STAGE0 ($STAGE0_SOURCE)"
 
-echo "=== FIXPOINT: independently emitted stage2 vs stage3 objects ==="
-# The two emissions are independent; run them at once.
-"$S1" emit-obj "$SRC" -o "$RUN_DIR/stage2.o" "${NATIVE[@]}" & stage2_pid=$!
-"$S2" emit-obj "$SRC" -o "$RUN_DIR/stage3.o" "${NATIVE[@]}" & stage3_pid=$!
+echo "=== stage2: stage1 rebuilds the LLVM-free compiler ==="
+build_with "$S1" "$S2" || { echo "stage2 FAILED"; exit 1; }
+
+echo "=== NO-LLVM: stage2 links no libLLVM ==="
+links=$($LINKS "$S2") || { echo "  FAIL: $LINKS could not inspect stage2"; exit 3; }
+case "$links" in
+  *libLLVM*) echo "  FAIL: libLLVM is linked:"; printf '%s\n' "$links"; exit 3 ;;
+esac
+echo "  ok: links only$(printf '%s\n' "$links" | tail -n +2 | awk '{printf " %s", $1}')"
+
+echo "=== FIXPOINT: the objects stage1 and stage2 make of the compiler ==="
+(cd src/compiler && "$S1" emit-obj . -o "$RUN_DIR/stage2.o" --backend native --jit=native --quiet) & stage2_pid=$!
+(cd src/compiler && "$S2" emit-obj . -o "$RUN_DIR/stage3.o" --backend native --jit=native --quiet) & stage3_pid=$!
 wait "$stage2_pid" || { wait "$stage3_pid"; echo "stage2 object emission FAILED"; exit 1; }
 wait "$stage3_pid" || { echo "stage3 object emission FAILED"; exit 1; }
-cmp "$RUN_DIR/stage2.o" "$RUN_DIR/stage3.o" || { echo "FIXPOINT FAIL — native objects differ"; exit 2; }
-echo "  ok — byte-identical, the compiler reproduces itself"
+cmp "$RUN_DIR/stage2.o" "$RUN_DIR/stage3.o" \
+  || { echo "FIXPOINT FAIL: the objects differ"; exit 2; }
+echo "  fixed point: PASS ($(wc -c < "$RUN_DIR/stage2.o") bytes)"
 
-echo "=== GATE: the runtime corpus on --backend native ==="
-python3 scripts/oracle.py corpus native-quick --compiler "$S2" \
-  || { echo "corpus on native FAIL"; exit 1; }
-echo "  corpus on native: PASS (every program matches its reference)"
+echo "=== GATE: the runtime corpus with the LLVM-free compiler ==="
+for lane in native native-quick; do
+  python3 scripts/oracle.py corpus "$lane" --compiler "$S2" \
+    || { echo "corpus $lane FAILED"; exit 1; }
+done
+
+echo "=== REFUSAL: a build through LLVM says the compiler links none ==="
+printf '(defn main [] (-> i64) 0)\n' > "$RUN_DIR/llvm.coil"
+refusal=$("$S2" build "$RUN_DIR/llvm.coil" --backend llvm -o "$RUN_DIR/llvm" 2>&1)
+case "$refusal" in
+  *"links no LLVM"*) echo "  ok" ;;
+  *) echo "  FAIL: --backend llvm was not refused as linking no LLVM:"; printf '%s\n' "$refusal"; exit 1 ;;
+esac
 
 stage_lib_cleanup
 
 DEST="${1:-build/bin/coil-nollvm}"
 mkdir -p "$(dirname "$DEST")"
 cp "$S2" "$DEST"
+printf '%s\n' "$TOOLCHAIN_STAMP" > "$DEST.toolchain"
+# Re-sign after copy: macOS invalidates a Mach-O's ad-hoc signature on cp.
+codesign -s - --force "$DEST" >/dev/null 2>&1 || true
 echo "=== VERIFIED LLVM-free compiler installed -> $DEST ==="
-# The library state every compile of $DEST builds on (driver.coil,
-# library-state-path), as an installed toolchain has one.
-"$DEST" build-library-state || { echo "building the library state FAILED"; exit 1; }

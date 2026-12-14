@@ -11,7 +11,8 @@ installs it into a private prefix there and runs the coil.jit sessions and the
 REPL with that toolchain, through LLVM ORC and through the native backend alone
 (`--jit=native`), the C ABI checks (LLVM and native against each other, and the
 SysV eightbyte rules against gcc), the SIMD tests, the ELF writer's gate, the
-native backend's own tests and the ELF reader's section count. The host needs
+native backend's own tests, the ELF reader's section count, and the LLVM-free
+compiler's bootstrap (`dev.py build nollvm`). The host needs
 LLVM 21, a C compiler, python3 and node.
 When the host is unreachable this fails and says so: an x64 run that silently
 did nothing would read as a pass. Run `dev.py test comprehensive --no-x64` to
@@ -62,6 +63,8 @@ echo "== the native backend's own tests: rules, linking, calls, CIR, the fuzzers
 python3 scripts/tests/native-backend.py build/bin/coil
 echo "== an LLVM -O0 object with more sections than e_shnum counts still links"
 python3 scripts/tests/elf-many-sections.py build/bin/coil
+echo "== the LLVM-free Linux compiler from its committed seed (else the compiler built above): no libLLVM, its fixpoint, the corpus"
+PATH="$PWD/build/bin:$PATH" python3 scripts/dev.py build nollvm
 echo "x64 host: PASS"
 """
 

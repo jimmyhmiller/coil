@@ -81,6 +81,13 @@ def steps(x64: bool) -> list[Step]:
              whole_compiler=True, memory_gb=HEAVY_LINE_GB),
         Step("wasm/self-host", [PY, "scripts/tests/wasm-self-host.py"],
              whole_compiler=True, memory_gb=HEAVY_LINE_GB),
+        # The compiler built --jit=native links no LLVM and reproduces itself; its
+        # seed for this host builds it (scripts/compiler/rebootstrap-nollvm.sh).
+        *([Step("bootstrap/nollvm", [PY, "scripts/dev.py", "build", "nollvm",
+                                     "--output", "build/bin/coil-nollvm"],
+                whole_compiler=True, memory_gb=HEAVY_LINE_GB)]
+          if (sys.platform == "darwin" and os.uname().machine == "arm64")
+          or (sys.platform.startswith("linux") and os.uname().machine == "x86_64") else []),
         Step("bootstrap-imports", [PY, "scripts/tests/bootstrap-imports.py", "--compiler", "{compiler}"],
              whole_compiler=True, memory_gb=HEAVY_LINE_GB),
         Step("install-pairing", [PY, "scripts/tests/install-pairing.py"]),

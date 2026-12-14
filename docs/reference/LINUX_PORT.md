@@ -66,8 +66,7 @@ Linux:
 
 ## Known gaps (by design or deferred)
 
-- The AArch64 nollvm build (`main_a64`, Mach-O writer) and the MObj in-memory JIT
-  are macOS/arm64-only. `--backend native --target aarch64-apple-darwin` still
+- The MObj in-memory JIT is macOS/arm64-only. `--backend native --target aarch64-apple-darwin` still
   works on Linux (every compiler carries both machines); you just can't run the
   result here.
 - Cross-LINKING from Linux (e.g. `--target` an Apple triple) is not orchestrated by

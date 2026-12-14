@@ -153,6 +153,7 @@ nothing else heavy is running: the build steps peak near 10 GB.
 | `jit/*`, `generated/modules`, `memory/*` | coil.jit sessions, generated units, and their memory bounds at full size |
 | `extern-prototypes`, `aggregates` | whole-compiler checks: C prototypes, no first-class aggregates over 64 bytes in IR |
 | `wasm/self-host`, `bootstrap-imports`, `install-pairing` | the wasm-hosted compiler, the wasm32 bootstrap runtime, install pairing |
+| `bootstrap/nollvm` | the LLVM-free compiler (`dev.py build nollvm`) from this host's seed: it links no libLLVM, reproduces itself, passes the corpus on the native lanes and refuses `--backend llvm` |
 | `corpus/*-all`, `corpus/opt3` | every corpus program under `coil.safety`, `-O3` and the interpreted engine |
 | `guide-demos` | every `src/examples` demo builds and exits as `tests/demos.txt` says |
 | `regex-reference`, `prop`, `fuzz`, `simd` | breadth: regex conformance, property tests, the fuzz engine, SIMD in full |

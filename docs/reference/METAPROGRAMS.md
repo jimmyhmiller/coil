@@ -524,8 +524,8 @@ This covers **every** compile-time call site with one semantics: macros, `compti
 checkers and transforms. So a helper behaves the same whichever reaches it.
 
 How the metaprogram object is produced depends on the host, invisibly: the LLVM build
-uses the LLVM backend, the LLVM-free `main_a64` compiler uses the arm64 backend's
-`export-c`, and inside a wasm sandbox the bytecode interpreter (`interp.coil`, see
+uses the LLVM backend, the compiler built `--jit=native` (which links no LLVM) links
+the native backend's object as a shared library with `cc`, and inside a wasm sandbox the bytecode interpreter (`interp.coil`, see
 `docs/reference/BYTECODE_INTERP.md`) runs the same mono'd sub-program in-process. Same semantics,
 three ways of getting native (or emulated) execution.
 
