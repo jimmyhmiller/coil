@@ -84,6 +84,10 @@ area 10
 | Keywords: `Keyword`; `{}` and `{:?}` print one as written | `:fast` |
 | `(ptr T)`, `(slice T)`, `(array T N)`, `(fnptr (cc/NativeCc::C) [Args…] R)` | |
 
+A type is written as its name, `i64`; the keyword `:i64` is a Keyword constant,
+not a type. `coil lint --fix` rewrites a program that still spells a type as a
+keyword (`(-> :i64)`, `[(n :u8)]`) to the names.
+
 An integer literal takes its width from context. A literal that does not fit its
 type is a compile error. One too big for an `i64`, up to 128 bits, needs that
 context: `(: 18446744073709551615 u64)`. A hex, octal or binary literal is a bit

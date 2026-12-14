@@ -1018,6 +1018,27 @@ EOF
 
 # ---------------------------------------------------------------------------
 section_lint() {
+  # A type spelled as a keyword no longer checks; the error names `coil lint
+  # --fix`, which writes the names wherever a type is and leaves keyword values.
+  printf '%s' '(module kwtypes)
+(import "coil.primitive" :as primitive)
+(defstruct P [(x :i64) (y (ptr :u8))])
+(defsum S (A [(v :i32)]) (B))
+(defn twice [(n :i64)] (-> :i64) (* n 2))
+(defn pick [(s S)] (-> :i64) (match s (A [v] (primitive/cast :i64 v)) (B [] 0)))
+(defn main [] (-> :i64)
+  (let [k :i64
+        p (P :x 1 :y (primitive/cast (ptr :u8) 0))]
+    (if (= k :i64) (+ (twice (.x p)) (+ (pick (A :v 1)) (primitive/cast :i64 (sizeof :i32)))) 0)))
+' > "$T/keyword-types.coil"
+  expect_rc_out 1 ":i64 is a Keyword constant, not a type; write the type as i64, or run \`coil lint --fix\`" \
+    "a type spelled as a keyword is an error naming the fix" "$COIL" check "$T/keyword-types.coil"
+  "$COIL" lint "$T/keyword-types.coil" --fix >/dev/null 2>&1 </dev/null
+  case "$(cat "$T/keyword-types.coil")" in
+    *'(defstruct P [(x i64) (y (ptr u8))])'*'(A [(v i32)])'*'[(n i64)] (-> i64)'*'primitive/cast i64 v)'*'k :i64'*'primitive/cast (ptr u8) 0)'*'(= k :i64)'*'(sizeof i32)'*)
+      expect_rc 7 "lint --fix writes a type spelled as a keyword as its name, and leaves keyword values" "$COIL" run "$T/keyword-types.coil" ;;
+    *) bad "lint --fix writes a type spelled as a keyword as its name, and leaves keyword values" "$(cat "$T/keyword-types.coil")" ;;
+  esac
   # --fix must actually rewrite (two rounds: primitive spellings, then set!).
   python3 -c '
 import sys
