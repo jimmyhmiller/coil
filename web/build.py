@@ -66,8 +66,12 @@ def report(path: Path) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--wasm", default=str(ROOT / "bootstrap/seeds/wasm/coilc.wasm"),
-                    help="the wasm64-hosted compiler to ship")
+    # No compiler in this repository builds itself for wasm any more (see
+    # docs/reference/BOOTSTRAP.md), so the module to ship is named explicitly.
+    ap.add_argument("--wasm", required=True,
+                    help="the wasm64-hosted compiler to ship (the current compiler does not "
+                         "build for wasm; one from before the rewrite is in git history at "
+                         "bootstrap/seeds/wasm/coilc.wasm)")
     ap.add_argument("--out", default=str(WEB / "dist"))
     args = ap.parse_args()
 

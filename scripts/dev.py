@@ -520,29 +520,6 @@ def llvm_flags(mode: str) -> list[str]:
     return shlex.split(result.stdout)
 
 
-def bootstrap_c(args: argparse.Namespace) -> None:
-    source = ROOT / "src/bootstrap"
-    output = ROOT / "build/bootstrap/c"
-    output.mkdir(parents=True, exist_ok=True)
-    wasm = Path(args.wasm).resolve() if args.wasm else ROOT / "bootstrap/seeds/wasm/coilc.wasm"
-    cc = os.environ.get("CC", "cc")
-    opt = shlex.split(os.environ.get("OPT", "-O1"))
-    execute(cc, "-O2", "-o", str(output / "wasm2c"), str(source / "wasm2c.c"))
-    execute(str(output / "wasm2c"), str(wasm), str(output / "coilc.c"), "little")
-    execute(cc, *opt, "-w", "-o", str(output / "coil-bootstrap"),
-            str(output / "coilc.c"), str(source / "runtime.c"), "-lm")
-    print(f"built {output / 'coil-bootstrap'}")
-
-
-def bootstrap_wasm32(args: argparse.Namespace) -> None:
-    raise SystemExit("bootstrap wasm32: the compiler does not build itself for wasm32 yet; "
-                     "the committed WASM seed (bootstrap c) is the compiler from before the rewrite")
-
-
-def bootstrap(args: argparse.Namespace) -> None:
-    bootstrap_c(args) if args.variant == "c" else bootstrap_wasm32(args)
-
-
 def benchmark(args: argparse.Namespace) -> None:
     script = {
         "runtime": ["bash", "scripts/benchmarks/run.sh"],
@@ -688,11 +665,6 @@ def parser() -> argparse.ArgumentParser:
                               "comprehensive: default builds and installs one privately)")
     command.add_argument("forwarded", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     command.set_defaults(func=test)
-
-    command = commands.add_parser("bootstrap", help="build the portable C bootstrap")
-    command.add_argument("variant", choices=("c", "wasm32"), nargs="?", default="c")
-    command.add_argument("--wasm")
-    command.set_defaults(func=bootstrap)
 
     command = commands.add_parser("benchmark", help="run benchmarks")
     command.add_argument("kind", choices=("runtime", "compile-scale", "frontend"), nargs="?", default="runtime")

@@ -5,7 +5,7 @@
 // A variadic import's last argument is the address of the guest's va_list
 // buffer: each argument at its natural size and alignment, an int or narrower
 // integer in 4 bytes, and a long, long long, size_t, pointer or double in 8
-// (wasm64; src/bootstrap/guest_varargs.h is the native hosts' copy of this).
+// (wasm64).
 // formatC writes what C's printf writes: floats are formatted from the exact
 // decimal value of the double and rounded half to even, as libc does, which
 // JavaScript's toFixed and toExponential do not.

@@ -3,7 +3,7 @@
 LLVM IR of the Coil self-hosted compiler (and two smoke-test programs) for
 **x86_64-unknown-linux-gnu**. This is the version-mismatch **escape hatch** for the
 Linux toolchain: the normal path is the committed ELF seed
-(`bootstrap/seeds/native/coil-seed-linux-x86_64`) via `python3 scripts/dev.py build linux`; if that
+(`bootstrap/seeds/native/coil-seed-linux-x86_64`) via `python3 scripts/dev.py build full`; if that
 seed's libLLVM (21) doesn't match your system, rebuild a stage0 from this IR against
 your installed libLLVM. The current artifact declares 65 LLVM C-API symbols and is
 verified with LLVM 21; check parser and C-API compatibility before using another major.
@@ -76,7 +76,7 @@ clang coil.o -o coil-stage0 \
 xz -dk fib-linux.ll.xz && clang -c fib-linux.ll -o fib.o && clang fib.o -o fib
 ./fib; echo "exit=$? (expect 55)"
 
-# then: STAGE0=build/bin/coil-stage0 python3 scripts/dev.py build linux
+# then: STAGE0=build/bin/coil-stage0 python3 scripts/dev.py build full
 ```
 
 The `captures(none)` token (twice, on the `llvm.memcpy` declaration) is the LLVM-21

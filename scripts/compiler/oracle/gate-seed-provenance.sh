@@ -27,8 +27,7 @@ ok()  { echo "  ok   — $1"; }
 bad() { echo "  FAIL — $1: $2"; fail=$((fail+1)); }
 
 shopt -s nullglob
-# The portable WASM seed is a seed too: rebootstrap-linux.sh falls back to it.
-stamps=(bootstrap/seeds/native/SEED_VERSION* bootstrap/seeds/wasm/SEED_VERSION)
+stamps=(bootstrap/seeds/native/SEED_VERSION*)
 if [ ${#stamps[@]} = 0 ]; then
   echo "GATE FAIL: no SEED_VERSION* files found — did the seed directory move?"
   exit 2

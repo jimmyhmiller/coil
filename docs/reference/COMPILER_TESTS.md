@@ -152,7 +152,7 @@ nothing else heavy is running: the build steps peak near 10 GB.
 | `installed/*` | the prefix layout and PATH resolution, every stdlib namespace from the install, the coil.jit SDK in a user program, the REPL |
 | `jit/*`, `generated/modules`, `memory/*` | coil.jit sessions, generated units, and their memory bounds at full size |
 | `extern-prototypes`, `aggregates` | whole-compiler checks: C prototypes, no first-class aggregates over 64 bytes in IR |
-| `wasm/self-host`, `bootstrap-imports`, `install-pairing` | the wasm-hosted compiler, the wasm32 bootstrap runtime, install pairing |
+| `install-pairing` | install pairing |
 | `bootstrap/nollvm` | the LLVM-free compiler (`dev.py build nollvm`) from this host's seed: it links no libLLVM, reproduces itself, passes the corpus on the native lanes and refuses `--backend llvm` |
 | `corpus/*-all`, `corpus/opt3` | every corpus program under `coil.safety`, `-O3` and the interpreted engine |
 | `guide-demos` | every `src/examples` demo builds and exits as `tests/demos.txt` says |
@@ -174,8 +174,7 @@ whose prefix holds the warmed unit; `dev.py install --source build/bin/coil
 The `full` job builds the compiler with `build full`, then runs FAST against it
 and two COMPREHENSIVE slices with `--only`: the
 JIT and generated units (after a private install), and SIMD. The
-`linux` job runs the SIMD slice; the `llvm-free` job's bootstrap runs the corpus
-on the native backend. The rest of COMPREHENSIVE runs locally.
+`linux` job runs the SIMD slice. The rest of COMPREHENSIVE runs locally.
 
 ## Manual tools
 

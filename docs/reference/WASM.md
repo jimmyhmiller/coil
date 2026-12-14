@@ -115,8 +115,8 @@ module, so a host on another OS translates:
 | `clock_gettime` clock id | 0 = wall clock, 6 = monotonic |
 | `readdir` entry | `d_type` at byte 20, the name at byte 21 |
 
-A host should fail a call with a flag or clock id outside the table (the
-bootstrap's `src/bootstrap/runtime.c` sets `EINVAL`) rather than pass it on.
+A host should fail a call with a flag or clock id outside the table (setting
+`EINVAL`) rather than pass it on.
 
 A variadic C function (`open`, `printf`, `dprintf`, `snprintf`) is imported
 with one more parameter after its fixed ones: the address of a buffer holding
@@ -124,7 +124,7 @@ the variadic arguments, as LLVM's wasm backend passes them. Each argument sits
 at its natural size and alignment: an `int` or narrower integer in 4 bytes, a
 `long`, `long long`, `size_t`, pointer or `double` in 8. `open`'s mode is the
 first of them, present when the flags include `O_CREAT`.
-`src/bootstrap/guest_varargs.h` and `web/hostlib.js` read them.
+`web/hostlib.js` reads them.
 `errno` values are the host's; the ones the library tests (`ENOENT`, `EEXIST`,
 `EINTR`, `EINVAL`) are the same on Linux and Darwin.
 

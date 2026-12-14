@@ -112,9 +112,12 @@ the requested operation.
   x86-64; links only libc (`SEED_VERSION_NOLLVM_LINUX`).
 - `bootstrap/seeds/native/linux-ir/`: the full compiler as LLVM IR for Linux, the escape
   hatch when the Linux seed's libLLVM does not match the host (its `NOTES.md`).
-- `bootstrap/seeds/wasm/coilc.wasm`: a portable wasm64 compiler from before the
-  rewrite. The current compiler does not build itself for wasm yet, so no bootstrap
-  uses it.
+
+There is no portable (wasm) seed. The current compiler does not build itself for
+wasm: run inside wasm it would have no way to run compile-time code, which it runs
+as native machine code. The wasm seed of the compiler from before the rewrite, and
+the wasm2c translator and C runtime that turned it into a stage zero, are in this
+repository's history.
 
 No seed is trusted: every rebootstrap rebuilds the compiler from source and checks the
 fixpoint, so a stale or tampered seed cannot slip through. Each `SEED_VERSION*` names

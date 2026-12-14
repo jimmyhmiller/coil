@@ -1,9 +1,12 @@
 # wasm-host — running the Coil compiler inside a wasm sandbox
 
-`main_a64.coil` builds to a Wasm 3.0 **memory64** module and runs here:
+The compiler from before the rewrite (`main_a64.coil`) built to a Wasm 3.0
+**memory64** module and ran here:
 
-    coil build src/compiler/main_a64.coil --target wasm64-unknown-unknown -o coilc.wasm
     node src/tooling/wasm-host/run-coil-wasm.mjs coilc.wasm check some.coil
+
+The current compiler does not build for wasm (docs/reference/BOOTSTRAP.md); the last
+such module is in git history at `bootstrap/seeds/wasm/coilc.wasm`.
 
 `run-coil-wasm.mjs` provides the 44 `env.*` imports: a bump allocator over the module's own
 linear memory (from the exported `__heap_base`), real-filesystem I/O, and LOUD TRAPS for the

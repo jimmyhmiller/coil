@@ -398,7 +398,7 @@ const env = {
   // allocation
   malloc, realloc, free: (p)=>{ hostFree(p); return 0n; }, memset:(s,c,n)=>{u8().fill(Number(c)&0xff,Number(s),Number(s)+Number(n));return s;},
   posix_memalign:hostPosixMemalign,
-  // compiler-rt: the low 128 bits of A * B through RET (src/bootstrap/runtime.c);
+  // compiler-rt: the low 128 bits of A * B through RET;
   // LLVM calls it for an i128 product and a 64-bit multiply's overflow test.
   __multi3:(ret,alo,ahi,blo,bhi)=>{
     const M=(1n<<64n)-1n, w=(lo,hi)=>(BigInt.asUintN(64,hi)<<64n)|BigInt.asUintN(64,lo);
@@ -453,7 +453,7 @@ const env = {
   // string
   atol:(p)=>{ const m=u8(); let e=Number(p), t=''; while(m[e]!==0)t+=String.fromCharCode(m[e++]); return BigInt(parseInt(t,10)||0); },
   memchr:(p,c,n)=>{ const m=u8(); const b=Number(p), want=Number(c)&255, end=b+Number(n); for(let i=b;i<end;i++) if(m[i]===want) return BigInt(i); return 0n; },
-  // uname(2), in the layout of the host's struct utsname, as src/bootstrap/runtime.c
+  // uname(2), in the layout of the host's struct utsname,
   // hands it over: five fields of 256 bytes on Darwin and 65 on Linux.
   uname:(p)=>{
     const width=process.platform==='darwin'?256:65, m=u8(), at=Number(p);

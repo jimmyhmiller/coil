@@ -3,15 +3,15 @@
 Coil self-hosts on Linux x86-64. From a clean checkout on an Ubuntu-ish box with
 LLVM 21 (apt.llvm.org) and a C compiler:
 
-    python3 scripts/dev.py build linux          # seed -> stage1 -> stage2 -> stage3
-                                           # fixpoint, installs build/bin/coil
+    python3 scripts/dev.py build full           # seed -> stage1 -> stage2, the
+                                                # fixpoint, installs build/bin/coil
+    python3 scripts/dev.py build nollvm         # the LLVM-free compiler
 
-`build/bin/coil` and `build/bin/coil-nollvm` are ignored build outputs. The Linux
-compiler installs under ignored `build/bin/`, and its seed is
-`bootstrap/seeds/native/coil-seed-linux-x86_64` (ELF, dynamic libLLVM 21). If it is
-missing, stale, or unusable with the installed libLLVM, bootstrap selection
-automatically translates the portable seed in `bootstrap/seeds/wasm/coilc.wasm`
-to a host executable. `COIL_FORCE_WASM_STAGE0=1` exercises that recovery path.
+`build/bin/coil` and `build/bin/coil-nollvm` are ignored build outputs. The seeds are
+`bootstrap/seeds/native/coil-seed-linux-x86_64` (ELF, dynamic libLLVM 21) and
+`coil-seed-nollvm-linux-x86_64` (libc only). If the first is unusable with the
+installed libLLVM, set `STAGE0` to another compiler, or build one from the IR in
+`bootstrap/seeds/native/linux-ir` (its `NOTES.md`).
 
 ## How the port went in (July 2026)
 
@@ -50,7 +50,7 @@ except where noted):
 
 ## Verification on Linux
 
-`rebootstrap-linux.sh` proves the fixpoint and runs no tests. The tests that run on
+`dev.py build full` proves the fixpoint and runs no tests. The tests that run on
 Linux:
 
 - COMPREHENSIVE's `x64/host` step (`scripts/tests/x64-host.py`, run from a Mac over
@@ -58,7 +58,7 @@ Linux:
   (`python3 scripts/oracle.py corpus llvm`), then self-hosts through the native
   backend, runs its gates (see `NATIVE_BACKEND.md`), and bootstraps the
   LLVM-free Linux compiler.
-- CI's `linux` job builds with `dev.py build linux` and runs the SIMD slice of
+- CI's `linux` job builds with `dev.py build full` and runs the SIMD slice of
   COMPREHENSIVE.
 - `python3 scripts/dev.py test fast --compiler build/bin/coil` runs on Linux too;
   its Mach-O-only checks (`-g` with dsymutil and lldb, Mach-O cross-links) are

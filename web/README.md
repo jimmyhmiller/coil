@@ -1,13 +1,16 @@
 # web — the Coil compiler, running in a browser tab
 
-The compiler is self-hosted and already builds to a single static WebAssembly module
-(`src/compiler/main_wasm.coil`, comptime via the in-process bytecode interpreter, no
-side-modules and no host callbacks beyond libc). This directory serves that module to
-a page and gives it enough of a POSIX environment to do its job. Source goes in,
+This directory serves a wasm64 build of the compiler to a page and gives it enough of
+a POSIX environment to do its job. The compiler from before the rewrite built to a
+single static module (`main_wasm.coil`, comptime through an in-process bytecode
+interpreter). The current compiler does not build for wasm: it runs compile-time code
+as native machine code and has no interpreter for it yet. So `build.py` takes the
+module with `--wasm`; the last one, from before the rewrite, is in git history at
+`bootstrap/seeds/wasm/coilc.wasm` (commit 2bf6a1165). Source goes in,
 diagnostics and a runnable wasm module come out; nothing reaches a server.
 
 ```
-python3 web/build.py          # stage web/dist/ (also writes .br/.gz)
+python3 web/build.py --wasm coilc.wasm   # stage web/dist/ (also writes .br/.gz)
 python3 web/serve.py          # http://127.0.0.1:8000/
 node web/selftest.mjs         # gate: the host logic, under Node
 node web/browsertest.mjs      # gate: the real thing, in headless Chrome
@@ -15,7 +18,7 @@ node web/browsertest.mjs      # gate: the real thing, in headless Chrome
 
 ## What it costs
 
-`build.py` prints this; as of the current seed:
+`build.py` prints this; for the last seed:
 
 | | raw | gzip | brotli |
 |---|---|---|---|
