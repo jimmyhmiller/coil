@@ -120,7 +120,7 @@ MAGIC = """(module app.magic)
     (for m modules (push! (mut out) (rewrite m)))
     `(~@out)))
 
-(transform desugar-magic :phase (phase/Phase/AfterExpand))
+(transform desugar-magic :phase (phase/Phase::AfterExpand))
 """
 def load_arena_bytes(compiler: str, root: Path, source: Path, output: Path) -> int:
     env = os.environ.copy()

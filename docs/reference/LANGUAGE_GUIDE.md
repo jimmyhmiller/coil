@@ -82,7 +82,7 @@ area 10
 | Strings: `String`, immutable, UTF-8, static storage | `"hello\n"`, `"\x1f603;"` |
 | C strings: `(ptr i8)`, NUL-terminated | `c"hello"` |
 | Keywords: `Keyword`; `{}` and `{:?}` print one as written | `:fast` |
-| `(ptr T)`, `(slice T)`, `(array T N)`, `(fnptr (cc/NativeCc/C) [Args…] R)` | |
+| `(ptr T)`, `(slice T)`, `(array T N)`, `(fnptr (cc/NativeCc::C) [Args…] R)` | |
 
 An integer literal takes its width from context. A literal that does not fit its
 type is a compile error. One too big for an `i64`, up to 128 bits, needs that
@@ -370,7 +370,7 @@ A function that does not return declares `(-> never)`, and its body must end in
 something that does not return either: a panic, another `never` call, or a `loop`
 with no `break`. `never` is only a return type; a parameter, field or binding
 can't have it. A C function that does not return can be declared the same way,
-`(extern abort :cc (cc/NativeCc/C) [] (-> never))`.
+`(extern abort :cc (cc/NativeCc::C) [] (-> never))`.
 
 ### Destructuring
 
@@ -411,7 +411,7 @@ can't have it. A C function that does not return can be declared the same way,
 (defn largest [(T Ord)] [(a T) (b T)] (-> T)
   (if (> a b) a b))
 
-(defn apply-twice [(f (fnptr (cc/NativeCc/C) [i64] i64)) (x i64)] (-> i64)
+(defn apply-twice [(f (fnptr (cc/NativeCc::C) [i64] i64)) (x i64)] (-> i64)
   (f (f x)))
 
 (defn main [] (-> i64)
@@ -449,7 +449,7 @@ can't have it. A C function that does not return can be declared the same way,
   expected and they are inferred from it. Inside a generic function the type
   arguments may be its own type parameters, `(fnptr-of hash-key [K])`, and an
   anonymous function there may use them too.
-- A C function pointer that takes a struct or sum by value, `(fnptr (cc/NativeCc/C) [Point]
+- A C function pointer that takes a struct or sum by value, `(fnptr (cc/NativeCc::C) [Point]
   i64)`, passes it by value as C does. A Coil function takes it by reference, so
   `fnptr-of` or `(fn …)` reaches it through a by-value entry, also when inference
   supplies the pointer type.
@@ -739,10 +739,12 @@ one:
 - Construct a variant positionally or by name: `(Num 2)`,
   `(Add :left a :right b)`.
 - A variant belongs to its sum, not to its module, so two sums of one module may
-  each have a variant of the same name. Name it by its sum, `(Expr/Num 2)`, with
-  the sum written as anywhere else: `(io/IoError/Errno 2)` through an import's
-  alias, `(coil.core.Option/Some 1)` by its module. A module never names a
-  variant: `io/Errno` and `coil.core.Some` name nothing.
+  each have a variant of the same name. Name it by its sum, joined with `::` as a
+  type's functions are, `(Expr::Num 2)`, with the sum written as anywhere else:
+  `(io/IoError::Errno 2)` through an import's alias, `(coil.core.Option::Some 1)`
+  by its module. A module never names a variant: `io/Errno` and `coil.core.Some`
+  name nothing. A sum's impl cannot declare a function named like one of its
+  variants, since `Sum::name` would name both.
 - A bare variant name, `(Num 2)`, means:
   1. the variant of that name of the sum the place expects, when it expects one:
      an argument or result of a sum type, a typed `let`, a `match` arm, an
@@ -754,8 +756,10 @@ one:
      it, name the sum.
 - `:use` and `export` name a sum, never a variant: a variant is in scope where
   its sum is, and published with it.
-- `coil lint FILE --use coil.lint.variant-names --fix` rewrites a program that
-  still names variants by their modules (`cc/C`, `io/Errno`, `:use [Ok]`).
+- `coil check --all-files --use coil.lint.variant-names --fix` rewrites a
+  project that still joins variants to their sums with `/` (`Option/Some`,
+  `cc/NativeCc/C`), or names them by their modules (`cc/C`, `io/Errno`, `:use
+  [Ok]`); give it a file to rewrite just that one.
 - A recursive sum holds its children behind `(ptr …)`, or `(nonnull …)`, which
   also lets it drop its tag (see [Pointers that are never null](#pointers-that-are-never-null)).
 
@@ -800,7 +804,7 @@ a whole arm may be a literal: an integer, a character, a string, `true` or
   (match (Some 41)
     (Some [(mut n)] (set! n (+ n 1)) (println "{}" n))
     (None []))
-  (println "{}" (errno (io/IoError/Errno 2)))
+  (println "{}" (errno (io/IoError::Errno 2)))
   0)
 ```
 
@@ -825,7 +829,7 @@ zero many
 - An arm names a variant of the scrutinee's sum bare, whatever is in scope:
   `errno` matches `Errno` having imported only `IoError :as io`. Elsewhere, where
   the sum is not in scope and no type is expected, name it by its sum,
-  `io/IoError/Errno`.
+  `io/IoError::Errno`.
 - Payload names bind as in any arm: a payload of a named value is a reference to
   it. A match with a nested or literal pattern gives the value it matches a name
   of its own, as a `let` does. So what a nested pattern binds is always a
@@ -1874,7 +1878,7 @@ v-2
 (import "coil.cc" :as cc)
 
 ;;; Run `work` and say how long it took, in milliseconds.
-(defn timed [(work (fnptr (cc/NativeCc/C) [] i64))] (-> i64)
+(defn timed [(work (fnptr (cc/NativeCc::C) [] i64))] (-> i64)
   (let [start (Instant::now)
         result (work)]
     (println "{} ms" (Duration::as-millis (Instant::elapsed start)))
@@ -2208,7 +2212,7 @@ These answers are sums declared in `coil.primitive`, so a checker matches on the
 
 ```
 (match (primitive/resolve-at call `len)
-  (primitive/Resolution/ResolvesTo [q] (primitive/code-eq q `coil.core.len))
+  (primitive/Resolution::ResolvesTo [q] (primitive/code-eq q `coil.core.len))
   (_ false))
 ```
 - `(primitive/code-doc node)` is a definition's `;;;` documentation.
@@ -2250,14 +2254,14 @@ A module that does `(import "myapp.inc")` can now write `(inc (inc 40))`.
 Transforms run until the program stops changing, and Coil type-checks the program
 again after each round. A transform may receive code that doesn't type-check yet;
 that is how `inc` becomes valid. Checkers run afterwards, once.
-`:phase (phase/Phase/BeforeExpand)`, a `coil.phase.Phase` value under `(import
+`:phase (phase/Phase::BeforeExpand)`, a `coil.phase.Phase` value under `(import
 "coil.phase" :as phase)`, runs a checker or transform on the source before macro
 expansion; see [METAPROGRAMS.md](METAPROGRAMS.md) for phases, `transform-once`, and
 the full reflection API.
 
 A checker or transform is handed every module of the program, the standard
 library's among them. One that reads and changes only the program's own modules
-can say so with `:modules (phase/Modules/OwnModules)`, as `coil.test-runner` does; a
+can say so with `:modules (phase/Modules::OwnModules)`, as `coil.test-runner` does; a
 compile then keeps building on the toolchain's prebuilt library instead of
 compiling the library from source again for it.
 
@@ -2273,8 +2277,8 @@ only what compiles. `coil lint` is `coil check --all-files --use coil.lint.defau
 (module example.ffi)
 (import "coil.cc" :as cc)
 
-(extern strlen :cc (cc/NativeCc/C) [(ptr i8)] (-> u64))
-(extern qsort :cc (cc/NativeCc/C) [(ptr i8) u64 u64 (fnptr (cc/NativeCc/C) [(ptr i64) (ptr i64)] i32)] (-> void))
+(extern strlen :cc (cc/NativeCc::C) [(ptr i8)] (-> u64))
+(extern qsort :cc (cc/NativeCc::C) [(ptr i8) u64 u64 (fnptr (cc/NativeCc::C) [(ptr i64) (ptr i64)] i32)] (-> void))
 
 (defn compare [(a (ptr i64)) (b (ptr i64))] (-> i32)
   (cond (< (load a) (load b)) -1
@@ -2292,7 +2296,7 @@ only what compiles. `coil lint` is `coil check --all-files --use coil.lint.defau
 1 3 5 9 / 4
 ```
 
-- `(extern name :cc (cc/NativeCc/C) [ArgTypes…] (-> R))` declares a C function; `...` marks
+- `(extern name :cc (cc/NativeCc::C) [ArgTypes…] (-> R))` declares a C function; `...` marks
   varargs. `:as "symbol"` binds a different linker name.
 - `coil.libc` declares the C library functions the standard library uses
   (`read`, `write`, `open`, `close`, `memcpy`, `getenv`, `fork`, `waitpid`,
@@ -2310,10 +2314,10 @@ only what compiles. `coil lint` is `coil check --all-files --use coil.lint.defau
   with `primitive/volatile-store!`. Calling one through a function pointer is not
   covered. Wasm and `coil interp` refuse such a call. On Linux, `sigsetjmp` is
   glibc's `__sigsetjmp`.
-- A calling convention is a value of `coil.cc.NativeCc`, `(cc/NativeCc/C)`, `(cc/NativeCc/Fast)`,
-  `(cc/NativeCc/Cold)`, `(cc/NativeCc/Tail)` or `(cc/NativeCc/SwiftTail)`, under `(import "coil.cc" :as cc)`,
-  or the name of a `defcc` that pins arguments to registers with `:lower (cc/Lowering/Shim)`.
-  A function or extern that names none uses `(cc/NativeCc/C)`.
+- A calling convention is a value of `coil.cc.NativeCc`, `(cc/NativeCc::C)`, `(cc/NativeCc::Fast)`,
+  `(cc/NativeCc::Cold)`, `(cc/NativeCc::Tail)` or `(cc/NativeCc::SwiftTail)`, under `(import "coil.cc" :as cc)`,
+  or the name of a `defcc` that pins arguments to registers with `:lower (cc/Lowering::Shim)`.
+  A function or extern that names none uses `(cc/NativeCc::C)`.
 - Structs and floats cross the C ABI by value in both directions.
 - `(cast (ptr T) (mut x))` gives C a raw pointer to a local.
 - A Coil function passed to C as a callback is `(fnptr-of f)`. If the callback takes
@@ -2552,10 +2556,10 @@ which share its userland), `Wasm` (a wasm module's host) or `BareMetal` (a
 (defn define-add [(name Code)] (-> Code)
   (match (target-arch)
     (Aarch64 []
-             `(defn ~name :cc (cc/NativeCc/C) [(a i64) (b i64)] (-> i64)
+             `(defn ~name :cc (cc/NativeCc::C) [(a i64) (b i64)] (-> i64)
                 (primitive/machine-code (Aarch64) 0x00 0x00 0x01 0x8b)))
     (X86_64 []
-            `(defn ~name :cc (cc/NativeCc/C) [(a i64) (b i64)] (-> i64)
+            `(defn ~name :cc (cc/NativeCc::C) [(a i64) (b i64)] (-> i64)
                (primitive/machine-code (X86_64) 0x48 0x8d 0x04 0x37)))
     (_ (primitive/error "add has machine code for aarch64 and x86_64"))))
 
@@ -2573,15 +2577,15 @@ which share its userland), `Wasm` (a wasm module's host) or `BareMetal` (a
 - `(primitive/machine-code ARCH BYTE…)` is the whole body of a `defn`: the
   function is those bytes, then the target's return instruction unless it
   returns `never`. Its `:cc` is the contract. Arguments arrive where the
-  convention puts them and the result leaves there; a `:lower (cc/Lowering/Shim)`
+  convention puts them and the result leaves there; a `:lower (cc/Lowering::Shim)`
   convention (`coil.cc` imported `:as cc`) pins them to registers of your
   choosing, and one with no `:ret` carries only functions that return `void` or
   `never`. Machine code may change only the registers its convention's
-  `:clobber` names. An ordinary body under a `(cc/Lowering/Shim)` convention is compiled
+  `:clobber` names. An ordinary body under a `(cc/Lowering::Shim)` convention is compiled
   for C and reached through a trampoline, so that
   convention's `:clobber` must name every register a C function may change; the
   checker lists any it leaves out.
-- Under a `(cc/Lowering/Shim)` convention, `:inline (Always)` or `:inline (Hint)` puts
+- Under a `(cc/Lowering::Shim)` convention, `:inline (Always)` or `:inline (Hint)` puts
   the bytes in each caller instead of a call. The convention is still the
   contract: the caller puts the arguments in `:params`, reads the result from
   `:ret`, and expects every register in `:clobber`, and `:ret`, to have changed.

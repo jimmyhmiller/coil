@@ -81,7 +81,7 @@ build() {
 }
 
 printf '(defn main [] (-> i64) 7)\n' > "$T/seven.coil"
-printf '(extern abort :cc (coil.cc.NativeCc/C) [] (-> void))\n(defn main [] (-> i64) (abort) 0)\n' > "$T/abort.coil"
+printf '(extern abort :cc (coil.cc.NativeCc::C) [] (-> void))\n(defn main [] (-> i64) (abort) 0)\n' > "$T/abort.coil"
 printf '(defn main [] (-> i64) (bad-fn 3))\n' > "$T/broken.coil"
 
 # ---------------------------------------------------------------------------
@@ -282,10 +282,10 @@ EOF
   cat > "$T/tail.coil" <<'EOF'
 (module run-tail)
 (import "coil.cc" :as cc)
-(extern exit :cc (cc/NativeCc/C) [i32] (-> never))
-(extern malloc :cc (cc/NativeCc/C) [u64] (-> (ptr u8)))
+(extern exit :cc (cc/NativeCc::C) [i32] (-> never))
+(extern malloc :cc (cc/NativeCc::C) [u64] (-> (ptr u8)))
 (defstruct Node [(next (ptr Node))])
-(defn walk :cc (cc/NativeCc/Tail) [(p (ptr Node)) (count i64)] (-> i64)
+(defn walk :cc (cc/NativeCc::Tail) [(p (ptr Node)) (count i64)] (-> i64)
   (if (= (cast i64 p) 0) count (walk (.next p) (+ count 1))))
 (defn descend [(n i64) (code i32)] (-> never)
   (if (= n 0) (exit code) (descend (- n 1) code)))
@@ -515,7 +515,7 @@ section_check() {
     "$COIL" emit-obj "$T/seven.coil" -o "$unwritable.o"
   # A user extern may redeclare a library C symbol with another integer width (the
   # conflicting case, another register class, is a diag golden).
-  printf '(module extern-width)\n(import "coil.fs" :as fs)\n(extern mkdir :cc (coil.cc.NativeCc/C) [(ptr i8) i32] (-> i32))\n(defn main [] (-> i64) (mkdir c"/nonexistent-coil-dir/x" 448) 0)\n' > "$T/extern-width.coil"
+  printf '(module extern-width)\n(import "coil.fs" :as fs)\n(extern mkdir :cc (coil.cc.NativeCc::C) [(ptr i8) i32] (-> i32))\n(defn main [] (-> i64) (mkdir c"/nonexistent-coil-dir/x" 448) 0)\n' > "$T/extern-width.coil"
   expect_rc 0 "an extern may redeclare a library symbol with another integer width" "$COIL" check "$T/extern-width.coil"
   # A constant's initializer is checked for ownership as a body is, and reported
   # against the constant (a constant's error stops the compile, so it is its own).
@@ -580,20 +580,20 @@ section_check() {
     expect_rc_out 1 "$want" "check: $layout_case" "$COIL" check "$T/layout-case.coil"
   done <<'EOF'
 (defstruct S :layout packed [(a u8)])|:layout packed is now a coil.layout.Layout value
-(defstruct S :layout (layout/Layout/Align 3) [(a u8)])|:layout takes a coil.layout.Layout
-(defstruct S :layout (layout/Layout/Packed) [(a :bits 3)])|field 'a' is a bitfield, and only a :layout \(Bits\) struct has them
-(defstruct S :layout (layout/Layout/Bits) [(a :bits 3) (b u8)])|field 'b' of a :layout \(Bits\) struct must be a bitfield
+(defstruct S :layout (layout/Layout::Align 3) [(a u8)])|:layout takes a coil.layout.Layout
+(defstruct S :layout (layout/Layout::Packed) [(a :bits 3)])|field 'a' is a bitfield, and only a :layout \(Bits\) struct has them
+(defstruct S :layout (layout/Layout::Bits) [(a :bits 3) (b u8)])|field 'b' of a :layout \(Bits\) struct must be a bitfield
 (defstruct S :backing u8 [(a u8)])|:backing applies to a :layout \(Bits\) struct
-(defstruct S :layout (layout/Layout/Bits) :backing u128 [(a :bits 40) (b :bits 40)])|field 'b' spans bits 40-79, across a 64-bit word
+(defstruct S :layout (layout/Layout::Bits) :backing u128 [(a :bits 40) (b :bits 40)])|field 'b' spans bits 40-79, across a 64-bit word
 (defstruct S [(x i64) (s S)])|struct 'layout-case.S' contains itself by value \(layout-case.S -> layout-case.S\)
 (defsum S (A [(x (array S 2))]) (B))|sum 'layout-case.S' contains itself by value
 (defstruct A [(b B)]) (defstruct B [(c (array C 2))]) (defsum C (One [(a A)]) (Two))|contains itself by value \(layout-case.A -> layout-case.B -> layout-case.C -> layout-case.A\)
 (defstruct G [T] [(v T)]) (defstruct H [(g (G H))])|struct 'layout-case.H' contains itself by value
-(defstruct S :layout (layout/Layout/Packed) :size 8 [(a u8)])|:size and :align apply to a :layout \(Explicit\) struct
-(defsum Mine (Packed)) (defstruct S :layout (Mine/Packed) [(a u8)])|:layout value has type layout-case.Mine but expected coil.layout.Layout
+(defstruct S :layout (layout/Layout::Packed) :size 8 [(a u8)])|:size and :align apply to a :layout \(Explicit\) struct
+(defsum Mine (Packed)) (defstruct S :layout (Mine::Packed) [(a u8)])|:layout value has type layout-case.Mine but expected coil.layout.Layout
 (defstruct S :does/not-exist true [(a u8)])|unknown annotation ':does/not-exist'
 (defsum T :inline (Always) (A))|annotation ':inline' applies to functions, not types
-(defstruct S :layout (layout/Layout/Align (+ 8 8)) [(a u8)])|:layout takes a coil.layout.Layout
+(defstruct S :layout (layout/Layout::Align (+ 8 8)) [(a u8)])|:layout takes a coil.layout.Layout
 (def X [1 2 3]) (def Y X) (defn use-y [] (-> i64) (get Y 1))|a def's initializer cannot read the def 'X'
 (defn mk [] (-> (slice i64)) (let [k 3] [1 2 k]))|returns a slice of an array literal that this call's frame holds
 (const target (comptime (helper))) (defn helper [] (-> i64) target) (defn stage [] (-> Code) `(do ~target)) (defn use-it [] (-> i64) (stage))|this compile-time value depends on itself
@@ -609,7 +609,7 @@ EOF
   cp "$ROOT/src/stdlib/primitive.coil" "$ROOT/src/stdlib/cc.coil" "$ROOT/src/stdlib/phase.coil" "$T/no-stdlib/src/"
   printf '[package]\nname = "nostd"\nentry = "src/a.coil"\nsource-roots = ["src"]\n\n[language]\nstdlib = false\nprelude = "tiny.core"\n' > "$T/no-stdlib/Coil.toml"
   printf '(module tiny.core)\n(import "coil.primitive" :use * :reexport)\n(defn* answer [] (-> i64) 42)\n' > "$T/no-stdlib/src/tiny.coil"
-  printf '(module nostd.a)\n(import "coil.phase" :as phase)\n(defn* keep [(program Code)] (-> Code) program)\n(transform keep :phase (phase/Phase/AfterExpand))\n(defn* main [] (-> i64) (answer))\n' > "$T/no-stdlib/src/a.coil"
+  printf '(module nostd.a)\n(import "coil.phase" :as phase)\n(defn* keep [(program Code)] (-> Code) program)\n(transform keep :phase (phase/Phase::AfterExpand))\n(defn* main [] (-> i64) (answer))\n' > "$T/no-stdlib/src/a.coil"
   out=$(cd "$T/no-stdlib" && "$COIL" run 2>&1); rc=$?
   [ "$rc" = 42 ] && ok "a transform runs in a program with no bundled library" \
     || bad "a transform runs in a program with no bundled library" "exit $rc: $out"
@@ -633,7 +633,7 @@ EOF
     || bad "a prelude's re-exported primitives are ambient" "exit $rc: $out"
   # A defcc's :lower is a constructor as written; a call there is refused with
   # the defcc's own message, not as a call to an undefined function.
-  printf '(module defcc-case)\n(import "coil.cc" :as cc)\n(defn pick [] (-> cc/Lowering) (cc/Lowering/Shim))\n(defcc mine :params [x0] :ret x0 :lower (pick))\n(defn main [] (-> i64) 0)\n' > "$T/defcc-call.coil"
+  printf '(module defcc-case)\n(import "coil.cc" :as cc)\n(defn pick [] (-> cc/Lowering) (cc/Lowering::Shim))\n(defcc mine :params [x0] :ret x0 :lower (pick))\n(defn main [] (-> i64) 0)\n' > "$T/defcc-call.coil"
   expect_rc_out 1 ":lower takes a coil.cc.Lowering" "check: a call in a defcc's :lower is refused as not a constructor" \
     "$COIL" check "$T/defcc-call.coil"
   # A primitive the module defines may be in its explicit export list, and its
@@ -703,7 +703,7 @@ COIL
     env COIL_LIBRARY_STATE=0 "$COIL" run "$T/closure-bounds.coil"
   # A register's :access is a coil.mmio.Access, decided by the variant it names,
   # not by how it is spelled: another sum's variant of the same name is not one.
-  printf '(module mmio-case)\n(import "coil.mmio" :as mmio)\n(defsum Mine (ReadOnly))\n(mmio/defmmio-reg R :address 0 :type u32 :access (Mine/ReadOnly) [])\n(defn main [] (-> i64) 0)\n' > "$T/mmio-own.coil"
+  printf '(module mmio-case)\n(import "coil.mmio" :as mmio)\n(defsum Mine (ReadOnly))\n(mmio/defmmio-reg R :address 0 :type u32 :access (Mine::ReadOnly) [])\n(defn main [] (-> i64) 0)\n' > "$T/mmio-own.coil"
   expect_rc_out 1 "defmmio-reg: :access takes a coil.mmio.Access" "an :access constructor of another sum is refused" \
     "$COIL" check "$T/mmio-own.coil"
   printf '(module mmio-case)\n(import "coil.mmio" :as mmio)\n(mmio/defmmio-reg R :address 0 :type u32 :read-only [])\n(defn main [] (-> i64) 0)\n' > "$T/mmio-old.coil"
@@ -711,12 +711,12 @@ COIL
     "$COIL" check "$T/mmio-old.coil"
   # A registration's :phase is a coil.phase.Phase value, resolved where it is
   # written; any spelling of it works and nothing else does.
-  printf '(module phase-case)\n(import "coil.phase" :as p)\n(defn pass [(m Code)] (-> Code) `(do ~@m))\n(transform pass :phase (p/Phase/BeforeExpand))\n(defn main [] (-> i64) 7)\n' > "$T/phase-alias.coil"
+  printf '(module phase-case)\n(import "coil.phase" :as p)\n(defn pass [(m Code)] (-> Code) `(do ~@m))\n(transform pass :phase (p/Phase::BeforeExpand))\n(defn main [] (-> i64) 7)\n' > "$T/phase-alias.coil"
   expect_rc 7 "a transform's :phase may be written through any alias of coil.phase" "$COIL" run "$T/phase-alias.coil"
   printf '(module phase-case)\n(defn pass [(m Code)] (-> Code) `(do ~@m))\n(transform pass :phase before-expand)\n(defn main [] (-> i64) 0)\n' > "$T/phase-old.coil"
   expect_rc_out 1 "transform: :phase takes a coil.phase.Phase" "a :phase that is not a coil.phase.Phase is an error" \
     "$COIL" check "$T/phase-old.coil"
-  printf '(module phase-case)\n(import "coil.phase" :as phase)\n(defn lint [(m Code)] (-> Code) `0)\n(checker lint :phase (phase/Phase/AfterExpand))\n(defn main [] (-> i64) 0)\n' > "$T/phase-checker.coil"
+  printf '(module phase-case)\n(import "coil.phase" :as phase)\n(defn lint [(m Code)] (-> Code) `0)\n(checker lint :phase (phase/Phase::AfterExpand))\n(defn main [] (-> i64) 0)\n' > "$T/phase-checker.coil"
   expect_rc_out 1 "checker: a checker's :phase is \\(BeforeExpand\\), or none" "a checker runs before expansion or on the checked program" \
     "$COIL" check "$T/phase-checker.coil"
   # A module's imports govern its own code wherever that code is: an impl method,
@@ -835,7 +835,7 @@ EOF
   # copy cannot own.
   local persist_field
   for persist_field in "(ptr i8)|an opaque pointer" "(dyn Allocator)|a dyn is code" \
-                       "(fnptr (cc/NativeCc/C) [i64] i64)|a function pointer" "(Option (Rc i64))|shared ownership" \
+                       "(fnptr (cc/NativeCc::C) [i64] i64)|a function pointer" "(Option (Rc i64))|shared ownership" \
                        "(ArrayList (ptr u8))|an opaque pointer"; do
     printf '(module refuse)\n(import "coil.alloc" :use *)\n(import "coil.cc" :as cc)\n(import "coil.rc" :use [Rc])\n(import "coil.arraylist" :use *)\n(import "coil.persist" :use *)\n(defstruct Held [(name (slice u8)) (f %s)])\n(derive Persist Held)\n(defn main [] (-> i64) 0)\n' \
       "${persist_field%%|*}" > "$T/refuse.coil"
@@ -1215,7 +1215,7 @@ open(sys.argv[1], "w").write(
     (for [i 0 (primitive/code-count modules)]
       (primitive/code-list-push! out (with-generated (primitive/code-nth modules i))))
     `(do ~@(primitive/code-list-done out))))
-(transform gen :phase (phase/Phase/BeforeExpand))
+(transform gen :phase (phase/Phase::BeforeExpand))
 (defn judge-node [(n Code) (file (slice u8))] (-> i64)
   (when (and (primitive/code-from-user? n) (= (primitive/code-file n) file))
     (primitive/report n "the transform'"'"'s form counts as the user'"'"'s"))
@@ -1270,20 +1270,20 @@ open(sys.argv[1], "w").write(
 (defsum Light (Red) (Green))
 (defsum Paint (Red) (Blue))
 (defn f :inline (Always) [(x (Option i64))] (-> i64)
-  (match x (Some [v] v) (Option/None [] 0)))
-(defn g [(l Light)] (-> i64) (match l (Light/Red [] 1) (Green [] 2)))
-(defn main [] (-> i64) (+ (f (Some 3)) (+ (g (Light/Red)) (g (Green)))))
+  (match x (Some [v] v) (Option::None [] 0)))
+(defn g [(l Light)] (-> i64) (match l (Light::Red [] 1) (Green [] 2)))
+(defn main [] (-> i64) (+ (f (Some 3)) (+ (g (Light::Red)) (g (Green)))))
 ' > "$T/variant-style/main.coil"
   expect_rc 6 "two sums of one module share a variant name" sh -c 'cd "$1" && "$2" run main.coil' _ "$T/variant-style" "$COIL"
   (cd "$T/variant-style" && "$COIL" lint main.coil --use variant-style --fix >/dev/null 2>&1)
   case "$(cat "$T/variant-style/main.coil")" in
-    *'(match x (Option/Some [v] v) (Option/None [] 0))'*'(Light/Green [] 2)'*'(f (Option/Some 3))'*'(g (Light/Green))'*)
+    *'(match x (Option::Some [v] v) (Option::None [] 0))'*'(Light::Green [] 2)'*'(f (Option::Some 3))'*'(g (Light::Green))'*)
       expect_rc 6 "a lint names every variant by its sum, with a fix" sh -c 'cd "$1" && "$2" run main.coil' _ "$T/variant-style" "$COIL" ;;
     *) bad "a lint names every variant by its sum, with a fix" "$(cat "$T/variant-style/main.coil")" ;;
   esac
   (cd "$T/variant-style" && "$COIL" lint main.coil --use variant-style --lint-param variant-style.mode=bare --fix >/dev/null 2>&1)
   case "$(cat "$T/variant-style/main.coil")" in
-    *'(match x (Some [v] v) (None [] 0))'*'(match l (Red [] 1) (Green [] 2))'*'(g (Light/Red))'*'(g (Green))'*)
+    *'(match x (Some [v] v) (None [] 0))'*'(match l (Red [] 1) (Green [] 2))'*'(g (Light::Red))'*'(g (Green))'*)
       expect_rc 6 "a lint names variants bare where that is the same variant, with a fix" sh -c 'cd "$1" && "$2" run main.coil' _ "$T/variant-style" "$COIL" ;;
     *) bad "a lint names variants bare where that is the same variant, with a fix" "$(cat "$T/variant-style/main.coil")" ;;
   esac
@@ -1295,10 +1295,10 @@ open(sys.argv[1], "w").write(
 (defn f :cc (cc/C) :inline (coil.core.Always) [] (-> i64) 6)
 (defn main [] (-> i64) (f))
 ' > "$T/old-variants.coil"
-  expect_rc_out 1 "write cc/NativeCc/C" "a variant named by its module is an error naming the fix" "$COIL" check "$T/old-variants.coil"
+  expect_rc_out 1 "write cc/NativeCc::C" "a variant named by its module is an error naming the fix" "$COIL" check "$T/old-variants.coil"
   "$COIL" lint "$T/old-variants.coil" --use coil.lint.variant-names --fix >/dev/null 2>&1
   case "$(cat "$T/old-variants.coil")" in
-    *':use [IoError]'*'(defn f :cc (cc/NativeCc/C) :inline (coil.core.InlinePolicy/Always)'*)
+    *':use [IoError]'*'(defn f :cc (cc/NativeCc::C) :inline (coil.core.InlinePolicy::Always)'*)
       expect_rc 6 "the variant-names lint fixes a program that no longer checks" "$COIL" run "$T/old-variants.coil" ;;
     *) bad "the variant-names lint fixes a program that no longer checks" "$(cat "$T/old-variants.coil")" ;;
   esac
@@ -1312,7 +1312,7 @@ open(sys.argv[1], "w").write(
 ' > "$T/staged.coil"
   staged_out=$("$COIL" lint "$T/staged.coil" --use coil.lint.variant-names --fix 2>&1 </dev/null); rc=$?
   case "$rc:$(cat "$T/staged.coil"):$staged_out" in
-    1:*':lower (cc/Lowering/Shim)'*'it now also reports'*"body has type bool"*)
+    1:*':lower (cc/Lowering::Shim)'*'it now also reports'*"body has type bool"*)
       ok "a fix that lets checking go further is kept, and says what it revealed" ;;
     *) bad "a fix that lets checking go further is kept, and says what it revealed" "exit $rc: $staged_out" ;;
   esac
@@ -1327,10 +1327,43 @@ open(sys.argv[1], "w").write(
 ' > "$T/old-library/src/pass.coil"
   (cd "$T/old-library" && "$COIL" check --all-files --use coil.lint.variant-names --fix >/dev/null 2>&1 </dev/null)
   case "$(cat "$T/old-library/src/pass.coil")" in
-    *'(transform pass :modules (phase/Modules/OwnModules))'*)
+    *'(transform pass :modules (phase/Modules::OwnModules))'*)
       expect_rc 0 "a library whose registration names a variant by its module is fixed" sh -c 'cd "$1" && "$2" check --all-files' _ "$T/old-library" "$COIL" ;;
     *) bad "a library whose registration names a variant by its module is fixed" "$(cat "$T/old-library/src/pass.coil")" ;;
   esac
+  # A variant joined to its sum by `/`, as it was before `::`, no longer
+  # checks: the error says what to write and how to rewrite a whole project,
+  # and the migration lint does it, through an alias, a module and in scope.
+  mkdir -p "$T/slash-variants/src/sv"
+  printf '[package]\nname = "sv"\nentry = "src/sv/main.coil"\nsource-roots = ["src"]\n' > "$T/slash-variants/Coil.toml"
+  printf '%s' '(module sv.shapes)
+(defsum Shape (Circle [(r i64)]) (Square [(s i64)]))
+(export Shape)
+' > "$T/slash-variants/src/sv/shapes.coil"
+  printf '%s' '(module sv.main)
+(import "coil.cc" :as cc)
+(import "sv.shapes" :as shapes)
+(defsum Light (Red) (Green))
+(defn twice :cc (cc/NativeCc/C) :inline (coil.core.InlinePolicy/Always) [(x i64)] (-> i64) (* x 2))
+(defn area [(x shapes/Shape)] (-> i64)
+  (match x (shapes/Shape/Circle [r] (* r r)) (sv.shapes.Shape/Square [s] s)))
+(defn light [(l Light)] (-> i64) (match l (Light/Red [] 1) (Green [] 2)))
+(defn main [] (-> i64) (+ (area (shapes/Shape/Circle :r 2)) (+ (light (Light/Green)) (twice (match (Option/Some 0) (Some [v] v) (None [] 0))))))
+' > "$T/slash-variants/src/sv/main.coil"
+  expect_rc_out 1 "'cc/NativeCc/C' names a variant with '/'; a variant is joined to its sum with '::': write cc/NativeCc::C. To rewrite every variant in your project, run: coil check --all-files --use coil.lint.variant-names --fix" \
+    "a variant joined to its sum by '/' is an error naming the fix" sh -c 'cd "$1" && "$2" check' _ "$T/slash-variants" "$COIL"
+  (cd "$T/slash-variants" && "$COIL" check --all-files --use coil.lint.variant-names --fix >/dev/null 2>&1 </dev/null)
+  case "$(cat "$T/slash-variants/src/sv/main.coil")" in
+    *'(defn twice :cc (cc/NativeCc::C) :inline (coil.core.InlinePolicy::Always)'*'(shapes/Shape::Circle [r]'*'(sv.shapes.Shape::Square [s]'*'(Light::Red [] 1)'*'(area (shapes/Shape::Circle :r 2))'*'(light (Light::Green))'*'(Option::Some 0)'*)
+      expect_rc 6 "the variant-names lint joins every variant of a project to its sum with '::'" sh -c 'cd "$1" && "$2" run' _ "$T/slash-variants" "$COIL" ;;
+    *) bad "the variant-names lint joins every variant of a project to its sum with '::'" "$(cat "$T/slash-variants/src/sv/main.coil")" ;;
+  esac
+  # A name declared with `::` in it, and a function of a sum named like one of
+  # its variants, would be names nothing can tell from a member's.
+  printf '(defn Foo::bar [] (-> i64) 1)\n(defn main [] (-> i64) 0)\n' > "$T/colons-declared.coil"
+  expect_rc_out 1 "a declared name cannot contain '::'" "a declared name with '::' in it is refused" "$COIL" check "$T/colons-declared.coil"
+  printf '(defsum Light (Red) (Green))\n(impl Light (Red [] (-> i64) 1))\n(defn main [] (-> i64) 0)\n' > "$T/variant-method.coil"
+  expect_rc_out 1 "Light::Red would name both" "a sum's function named like its variant is refused" "$COIL" check "$T/variant-method.coil"
   # A store through a pointer a field holds is not an assignment to the field.
   printf '%s' '(module store-through-field)
 (import "coil.primitive" :as primitive)
@@ -1973,7 +2006,7 @@ EOF
     "$COIL" expand "$T/phase/sized_main.coil" --target riscv32-unknown-none-elf
   expect_rc_out 1 "coil.core.Os does not name: freebsd" "an OS coil.core.Os does not name is an error, not the host's" \
     "$COIL" check "$T/seven.coil" --target x86_64-unknown-freebsd
-  # RISC-V (cc/Lowering/Shim) conventions: a Coil body behind one whose argument registers are
+  # RISC-V (cc/Lowering::Shim) conventions: a Coil body behind one whose argument registers are
   # the C ones swapped assembles, and coil.arch.riscv's inlined CSR operations
   # leave the instruction in their caller rather than a call: a named small mask
   # is the instruction's operand, and an operation with no result, under a
@@ -1983,12 +2016,12 @@ EOF
 (import "coil.primitive" :as primitive)
 (import "coil.arch.riscv" :as riscv)
 (import "coil.cc" :as cc)
-(defcc swapped :params [a1 a0] :ret a1 :clobber [t0 t1 t2 a0 a1 a2 a3 a4 a5 a6 a7 t3 t4 t5 t6] :lower (cc/Lowering/Shim))
+(defcc swapped :params [a1 a0] :ret a1 :clobber [t0 t1 t2 a0 a1 a2 a3 a4 a5 a6 a7 t3 t4 t5 t6] :lower (cc/Lowering::Shim))
 (defn sub2 :cc swapped [(a u32) (b u32)] (-> u32) (- a b))
 (defn quiet! [] (-> void) (riscv/clear-mstatus! 8) (riscv/clear-mstatus-mie!))
 (defn main [] (-> i64) (quiet!) (primitive/cast i64 (sub2 (riscv/read-mhartid) 3)))
 EOF
-  expect_rc 0 "a (cc/Lowering/Shim) convention's trampoline assembles for RISC-V" \
+  expect_rc 0 "a (cc/Lowering::Shim) convention's trampoline assembles for RISC-V" \
     "$COIL" emit-obj "$T/rv-shim.coil" -o "$T/rv-shim.o" --target riscv32-unknown-none-elf
   local rv_ir rv_quiet
   rv_ir=$("$COIL" emit-ir "$T/rv-shim.coil" --target riscv32-unknown-none-elf 2>&1)
@@ -2021,20 +2054,20 @@ section_cimport() {
     done <<'EOF'
 (const COIL_OR_OPTION 260)
 (const COIL_CAST_OPTION 512)
-(def COIL_HANDLER_IGNORE (cast (fnptr (coil.cc.NativeCc/C) [i32] void) (cast (ptr i8) 1)))
+(def COIL_HANDLER_IGNORE (cast (fnptr (coil.cc.NativeCc::C) [i32] void) (cast (ptr i8) 1)))
 (def COIL_NO_TEXT (cast (ptr i8) 0))
 macro COIL_HALF — a double expression, not an integer constant
 (array u8 37)
-(callback (fnptr (coil.cc.NativeCc/C) [(ptr i8)] void))
-(chain (fnptr (coil.cc.NativeCc/C) [i8] (fnptr (coil.cc.NativeCc/C) [f64] i32)))
-(extern coil_get_loader :cc (coil.cc.NativeCc/C) [] (-> (fnptr (coil.cc.NativeCc/C) [(ptr i8) (ptr i32)] (ptr u8))))
+(callback (fnptr (coil.cc.NativeCc::C) [(ptr i8)] void))
+(chain (fnptr (coil.cc.NativeCc::C) [i8] (fnptr (coil.cc.NativeCc::C) [f64] i32)))
+(extern coil_get_loader :cc (coil.cc.NativeCc::C) [] (-> (fnptr (coil.cc.NativeCc::C) [(ptr i8) (ptr i32)] (ptr u8))))
 (defstruct coil_uninspectable :layout (Explicit)
 (const COIL_MOST_NEGATIVE -9223372036854775808)
 (const COIL_INT64_MIN -9223372036854775808)
 (const COIL_ONCE_A_SENTINEL -9999999999)
 (const COIL_WIDE_NEGATIVE -9999999999)
-(extern coil_get_constant :cc (coil.cc.NativeCc/C) [] (-> i32))
-(extern coil_use_area :cc (coil.cc.NativeCc/C) [(ptr coil_restricted_area)] (-> void))
+(extern coil_get_constant :cc (coil.cc.NativeCc::C) [] (-> i32))
+(extern coil_use_area :cc (coil.cc.NativeCc::C) [(ptr coil_restricted_area)] (-> void))
 EOF
     expect_rc 0 "the generated bindings check" "$COIL" check "$T/expressions.coil"
   fi
@@ -2145,13 +2178,13 @@ EOF
 (import "coil.primitive" :as primitive)
 (defn cell [] (-> (ptr i64)) (primitive/alloc-static i64))
 (defn named [] (-> (ptr i64)) (primitive/alloc-static i64 :as "same_named_storage"))
-(defn answer :cc (cc/NativeCc/C) [(x i64)] (-> i64) (+ x 1))
+(defn answer :cc (cc/NativeCc::C) [(x i64)] (-> i64) (+ x 1))
 (defn coil-cell [] (-> (ptr i64)) (cell))
 (defn coil-named [] (-> (ptr i64)) (named))
 (defn coil-answer [] (-> (ptr i8)) (primitive/cast (ptr i8) (primitive/fnptr-of answer)))
-(defn echo :cc (cc/NativeCc/C) [(p (ptr i8))] (-> (ptr i8)) p)
+(defn echo :cc (cc/NativeCc::C) [(p (ptr i8))] (-> (ptr i8)) p)
 (defn coil-echo [] (-> (ptr i8)) (primitive/cast (ptr i8) (primitive/fnptr-of echo)))
-(defn narrow :cc (cc/NativeCc/C) [(x i32)] (-> i32) (- x 1))
+(defn narrow :cc (cc/NativeCc::C) [(x i32)] (-> i32) (- x 1))
 (defn coil-narrow [] (-> (ptr i8)) (primitive/cast (ptr i8) (primitive/fnptr-of narrow)))
 (export-c [cell :as "same_cell"] [cell :as "same_cell_too"] [named :as "same_named"]
           [answer :as "same_answer"] [answer :as "same_answer_too"]
@@ -2230,7 +2263,7 @@ EOF
 (defstruct Pair [(a i64) (b i64)])
 (defn callback [(value Pair)] (-> i64) (.a value))
 (export-c [callback :as "callback_c"])
-(extern callback_c :cc (coil.cc.NativeCc/C) [Pair] (-> i64))
+(extern callback_c :cc (coil.cc.NativeCc::C) [Pair] (-> i64))
 (defn main [] (-> i64) 0)
 EOF
   expect_rc_out 1 "export-c defines C symbol 'callback_c'" "an extern colliding with a struct-by-value export is explained" \
@@ -2276,10 +2309,10 @@ EOF
 (import "b" :as b)
 (defstruct Child [(x i64)])
 (defsum Hidden (Empty) (Value [(n i64)]))
-(defstruct Parent [(child (ptr Child)) (hidden (ptr Hidden)) (callback (fnptr (cc/NativeCc/C) [i64] i64))])
-(defstruct Box :layout (l/Layout/Align 16) [(x i8)])
+(defstruct Parent [(child (ptr Child)) (hidden (ptr Hidden)) (callback (fnptr (cc/NativeCc::C) [i64] i64))])
+(defstruct Box :layout (l/Layout::Align 16) [(x i8)])
 (defstruct class [(switch i64)])
-(defn pick [(f (fnptr (cc/NativeCc/C) [i64] i64))] (-> (fnptr (cc/NativeCc/C) [i64] i64)) f)
+(defn pick [(f (fnptr (cc/NativeCc::C) [i64] i64))] (-> (fnptr (cc/NativeCc::C) [i64] i64)) f)
 (defn call-parent [(p Parent)] (-> i64) (let [f (.callback p)] (f 21)))
 (defn hidden [(p (ptr Hidden))] (-> (ptr Hidden)) p)
 (defn box-align [(p (ptr Box))] (-> i64) (alignof Box))
@@ -2466,7 +2499,7 @@ EOF
   (let [a (alloc/malloc-allocator)
         n (alloc/unwrap-ptr [i64] (alloc/create [i64] a))
         slot (alloc/unwrap-ptr [Held] (alloc/create [Held] a))
-        add (: (fnptr-of add-then-empty) (fnptr (cc/NativeCc/C) [(ptr i64) Pair] Empty))]
+        add (: (fnptr-of add-then-empty) (fnptr (cc/NativeCc::C) [(ptr i64) Pair] Empty))]
     (store! n 38)
     (let [nothing (add n (Pair :a 1 :b 2))] 0)
     (keep! slot (Held :at n))
@@ -2676,8 +2709,8 @@ EOF
   # passes the call-target check: it is non-null and aligned, and executable.
   local jit_body=""
   if [ "$HOST_OS-$HOST_ARCH" = Darwin-arm64 ]; then
-    jit_body='(extern pthread_jit_write_protect_np :cc (cc/NativeCc/C) [i32] (-> void))
-(extern sys_icache_invalidate :cc (cc/NativeCc/C) [(ptr u8) u64] (-> void))
+    jit_body='(extern pthread_jit_write_protect_np :cc (cc/NativeCc::C) [i32] (-> void))
+(extern sys_icache_invalidate :cc (cc/NativeCc::C) [(ptr u8) u64] (-> void))
 (defn make-code [] (-> (ptr u8))
   (let [code (mmap (cast (ptr u8) 0) 16384 7 6146 -1 0)
         words (cast (ptr u32) code)]
@@ -2695,8 +2728,8 @@ EOF
   fi
   if [ -n "$jit_body" ]; then
     printf '%s\n' '(module jit-target)' '(import "coil.cc" :as cc)' \
-      '(extern mmap :cc (cc/NativeCc/C) [(ptr u8) u64 i32 i32 i32 i64] (-> (ptr u8)))' "$jit_body" \
-      '(defn main [] (-> i64) (call-ptr (cast (fnptr (cc/NativeCc/C) [] i64) (make-code))))' > "$T/jit-target.coil"
+      '(extern mmap :cc (cc/NativeCc::C) [(ptr u8) u64 i32 i32 i32 i64] (-> (ptr u8)))' "$jit_body" \
+      '(defn main [] (-> i64) (call-ptr (cast (fnptr (cc/NativeCc::C) [] i64) (make-code))))' > "$T/jit-target.coil"
     build "$T/jit-target.coil" "$T/jit-target" --debug-checks \
       && expect_rc 42 "--debug-checks calls into executable memory no loaded image owns" "$T/jit-target"
   fi
@@ -2790,7 +2823,7 @@ section_crash() {
   cat > "$T/crash.coil" <<'EOF'
 (module crash-report)
 (import "coil.crash" :as crash)
-(extern raise :cc (coil.cc.NativeCc/C) [i32] (-> i32))
+(extern raise :cc (coil.cc.NativeCc::C) [i32] (-> i32))
 (defn main [] (-> i64)
   (crash/install!)
   (crash/event! "before deliberate abort")

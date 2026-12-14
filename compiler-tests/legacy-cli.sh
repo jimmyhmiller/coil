@@ -67,20 +67,20 @@ compare 1 '(defn f [T] [(x (slice Missing))] (-> i64) 42)'
 compare 0 '(defstruct Box [T] [(value T)]) (defn f [T] [(x (ref (Box T)))] (-> (ref (Box T))) x)'
 compare 1 '(defstruct Box [T] [(value T)]) (defn f [(x (ref (Box i64 i64)))] (-> i64) 42)'
 compare 1 '(defstruct Box [T] [(value T)]) (defn f [(x (ref Box))] (-> i64) 42)'
-compare 0 '(module app) (import "coil.cc" :as cc) (defn f [T] [(x (fnptr (cc/NativeCc/C) [T] T))] (-> (fnptr (cc/NativeCc/C) [T] T)) x)'
+compare 0 '(module app) (import "coil.cc" :as cc) (defn f [T] [(x (fnptr (cc/NativeCc::C) [T] T))] (-> (fnptr (cc/NativeCc::C) [T] T)) x)'
 compare 0 '(module app) (import "coil.primitive" :as p) (import "coil.cc" :as cc)
-(defn invoke [T] [(f (fnptr (cc/NativeCc/C) [T] T)) (value T)] (-> T) (p/call-ptr f value))
-(defn thunk [(f (fnptr (cc/NativeCc/C) [] i64))] (-> i64) (p/call-ptr f))'
+(defn invoke [T] [(f (fnptr (cc/NativeCc::C) [T] T)) (value T)] (-> T) (p/call-ptr f value))
+(defn thunk [(f (fnptr (cc/NativeCc::C) [] i64))] (-> i64) (p/call-ptr f))'
 compare 0 '(module app) (import "coil.primitive" :as p) (import "coil.cc" :as cc)
-(defn invoke [A... R] [(f (fnptr (cc/NativeCc/C) [i64 A...] R)) (args A...) ...]
+(defn invoke [A... R] [(f (fnptr (cc/NativeCc::C) [i64 A...] R)) (args A...) ...]
   (-> R) (p/call-ptr f 42 args...))'
 compare 1 '(module app) (import "coil.primitive" :as p) (import "coil.cc" :as cc)
-(defn invoke [A... R] [(f (fnptr (cc/NativeCc/C) [A...] R)) (args A...) ...]
+(defn invoke [A... R] [(f (fnptr (cc/NativeCc::C) [A...] R)) (args A...) ...]
   (-> R) (p/call-ptr f missing...))'
 compare 1 '(module app) (import "coil.primitive" :as p) (import "coil.cc" :as cc)
-(defn invoke [(f (fnptr (cc/NativeCc/C) [i64] i64))] (-> i64) (p/call-ptr f))'
+(defn invoke [(f (fnptr (cc/NativeCc::C) [i64] i64))] (-> i64) (p/call-ptr f))'
 compare 1 '(module app) (import "coil.primitive" :as p) (import "coil.cc" :as cc)
-(defn invoke [(f (fnptr (cc/NativeCc/C) [i64] i64))] (-> i64) (p/call-ptr f true))'
+(defn invoke [(f (fnptr (cc/NativeCc::C) [i64] i64))] (-> i64) (p/call-ptr f true))'
 compare 1 '(module app) (import "coil.primitive" :as p)
 (defn invoke [(f i64)] (-> i64) (p/call-ptr f))'
 printf '%s\n' '(module app) (defsum Choice (One [(value i64)]) (Other))' \
@@ -95,11 +95,11 @@ compare 0 '(deftrait Pack [Self Args...] (apply [(self Self) (args Args...) ...]
 compare 1 '(deftrait Pack [Self Args...] (apply [(self Self) (args Args...)] (-> i64)))'
 compare 1 '(deftrait Pack [Self Args...] (apply [(self Self) ...] (-> i64)))'
 compare 0 '(deftrait Gather [Self Args...] (gather [(x Self) (rest Args...) ...] (-> i64)))
-(impl [Args...] Gather (fnptr (coil.cc.NativeCc/C) [Args...] i64)
-  (gather [(x (fnptr (coil.cc.NativeCc/C) [Args...] i64)) (rest Args...) ...] (-> i64) 42))'
+(impl [Args...] Gather (fnptr (coil.cc.NativeCc::C) [Args...] i64)
+  (gather [(x (fnptr (coil.cc.NativeCc::C) [Args...] i64)) (rest Args...) ...] (-> i64) 42))'
 compare 1 '(deftrait Gather [Self Args...] (gather [(x Self) (rest Args...) ...] (-> i64)))
-(impl [Args...] Gather (fnptr (coil.cc.NativeCc/C) [Args...] i64)
-  (gather [(x (fnptr (coil.cc.NativeCc/C) [Args...] i64)) (rest Args...)] (-> i64) 42))'
+(impl [Args...] Gather (fnptr (coil.cc.NativeCc::C) [Args...] i64)
+  (gather [(x (fnptr (coil.cc.NativeCc::C) [Args...] i64)) (rest Args...)] (-> i64) 42))'
 compare 0 '(deftrait Witness [Self] (witness [(x (ref Self))] (-> void)))
 (impl Witness i64 (witness [(x (ref i64))] (-> void)))'
 compare 1 '(deftrait Witness [Self] (witness [(x (ref Self))] (-> void)))
@@ -232,11 +232,11 @@ run_both 42 '(module app) (import "coil.primitive" :as p)
 run_both 42 '(module app) (import "coil.primitive" :as p)
 (defn answer [(x Code)] (-> Code)
   (match (p/module-definitions x)
-    (p/ProgramAnswer/NoProgram []
+    (p/ProgramAnswer::NoProgram []
       (match (p/definition-kind x)
-        (p/KindAnswer/KindNoProgram []
+        (p/KindAnswer::KindNoProgram []
           (match (p/code-definition-form x)
-            (p/ProgramAnswer/NoProgram [] `42)
+            (p/ProgramAnswer::NoProgram [] `42)
             (_ `3)))
         (_ `1)))
     (_ `2)))
@@ -244,10 +244,10 @@ run_both 42 '(module app) (import "coil.primitive" :as p)
 run_both 42 '(module app) (import "coil.primitive" :as p)
 (defn plan [(x Code)] (-> Code)
   (match (p/code-qualify-import x `alias `strict)
-    (p/ImportPlan/PlanRefused [reason]
+    (p/ImportPlan::PlanRefused [reason]
       (if (p/code-eq reason `"authored source model is unavailable")
           (match (p/code-suggest-edits `() "empty")
-            (p/Suggestion/Suggested [] `42)
+            (p/Suggestion::Suggested [] `42)
             (_ `1))
           `2))
     (_ `3)))
@@ -255,9 +255,9 @@ run_both 42 '(module app) (import "coil.primitive" :as p)
 run_both 42 '(module app) (import "coil.primitive" :as p)
 (defn answer [(x Code)] (-> Code)
   (match (p/code-module-imports x)
-    (p/SourceView/SourceUnavailable []
+    (p/SourceView::SourceUnavailable []
       (match (p/code-source-binding x)
-        (p/SourceBinding/BindingUnknown [] `42)
+        (p/SourceBinding::BindingUnknown [] `42)
         (_ `1)))
     (_ `2)))
 (defn main [] (-> i64) (answer app))'
@@ -357,10 +357,10 @@ run_both 42 '(defn bytes [T] [] (-> i64) (+ (sizeof T) (alignof T))) (defn via [
 compare 1 '(defn id [T] [(x T)] (-> T) true)'
 compare 1 '(defn id [T] [(x T)] (-> T) x) (defn f [] (-> bool) (id [u8] true))'
 compare 1 '(defn id [T] [(x T)] (-> T) x) (defn f [] (-> i64) (id [i64 u8] 1))'
-run_both 42 '(defn twice :cc (coil.cc.NativeCc/C) :inline (Always) [(x i64)] (-> i64) (+ x x)) (defn main [] (-> i64) (let [(mut x) 20] (twice (do (set! x (+ x 1)) x))))'
+run_both 42 '(defn twice :cc (coil.cc.NativeCc::C) :inline (Always) [(x i64)] (-> i64) (+ x x)) (defn main [] (-> i64) (let [(mut x) 20] (twice (do (set! x (+ x 1)) x))))'
 run_both 42 '(module app) (module lib) (defn helper [] (-> i64) 42) (defn f :inline (Hint) [] (-> i64) (helper)) (module app) (import "lib" :as l) (defn helper [] (-> i64) 0) (defn main [] (-> i64) (l/f))'
 run_both 42 '(defn f :inline (Always) [(n i64)] (-> i64) (if n (+ 1 (f (- n 1))) 0)) (defn main [] (-> i64) (f 42))'
-run_both 42 '(defn inlined :inline (coil.core.InlinePolicy/Always) [T] [(x T)] (-> T) x) (defn separate :inline (Never) [T] [(x T)] (-> T) x) (defn main [] (-> i64) (+ (inlined 40) (separate 2)))'
+run_both 42 '(defn inlined :inline (coil.core.InlinePolicy::Always) [T] [(x T)] (-> T) x) (defn separate :inline (Never) [T] [(x T)] (-> T) x) (defn main [] (-> i64) (+ (inlined 40) (separate 2)))'
 symbols=$(nm actual.o)
 case "$symbols" in *separate*) ;; *) exit 1 ;; esac
 case "$symbols" in *inlined*) exit 1 ;; esac
@@ -371,7 +371,7 @@ for product in reference actual.o; do
 done
 compare 1 '(defsum X (Always)) (defn f :inline (Always) [] (-> i64) 1)'
 compare 1 '(defn f :inline (Hint) :inline (Always) [] (-> i64) 1)'
-compare 1 '(defn f :inline (Always) :cc (coil.cc.NativeCc/C) [] (-> i64) 1)'
+compare 1 '(defn f :inline (Always) :cc (coil.cc.NativeCc::C) [] (-> i64) 1)'
 run_both 42 '(module app) (module tags) (export Root Leaf id) (deftrait Root [Self]) (deftrait Middle [Self] :requires [Root]) (deftrait Leaf [Self] :requires [Middle]) (defn id [(T Root)] [(x T)] (-> T) x) (impl Leaf i64) (impl Middle i64) (impl Root i64) (module app) (import "tags" :as t) (defn forward [(U t/Leaf)] [(x U)] (-> U) (t/id x)) (defn main [] (-> i64) (forward 42))'
 run_both 42 '(module app) (module tags) (export Score score) (deftrait Score [X] (score [(x X)] (-> i64))) (module app) (import "tags" :use [Score score]) (defn main [] (-> i64) 42)'
 compare 0 '(deftrait Same [Self] (same [(x Self) (y Self)] (-> bool)))
@@ -406,14 +406,14 @@ compare 1 '(deftrait Mark [Self]) (impl Mark (slice u8)) (impl Mark (slice u8))'
 run_both 42 '(deftrait Flag [Self]) (impl Flag (slice u8)) (defn answer [(T Flag)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(slice u8)]))'
 compare 1 '(deftrait Flag [Self]) (impl Flag (slice u8)) (defn answer [(T Flag)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(slice i64)]))'
 run_both 42 '(defstruct Pair [A B] [(a A) (b B)]) (deftrait Mark [Self]) (impl [T] Mark (Pair T T)) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(Pair u8 u8)]))'
-run_both 42 '(module app) (import "coil.cc" :as cc) (deftrait Mark [Self]) (impl [T] Mark (fnptr (cc/NativeCc/C) [T] T)) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(fnptr (cc/NativeCc/C) [u8] u8)]))'
-compare 1 '(module app) (import "coil.cc" :as cc) (deftrait Mark [Self]) (impl [T] Mark (fnptr (cc/NativeCc/C) [T] T)) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(fnptr (cc/NativeCc/Fast) [u8] u8)]))'
-run_both 42 '(module app) (import "coil.cc" :as cc) (deftrait Mark [Self]) (impl [Args... R] Mark (fnptr (cc/NativeCc/C) [Args...] R)) (defn answer [(T Mark)] [] (-> i64) 21) (defn main [] (-> i64) (+ (answer [(fnptr (cc/NativeCc/C) [] i64)]) (answer [(fnptr (cc/NativeCc/C) [u8 i64] i64)])))'
-compare 1 '(module app) (import "coil.cc" :as cc) (deftrait Mark [Self]) (impl [Args... R] Mark (fnptr (cc/NativeCc/C) [u8 Args...] R)) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(fnptr (cc/NativeCc/C) [] i64)]))'
-run_both 42 '(module app) (import "coil.cc" :as cc) (deftrait Mark [Self]) (impl [Args...] Mark (fnptr (cc/NativeCc/C) [u8 Args... i64] i64)) (defn answer [(T Mark)] [] (-> i64) 21) (defn main [] (-> i64) (+ (answer [(fnptr (cc/NativeCc/C) [u8 i64] i64)]) (answer [(fnptr (cc/NativeCc/C) [u8 u16 i64] i64)])))'
-compare 1 '(module app) (import "coil.cc" :as cc) (deftrait Mark [Self]) (impl [Args...] Mark (fnptr (cc/NativeCc/C) [u8 Args... i64] i64)) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(fnptr (cc/NativeCc/C) [u8 u16 u8] i64)]))'
-run_both 42 '(module app) (import "coil.cc" :as cc) (defstruct Pair [A B] [(a A) (b B)]) (deftrait Mark [Self]) (impl [Args...] Mark (Pair (fnptr (cc/NativeCc/C) [Args...] i64) (fnptr (cc/NativeCc/C) [Args...] u8))) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(Pair (fnptr (cc/NativeCc/C) [u8 i64] i64) (fnptr (cc/NativeCc/C) [u8 i64] u8))]))'
-compare 1 '(module app) (import "coil.cc" :as cc) (defstruct Pair [A B] [(a A) (b B)]) (deftrait Mark [Self]) (impl [Args...] Mark (Pair (fnptr (cc/NativeCc/C) [Args...] i64) (fnptr (cc/NativeCc/C) [Args...] u8))) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(Pair (fnptr (cc/NativeCc/C) [u8 i64] i64) (fnptr (cc/NativeCc/C) [i64 u8] u8))]))'
+run_both 42 '(module app) (import "coil.cc" :as cc) (deftrait Mark [Self]) (impl [T] Mark (fnptr (cc/NativeCc::C) [T] T)) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(fnptr (cc/NativeCc::C) [u8] u8)]))'
+compare 1 '(module app) (import "coil.cc" :as cc) (deftrait Mark [Self]) (impl [T] Mark (fnptr (cc/NativeCc::C) [T] T)) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(fnptr (cc/NativeCc::Fast) [u8] u8)]))'
+run_both 42 '(module app) (import "coil.cc" :as cc) (deftrait Mark [Self]) (impl [Args... R] Mark (fnptr (cc/NativeCc::C) [Args...] R)) (defn answer [(T Mark)] [] (-> i64) 21) (defn main [] (-> i64) (+ (answer [(fnptr (cc/NativeCc::C) [] i64)]) (answer [(fnptr (cc/NativeCc::C) [u8 i64] i64)])))'
+compare 1 '(module app) (import "coil.cc" :as cc) (deftrait Mark [Self]) (impl [Args... R] Mark (fnptr (cc/NativeCc::C) [u8 Args...] R)) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(fnptr (cc/NativeCc::C) [] i64)]))'
+run_both 42 '(module app) (import "coil.cc" :as cc) (deftrait Mark [Self]) (impl [Args...] Mark (fnptr (cc/NativeCc::C) [u8 Args... i64] i64)) (defn answer [(T Mark)] [] (-> i64) 21) (defn main [] (-> i64) (+ (answer [(fnptr (cc/NativeCc::C) [u8 i64] i64)]) (answer [(fnptr (cc/NativeCc::C) [u8 u16 i64] i64)])))'
+compare 1 '(module app) (import "coil.cc" :as cc) (deftrait Mark [Self]) (impl [Args...] Mark (fnptr (cc/NativeCc::C) [u8 Args... i64] i64)) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(fnptr (cc/NativeCc::C) [u8 u16 u8] i64)]))'
+run_both 42 '(module app) (import "coil.cc" :as cc) (defstruct Pair [A B] [(a A) (b B)]) (deftrait Mark [Self]) (impl [Args...] Mark (Pair (fnptr (cc/NativeCc::C) [Args...] i64) (fnptr (cc/NativeCc::C) [Args...] u8))) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(Pair (fnptr (cc/NativeCc::C) [u8 i64] i64) (fnptr (cc/NativeCc::C) [u8 i64] u8))]))'
+compare 1 '(module app) (import "coil.cc" :as cc) (defstruct Pair [A B] [(a A) (b B)]) (deftrait Mark [Self]) (impl [Args...] Mark (Pair (fnptr (cc/NativeCc::C) [Args...] i64) (fnptr (cc/NativeCc::C) [Args...] u8))) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(Pair (fnptr (cc/NativeCc::C) [u8 i64] i64) (fnptr (cc/NativeCc::C) [i64 u8] u8))]))'
 compare 1 '(defstruct Pair [A B] [(a A) (b B)]) (deftrait Mark [Self]) (impl [T] Mark (Pair T T)) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(Pair u8 i64)]))'
 run_both 42 '(deftrait Item [Self]) (impl Item u8) (deftrait Mark [Self]) (impl [(T Item)] Mark (slice T)) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(slice u8)]))'
 compare 1 '(deftrait Item [Self]) (impl Item u8) (deftrait Mark [Self]) (impl [(T Item)] Mark (slice T)) (defn answer [(T Mark)] [] (-> i64) 42) (defn main [] (-> i64) (answer [(slice i64)]))'
@@ -438,7 +438,7 @@ run_both 42 '(defn main [] (-> i64) (if (= (round (: -12 i8)) -12) 42 1)) (defn 
 run_both 42 '(defn main [] (-> i64) (let [x (/ 0.0 0.0)] (if (and (!= x x) (not (= x x)) (not (<= x x))) 42 1)))'
 run_both 42 '(defn main [] (-> isize) (cast isize (add (: 40 u64) (: 2 usize)))) (defn add [(a usize) (b u64)] (-> usize) (+ a b))'
 compare 1 '(defn f [(x isize)] (-> usize) x)'
-run_both 42 '(defn* main [] (-> i64) (let* [x 20 y (+ x 2)] (sum x y))) (defn* sum :cc (coil.cc.NativeCc/C) [(x i64) (y i64)] (-> i64) (+ x y))'
+run_both 42 '(defn* main [] (-> i64) (let* [x 20 y (+ x 2)] (sum x y))) (defn* sum :cc (coil.cc.NativeCc::C) [(x i64) (y i64)] (-> i64) (+ x y))'
 compare 1 '(defn* f [] (-> i64) (let* [x y y 1] x))'
 run_both 42 '(defn main [] (-> i64) (call sum 20 22)) (defn sum [(a i64) (b i64)] (-> i64) (call + a b))'
 run_both 42 '(deftrait Invoke [Self] (call [(x Self)] (-> i64)))
@@ -477,8 +477,8 @@ for compiler in coil ./rewrite; do
     ./static-reader
 done
 run_both 42 '(const n 2) (const bytes (sizeof (array (slice i16) n))) (def total bytes) (defn main [] (-> i64) (+ total (alignof (array (ptr i32) 0)) (sizeof u16)))'
-run_both 8 '(defn main [] (-> i64) (sizeof (fnptr (coil.cc.NativeCc/C) [(slice i32)] never)))'
-compare 1 '(defn f [] (-> i64) (alignof (fnptr (coil.cc.NativeCc/C) [void] void)))'
+run_both 8 '(defn main [] (-> i64) (sizeof (fnptr (coil.cc.NativeCc::C) [(slice i32)] never)))'
+compare 1 '(defn f [] (-> i64) (alignof (fnptr (coil.cc.NativeCc::C) [void] void)))'
 compare 1 '(const size (sizeof i64)) (defn f [] (-> u8) size)'
 compare 1 '(defn f [] (-> i64) (alignof (ptr missing)))'
 compare 1 '(const size (sizeof u16)) (defn f [] (-> i64) (sizeof (array u8 size)))'
@@ -495,7 +495,7 @@ run_both 20 '(module app) (import "coil.layout" :as l) (defstruct S :layout (l/C
 compare 1 '(module app) (import "coil.layout" :as l) (defstruct S :layout (l/Align 3) [(x u8) (y i32) (z u8)]) (defn main [] (-> i64) (+ (sizeof S) (alignof S) (offsetof S y)))'
 compare 1 '(module app) (import "coil.layout" :as l) (defstruct S :layout (l/Align 0) [(x u8) (y i32) (z u8)]) (defn main [] (-> i64) (+ (sizeof S) (alignof S) (offsetof S y)))'
 compare 1 '(module app) (import "coil.layout" :as l) (defstruct S :layout (l/Packed 1) [(x u8) (y i32) (z u8)]) (defn main [] (-> i64) (+ (sizeof S) (alignof S) (offsetof S y)))'
-run_both 8 '(module app) (import "coil.layout" :as l) (defstruct S :layout (coil.layout.Layout/Packed) [(x u8) (y i32) (z u8)]) (defn main [] (-> i64) (+ (sizeof S) (alignof S) (offsetof S y)))'
+run_both 8 '(module app) (import "coil.layout" :as l) (defstruct S :layout (coil.layout.Layout::Packed) [(x u8) (y i32) (z u8)]) (defn main [] (-> i64) (+ (sizeof S) (alignof S) (offsetof S y)))'
 run_both 8 '(module app) (module linked) (export Node Choice) (defstruct Node [T] [(next (ptr (Node T))) (value T)]) (defsum Choice [A B] (Left [(value A)]) (Right [(value B)])) (module app) (import "linked" :as l) (defn main [] (-> i64) (sizeof (ptr (l/Node (l/Choice i64 bool)))))'
 compare 1 '(defstruct Box [T] [(value Missing)])'
 compare 1 '(defsum Option [T] (Missing) (Present [(value Unknown)]))'
@@ -961,15 +961,15 @@ for compiler in coil ./rewrite; do
 done
 
 run_both 43 '(module app) (extern magnitude :as "labs" [i64] (-> i64)) (defn main [] (-> i64) (magnitude -43))'
-run_both 43 '(module app) (extern magnitude :cc (coil.cc.NativeCc/C) :as "labs" [i64] (-> i64)) (extern magnitude :as "labs" :cc (coil.cc.NativeCc/C) [i64] (-> i64)) (defn main [] (-> i64) (magnitude -43))'
+run_both 43 '(module app) (extern magnitude :cc (coil.cc.NativeCc::C) :as "labs" [i64] (-> i64)) (extern magnitude :as "labs" :cc (coil.cc.NativeCc::C) [i64] (-> i64)) (defn main [] (-> i64) (magnitude -43))'
 run_both 24 '(module app) (import "coil.cc" :as abi) (import "coil.layout" :as layout) (defn main [] (-> i64) (+ (sizeof abi/NativeCc) (sizeof layout/Layout)))'
-run_both 8 '(module app) (import "coil.cc" :as abi) (defn main [] (-> i64) (sizeof (fnptr (abi/NativeCc/Fast) [i8] void)))'
-run_both 27 '(module app) (import "coil.cc" :as abi) (extern abs :cc (abi/NativeCc/C) [i32] (-> i32)) (defn main [] (-> i64) (cast i64 (abs -27)))'
+run_both 8 '(module app) (import "coil.cc" :as abi) (defn main [] (-> i64) (sizeof (fnptr (abi/NativeCc::Fast) [i8] void)))'
+run_both 27 '(module app) (import "coil.cc" :as abi) (extern abs :cc (abi/NativeCc::C) [i32] (-> i32)) (defn main [] (-> i64) (cast i64 (abs -27)))'
 run_both 27 '(module app) (import "coil.cc" :use [NativeCc]) (extern abs :cc (C) [i32] (-> i32)) (defn main [] (-> i64) (cast i64 (abs -27)))'
 compare 1 '(module app) (defsum Convention (C)) (extern abs :cc (C) [i32] (-> i32))'
-run_both 27 '(extern abs :cc (coil.cc.NativeCc/C) [i32] (-> i32)) (defn main [] (-> i64) (cast i64 (abs -27)))'
-run_both 31 '(defn main [] (-> i64) (increment 30)) (defn increment :cc (coil.cc.NativeCc/C) [(n i64)] (-> i64) (+ n 1))'
-compare 1 '(defn f :cc (coil.cc.NativeCc/C) [] (-> i64))'
+run_both 27 '(extern abs :cc (coil.cc.NativeCc::C) [i32] (-> i32)) (defn main [] (-> i64) (cast i64 (abs -27)))'
+run_both 31 '(defn main [] (-> i64) (increment 30)) (defn increment :cc (coil.cc.NativeCc::C) [(n i64)] (-> i64) (+ n 1))'
+compare 1 '(defn f :cc (coil.cc.NativeCc::C) [] (-> i64))'
 compare 1 '(extern magnitude :cc (cc/unknown) [i64] (-> i64))'
 compare 1 '(extern magnitude :as "" [i64] (-> i64))'
 
@@ -1900,8 +1900,8 @@ COIL
 (defsum ZeroPayload [T] (Initial [(value T)]) (Other))
 (defstruct ZeroState
   [(nested (Tagged i64)) (ready bool) (payload (ZeroPayload u32))
-   (raw (ptr i8)) (callback (fnptr (cc/NativeCc/C) [] i64))])
-(defn accepts-address-types [(raw (ptr i8)) (callback (fnptr (cc/NativeCc/C) [] i64))] (-> bool) true)
+   (raw (ptr i8)) (callback (fnptr (cc/NativeCc::C) [] i64))])
+(defn accepts-address-types [(raw (ptr i8)) (callback (fnptr (cc/NativeCc::C) [] i64))] (-> bool) true)
 (impl ZeroState
   (zero-state-empty? [(value ZeroState)] (-> bool)
     (and (= (.value (.nested value)) 0) (not (.ready value))
@@ -1913,7 +1913,7 @@ COIL
   (let [state (p/zeroed ZeroState)]
     (and (ZeroState::zero-state-empty? state) (zero-state-empty? state))))
 (defstruct Accumulator [(total i64)])
-(defstruct Callback [(invoke (fnptr (cc/NativeCc/C) [(ptr Accumulator) i64] i64))])
+(defstruct Callback [(invoke (fnptr (cc/NativeCc::C) [(ptr Accumulator) i64] i64))])
 (defn accumulate [(state (ptr Accumulator)) (delta i64)] (-> i64)
   (let [address (field state total)]
     (store! address (+ (load address) delta))

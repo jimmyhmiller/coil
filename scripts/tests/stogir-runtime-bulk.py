@@ -29,10 +29,10 @@ with tempfile.TemporaryDirectory(prefix='stogir-runtime-bulk-') as temporary:
     declarations = []
     rows = []
     for size in SIZES:
-        source += [f'(defn copy-{size} :cc (cc/NativeCc/C) :inline (Never) '
+        source += [f'(defn copy-{size} :cc (cc/NativeCc::C) :inline (Never) '
                    f'[(dst (ptr (array u8 {size}))) (src (ptr (array u8 {size})))] '
                    '(-> void) (store! dst (load src)))',
-                   f'(defn zero-{size} :cc (cc/NativeCc/C) :inline (Never) '
+                   f'(defn zero-{size} :cc (cc/NativeCc::C) :inline (Never) '
                    f'[(dst (ptr (array u8 {size})))] '
                    f'(-> void) (store! dst (zeroed (array u8 {size}))))',
                    f'(export-c [copy-{size} :as "copy_{size}"])',

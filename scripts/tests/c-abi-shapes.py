@@ -81,7 +81,7 @@ def declarations() -> tuple[str, str]:
     for n, (types, align) in enumerate(SHAPES):
         attribute = f"__attribute__((aligned({align}))) " if align else ""
         c.append(f"typedef struct {attribute}{{ " + " ".join(f"{TYPES[t]} m{k};" for k, t in enumerate(types)) + f" }} S{n};")
-        layout = f" :layout (layout/Layout/Align {align})" if align else ""
+        layout = f" :layout (layout/Layout::Align {align})" if align else ""
         coil.append(f"(defstruct S{n}{layout} [" + " ".join(f"(m{k} {coil_type(t)})" for k, t in enumerate(types)) + "])")
     for v, (t, n) in VECTORS.items():
         made = f"(p/vector-splat [{coil_type(v)}] l0)"
@@ -200,10 +200,10 @@ def program(cases: list[tuple[list[str], str]]) -> tuple[str, str, list[int], li
         call = f"f({', '.join(in_c(t, vs) for t, vs in zip(types, values))})"
         c.append(f"uint64_t give{n}({spelled(result)} (*f)({params})) {{ return {f'{fold}({call})' if whole else call}; }}")
         # Coil's caller of C's, and Coil's function.
-        coil.append(f"(extern take{n} :cc (cc/NativeCc/C) [{' '.join(map(coil_type, types))}] (-> {coil_type(result)}))")
-        coil.append(f"(extern give{n} :cc (cc/NativeCc/C) [(fnptr (cc/NativeCc/C) [{' '.join(map(coil_type, types))}] {coil_type(result)})] (-> u64))")
+        coil.append(f"(extern take{n} :cc (cc/NativeCc::C) [{' '.join(map(coil_type, types))}] (-> {coil_type(result)}))")
+        coil.append(f"(extern give{n} :cc (cc/NativeCc::C) [(fnptr (cc/NativeCc::C) [{' '.join(map(coil_type, types))}] {coil_type(result)})] (-> u64))")
         done = made_in_coil(result) if whole else "h"
-        coil.append(f"(defn taken{n} :cc (cc/NativeCc/C) [{' '.join(f'(a{i} {coil_type(t)})' for i, t in enumerate(types))}] (-> {coil_type(result)}) "
+        coil.append(f"(defn taken{n} :cc (cc/NativeCc::C) [{' '.join(f'(a{i} {coil_type(t)})' for i, t in enumerate(types))}] (-> {coil_type(result)}) "
                     f"(let [(mut h) (: 0 u64)] {coil_steps([coil_place(p) for p in places])} {done}))")
         args = " ".join(in_coil(t, vs) for t, vs in zip(types, values))
         call = f"(take{n} {args})"
@@ -218,7 +218,7 @@ def program(cases: list[tuple[list[str], str]]) -> tuple[str, str, list[int], li
         reads = " ".join(f"{{ {spelled(t)} r = va_arg(ap, {spelled(t)}); " + (f"h = h * 31 + fold{t[1:] if t[0] == 'S' else t}(r);" if t[0] == "S" or t in VECTORS else "h = h * 31 + (uint64_t)r;") + " }"
                          for t, _ in rest)
         c.append(f"uint64_t vary{n}(uint64_t h, ...) {{ va_list ap; va_start(ap, h); {reads} va_end(ap); return h; }}")
-        coil.append(f"(extern vary{n} :cc (cc/NativeCc/C) [u64 & ...] (-> u64))".replace(" & ...", " ..."))
+        coil.append(f"(extern vary{n} :cc (cc/NativeCc::C) [u64 & ...] (-> u64))".replace(" & ...", " ..."))
         calls.append(f"(vary{n} (: 7 u64) {' '.join(in_coil(t, vs) for t, vs in rest)})")
         h = 7
         for t, vs in rest:

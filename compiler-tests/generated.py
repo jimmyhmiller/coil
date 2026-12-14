@@ -370,7 +370,7 @@ CALLS = '''(module g)
 (defn call-kind [(x Code)] (-> Code) `(kind ~x))
 (defn bound-in [(name Code) (what Code) (body Code)] (-> Code) `(let [~name ~what] ~body))
 (defn same [T] [(t T)] (-> T) t)
-(defn applied [T] [(t (ref T)) (f (fnptr (cc/NativeCc/C) [(ref T)] i64))] (-> i64) (p/call-ptr f t))
+(defn applied [T] [(t (ref T)) (f (fnptr (cc/NativeCc::C) [(ref T)] i64))] (-> i64) (p/call-ptr f t))
 (defn held [] (-> (ptr i64)) (p/alloc-static i64))
 (defn held-p [] (-> (ptr P)) (p/alloc-static P))
 '''

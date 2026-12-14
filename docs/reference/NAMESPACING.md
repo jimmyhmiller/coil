@@ -51,7 +51,7 @@ through module scope:
 | Kind | Example | Notes |
 |---|---|---|
 | Functions | `app.helper` | `main` is never renamed (the entry point) |
-| Structs / sums | `app.Point`, `app.Option` | a variant is its sum's: `app.Option/Some` |
+| Structs / sums | `app.Point`, `app.Option` | a variant is its sum's: `app.Option::Some` |
 | **Macros** | `coil.control.when` | a bare `(when …)` expands only if `when` is a macro visible here |
 | **Trait names** | `coil.core.Eq`, `app.Show` | you can define your own `Eq` without colliding |
 | **Trait methods** | `=`, `show` | name→all declaring traits; a call picks the one in scope |
@@ -77,7 +77,7 @@ In order:
    for other positions, left bare for a later pass.
 
 A variant is never a name of its module: it is `Sum/Variant`, the sum spelled as
-any type is (`Option/Some`, `io/IoError/Errno`, `coil.core.Option/Some`). So
+any type is (`Option::Some`, `io/IoError::Errno`, `coil.core.Option::Some`). So
 `:use [Some]` and `(export Some)` are errors (name the sum), and two sums of a
 module may share a variant name.
 

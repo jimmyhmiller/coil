@@ -289,7 +289,7 @@ printf 'sample\n' > "$P/test/sample.txt"
 cat > "$P/app/src/main.coil" <<'EOF'
 (module pfptr.main)
 (import "coil.string" :use [from-cstr])
-(extern access :cc (coil.cc.NativeCc/C) [(ptr i8) i32] (-> i32))
+(extern access :cc (coil.cc.NativeCc::C) [(ptr i8) i32] (-> i32))
 (defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
   (for [i 1 (cast i64 argc)]
     (println "[{}] {}"
@@ -547,12 +547,12 @@ printf '[package]\nname = "app"\n\n[language]\nstdlib = false\nprelude = "platfo
 cat > "$NS/app/src/main.coil" <<'EOF'
 (module main)
 (import "coil.cc" :as cc)
-(extern abort :cc (cc/NativeCc/C) [] (-> never))
+(extern abort :cc (cc/NativeCc::C) [] (-> never))
 (defn main [] (-> i32) (let [x (: 7 i32)] x))
 EOF
 run "$NS/app" "$COIL" build -o "$W/nostdlib-app"
 if [ "$RC" = 0 ]; then "$W/nostdlib-app"; RC=$?; OUT="ran"; fi
-expect 7 "" "a stdlib = false prelude with its own coil.binding builds a program that names (cc/NativeCc/C)"
+expect 7 "" "a stdlib = false prelude with its own coil.binding builds a program that names (cc/NativeCc::C)"
 
 [ "$FAIL" = 0 ] && echo "projects: PASS" || echo "projects: FAIL"
 exit "$FAIL"
