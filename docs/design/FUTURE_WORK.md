@@ -42,7 +42,7 @@ implemented (`m-prepare-deps`) but has not been exercised against a real remote 
 
 ### 1.2 No release or versioning story
 
-`coil --version` works (`--version`, `-V` and `version` all print `coil 0.1.0`). The
+`coil --version` works (`--version`, `-V` and `version` all print `coil 0.2.0`). The
 string is static and bumped by hand: baking the git commit in would put version.coil in
 main.coil's import closure, churning the `full` snapshot every commit, and a stamp from
 a dirty tree lies about what the binary holds. What is still missing is the rest — there

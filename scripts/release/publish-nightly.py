@@ -51,7 +51,7 @@ def main() -> None:
     begin = call(args.base_url, args.audience, "POST", "/coil/v1/publications", json.dumps({
         "schema": 1,
         "channel": args.channel,
-        "release": f"0.1.0-nightly.{published_at[:10].replace('-', '')}+g{commit[:12]}",
+        "release": f"0.2.0-nightly.{published_at[:10].replace('-', '')}+g{commit[:12]}",
         "commit": commit,
         "sequence": sequence,
         "published_at": published_at,
