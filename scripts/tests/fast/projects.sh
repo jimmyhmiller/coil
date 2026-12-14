@@ -443,6 +443,29 @@ printf '[workspace]\nname = "projfix"\nmembers = ["members/cli", "members/notes"
 run "$WS" "$COIL" check
 expect 1 "'members/notes' has no Coil.toml" "an explicit member without a Coil.toml is a located error"
 cp "$W/Coil.workspace.toml" "$WS/Coil.toml"
+# A member is given the command line as written: the migration the error names,
+# run at the workspace's root, fixes each member; and a build's flags reach them.
+WSFIX="$W/workspace-fix"
+mkdir -p "$WSFIX/light/src"
+printf '[workspace]\nname = "wsfix"\nmembers = ["light"]\n' > "$WSFIX/Coil.toml"
+printf '[package]\nname = "light"\nentry = "src/main.coil"\n' > "$WSFIX/light/Coil.toml"
+printf '%s' '(module wsfix.light.main)
+(defsum Light (Red) (Green))
+(defn light [(l Light)] (-> i64) (match l (Light/Red [] 1) (Light/Green [] 7)))
+(defn main [] (-> i64) (light (Light/Green)))
+' > "$WSFIX/light/src/main.coil"
+run "$WSFIX" "$COIL" check
+expect 1 "coil check --all-files --use coil.lint.variant-names --fix" "a workspace member's old variant spelling names the migration"
+run "$WSFIX" "$COIL" check --all-files --use coil.lint.variant-names --fix
+expect 0 "workspace check: 1/1 members ok" "the migration run at a workspace's root fixes its members"
+case "$(cat "$WSFIX/light/src/main.coil")" in
+  *'(Light::Red [] 1) (Light::Green [] 7)'*'(light (Light::Green))'*) ok "the migration at a workspace's root rewrites each member's variants" ;;
+  *) bad "the migration at a workspace's root rewrites each member's variants" "$(cat "$WSFIX/light/src/main.coil")" ;;
+esac
+run "$WSFIX" "$COIL" build --release
+expect 0 "workspace build: 1/1 members ok" "build --release fans out over the members"
+[ -x "$WSFIX/light/build/release/light" ] && ok "a member is built with the flags given at the workspace's root" \
+  || bad "a member is built with the flags given at the workspace's root" "$(ls -R "$WSFIX/light/build" 2>&1)"
 
 echo "== hermetic"
 run "$W" "$COIL" run hermetic
