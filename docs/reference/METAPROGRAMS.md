@@ -239,6 +239,30 @@ New API this project added (all shipped):
   printing them all. A transform runs once per fixpoint round, and what it reports in
   any round is printed, a report repeated by later rounds once; it is printed too, before
   the check's errors, when the program it gives does not check.
+- **`(primitive/report-detailed NODE MSG DETAILS)`** — a `report` that shows more than one
+  place, drawn as one snippet the way Rust draws its errors. `DETAILS` is a list of
+  `(code TEXT)`, shown as `error[TEXT]`; `(primary TEXT)`, written beside `NODE`'s
+  `^^^`; `(label OTHER TEXT)`, another node underlined `---` with TEXT beside it; and
+  `(note TEXT)` and `(help TEXT)`, said after the snippet as `= note:` and `= help:`.
+  Unquoting a String in the list makes a string node: `` `((label ~loan ~why)) ``.
+  Places in one file share a snippet, in line order; a label in another file gets a
+  `:::` frame of its own; a label at a node with no place in a source is said as a
+  note.
+
+  ```text
+  error[E0001]: cannot poke `b` while `r` holds a borrow
+    --> src/main.coil:47:5
+     |
+  46 |         r (lend b)]
+     |           -------- `r` borrows `b` here
+  47 |     (poke b)
+     |     ^^^^^^^^ mutable use here
+  ...
+  51 |     (twice (thrice (peek r)))))
+     |                    -------- `r` is used again here
+     |
+     = help: move `poke` after the last use of `r`
+  ```
 - **`(primitive/warn NODE MSG)`** — a located, **non-fatal** warning at `NODE`; collects and all
   print, the build succeeds. What a *linter* wants.
 - **`(primitive/suggest NODE MSG REPLACEMENT)`** — a `warn` that also proposes a **rewrite**.

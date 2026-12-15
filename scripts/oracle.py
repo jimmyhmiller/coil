@@ -371,6 +371,54 @@ def locate_frames(output: bytes, scratch: Path) -> bytes:
     return FRAME.sub(located, output)
 
 
+# The first line of a snippet that shows several places (diag.loom: detailed).
+SNIPPET_ARROW = re.compile(rb"^( +)(-->|:::) (\S[^\n]*?):(\d+):(\d+)$")
+NUMBERED = re.compile(rb"^ *(\d+) \|(?: (.*))?$")
+
+
+def locate_snippets(output: bytes, scratch: Path) -> bytes:
+    """Free each snippet that frames several places of its line numbers, after
+    checking them: each numbered line must be that line of its file, and the
+    arrow's line one the file has. The gutter, as wide as the largest number,
+    becomes two spaces, so a line added above a case changes nothing."""
+    lines = output.split(b"\n")
+    out = []
+    i = 0
+    while i < len(lines):
+        arrow = SNIPPET_ARROW.match(lines[i])
+        path = frame_file(arrow.group(3), scratch) if arrow else None
+        if arrow is None or path is None:
+            out.append(lines[i])
+            i += 1
+            continue
+        gutter = len(arrow.group(1)) - 1
+        source = path.read_bytes().split(b"\n")
+        where = arrow.group(3) + b":" + arrow.group(4) + b":" + arrow.group(5)
+        if not 1 <= int(arrow.group(4)) <= len(source):
+            out.append(BAD_LOCATION + where + b" is past the end of the file")
+        else:
+            out.append(b"  " + arrow.group(2) + b" " + arrow.group(3))
+        i += 1
+        while i < len(lines) and (lines[i] == b"..." or (len(lines[i]) > gutter and lines[i][:gutter].strip(b" ").isdigit()
+                                                         or lines[i][:gutter + 2] in (b" " * gutter + b" |", b" " * gutter + b" =")
+                                                         or lines[i][:gutter + 2] == b" " * (gutter + 2))):
+            row = lines[i]
+            numbered = NUMBERED.match(row)
+            if row == b"...":
+                out.append(row)
+            elif numbered:
+                n, shown = int(numbered.group(1)), numbered.group(2) or b""
+                body = shown.removeprefix(b"...").removesuffix(b"...")
+                if not 1 <= n <= len(source) or body not in source[n - 1]:
+                    out.append(BAD_LOCATION + arrow.group(3) + b":" + numbered.group(1) + b" is not " + shown)
+                else:
+                    out.append(b"  " + row[gutter:])
+            else:
+                out.append(b"  " + row[gutter:])
+            i += 1
+    return b"\n".join(out)
+
+
 def diag_inputs(which: str) -> list[Path]:
     sets = DIAG_SETS if which == "all" else (which,)
     inputs = []
@@ -400,7 +448,8 @@ def diag_output(compiler: str, source: Path, scratch: Path) -> bytes:
                                 stderr=subprocess.STDOUT, timeout=timeout)
     except subprocess.TimeoutExpired:
         return f"TIMEOUT: did not finish in {timeout}s\n".encode()
-    return locate_frames(normalize(result.stdout, scratch), scratch) + f"exit: {result.returncode}\n".encode()
+    located = locate_snippets(locate_frames(normalize(result.stdout, scratch), scratch), scratch)
+    return located + f"exit: {result.returncode}\n".encode()
 
 
 def diag(compiler: str, action: str, which: str, only: list[str] | None) -> int:

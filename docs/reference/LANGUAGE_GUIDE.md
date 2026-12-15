@@ -2173,7 +2173,9 @@ finishes, with what it was for and how long it took.
 
 To report without a fix, use `(primitive/warn node msg)`, or
 `(primitive/report node msg)` for an error that fails the build. Coil collects
-diagnostics, so one run reports all of them.
+diagnostics, so one run reports all of them. `(primitive/report-detailed node msg
+details)` is a `report` that also underlines other places with labels and adds
+notes, help and an error code; METAPROGRAMS.md describes it.
 `(primitive/lint-param "myapp.lint.depth" "3")` reads a
 `--lint-param myapp.lint.depth=5` option.
 
