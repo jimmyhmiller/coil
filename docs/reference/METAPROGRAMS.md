@@ -388,7 +388,10 @@ New API this project added (all shipped):
   `(meta/register-checker raw-depth :phase (phase/Phase::BeforeExpand))` or
   `(meta/register-transform surface-pass :phase (phase/Phase::BeforeExpand))`. Syntax transforms
   reach a fixpoint before syntax checkers run; their output then undergoes normal macro
-  expansion. A transform may instead use `(meta/register-transform lower :phase (phase/Phase::AfterExpand))` to
+  expansion. While a checker of the loaded syntax is registered, a top-level macro
+  call of the program expands only once it has run, so a checker can fix the code a
+  macro runs (`coil.lint.for` rewrites the old `for` in a macro's own body, which
+  would otherwise end the compile as the call expanded). A transform may instead use `(meta/register-transform lower :phase (phase/Phase::AfterExpand))` to
   see the result of ordinary macro expansion exactly once, before resolution and
   typechecking. Its output goes directly into the semantic pipeline and is not expanded
   again, so it must not rely on newly emitted macro calls. Semantic reflection is empty
@@ -547,7 +550,7 @@ New API this project added (all shipped):
   over the declaration `(register-metaprogram :checker FN option…)` (or `:transform`,
   `:transform-once`), which is what the loader reads; a program written with the
   `checker` and `transform` forms they replaced is rewritten by
-  `coil lint --use coil.lint.metaprograms --fix`.
+  `coil lint --rule coil.lint.metaprograms --fix`.
 - **A dialect is a single import.** A module that contains checker and transform
   registrations *is* a dialect — importing it applies the whole stack (import order =
   pass order; transformers run before checkers). No new syntax; the module is the

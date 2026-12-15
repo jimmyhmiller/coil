@@ -1377,7 +1377,15 @@ open(sys.argv[1], "w").write(
   # A for written before its binding was a vector no longer checks, and the
   # migration lint rewrites it, before expansion, into one that does: a bare
   # binding, a counting vector, for-in, and a vector the old for destructured.
+  # It is run as the error says, over the project, which a top-level macro call
+  # whose macro is written the old way does not stop; a for a module imports
+  # from another (loop's, of the old shape) is that module's, and left alone.
+  mkdir -p "$T/old-for"
+  printf '[package]\nname = "of"\nentry = "main.coil"\nsource-roots = ["."]\n' > "$T/old-for/Coil.toml"
   printf '%s' '(module old-for)
+(import "mac" :use [make])
+(import "user" :as user)
+(make two)
 (defn f [(xs (slice i64))] (-> i64)
   (let [(mut t) 0]
     (for x xs (set! t (+ t x)))
@@ -1387,14 +1395,30 @@ open(sys.argv[1], "w").write(
       [[1 2] [3 4]]
       (set! t (+ t (* a b))))
     t))
-(defn main [] (-> i64) (f [1 2]))
-' > "$T/old-for.coil"
-  expect_rc_out 1 "coil lint --use coil.lint.for --fix" "a for written the old way is an error naming the fix" "$COIL" check "$T/old-for.coil"
-  "$COIL" check --use coil.lint.for --fix "$T/old-for.coil" >/dev/null 2>&1
-  case "$(cat "$T/old-for.coil")" in
-    *'(for [x xs] (set! t'*'(for [i (range 0 3)]'*'(for [a [10 20]]'*'(for [[a b] [[1 2] [3 4]]]'*)
-      expect_rc 50 "the for lint fixes a program that no longer checks" "$COIL" run "$T/old-for.coil" ;;
-    *) bad "the for lint fixes a program that no longer checks" "$(cat "$T/old-for.coil")" ;;
+(defn main [] (-> i64) (+ (f [1 2]) (- (+ (two) (user/seven)) 9)))
+' > "$T/old-for/main.coil"
+  printf '%s' '(module mac)
+(export make)
+(defn make [(name Code)] (-> Code)
+  (let [(mut n) 0]
+    (for i (range 0 2) (set! n (+ n 1)))
+    `(defn ~name [] (-> i64) 2)))
+' > "$T/old-for/mac.coil"
+  printf '%s' '(module loop)
+(export for)
+(defn for [(x Code) (xs Code) & (body Code)] (-> Code) `(do ~@body))
+' > "$T/old-for/loop.coil"
+  printf '%s' '(module user)
+(import "loop" :use [for])
+(export seven)
+(defn seven [] (-> i64) (let [(mut n) 0] (for x 5 (set! n 7)) n))
+' > "$T/old-for/user.coil"
+  expect_rc_out 1 "coil lint --rule coil.lint.for --fix" "a for written the old way is an error naming the fix" sh -c 'cd "$1" && "$2" check main.coil' _ "$T/old-for" "$COIL"
+  (cd "$T/old-for" && "$COIL" lint --rule coil.lint.for --fix >/dev/null 2>&1 </dev/null)
+  case "$(cat "$T/old-for/main.coil")@$(cat "$T/old-for/mac.coil")@$(cat "$T/old-for/user.coil")" in
+    *'(for [x xs] (set! t'*'(for [i (range 0 3)]'*'(for [a [10 20]]'*'(for [[a b] [[1 2] [3 4]]]'*@*'(for [i (range 0 2)] (set! n'*@*'(for x 5 (set! n 7))'*)
+      expect_rc 50 "the for lint fixes a project that no longer checks" sh -c 'cd "$1" && "$2" run main.coil' _ "$T/old-for" "$COIL" ;;
+    *) bad "the for lint fixes a project that no longer checks" "$(cat "$T/old-for/main.coil" "$T/old-for/mac.coil" "$T/old-for/user.coil")" ;;
   esac
   # A checker registered by the form the compiler knew by name, returning Code,
   # importing coil.lint by its old name: the metaprograms lint makes it a lint
@@ -1412,8 +1436,8 @@ open(sys.argv[1], "w").write(
   printf '%s' '(module main)
 (defn main [] (-> i64) 3)
 ' > "$T/old-meta/main.coil"
-  expect_rc_out 1 "coil lint --use coil.lint.metaprograms --fix" "a checker registered the old way is an error naming the fix" sh -c 'cd "$1" && "$2" check main.coil --use no-shout' _ "$T/old-meta" "$COIL"
-  (cd "$T/old-meta" && "$COIL" check rules/no_shout.coil --use coil.lint.metaprograms --fix >/dev/null 2>&1 </dev/null)
+  expect_rc_out 1 "coil lint --rule coil.lint.metaprograms --fix" "a checker registered the old way is an error naming the fix" sh -c 'cd "$1" && "$2" check main.coil --use no-shout' _ "$T/old-meta" "$COIL"
+  (cd "$T/old-meta" && "$COIL" lint rules/no_shout.coil --rule coil.lint.metaprograms --fix >/dev/null 2>&1 </dev/null)
   case "$(cat "$T/old-meta/rules/no_shout.coil")" in
     *'(import "coil.lint" :as lint)'*'(defn no-shout [] (-> void)'*'(lint/register-lint no-shout)'*)
       case "$(cat "$T/old-meta/rules/no_shout.coil")" in
