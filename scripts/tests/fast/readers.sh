@@ -145,6 +145,27 @@ expect "a reader named by no definition is said so" 1 \
 expect "a reader named by a function is said so" 1 \
   "the reader rd.raw/read-source is a function" \
   "$COIL" check $R/raw.answer --use rd.raw/read-source
+# A struct with no fields names its one value; one with fields names none.
+expect "a field-less struct is the reader it names" 0 "" \
+  "$COIL" check $R/raw.answer --use rd.raw/ReadSource
+expect "a reader named by a type with fields is said so" 1 \
+  "the reader rd.raw/Settings is a type whose values carry something" \
+  "$COIL" check $R/raw.answer --use rd.raw/Settings
+
+# A type provider: the reader makes the types of a JSON file from the file
+# itself, and a value that does not fit them is said where it is.
+out=$(cd $R/provider_project && "$COIL" run 2>&1); rc=$?
+case "$rc|$out" in
+  "1|http://localhost:8080/health"*"admin bo at level 1"*) ok "a type provider types a JSON file by its own shape" ;;
+  *) bad "a type provider types a JSON file by its own shape" "exit $rc: $out" ;;
+esac
+cp -R $R/provider_project "$WORK/provider"
+sed -i.bak 's/{"name": "bo", "level": 1}/{"name": "bo"}/' "$WORK/provider/src/config.json"
+out=$(cd "$WORK/provider" && "$COIL" check 2>&1); rc=$?
+case "$rc|$out" in
+  "1|"*"an array's elements must all have one shape"*"config.json:5:"*) ok "a type provider says where a value does not fit the shape" ;;
+  *) bad "a type provider says where a value does not fit the shape" "exit $rc: $out" ;;
+esac
 
 # A reader registered the way it was before a reader was a value: a manifest
 # that names its module, and the registration, say what to write and how to

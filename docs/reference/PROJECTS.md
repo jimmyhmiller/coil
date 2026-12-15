@@ -407,12 +407,12 @@ it. See the language guide's metaprogram section for writing one.
 ## Reading other file formats as modules
 
 A reader turns a non-Coil file into Coil forms, so it can be imported like any
-module. It is a value whose type implements `coil.readers`' `Reader`, and
-`[readers]` names it by its definition, in full:
+module. It is a type that implements `coil.readers`' `Reader`, or a value of
+one, and `[readers]` names it by its definition, in full:
 
 ```toml
 [readers]
-".json" = "myproj.readers.json/reader"
+".json" = "myproj.readers.json/Json"
 ```
 
 With that, `src/data/people.json` is the module `myproj.data.people.json`:
@@ -431,8 +431,6 @@ With that, `src/data/people.json` is the module `myproj.data.people.json`:
 (impl Reader Json
   (read [(self Json) (input Input)] (-> Read)
     (readers/read-all input (json-forms (.text input)))))   ; one form, or (do FORM...)
-
-(const reader (Json))
 ```
 
 - A file under a source root whose suffix the package's own `[readers]` maps
@@ -451,11 +449,14 @@ With that, `src/data/people.json` is the module `myproj.data.people.json`:
   when a namespace is found nowhere else, Coil reads each dependency's
   reader-served entry once and uses the one whose output declares
   `(module NAME)`.
-- A reader is a `const` or `def` of a type that implements `Reader`, and
-  nothing registers it: `[readers]` names it as `MODULE/NAME`. A module may
+- A reader is a type that implements `Reader`, or a `const` or `def` of one,
+  and nothing registers it: `[readers]` names it as `MODULE/NAME`. A struct with
+  no fields names its one value, which the compiler makes (`Json` is
+  `(Json)`); a reader whose value carries something, such as its options, is
+  named by a value of it: `(const strict (Toml :strict true))`. A module may
   define several, and one may be another module's: `(const reader json/reader)`.
-  Naming what is no such value (a function, a type, nothing) is an error that
-  says so.
+  Naming anything else (a function, a type with fields, nothing) is an error
+  that says so.
 - Reading a file, a reader is given an `Input` of the whole text: its `path`,
   its `text`, `at` 0, and its `context`, `(read-context PATH TEXT ROLE
   (read-inputs …) (reader-args …) (read-package MANIFEST))`, which also gives
