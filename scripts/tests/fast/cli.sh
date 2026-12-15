@@ -490,6 +490,11 @@ section_check() {
     *) bad "check: the error points at its line and column" "$out" ;; esac
   rm -f "$T/seven.o" "$T/seven"
   expect_rc 0 "check: a good program exits 0" "$COIL" check "$T/seven.coil"
+  # Several files are each checked alone, the check failing if any does.
+  out=$("$COIL" check "$T/seven.coil" "$T/broken.coil" 2>&1); rc=$?
+  [ "$rc" = 1 ] && case "$out" in *"broken.coil:1:24"*) true ;; *) false ;; esac \
+    && ok "check: of several files, each is checked alone" \
+    || bad "check: of several files, each is checked alone" "exit $rc: $out"
   # The library's metaprograms come compiled with the toolchain (its warm units),
   # so a trivial program builds no metaprogram library of its own: each one built
   # is compiled whole and linked, the cost the old compiler's tower generations
@@ -947,6 +952,16 @@ EOF
   cp "$T/messy1.coil" "$T/write.coil"
   "$COIL" fmt --write "$T/write.coil" >/dev/null 2>&1
   expect_rc 0 "fmt --write leaves a file that --check accepts" "$COIL" fmt --check "$T/write.coil"
+  # Writing is the default; --stdout prints and leaves the file.
+  cp "$T/messy1.coil" "$T/printed.coil"
+  out=$("$COIL" fmt --stdout "$T/printed.coil" 2>&1)
+  [ "$out" = "$(printf '(defn a [] (-> i64)\n  1)')" ] && cmp -s "$T/printed.coil" "$T/messy1.coil" \
+    && ok "fmt --stdout prints the file and leaves it" || bad "fmt --stdout prints the file and leaves it" "$out"
+  cp "$T/messy1.coil" "$T/default.coil"
+  out=$("$COIL" fmt "$T/default.coil" 2>&1)
+  [ -z "$out" ] && "$COIL" fmt --check "$T/default.coil" >/dev/null 2>&1 \
+    && ok "fmt rewrites a file in place by default" || bad "fmt rewrites a file in place by default" "$out: $(cat "$T/default.coil")"
+  expect_rc 2 "fmt --check --stdout is a usage error" "$COIL" fmt --check --stdout "$T/messy1.coil"
 
   # Comments: one right after `(` moves in front of the list; one between a
   # binding and its value stays in that binding. The program still means the same.
@@ -988,7 +1003,7 @@ EOF
 
   local base
   for base in layout vertical_spacing; do
-    "$COIL" fmt "tests/cli/fmt/${base}_input.coil.in" > "$T/$base.got" 2>&1
+    "$COIL" fmt --stdout "tests/cli/fmt/${base}_input.coil.in" > "$T/$base.got" 2>&1
     cmp -s "tests/cli/fmt/${base}_expected.coil" "$T/$base.got" \
       && ok "fmt lays out tests/cli/fmt/${base}_input.coil.in as expected" \
       || bad "fmt lays out tests/cli/fmt/${base}_input.coil.in as expected" \
@@ -1175,9 +1190,9 @@ open(sys.argv[1], "w").write(
     || bad "check --fix with no checker leaves the file" "$(cat "$T/fixing.coil")"
   local linted checked
   linted=$("$COIL" lint "$T/fixing.coil" 2>&1)
-  checked=$("$COIL" check --all-files --use coil.lint.default "$T/fixing.coil" 2>&1)
-  [ -n "$linted" ] && [ "$linted" = "$checked" ] && ok "coil lint is check --all-files --use coil.lint.default" \
-    || bad "coil lint is check --all-files --use coil.lint.default" "lint: $linted; check: $checked"
+  checked=$("$COIL" check --use coil.lint.default "$T/fixing.coil" 2>&1)
+  [ -n "$linted" ] && [ "$linted" = "$checked" ] && ok "coil lint is check --use coil.lint.default" \
+    || bad "coil lint is check --use coil.lint.default" "lint: $linted; check: $checked"
   expect_rc 0 "check --fix applies a checker's suggestions" "$COIL" check --fix --use coil.lint.default "$T/fixing.coil"
   case "$(cat "$T/fixing.coil")" in
     *primitive/icmp-eq*) bad "check --fix rewrote the file" "$(cat "$T/fixing.coil")" ;;
@@ -1346,10 +1361,10 @@ open(sys.argv[1], "w").write(
 (defn pass [(m Code)] (-> Code) m)
 (transform pass :modules (phase/OwnModules))
 ' > "$T/old-library/src/pass.coil"
-  (cd "$T/old-library" && "$COIL" check --all-files --use coil.lint.variant-names --fix >/dev/null 2>&1 </dev/null)
+  (cd "$T/old-library" && "$COIL" check --use coil.lint.variant-names --fix >/dev/null 2>&1 </dev/null)
   case "$(cat "$T/old-library/src/pass.coil")" in
     *'(transform pass :modules (phase/Modules::OwnModules))'*)
-      expect_rc 0 "a library whose registration names a variant by its module is fixed" sh -c 'cd "$1" && "$2" check --all-files' _ "$T/old-library" "$COIL" ;;
+      expect_rc 0 "a library whose registration names a variant by its module is fixed" sh -c 'cd "$1" && "$2" check' _ "$T/old-library" "$COIL" ;;
     *) bad "a library whose registration names a variant by its module is fixed" "$(cat "$T/old-library/src/pass.coil")" ;;
   esac
   # A variant joined to its sum by `/`, as it was before `::`, no longer
@@ -1371,9 +1386,12 @@ open(sys.argv[1], "w").write(
 (defn light [(l Light)] (-> i64) (match l (Light/Red [] 1) (Green [] 2)))
 (defn main [] (-> i64) (+ (area (shapes/Shape/Circle :r 2)) (+ (light (Light/Green)) (twice (match (Option/Some 0) (Some [v] v) (None [] 0))))))
 ' > "$T/slash-variants/src/sv/main.coil"
-  expect_rc_out 1 "'cc/NativeCc/C' names a variant with '/'; a variant is joined to its sum with '::': write cc/NativeCc::C. To rewrite every variant in your project, run: coil check --all-files --use coil.lint.variant-names --fix" \
+  expect_rc_out 1 "'cc/NativeCc/C' names a variant with '/'; a variant is joined to its sum with '::': write cc/NativeCc::C. To rewrite every variant in your project, run: coil lint --use coil.lint.variant-names --fix" \
     "a variant joined to its sum by '/' is an error naming the fix" sh -c 'cd "$1" && "$2" check' _ "$T/slash-variants" "$COIL"
-  (cd "$T/slash-variants" && "$COIL" check --all-files --use coil.lint.variant-names --fix >/dev/null 2>&1 </dev/null)
+  # The command the error names fixes them, and says only what is left.
+  out=$(cd "$T/slash-variants" && "$COIL" lint --use coil.lint.variant-names --fix 2>&1 </dev/null)
+  case "$out" in *error*) bad "a --fix that mends every error does not print them" "$out" ;;
+    *) ok "a --fix that mends every error does not print them" ;; esac
   case "$(cat "$T/slash-variants/src/sv/main.coil")" in
     *'(defn twice :cc (cc/NativeCc::C) :inline (coil.core.InlinePolicy::Always)'*'(shapes/Shape::Circle [r]'*'(sv.shapes.Shape::Square [s]'*'(Light::Red [] 1)'*'(area (shapes/Shape::Circle :r 2))'*'(light (Light::Green))'*'(Option::Some 0)'*)
       expect_rc 6 "the variant-names lint joins every variant of a project to its sum with '::'" sh -c 'cd "$1" && "$2" run' _ "$T/slash-variants" "$COIL" ;;

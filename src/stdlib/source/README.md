@@ -6,10 +6,11 @@ flat if it fits the target width, otherwise break it — but respecting the
 Coil, over the standard library.
 
 ```
-coil fmt <file.coil>            # print the formatted source
-coil fmt --check <file.coil>    # exit 1 if not already formatted
-coil fmt --write <file.coil>    # reformat the file in place
-coil fmt --width 90 <file.coil> # preview a different target width
+coil fmt                                 # reformat the project's sources in place
+coil fmt <file.coil>                     # reformat the file in place
+coil fmt --check <file.coil>             # exit 1 if not already formatted
+coil fmt --stdout <file.coil>            # print the formatted source
+coil fmt --stdout --width 90 <file.coil> # preview a different target width
 ```
 
 `coil fmt` runs `coil-fmt`, a program of its own beside the compiler (`src/tools/fmt.coil`),
@@ -29,7 +30,7 @@ atom/string/number are kept **verbatim**. Blank lines inside forms are preserved
 (collapsed to at most one); top-level spacing is canonicalized as described below.
 
 To check that over the tree: `coil fmt --check` on every `.coil` file must be clean
-after a `--write` pass (idempotence), and `coil dump-read` of a file must match
+after a `coil fmt` pass (idempotence), and `coil dump-read` of a file must match
 `coil dump-read` of its formatted form once spans are stripped (token-equivalence —
 the compiler's own reader, not `fmt`, is the judge). The `cli/fmt` step of
 `dev.py test fast` (`scripts/tests/fast/cli.sh fmt`) gates the `fmt` CLI contract

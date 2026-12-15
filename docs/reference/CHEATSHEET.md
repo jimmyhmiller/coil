@@ -13,7 +13,7 @@ coil build app.coil -o app         # native executable
 coil check app.coil                # typecheck only
 coil test tests.coil               # run deftest / defprop
 coil lint app.coil --fix           # apply the standard fixes
-coil fmt app.coil --write
+coil fmt                           # format the project in place
 coil repl
 coil namespace coil.arraylist      # a library module's API
 ```

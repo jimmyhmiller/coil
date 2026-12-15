@@ -231,7 +231,7 @@ as intact as `replace-buffer-contents' can manage."
     (unwind-protect
         (coil--with-scratch-copy scratch "fmt"
           (let ((status (call-process coil-program nil (list output nil) nil
-                                      "fmt" scratch)))
+                                      "fmt" "--stdout" scratch)))
             (if (zerop status)
                 (let ((formatted (with-current-buffer output (buffer-string))))
                   (if (string-empty-p (string-trim formatted))

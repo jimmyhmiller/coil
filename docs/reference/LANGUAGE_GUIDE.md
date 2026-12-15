@@ -760,7 +760,7 @@ one:
      it, name the sum.
 - `:use` and `export` name a sum, never a variant: a variant is in scope where
   its sum is, and published with it.
-- `coil check --all-files --use coil.lint.variant-names --fix` rewrites a
+- `coil lint --use coil.lint.variant-names --fix` rewrites a
   project that still joins variants to their sums with `/` (`Option/Some`,
   `cc/NativeCc/C`), or names them by their modules (`cc/C`, `io/Errno`, `:use
   [Ok]`); give it a file to rewrite just that one.
@@ -2270,9 +2270,9 @@ compile then keeps building on the toolchain's prebuilt library instead of
 compiling the library from source again for it.
 
 The bundled lints are in `coil.lint.*`. Checkers are ordinary metaprograms and
-`coil check` runs them: `--use` adds one, `--all-files` covers every source of the
-project, `--diff` prints what they suggest as a patch and `--fix` applies it, keeping
-only what compiles. `coil lint` is `coil check --all-files --use coil.lint.default`. Add opt-in lints with `--use`, for example
+`coil check` runs them over every source of the project: `--use` adds one, `--diff`
+prints what they suggest as a patch and `--fix` applies it, keeping only what
+compiles. `coil lint` is `coil check --use coil.lint.default`. Add opt-in lints with `--use`, for example
 `coil.lint.no-star-imports` and `coil.lint.allocator`.
 
 ## FFI

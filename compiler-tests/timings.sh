@@ -4,7 +4,7 @@
 # time, the header, rows of milliseconds to two places, a percent, a count
 # and an indented span name, the phases in order. A compile that fails still
 # prints it; without the flag nothing is printed; a check of several files
-# with --all-files prints each child's table, not its own as well.
+# prints each child's table, not its own as well.
 # Usage: compiler-tests/timings.sh
 here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/src/compiler/build/debug/rewrite}"
@@ -41,7 +41,7 @@ check "a failing compile still prints its table after its mistake" \
 check "without --timings nothing is printed" $([ ! -s err ]; echo $?)
 
 cp hello.coil other.coil
-"$cap" "$rewrite" check hello.coil other.coil --all-files --timings > out 2> err
+"$cap" "$rewrite" check hello.coil other.coil --timings > out 2> err
 check "each file checked alone prints a table of its own, its parent none" \
   $([ "$(grep -c '^      ms     %  calls  phase$' err)" = 2 ]; echo $?)
 

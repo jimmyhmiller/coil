@@ -455,8 +455,8 @@ printf '%s' '(module wsfix.light.main)
 (defn main [] (-> i64) (light (Light/Green)))
 ' > "$WSFIX/light/src/main.coil"
 run "$WSFIX" "$COIL" check
-expect 1 "coil check --all-files --use coil.lint.variant-names --fix" "a workspace member's old variant spelling names the migration"
-run "$WSFIX" "$COIL" check --all-files --use coil.lint.variant-names --fix
+expect 1 "coil lint --use coil.lint.variant-names --fix" "a workspace member's old variant spelling names the migration"
+run "$WSFIX" "$COIL" lint --use coil.lint.variant-names --fix
 expect 0 "workspace check: 1/1 members ok" "the migration run at a workspace's root fixes its members"
 case "$(cat "$WSFIX/light/src/main.coil")" in
   *'(Light::Red [] 1) (Light::Green [] 7)'*'(light (Light::Green))'*) ok "the migration at a workspace's root rewrites each member's variants" ;;

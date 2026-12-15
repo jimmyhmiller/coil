@@ -39,7 +39,7 @@ coil build --release        # an optimized build: -O3, no DWARF, build/release/<
 coil build --profile safe   # a [profile.safe] build, build/safe/<package-name>
 coil check                  # typecheck the entry graph and every test file; no codegen
 coil test                   # run the test suites (see TESTING.md)
-coil fmt --write            # format the project's sources
+coil fmt                    # format the project's sources in place
 coil lint                   # run the project's lint rules
 coil verify                 # fmt check + lint + check + link + test, in one go
 coil install                # build, then install as ~/.local/bin/<package-name>

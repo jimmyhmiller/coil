@@ -257,7 +257,7 @@ indentation."
         (let ((path (expand-file-name relative root)))
           (when (file-exists-p path)
             (let ((formatted (with-temp-buffer
-                               (call-process coil-program nil t nil "fmt" path)
+                               (call-process coil-program nil t nil "fmt" "--stdout" path)
                                (buffer-string))))
               (let ((lines (split-string formatted "\n"))
                     (indented (split-string
