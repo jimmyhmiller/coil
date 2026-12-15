@@ -146,6 +146,43 @@ expect "a reader named by a function is said so" 1 \
   "the reader rd.raw/read-source is a function" \
   "$COIL" check $R/raw.answer --use rd.raw/read-source
 
+# A reader registered the way it was before a reader was a value: a manifest
+# that names its module, and the registration, say what to write and how to
+# rewrite it; coil.lint.metaprograms rewrites it as fmt lays it out.
+mkdir -p "$WORK/old/src"
+printf '[package]\nname = "old"\nentry = "src/main.coil"\n\n[readers]\n".old" = "old.reader"\n' > "$WORK/old/Coil.toml"
+cat > "$WORK/old/src/reader.coil" <<'EOF2'
+(module old.reader)
+(import "coil.primitive" :as p)
+(import "coil.meta" :as meta)
+
+(defn read-old [(context Code)] (-> Code)
+  (p/code-read (p/code-str (p/code-nth context 2)) `(reader-config)))
+
+(meta/register-reader read-old)
+EOF2
+echo '(defn answer [] (-> i64) 42)' > "$WORK/old/src/data.old"
+printf '(module old.main)\n(import "old.data.old" :as d)\n(defn main [] (-> i64) (d/answer))\n' > "$WORK/old/src/main.coil"
+out=$(cd "$WORK/old" && "$COIL" check 2>&1); rc=$?
+case "$rc|$out" in
+  "1|"*"Coil.toml:6:"*'not by its module: write ".old" = "old.reader/reader"'*)
+    ok "a [readers] entry that names a module says what to write" ;;
+  *) bad "a [readers] entry that names a module says what to write" "exit $rc: $out" ;;
+esac
+printf '[package]\nname = "old"\nentry = "src/main.coil"\n\n[readers]\n".old" = "old.reader/reader"\n' > "$WORK/old/Coil.toml"
+out=$(cd "$WORK/old" && "$COIL" check 2>&1); rc=$?
+case "$rc|$out" in
+  "1|"*"(meta/register-reader f) is gone"*"coil lint src/reader.coil --rule coil.lint.metaprograms --fix"*)
+    ok "a reader registered the old way names the command that rewrites it" ;;
+  *) bad "a reader registered the old way names the command that rewrites it" "exit $rc: $out" ;;
+esac
+(cd "$WORK/old" && "$COIL" lint src/reader.coil --rule coil.lint.metaprograms --fix >/dev/null 2>&1 </dev/null)
+out=$(cd "$WORK/old" && "$COIL" fmt --check src/reader.coil 2>&1 && "$COIL" run 2>&1); rc=$?
+case "$rc|$(cat "$WORK/old/src/reader.coil")" in
+  "42|"*"(const reader (ReadOld))"*) ok "the metaprograms lint makes an old reader a value, laid out as fmt lays it out" ;;
+  *) bad "the metaprograms lint makes an old reader a value, laid out as fmt lays it out" "exit $rc: $out $(cat "$WORK/old/src/reader.coil")" ;;
+esac
+
 # An error raised inside a reader has no span of its own: it must name the
 # file, the reader and the part it could not use.
 mkdir -p "$WORK/rdr/src"
