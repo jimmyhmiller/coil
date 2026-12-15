@@ -12,7 +12,7 @@
 #               dependency of the workspace's (with C source) and one of a member's.
 #   hermetic/   the hermetic standard-library profile with a core provider.
 #   units/      modules built ahead of time with build-unit (one registers a
-#               checker, a transform and a reader provider; one re-exports
+#               checker and a transform, and defines a reader; one re-exports
 #               another's names), and their consumers.
 #
 # The fixture is copied to a scratch directory first; the tree is never written.
@@ -362,11 +362,11 @@ case "$RC:$OUT" in
   *) bad "a re-exporting unit passes on nothing its re-export excludes or renames away" "exit $RC: $OUT" ;;
 esac
 
-# A module that registers a checker, a transform and a reader provider builds as a
-# unit; the consumer's compile runs the checker and the transform from the
+# A module that registers a checker and a transform, and defines a reader, builds
+# as a unit; the consumer's compile runs the checker and the transform from the
 # interface, as it would from the module's source.
 run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build-unit dialect.coil -o "$W/dialect-unit"
-expect 0 "unit.o" "build-unit builds a module that registers metaprograms and a reader provider"
+expect 0 "unit.o" "build-unit builds a module that registers metaprograms and defines a reader"
 run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build dialect_consumer.coil --unit "$W/dialect-unit" -o "$W/dialect-consumer"
 case "$RC:$OUT" in
   0:*"the dialect's transform ran"*"the dialect's checker ran"*|0:*"the dialect's checker ran"*"the dialect's transform ran"*)
@@ -375,6 +375,10 @@ case "$RC:$OUT" in
 esac
 run "$W" ./dialect-consumer
 expect 0 "" "the consumer of a unit that registers metaprograms links it"
+# Its reader, an impl whose methods exist only while compiling, the interface
+# carries as source: it reads a file as it does from the module's source.
+run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" run program.dialect --unit "$W/dialect-unit" --use pfunit.dialect/reader
+expect 7 "" "a unit's reader reads a file"
 
 echo "== a flat package"
 # No src/ or tests/: the package directory is the source root, so project-wide

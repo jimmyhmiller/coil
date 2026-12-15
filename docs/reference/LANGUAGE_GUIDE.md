@@ -2112,8 +2112,9 @@ program. Both are ordinary Coil functions, registered at top level by a macro:
 `(meta/register-transform f)` from `coil.meta`. They run whenever a build loads
 their module: through an import, through `--use NAME` on the command line, or
 through `[metaprograms] use = [...]` in `Coil.toml`. A **reader**, which turns
-another file format into Coil forms, is registered the same way, with
-`(meta/register-reader f)` (see the projects guide).
+another file format into Coil forms, is no registration but a value whose type
+implements `coil.readers`' `Reader`, which a package's `[readers]` names by its
+definition, `".json" = "myapp.json/reader"` (see the projects guide).
 
 A checker takes nothing, or the program, and returns `void`: `[] (-> void)` or
 `[(program Code)] (-> void)`. A transform takes the program and returns it:

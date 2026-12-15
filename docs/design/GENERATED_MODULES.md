@@ -120,10 +120,10 @@ command scope because later passes may still use the checked model and images.
 
 ## Explicit native reader artifacts (experimental)
 
-`coil build-provider MODULE FUNCTION -o EXISTING_DIRECTORY --meta-opt=2` builds
-a trusted native syntax-reader plugin. `--reader-artifact DIRECTORY/KEY` explicitly
-selects it for `build`, `check`, or object/IR inspection. With manifest `[readers]`,
-the artifact must match a configured reader's defining module and entry; the
+`coil build-provider MODULE/NAME -o EXISTING_DIRECTORY --meta-opt=2` builds
+a trusted native syntax-reader plugin of the reader MODULE/NAME. `--reader-artifact
+DIRECTORY/KEY` explicitly selects it for `build`, `check`, or object/IR inspection.
+With manifest `[readers]`, the artifact must be of a configured reader; the
 project entry stays ordinary Coil. Without configured readers it decodes the entry.
 Other configured source readers and ordinary semantic `--use` modules retain their
 normal behavior. The selected artifact's decoding `--use` is not also injected

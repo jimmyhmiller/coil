@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# FAST: reader providers end to end. Fixtures live in tests/readers/.
+# FAST: readers end to end. Fixtures live in tests/readers/. A reader is a value
+# whose type implements coil.readers' Reader, named by its definition,
+# MODULE/NAME, in [readers] and after --use.
 #
 #   * a Brainfuck reader turns foreign syntax into a program that runs, reads
 #     stdin, exits with the program's own status, and reports a located error;
 #   * a project maps file suffixes to three readers, and imports across guest
 #     files named by their place, by [modules] and by a coil-module: line;
-#   * two providers for one input is an error, not last-wins;
-#   * an error raised inside a provider names the file and the reader, and a
-#     provider that does not compile is located in the provider;
+#   * two readers for one input is an error, not last-wins;
+#   * a reader named by what is no reader is said so;
+#   * an error raised inside a reader names the file and the reader, and a
+#     reader that does not compile is located in the reader;
 #   * a cross build compiles its readers for the host;
 #   * text a reader generates is located where its line directives say;
 #   * readers that do not reflect on their program release its compilation, one
-#     that does keeps it, and a precompiled provider may not reflect;
-#   * a precompiled provider artifact is reused, invalidated and checked
+#     that does keeps it, and a precompiled reader may not reflect;
+#   * a precompiled reader's artifact is reused, invalidated and checked
 #     (scripts/tests/provider-artifacts.py).
 #
 # Usage: scripts/tests/fast/readers.sh      (compiler from $COIL, else `coil`)
@@ -41,24 +44,24 @@ expect() {
 }
 
 # ---- a reader for a foreign language --------------------------------------------
-out=$("$COIL" run $R/hello.bf --use rd.brainfuck 2>&1); rc=$?
+out=$("$COIL" run $R/hello.bf --use rd.brainfuck/reader 2>&1); rc=$?
 [ "$rc|$out" = "0|Hello World!" ] && ok "brainfuck: a foreign program runs" \
   || bad "brainfuck: a foreign program runs" "exit $rc: $out"
 # echo_underflow.bf copies stdin to stdout, then steps the data pointer below
 # cell 0, which the generated program reports with exit status 3.
-out=$(printf 'reader metaprogram\n' | "$COIL" run $R/echo_underflow.bf --use rd.brainfuck 2>&1); rc=$?
+out=$(printf 'reader metaprogram\n' | "$COIL" run $R/echo_underflow.bf --use rd.brainfuck/reader 2>&1); rc=$?
 [ "$rc|$out" = "3|reader metaprogram" ] && ok "brainfuck: the program reads stdin and exits with its own status" \
   || bad "brainfuck: the program reads stdin and exits with its own status" "exit $rc (want 3): $out"
 expect "brainfuck: a reader error is located in the input" 1 \
   "brainfuck reader: unmatched '[' in tests/readers/unmatched_open.bf at byte 1" \
-  "$COIL" check $R/unmatched_open.bf --use rd.brainfuck
+  "$COIL" check $R/unmatched_open.bf --use rd.brainfuck/reader
 
 # ---- readers in a project ---------------------------------------------------------
-# [readers] maps .json, .guest and .kv to three providers. Two guest files are
+# [readers] maps .json, .guest and .kv to three readers. Two guest files are
 # the modules their place names (src/data/people.json is
 # json-import.data.people.json), [modules] names one, and one declares its
 # module on its first line. The entry imports all of them: 48 is their sum.
-# Each provider is compiled into a library of its own, and what compiled it is
+# Each reader is compiled into a library of its own, and what compiled it is
 # released once the library is open.
 out=$(cd $R/json_project && COIL_TRACE=1 "$COIL" run 2>&1); rc=$?
 [ "$rc" = 48 ] && ok "project: suffix readers and mapped guest modules import each other" \
@@ -91,38 +94,38 @@ for name in json-import.data.extra.json json-import.data.not_a_module.json; do
     sh -c "cd '$WORK/placed' && '$COIL' check"
 done
 
-# A source provider may reflect on its own program: rd.shape counts a struct's
-# fields, and 7 is 4 fields plus the file's 3. What it asks of the program the
-# compiler answers from the program it holds, so the provider's own
-# compilation is released as any provider's is. A precompiled provider may not
-# reflect.
+# A reader may reflect on its own program: rd.shape counts a struct's fields,
+# and 7 is 4 fields plus the file's 3. What it asks of the program the compiler
+# answers from the program it holds, so the reader's own compilation is
+# released as any reader's is. A precompiled reader may not reflect.
 out=$(cd $R/reflect_project && COIL_TRACE=1 "$COIL" run 2>&1); rc=$?
 case "$rc|$out" in
   "7|"*"coil-trace count reader.unit.released 1"*) ok "project: a reader that reflects reads its program, and its compilation is released" ;;
   *) bad "project: a reader that reflects reads its program, and its compilation is released" "exit $rc, want 7: $(printf '%s\n' "$out" | grep -v '^coil-profile')" ;;
 esac
 mkdir -p "$WORK/reflect-artifact"
-out=$(cd $R/reflect_project && "$COIL" build-provider rd.shape read-shape -o "$WORK/reflect-artifact" 2>&1); rc=$?
+out=$(cd $R/reflect_project && "$COIL" build-provider rd.shape/reader -o "$WORK/reflect-artifact" 2>&1); rc=$?
 case "$rc|$out" in
   "1|"*"precompiled syntax reader cannot use semantic reflection (code operation code-field-count)"*"shape_reader.coil:"*)
-    ok "a precompiled provider may not reflect" ;;
-  *) bad "a precompiled provider may not reflect" "exit $rc: $out" ;;
+    ok "a precompiled reader may not reflect" ;;
+  *) bad "a precompiled reader may not reflect" "exit $rc: $out" ;;
 esac
 
 # Several readers may be given precompiled in one build: with both of these given,
 # neither is compiled for it; with one, the other is.
 mkdir -p "$WORK/two/src" "$WORK/two-artifacts"
-printf '[package]\nname = "two"\nentry = "src/main.coil"\nsource-roots = ["src"]\n\n[readers]\n".aa" = "two.ra"\n".bb" = "two.rb"\n\n[modules]\n"two.da" = "src/d.aa"\n"two.db" = "src/d.bb"\n' \
+printf '[package]\nname = "two"\nentry = "src/main.coil"\nsource-roots = ["src"]\n\n[readers]\n".aa" = "two.ra/reader"\n".bb" = "two.rb/reader"\n\n[modules]\n"two.da" = "src/d.aa"\n"two.db" = "src/d.bb"\n' \
   > "$WORK/two/Coil.toml"
-for r in ra rb; do
-  printf '(module two.%s)\n(import "coil.primitive" :as p)\n(import "coil.meta" :as meta)\n(meta/register-reader decode)\n(defn decode [(context Code)] (-> Code)\n  (p/code-read (p/code-nth context 2) `(reader-config)))\n' $r $r \
-    > "$WORK/two/src/$r.coil"
-done
+# plain_reader MODULE: a reader, MODULE/reader, of Coil text.
+plain_reader() {
+  printf '(module %s)\n(import "coil.primitive" :as p)\n(import "coil.readers" :as readers :use [Reader Input Read])\n(defstruct Plain [])\n(impl Reader Plain\n  (read [(self Plain) (input Input)] (-> Read)\n    (readers/read-all input (p/code-read (.text input) `(reader-config)))))\n(const reader (Plain))\n' "$1"
+}
+for r in ra rb; do plain_reader "two.$r" > "$WORK/two/src/$r.coil"; done
 echo '(defn a [] (-> i64) 3)' > "$WORK/two/src/d.aa"
 echo '(defn b [] (-> i64) 4)' > "$WORK/two/src/d.bb"
 printf '(module two.main)\n(import "two.da" :as a)\n(import "two.db" :as b)\n(defn main [] (-> i64) (+ (a/a) (b/b)))\n' > "$WORK/two/src/main.coil"
-one=$(cd "$WORK/two" && "$COIL" build-provider two.ra decode -o "$WORK/two-artifacts" 2>&1)
-other=$(cd "$WORK/two" && "$COIL" build-provider two.rb decode -o "$WORK/two-artifacts" 2>&1)
+one=$(cd "$WORK/two" && "$COIL" build-provider two.ra/reader -o "$WORK/two-artifacts" 2>&1)
+other=$(cd "$WORK/two" && "$COIL" build-provider two.rb/reader -o "$WORK/two-artifacts" 2>&1)
 compiled() { grep -c "coil-trace count reader.unit.released" <<<"$1"; }
 out=$(cd "$WORK/two" && COIL_TRACE=1 "$COIL" run --reader-artifact "$one" 2>&1); rc=$?
 half="$rc $(compiled "$out")"
@@ -130,70 +133,101 @@ out=$(cd "$WORK/two" && COIL_TRACE=1 "$COIL" run --reader-artifact "$one" --read
 [ "$half|$rc $(compiled "$out")" = "7 1|7 0" ] && ok "project: several precompiled readers in one build" \
   || bad "project: several precompiled readers in one build" "with one: $half, want 7 1; with both, want 7 0: $rc $out"
 
-expect "two reader providers for one input is an error" 1 \
-  "more than one --use module declares a reader provider" \
-  "$COIL" check $R/raw.answer --use rd.raw --use rd.brainfuck
+expect "two readers for one input is an error" 1 \
+  "--use names two readers, rd.raw/reader and rd.brainfuck/reader" \
+  "$COIL" check $R/raw.answer --use rd.raw/reader --use rd.brainfuck/reader
 
-# An error raised inside a provider has no span of its own: it must name the
+# A reader is a value whose type implements Reader: what [readers] or --use
+# names must be one.
+expect "a reader named by no definition is said so" 1 \
+  "the reader rd.raw/nothing: rd.raw defines no nothing" \
+  "$COIL" check $R/raw.answer --use rd.raw/nothing
+expect "a reader named by a function is said so" 1 \
+  "the reader rd.raw/read-source is a function" \
+  "$COIL" check $R/raw.answer --use rd.raw/read-source
+
+# An error raised inside a reader has no span of its own: it must name the
 # file, the reader and the part it could not use.
 mkdir -p "$WORK/rdr/src"
-printf '[package]\nname = "rdr"\nentry = "src/main.coil"\n\n[readers]\n".bad" = "rdr.reader"\n\n[modules]\n"rdr.data" = "src/data.bad"\n' \
+printf '[package]\nname = "rdr"\nentry = "src/main.coil"\n\n[readers]\n".bad" = "rdr.reader/reader"\n\n[modules]\n"rdr.data" = "src/data.bad"\n' \
   > "$WORK/rdr/Coil.toml"
 cat > "$WORK/rdr/src/reader.coil" <<'EOF'
 (module rdr.reader)
 (import "coil.primitive" :as p)
-(import "coil.meta" :as meta)
-(meta/register-reader read-bad)
-(defn read-bad [(context Code)] (-> Code)
-  `(defn value [] (-> i64) ~(p/code-symbol `1.5)))
+(import "coil.readers" :as readers :use [Reader Input Read])
+(defstruct Bad [])
+(impl Reader Bad
+  (read [(self Bad) (input Input)] (-> Read)
+    (readers/read-all input `(defn value [] (-> i64) ~(p/code-symbol `1.5)))))
+(const reader (Bad))
 EOF
 echo "anything" > "$WORK/rdr/src/data.bad"
 printf '(module rdr.main)\n(import "rdr.data" :as d)\n(defn main [] (-> i64) (d/value))\n' > "$WORK/rdr/src/main.coil"
 out=$(cd "$WORK/rdr" && "$COIL" check 2>&1); rc=$?
 case "$rc|$out" in
-  "1|"*"data.bad' with reader 'rdr.reader'"*"got a float"*)
-    ok "a provider's error names the file, the reader and the bad part" ;;
-  *) bad "a provider's error names the file, the reader and the bad part" "exit $rc: $out" ;;
+  "1|"*"data.bad' with reader 'rdr.reader/reader'"*"got a float"*)
+    ok "a reader's error names the file, the reader and the bad part" ;;
+  *) bad "a reader's error names the file, the reader and the bad part" "exit $rc: $out" ;;
 esac
 
 # What `code-read` cannot read is where it is in the file, when that is what it was given.
 mkdir -p "$WORK/unread/src"
-printf '[package]\nname = "unread"\nentry = "src/main.coil"\n\n[readers]\n".guest" = "unread.reader"\n\n[modules]\n"unread.data" = "src/data.guest"\n' \
+printf '[package]\nname = "unread"\nentry = "src/main.coil"\n\n[readers]\n".guest" = "unread.reader/reader"\n\n[modules]\n"unread.data" = "src/data.guest"\n' \
   > "$WORK/unread/Coil.toml"
-printf '(module unread.reader)\n(import "coil.primitive" :as p)\n(import "coil.meta" :as meta)\n(meta/register-reader decode)\n(defn decode [(context Code)] (-> Code)\n  (p/code-read (p/code-nth context 2) `(reader-config)))\n' \
-  > "$WORK/unread/src/reader.coil"
+plain_reader unread.reader > "$WORK/unread/src/reader.coil"
 printf '\n  )\n' > "$WORK/unread/src/data.guest"
 printf '(module unread.main)\n(import "unread.data" :as d)\n(defn main [] (-> i64) 0)\n' > "$WORK/unread/src/main.coil"
 out=$(cd "$WORK/unread" && "$COIL" check 2>&1); rc=$?
 case "$rc|$out" in
-  "1|"*"with reader 'unread.reader': code-read: unexpected ')'"*"src/data.guest:2:3"*)
+  "1|"*"with reader 'unread.reader/reader': code-read: unexpected ')'"*"src/data.guest:2:3"*)
     ok "what code-read cannot read is said where it is in the file" ;;
   *) bad "what code-read cannot read is said where it is in the file" "exit $rc: $out" ;;
 esac
 
-# A provider that does not compile is reported where the provider is wrong, for
-# the file that needed it.
+# A reader that does not compile is reported where the reader is wrong, for the
+# file that needed it; a reader of a whole file that stops before its end is
+# said where it stopped.
 mkdir -p "$WORK/rdc/src"
-printf '[package]\nname = "rdc"\nentry = "src/main.coil"\n\n[readers]\n".bad" = "rdc.reader"\n\n[modules]\n"rdc.data" = "src/data.bad"\n' \
+printf '[package]\nname = "rdc"\nentry = "src/main.coil"\n\n[readers]\n".bad" = "rdc.reader/reader"\n\n[modules]\n"rdc.data" = "src/data.bad"\n' \
   > "$WORK/rdc/Coil.toml"
 cat > "$WORK/rdc/src/reader.coil" <<'EOF'
 (module rdc.reader)
 (import "coil.primitive" :as p)
-(import "coil.meta" :as meta)
-(meta/register-reader read-bad)
+(import "coil.readers" :as readers :use [Reader Input Read])
 (defn helper [(n i64)] (-> i64)
   (+ n "not a number"))
-(defn read-bad [(context Code)] (-> Code)
-  (p/code-read (p/code-nth context 2) `(reader-config)))
+(defstruct Bad [])
+(impl Reader Bad
+  (read [(self Bad) (input Input)] (-> Read)
+    (readers/read-all input (p/code-read (.text input) `(reader-config)))))
+(const reader (Bad))
+;; Reads the first byte, and stops.
+(defstruct Short [])
+(impl Reader Short
+  (read [(self Short) (input Input)] (-> Read)
+    (Done :form `(def value 1) :end 1)))
+(const short (Short))
 EOF
 echo "(def value 1)" > "$WORK/rdc/src/data.bad"
 printf '(module rdc.main)\n(import "rdc.data" :as d)\n(defn main [] (-> i64) d/value)\n' > "$WORK/rdc/src/main.coil"
 line=$(grep -n '"not a number"' "$WORK/rdc/src/reader.coil" | cut -d: -f1)
 out=$(cd "$WORK/rdc" && "$COIL" check 2>&1); rc=$?
 case "$rc|$out" in
-  "1|"*"data.bad' with reader 'rdc.reader'"*"has type String but expected i64"*"src/reader.coil:$line:"*)
-    ok "a provider that does not compile is located in the provider" ;;
-  *) bad "a provider that does not compile is located in the provider" "exit $rc: $out" ;;
+  "1|"*"data.bad' with reader 'rdc.reader/reader'"*"has type String but expected i64"*"src/reader.coil:$line:"*)
+    ok "a reader that does not compile is located in the reader" ;;
+  *) bad "a reader that does not compile is located in the reader" "exit $rc: $out" ;;
+esac
+sed -i.bak 's/(+ n "not a number")/n/' "$WORK/rdc/src/reader.coil"
+printf '[package]\nname = "rdc"\nentry = "src/main.coil"\n\n[readers]\n".short" = "rdc.reader/short"\n\n[modules]\n"rdc.cut" = "src/data.short"\n' \
+  > "$WORK/rdc/Coil.toml"
+rm "$WORK/rdc/src/data.bad"
+echo "(def value 1)" > "$WORK/rdc/src/data.short"
+printf '(module rdc.main)\n(import "rdc.cut" :as d)\n(defn main [] (-> i64) d/value)\n' > "$WORK/rdc/src/main.coil"
+out=$(cd "$WORK/rdc" && "$COIL" check 2>&1); rc=$?
+case "$rc|$out" in
+  "1|"*"data.short' with reader 'rdc.reader/short': it stopped at byte 1, before the end of the file"*"src/data.short:1:2"*)
+    ok "a reader of a whole file that stops before its end is said where it stopped" ;;
+  *) bad "a reader of a whole file that stops before its end is said where it stopped" "exit $rc: $out" ;;
 esac
 
 # ---- what a reader generates is located where it came from -----------------------
@@ -324,7 +358,7 @@ case "$rc|$out" in
   *) bad "nested: balance does not guess at a list its reader cannot read" "exit $rc: $out" ;;
 esac
 
-# ---- a precompiled provider -------------------------------------------------------
+# ---- a precompiled reader ---------------------------------------------------------
 if out=$(python3 scripts/tests/provider-artifacts.py "$COIL" 2>&1); then
   printf '%s\n' "$out" | grep '^ok'
 else

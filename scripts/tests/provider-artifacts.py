@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""A precompiled reader provider: built once, reused, invalidated, never trusted
-when damaged.
+"""A precompiled reader: built once, reused, invalidated, never trusted when
+damaged.
 
 - `build-provider` publishes one artifact directory (an image and its metadata),
   and publishing again with nothing changed leaves it byte- and time-identical;
 - a program builds against the artifact with `--reader-artifact` and runs;
-- an edit to the provider's source is noticed even when its mtime is restored, and
+- an edit to the reader's source is noticed even when its mtime is restored, and
   reverting the edit makes the artifact usable again;
 - a damaged image is refused, both when used and when publishing over it.
 
@@ -47,7 +47,7 @@ def main() -> int:
         for name in ("COIL_MODULE_MAP", "COIL_READERS", "COIL_META_INTERP"):
             env.pop(name, None)
         options = ["-O0", "--meta-opt=2"]
-        publish = [compiler, "build-provider", "rd.artifact", "read-source", "-o", str(output), *options]
+        publish = [compiler, "build-provider", "rd.artifact/reader", "-o", str(output), *options]
 
         def run(args: list[str], expected: int = 0, needle: str | None = None) -> str:
             result = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)

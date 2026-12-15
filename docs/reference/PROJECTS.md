@@ -72,7 +72,7 @@ inputs and metaprograms as a bare `coil build`, and writes
 | `[test]`, `[test.suites.NAME]` | `roots`, `suffixes`, `default` | Test discovery (see TESTING.md) |
 | `[lint]` | `rules` | Extra lint rules, by module name (`myapp.lint.no-todo`) |
 | `[metaprograms]` | `use` | Metaprogram namespaces applied to every compile |
-| `[readers]` | `".ext" = "namespace"` | Reader metaprogram for a file suffix |
+| `[readers]` | `".ext" = "module/name"` | The reader of a file suffix, by its definition |
 | `[modules]` | `"namespace" = "path"` | Name a non-Coil file other than by its place |
 | `[manifest.providers]` | `section = "namespace"` | Let a library own a manifest section |
 | `[language]` | `stdlib`, `prelude`, `core-providers` | Choose the standard-library profile |
@@ -164,8 +164,9 @@ A module's checkers, transforms and `provide-core` act on whoever imports it,
 so the interface carries them as written, with the functions they name (which
 take Code, so they are macros, copied as source). The consumer's compile runs
 them as it would from source; in that program the unit's own module is its
-interface, since its code is already compiled. A reader's registration acts on
-no importer and needs nothing: a reader is compiled from its module's source.
+interface, since its code is already compiled. A reader acts on no importer;
+its impl's methods exist only while compiling, so, like a macro, the interface
+carries them as source, and the unit's reader reads as the module's would.
 `build-unit` refuses a module whose metaprograms generate a public generic
 function, macro, computed constant or generic impl, and one with a `def` that
 carries annotations (`:params`), rather than ship an interface that silently
@@ -405,12 +406,13 @@ it. See the language guide's metaprogram section for writing one.
 
 ## Reading other file formats as modules
 
-A reader metaprogram turns a non-Coil file into Coil forms, so it can be
-imported like any module.
+A reader turns a non-Coil file into Coil forms, so it can be imported like any
+module. It is a value whose type implements `coil.readers`' `Reader`, and
+`[readers]` names it by its definition, in full:
 
 ```toml
 [readers]
-".json" = "myproj.readers.json"
+".json" = "myproj.readers.json/reader"
 ```
 
 With that, `src/data/people.json` is the module `myproj.data.people.json`:
@@ -422,15 +424,15 @@ With that, `src/data/people.json` is the module `myproj.data.people.json`:
 
 ```text
 (module myproj.readers.json)
-(import "coil.primitive" :as primitive)
-(import "coil.meta" :as meta)
+(import "coil.readers" :as readers :use [Reader Input Read])
 
-(meta/register-reader read-json)
+(defstruct Json [])
 
-;;; `context` is (read-context PATH SOURCE ROLE INPUTS ARGS (read-package MANIFEST)).
-(defn read-json [(context Code)] (-> Code)
-  (let [source (primitive/code-nth context 2)]
-    ...))   ; return one form, or (do FORM...)
+(impl Reader Json
+  (read [(self Json) (input Input)] (-> Read)
+    (readers/read-all input (json-forms (.text input)))))   ; one form, or (do FORM...)
+
+(const reader (Json))
 ```
 
 - A file under a source root whose suffix the package's own `[readers]` maps
@@ -449,12 +451,22 @@ With that, `src/data/people.json` is the module `myproj.data.people.json`:
   when a namespace is found nowhere else, Coil reads each dependency's
   reader-served entry once and uses the one whose output declares
   `(module NAME)`.
-- `(meta/register-reader f)` makes its module a reader, `f` a `[(context Code)]
-  (-> Code)` function in scope there. A reader whose function lives in another
-  module names it through an import: `(import "rd.json" :as json)` then
-  `(meta/register-reader json/read-json)`. A module registers one reader.
+- A reader is a `const` or `def` of a type that implements `Reader`, and
+  nothing registers it: `[readers]` names it as `MODULE/NAME`. A module may
+  define several, and one may be another module's: `(const reader json/reader)`.
+  Naming what is no such value (a function, a type, nothing) is an error that
+  says so.
+- Reading a file, a reader is given an `Input` of the whole text: its `path`,
+  its `text`, `at` 0, and its `context`, `(read-context PATH TEXT ROLE
+  (read-inputs …) (reader-args …) (read-package MANIFEST))`, which also gives
+  names the reader makes for the file (`(primitive/datum->syntax (.context
+  input) "main")`). It answers `Done` with the form the file reads as and where
+  its text ended, which must be the end of the file (`readers/read-all`), or
+  `Failed` with the bytes it could not read and why, which is said there.
 - Reader modules are read by Coil's ordinary reader. Their output may omit
-  `(module …)`; the loader supplies the indexed name.
+  `(module …)`; the loader supplies the indexed name. The module that defines
+  a reader is compiled whole when it reads, and what is wrong in it is said
+  for the file it was reading.
 - A reader that reads files of its own (a C reader's sources and headers)
   lists them in its output as `(depends-on "path" ...)`, absolute or relative
   to the file being read. They key a prebuilt unit like its sources do, so
@@ -462,23 +474,22 @@ With that, `src/data/people.json` is the module `myproj.data.people.json`:
   files key units the same way.
 - Different suffixes can use different readers, and one program may import
   several guest languages. A compilation compiles its readers once, together,
-  so readers that share modules share that work, and each provider's helpers
+  so readers that share modules share that work, and each reader's helpers
   stay its own. The first reading compiles all of them to native code, and
   every later reading calls that code. They are compiled apart from the
   program they read into, and what compiling them took is freed once that code
   exists, unless a reader reflects on its own program (`code-field-count`,
   `definition-source` and the other semantic operations), which keeps it. A
-  provider precompiled with `coil dev build-provider` may not reflect.
-- A provider can hand text to the built-in configurable s-expression reader:
-  ``(primitive/code-read source `(reader-config :unquote #\, :splice #\@))``.
+  reader precompiled with `coil dev build-provider MODULE/NAME` may not reflect.
+- A reader can hand text to the built-in configurable s-expression reader:
+  ``(primitive/code-read text `(reader-config :unquote #\, :splice #\@))``.
   Forms read from the file's own text are located in the file. Forms read from
-  text the provider made are located in that text, or, after a line directive
+  text the reader made are located in that text, or, after a line directive
   (`;#line "FILE" LINE:COLUMN`, see the language guide), where it says, so a
   reader that renders a guest language can report the guest file's lines.
-- `--use NAME` on the command line can install a reader for the entry file
-  itself.
-- Repeating a suffix, mapping one file to two names, or naming a module with no
-  registered reader is an error.
+- `--use MODULE/NAME` on the command line reads the entry file itself with that
+  reader; naming two is an error.
+- Repeating a suffix or mapping one file to two names is an error.
 
 `[package] casefold = "<module>"` marks one module whose import ASCII-folds
 the importing file's identifiers, for case-insensitive guest languages.
@@ -504,8 +515,8 @@ where it stopped. The list's `)` must follow, after any space and Coil
 comments. Nothing in between is tokenized as Coil, so `;`, `,`, `'` and
 unbalanced brackets mean what the reader says they mean.
 
-A reader is a value of a type that implements `coil.readers/Reader`, registered
-under a head with `defreader`:
+A reader of a list is a reader as a file's is, a value of a type that
+implements `coil.readers/Reader`, registered under a head with `defreader`:
 
 ```text
 (module myapp.sql)
@@ -562,7 +573,7 @@ include-paths = ["vendor/raylib/src"]
 
 A provider claims a section and every `[section.*]` below it. Coil does not
 check the keys inside a claimed section; they belong to the provider. A reader
-finds its manifest with `(read-context-manifest context)` from `coil.meta`: the
+finds its manifest with `(read-context-manifest (.context input))` from `coil.meta`: the
 `Coil.toml` of the package that owns the file being read, so a dependency's
 reader gets the dependency's sections whether the dependency is prebuilt or
 compiled from inside its consumer. Resolve relative paths in a section against

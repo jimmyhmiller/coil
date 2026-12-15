@@ -27,6 +27,7 @@ def provider_source(units: int) -> str:
     facade = "(module generated.memory.facade) (defn main [] (-> i64) 0)"
     return (
         '(module generated.memory.reader) (import "coil.meta" :as meta) '
+        '(import "coil.readers" :as readers :use [Reader Input Read]) '
         '(import "coil.string" :use *) (import "coil.slice" :use *) (import "coil.alloc" :use *) '
         '(import "coil.primitive" :as p) '
         '(defn read-source [(context Code)] (-> Code) '
@@ -37,7 +38,8 @@ def provider_source(units: int) -> str:
         'body (format a "{}(defn {} [] (-> i64) {})" declaration symbol i)] '
         '(meta/generated-unit! name exported body)) 0)) '
         + f" (p/code-read {json.dumps(facade)} context)) "
-        + '(meta/register-reader read-source)')
+        + '(defstruct Source []) (impl Reader Source (read [(self Source) (input Input)] (-> Read) '
+        '(readers/read-all input (read-source (.context input))))) (const reader (Source))')
 
 
 def build_peak(compiler: str, directory: Path, units: int) -> int:
@@ -48,7 +50,7 @@ def build_peak(compiler: str, directory: Path, units: int) -> int:
     (directory / "provider.coil").write_text(provider_source(units))
     env = dict(os.environ, COIL_NAMESPACE_ROOTS=str(directory))
     command = ["/usr/bin/time", "-l" if sys.platform == "darwin" else "-v", compiler, "build", str(source),
-               "--use", "generated.memory.reader", "--backend", "llvm", "-O0", "-o", str(directory / "program")]
+               "--use", "generated.memory.reader/reader", "--backend", "llvm", "-O0", "-o", str(directory / "program")]
     result = subprocess.run(command, cwd=ROOT, env=env, text=True, capture_output=True)
     if result.returncode:
         raise SystemExit(f"FAIL building {units} generated units:\n{result.stdout}{result.stderr}")

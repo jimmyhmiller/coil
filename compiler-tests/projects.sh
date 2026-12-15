@@ -2,8 +2,8 @@
 # Each project under tests/projects, built from its Coil.toml by the
 # reference and by the rewrite: exit status and output must agree. A project
 # with a tests directory is also tested (`coil test`) by both. One with a
-# file provider (MODULE FUNCTION) is also run through the reader artifact
-# each compiler builds of that provider (build-provider, --reader-artifact);
+# file provider (a reader, MODULE/NAME) is also run through the reader artifact
+# each compiler builds of that reader (build-provider, --reader-artifact);
 # one with a file emit-state is also built with --emit-state and run.
 here=$(cd "$(dirname "$0")/.." && pwd)
 rewrite="${REWRITE:-$here/src/compiler/build/debug/rewrite}"
@@ -19,13 +19,13 @@ for dir in "$here"/compiler-tests/projects/*/; do
   if ! cmp -s "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $name: output differs"; fail=$((fail + 1)); continue; fi
   echo "ok   $name"; pass=$((pass + 1))
   if [ -f "$dir/provider" ]; then
-    read -r pmodule pfunction < "$dir/provider"
+    read -r preader < "$dir/provider"
     mkdir -p "$tmp/ref-art" "$tmp/mine-art"
     # An artifact is good for the configuration it was built in: both with
     # --meta-opt=2, as hl's readers.sh builds one (a project run builds in a
     # child, whose configuration is another).
-    ra=$(cd "$dir" && coil build-provider "$pmodule" "$pfunction" -o "$tmp/ref-art" --meta-opt=2 2>&1 | tail -1)
-    ma=$(cd "$dir" && "$cap" "$rewrite" build-provider "$pmodule" "$pfunction" -o "$tmp/mine-art" --meta-opt=2 2>&1 | tail -1)
+    ra=$(cd "$dir" && coil build-provider "$preader" -o "$tmp/ref-art" --meta-opt=2 2>&1 | tail -1)
+    ma=$(cd "$dir" && "$cap" "$rewrite" build-provider "$preader" -o "$tmp/mine-art" --meta-opt=2 2>&1 | tail -1)
     (cd "$dir" && coil build --meta-opt=2 --reader-artifact "$ra" -o "$tmp/ref-bin" > /dev/null 2>&1 && "$tmp/ref-bin" > "$tmp/ref.out" 2>&1); r=$?
     (cd "$dir" && "$cap" "$rewrite" build . --meta-opt=2 --reader-artifact "$ma" -o "$tmp/mine-bin" > "$tmp/mine.out" 2>&1 && "$tmp/mine-bin" > "$tmp/mine.out" 2>&1); m=$?
     if [ $r -ne $m ]; then echo "FAIL $name artifact: exit $m, want $r"; head -5 "$tmp/mine.out"; fail=$((fail + 1)); continue; fi

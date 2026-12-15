@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix="coil-generated-tests-", dir=os.environ.
     environment.pop("COIL_MODULE_MAP", None)
     environment.pop("COIL_READERS", None)
     base = [str(COMPILER)]
-    uses = ["--use", "reader.fixture.generated-test"]
+    uses = ["--use", "reader.fixture.generated-test/reader"]
 
     def provider(units: list[tuple[str, str, str]], facade: str, after: str = "") -> None:
         submissions = "\n".join(
@@ -56,11 +56,13 @@ with tempfile.TemporaryDirectory(prefix="coil-generated-tests-", dir=os.environ.
         )
         provider_path.write_text(
             '(module reader.fixture.generated-test)\n(import "coil.meta" :as meta)\n'
+            '(import "coil.readers" :as readers :use [Reader Input Read])\n'
             '(import "coil.primitive" :as primitive)\n'
             '(defn read-source [(context Code)] (-> Code) (do\n'
             + submissions + "\n" + after + "\n"
             + f"(primitive/code-read {json.dumps(facade)} context)))\n"
-            + '(meta/register-reader read-source)\n'
+            + '(defstruct Source [])\n(impl Reader Source (read [(self Source) (input Input)] (-> Read)\n'
+            '  (readers/read-all input (read-source (.context input)))))\n(const reader (Source))\n'
         )
 
     def invoke(command: str, *flags: str, expected: int = 0, env: dict[str, str] | None = None):
@@ -162,7 +164,7 @@ with tempfile.TemporaryDirectory(prefix="coil-generated-tests-", dir=os.environ.
     provider([consumer, state], facade.replace('(defn main', '(defn answer') + ' (export answer)')
     manifest = directory / "Coil.toml"
     manifest.write_text('[package]\nname = "generated"\nentry = "imported-reader-entry.coil"\n'
-                        'source-roots = ["."]\n[readers]\n".input" = "reader.fixture.generated-test"\n'
+                        'source-roots = ["."]\n[readers]\n".input" = "reader.fixture.generated-test/reader"\n'
                         '[modules]\n"generated.facade" = "source.input"\n')
     # A real native dependency must be found through a multiline manifest array,
     # not a literal '[' search path. Comments/brackets/commas inside quoted paths

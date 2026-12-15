@@ -1791,14 +1791,14 @@ name = "reader-fixture"
 entry = "main.coil"
 
 [readers]
-".guest.coil" = "fixture.reader"
+".guest.coil" = "fixture.reader/reader"
 
 [modules]
 "fixture.reader" = "reader.coil"
 TOML
     cat > reader.coil <<'COIL'
 (module fixture.reader)
-(import "coil.meta" :as meta) (meta/register-reader decode)
+(import "coil.readers" :as readers :use [Reader Input Read]) (defstruct Decode []) (impl Reader Decode (read [(self Decode) (input Input)] (-> Read) (readers/read-all input (decode (.context input))))) (const reader (Decode))
 (defn decode [(context Code)] (-> Code)
   `(do (do (module fixture.data)) (do (depends-on "input.txt"))))
 COIL
@@ -1828,7 +1828,7 @@ COIL
   (get (slice/subslice (.name table) 1 3) 0))
 (defn is-mark? [(byte u8)] (-> bool)
   (and (= (cast i64 byte) 35) (= (cast u8 291) #\#)))
-(import "coil.meta" :as meta) (meta/register-reader decode)
+(import "coil.readers" :as readers :use [Reader Input Read]) (defstruct Decode []) (impl Reader Decode (read [(self Decode) (input Input)] (-> Read) (readers/read-all input (decode (.context input))))) (const reader (Decode))
 (defn noop [] (-> void))
 (defn append-entry! [(table (mut Table)) (value i64)] (-> void)
   (push! (mut (.entries table)) (Entry :value value :ready true)))
@@ -2015,7 +2015,7 @@ COIL
     done
     cat > reader.coil <<'COIL'
 (module fixture.reader)
-(import "coil.meta" :as meta) (meta/register-reader decode)
+(import "coil.readers" :as readers :use [Reader Input Read]) (defstruct Decode []) (impl Reader Decode (read [(self Decode) (input Input)] (-> Read) (readers/read-all input (decode (.context input))))) (const reader (Decode))
 (defn decode [(context Code)] (-> Code)
   (missing context))
 COIL
@@ -2023,18 +2023,18 @@ COIL
     grep -F 'undefined compile-time function' diagnostic >/dev/null
     grep -F 'reader.coil:4:4' diagnostic >/dev/null
 
-    printf '%s\n' '(module fixture.reader)' '(import "coil.meta" :as meta) (meta/register-reader decode)' > reader.coil
+    printf '%s\n' '(module fixture.reader)' '(import "coil.readers" :as readers :use [Reader Input Read]) (defstruct Decode []) (impl Reader Decode (read [(self Decode) (input Input)] (-> Read) (readers/read-all input (decode (.context input))))) (const reader (Decode))' > reader.coil
     if ../rewrite check >diagnostic 2>&1; then exit 1; fi
-    grep -F 'fixture.reader.decode: reader entry must name a compile-time function' diagnostic >/dev/null
-    grep -F 'main.coil:1:14' diagnostic >/dev/null
+    grep -F "undefined function 'decode'" diagnostic >/dev/null
+    grep -F 'reader.coil:2:' diagnostic >/dev/null
 
     cat > Coil.toml <<'TOML'
 [package]
 name = "reader-fixture"
 entry = "main.coil"
 [readers]
-".guest.coil" = "fixture.reader"
-".nested" = "fixture.nested-reader"
+".guest.coil" = "fixture.reader/reader"
+".nested" = "fixture.nested-reader/reader"
 [modules]
 "fixture.reader" = "reader.coil"
 "fixture.data" = "guest/data.guest.coil"
@@ -2044,12 +2044,12 @@ TOML
     cat > reader.coil <<'COIL'
 (module fixture.reader)
 (import "fixture.nested" :as nested)
-(import "coil.meta" :as meta) (meta/register-reader decode)
+(import "coil.readers" :as readers :use [Reader Input Read]) (defstruct Decode []) (impl Reader Decode (read [(self Decode) (input Input)] (-> Read) (readers/read-all input (decode (.context input))))) (const reader (Decode))
 (defn decode [(context Code)] (-> Code) `(module fixture.data))
 COIL
     cat > nested.coil <<'COIL'
 (module fixture.nested-reader)
-(import "coil.meta" :as meta) (meta/register-reader decode)
+(import "coil.readers" :as readers :use [Reader Input Read]) (defstruct Decode []) (impl Reader Decode (read [(self Decode) (input Input)] (-> Read) (readers/read-all input (decode (.context input))))) (const reader (Decode))
 (defn decode [(context Code)] (-> Code) `(module fixture.nested))
 COIL
     printf ')\n' > data.nested
@@ -2094,14 +2094,14 @@ mkdir code-read-project
 name = "code-read-fixture"
 entry = "main.coil"
 [readers]
-".guest" = "fixture.reader"
+".guest" = "fixture.reader/reader"
 [modules]
 "fixture.data" = "data.guest"
 TOML
     cat > reader.coil <<'COIL'
 (module fixture.reader)
 (import "coil.primitive" :as p)
-(import "coil.meta" :as meta) (meta/register-reader decode)
+(import "coil.readers" :as readers :use [Reader Input Read]) (defstruct Decode []) (impl Reader Decode (read [(self Decode) (input Input)] (-> Read) (readers/read-all input (decode (.context input))))) (const reader (Decode))
 (defn decode [(context Code)] (-> Code)
   (let [source (p/code-nth context 2)]
     (if (= (p/code-str source) "other")
