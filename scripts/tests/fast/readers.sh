@@ -3,8 +3,8 @@
 #
 #   * a Brainfuck reader turns foreign syntax into a program that runs, reads
 #     stdin, exits with the program's own status, and reports a located error;
-#   * a project maps file suffixes to three readers and explicit module names to
-#     guest files, and imports across them;
+#   * a project maps file suffixes to three readers, and imports across guest
+#     files named by their place, by [modules] and by a coil-module: line;
 #   * two providers for one input is an error, not last-wins;
 #   * an error raised inside a provider names the file and the reader, and a
 #     provider that does not compile is located in the provider;
@@ -54,9 +54,10 @@ expect "brainfuck: a reader error is located in the input" 1 \
   "$COIL" check $R/unmatched_open.bf --use rd.brainfuck
 
 # ---- readers in a project ---------------------------------------------------------
-# [readers] maps .json, .guest and .kv to three providers; [modules] names guest
-# files explicitly; one guest file declares its module on its first line. The
-# entry imports all of them: 48 is their sum.
+# [readers] maps .json, .guest and .kv to three providers. Two guest files are
+# the modules their place names (src/data/people.json is
+# json-import.data.people.json), [modules] names one, and one declares its
+# module on its first line. The entry imports all of them: 48 is their sum.
 # Each provider is compiled into a library of its own, and what compiled it is
 # released once the library is open.
 out=$(cd $R/json_project && COIL_TRACE=1 "$COIL" run 2>&1); rc=$?
@@ -80,6 +81,15 @@ if [ "$rc" = 0 ]; then "$WORK/json-state"; rc=$?; out="the program exits $rc"; f
 out=$(cd $R/json_project && "$COIL" check --target wasm32-unknown-unknown 2>&1); rc=$?
 [ "$rc" = 0 ] && ok "project: a cross build reads with readers compiled for the host" \
   || bad "project: a cross build reads with readers compiled for the host" "exit $rc: $out"
+
+# A file [modules] names is not also the module its place names, and a file the
+# package excludes (by a pattern) is none.
+cp -R $R/json_project "$WORK/placed"
+for name in json-import.data.extra.json json-import.data.not_a_module.json; do
+  printf '(module json-import.probe)\n(import "%s" :as x)\n' "$name" > "$WORK/placed/src/probe.coil"
+  expect "project: $name is no module" 1 "namespace '$name' was not found" \
+    sh -c "cd '$WORK/placed' && '$COIL' check"
+done
 
 # A source provider may reflect on its own program: rd.shape counts a struct's
 # fields, and 7 is 4 fields plus the file's 3. What it asks of the program the

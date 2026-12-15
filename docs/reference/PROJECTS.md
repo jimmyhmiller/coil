@@ -73,7 +73,7 @@ inputs and metaprograms as a bare `coil build`, and writes
 | `[lint]` | `rules` | Extra lint rules, by module name (`myapp.lint.no-todo`) |
 | `[metaprograms]` | `use` | Metaprogram namespaces applied to every compile |
 | `[readers]` | `".ext" = "namespace"` | Reader metaprogram for a file suffix |
-| `[modules]` | `"namespace" = "path"` | Map a non-Coil file to a module name |
+| `[modules]` | `"namespace" = "path"` | Name a non-Coil file other than by its place |
 | `[manifest.providers]` | `section = "namespace"` | Let a library own a manifest section |
 | `[language]` | `stdlib`, `prelude`, `core-providers` | Choose the standard-library profile |
 
@@ -92,7 +92,9 @@ exclude = ["src/generated/*", "tests/fixtures"]
 Imports name modules, not files. Coil indexes every `.coil` file under the
 source roots, and `(import "app.db.user")` finds the file that begins with
 `(module app.db.user)`, wherever it sits. Put fixtures and standalone repro
-programs under `exclude` so they are neither indexed nor linted.
+programs under `exclude` so they are neither indexed nor linted. An entry is a
+file, a directory, or a pattern in which `*` stands for any run of characters
+(`/` included) and `?` for any one.
 
 ### Build keys
 
@@ -409,9 +411,13 @@ imported like any module.
 ```toml
 [readers]
 ".json" = "myproj.readers.json"
+```
 
-[modules]
-"myproj.data.people" = "src/data/people.json"
+With that, `src/data/people.json` is the module `myproj.data.people.json`:
+
+```text
+(module myproj.main)
+(import "myproj.data.people.json" :as people)
 ```
 
 ```text
@@ -426,13 +432,22 @@ imported like any module.
     ...))   ; return one form, or (do FORM...)
 ```
 
-- A file becomes a module only through a `[modules]` entry, or through a
-  `coil-module: NAME` marker on its first line (anything before the marker is
-  treated as the guest language's comment leader). Configuring a suffix does
-  not turn every matching file into a module. A dependency's `entry` may also
-  be named by its reader: when a namespace is found nowhere else, Coil reads
-  each dependency's reader-served entry once and uses the one whose output
-  declares `(module NAME)`.
+- A file under a source root whose suffix the package's own `[readers]` maps
+  is a module named by its place: the package's name (a workspace member's,
+  below its workspace's), the directories below the root, and the file's name,
+  suffix included. `src/data/people.json` of the package `myproj` is
+  `myproj.data.people.json`, which no Coil file's `(module myproj.data.people)`
+  can collide with. A file is read only when something imports it, but
+  `coil check` checks every module of the package, so a file of that suffix
+  that is no module (a grammar, a template another file reads) goes under
+  `exclude`.
+- A `coil-module: NAME` marker on a file's first line names it instead
+  (anything before the marker is treated as the guest language's comment
+  leader), and so does a `[modules]` entry, which can also name a file outside
+  the source roots. A dependency's `entry` may also be named by its reader:
+  when a namespace is found nowhere else, Coil reads each dependency's
+  reader-served entry once and uses the one whose output declares
+  `(module NAME)`.
 - Reader modules are read by Coil's ordinary reader. Their output may omit
   `(module …)`; the loader supplies the indexed name.
 - A reader that reads files of its own (a C reader's sources and headers)
