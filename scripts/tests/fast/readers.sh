@@ -167,6 +167,28 @@ case "$rc|$out" in
   *) bad "a type provider says where a value does not fit the shape" "exit $rc: $out" ;;
 esac
 
+# A language made with langkit, which ships with Coil: a project imports it
+# with no dependency, its grammar file is a module, and what the grammar's
+# reader generates is no source lint holds the author to.
+out=$(cd $R/langkit_project && "$COIL" run 2>&1); rc=$?
+case "$rc|$out" in
+  "0|80x24: 1920 cells"*) ok "a langkit language reads its files" ;;
+  *) bad "a langkit language reads its files" "exit $rc: $out" ;;
+esac
+cp -R $R/langkit_project "$WORK/langkit"
+sed -i.bak 's/height = 24;/height = tall;/' "$WORK/langkit/src/screen.defs"
+out=$(cd "$WORK/langkit" && "$COIL" check 2>&1); rc=$?
+case "$rc|$out" in
+  "1|"*"expected number"*"screen.defs:3:10"*) ok "a langkit grammar's mistake is said in the file it reads" ;;
+  *) bad "a langkit grammar's mistake is said in the file it reads" "exit $rc: $out" ;;
+esac
+out=$(cd $R/langkit_project && "$COIL" lint 2>&1); rc=$?
+case "$rc|$out" in
+  *warning*) bad "lint holds no author to the code a reader generated" "exit $rc: $out" ;;
+  "0|"*) ok "lint holds no author to the code a reader generated" ;;
+  *) bad "lint holds no author to the code a reader generated" "exit $rc: $out" ;;
+esac
+
 # A reader registered the way it was before a reader was a value: a manifest
 # that names its module, and the registration, say what to write and how to
 # rewrite it; coil.lint.metaprograms rewrites it as fmt lays it out.

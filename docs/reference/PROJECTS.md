@@ -495,6 +495,79 @@ With that, `src/data/people.json` is the module `myproj.data.people.json`:
 `[package] casefold = "<module>"` marks one module whose import ASCII-folds
 the importing file's identifiers, for case-insensitive guest languages.
 
+### A language of your own: langkit
+
+Coil ships the kit its compiler's own languages are written with, `langkit`:
+PEG grammars, a parser, and source locations. A project imports it like the
+standard library, with no dependency or source root. A grammar is a `.syntax`
+file, which `langkit.syntax/ReadSyntax` reads as a module defining
+`(grammar alc)`, the parser; a reader parses with it and walks the tree it
+gives. This is the whole of `tests/readers/langkit_project`, a language of
+`NAME = NUMBER;` lines:
+
+```toml
+[readers]
+".syntax" = "langkit.syntax/ReadSyntax"
+".defs" = "demo.defs/Defs"
+```
+
+```text
+# src/defs.syntax: names for numbers, one to a line:  width = 80;
+syntax start File;
+space Space;
+
+File = Space Def* !.;
+Def = @def(Name '=' Number ';');
+Name "name" = @name([a-z] [a-z0-9\-]*) Space;
+Number "number" = @number([0-9]+) Space;
+Space = ([ \t\r\n] | "#" [^\n]*)*;
+```
+
+```text
+(module demo.defs)
+(import "coil.primitive" :as p)
+(import "coil.meta" :as meta)
+(import "coil.readers" :as readers :use [Reader Input Read])
+(import "langkit.peg" :as peg)
+(import "demo.defs.syntax" :as defs)
+
+(defstruct Defs [])
+
+(impl Reader Defs
+  (read [(self Defs) (input Input)] (-> Read)
+    (let [alc (meta/expansion-allocator)
+          text (.text input)]
+      (match (peg/parse (defs/grammar alc) text alc)
+        (Err [d] (Failed :lo (.lo (.span d)) :hi (.hi (.span d)) :message (.message d)))
+        (Ok [tree]
+            (let [(mut forms) (p/code-list-new)]
+              (for [def (peg/children tree 0 alc)]
+                (let [parts (peg/children tree def alc)
+                      name (peg/text tree (get parts 0) text)
+                      number (peg/text tree (get parts 1) text)]
+                  (p/code-list-push! (mut forms)
+                                     `(const ~(p/datum->syntax (.context input) name)
+                                             ~(get (p/code-read number `(reader-config)) 1)))))
+              (readers/read-all input `(do ~@(p/code-list-done forms)))))))))
+```
+
+`src/screen.defs` holding `width = 80;` is then the module
+`demo.screen.defs`, and `screen/width` is `80`. A file that does not parse is
+said where it stops, as the grammar's labels name what was expected:
+`screen.defs:3:10: expected number`.
+
+- In a grammar, `@tag(…)` captures what it matches as a node of the tree, with
+  its span; `'word'` is a token the `space` rule may follow; `"text"` and
+  `[a-z]` match characters; `Rule "label"` is what an error says was expected
+  when the rule fails; `space Rule;` names the rule matched between tokens, and
+  `word Rule;` the characters that may not follow a keyword.
+- In a reader, `peg/children TREE ID ALC` lists a node's captures in order (node
+  0 is the whole file), `peg/text TREE ID TEXT` is the text a node spans, and
+  `(.tag (get (.nodes TREE) ID))` is its tag. `langkit.reader` has helpers for
+  located failures and decimal literals.
+- What a reader generates is its own, not the author's: lint checks the code
+  written in the program's files, and none that a reader made.
+
 ## Another language inside a Coil file
 
 A reader can also read one list of a Coil file. Import its module with `:read`,
