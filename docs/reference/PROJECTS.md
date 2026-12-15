@@ -463,6 +463,72 @@ imported like any module.
 `[package] casefold = "<module>"` marks one module whose import ASCII-folds
 the importing file's identifiers, for case-insensitive guest languages.
 
+## Another language inside a Coil file
+
+A reader can also read one list of a Coil file. Import its module with `:read`,
+naming the list heads it reads, and from that import on each list with one of
+those heads is the reader's text, not Coil:
+
+```text
+(module myapp.users)
+(import "myapp.sql" :read [sql])
+
+(defn active [(db Db)] (-> Rows)
+  (sql select name, email from users  -- a ) in a comment is the reader's
+       where note <> ')' and id = ~(db/current-id db)))
+```
+
+The reader is given the file's text and the end of the head. It reads as much
+of the text as is its own, and answers the Coil form the list reads as and
+where it stopped. The list's `)` must follow, after any space and Coil
+comments. Nothing in between is tokenized as Coil, so `;`, `,`, `'` and
+unbalanced brackets mean what the reader says they mean.
+
+A reader is a value of a type that implements `coil.readers/Reader`, registered
+under a head with `defreader`:
+
+```text
+(module myapp.sql)
+(import "coil.readers" :as readers :use [Reader Input Read])
+
+(defstruct Sql [])
+
+(impl Reader Sql
+  (read [(self Sql) (input Input)] (-> Read)
+    ;; (.text input) is the whole file, (.at input) where the list's text starts.
+    …
+    (Read::Done :form `(run-query ~text) :end stop)))
+
+(readers/defreader sql (Sql))
+```
+
+- `Read::Done :form F :end E`: the list reads as F, and its text ends at byte
+  E. `Read::Failed :lo L :hi H :message M`: an error at bytes L..H of the file.
+- `(readers/coil-form input at)` reads the Coil form written at byte `at`, for
+  a guest syntax with holes back into Coil (`~(db/current-id db)` above). It
+  answers `(Some (CoilForm :form F :end E))`, or None when only space and
+  comments follow. A list in it that a `:read` import names is read by its
+  reader too.
+- Names a reader's template writes resolve in the reader's module, so its
+  output may call helpers the importing file never imports. Names read with
+  `coil-form` are the file's own.
+- What the reader made is reported at the list. What it read with `coil-form`
+  is reported where it is in the file.
+- `defreader HEAD READER` declares `(reader-form HEAD reader-of-HEAD)` and the
+  function the compiler calls. A module may register several heads.
+- Importing `:read [HEAD]` from a module that has no reader of HEAD is an
+  error, and so is a list that its reader reads to the end of the file.
+  Before its import, a head is ordinary Coil.
+- `coil fmt` and `coil balance` cannot read such a list themselves. They run
+  `coil dev dump read FILE`, which reads the file with the project's readers and
+  ends with a `(nested@SOURCE:LO:HI)` line for each list. They keep those
+  bytes exactly as written, and lay out or repair the Coil around them. Run them
+  inside the project, where its readers are found. `balance` will not repair a
+  file whose reader cannot read one of its lists, because those brackets are the
+  reader's.
+- `coil lint --fix` leaves such a file as its fixes wrote it, without laying
+  it out.
+
 ## Custom manifest sections
 
 ```toml

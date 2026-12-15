@@ -1929,6 +1929,7 @@ v-2
 (import "coil.io" :use * :exclude [print])     ; all but these
 (import "coil.fmt" :use * :rename [[fmt fmt-to]])
 (import "myapp.geometry.units" :use [Meters] :reexport) ; importers see Meters too
+(import "myapp.sql" :read [sql])               ; (sql …) is read by myapp.sql's reader
 ```
 
 - An import names a **namespace**, never a file. Coil indexes every `.coil` file
@@ -1949,6 +1950,10 @@ v-2
 - Every name an `(export …)` list gives must be one the module defines (a
   definition its macros generate counts) or re-exports. A name it only imports
   is an error there: an import passes a name on only with `:reexport`.
+- `:read [HEAD …]` hands each list headed by HEAD, from the import on, to
+  the module's reader of it. That reader reads the list's text in its own
+  syntax and answers a Coil form. See "Another language inside a Coil file"
+  in PROJECTS.md (`coil guide project`).
 - An unknown name that a module you could import defines and exports gets a
   hint naming that module and the import to add, such as
   `(import "coil.prop.stateful" :use [StateMachine])`, or the alias to write it

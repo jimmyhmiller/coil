@@ -205,6 +205,113 @@ case "$rc|$out" in
   *) bad "located: a diagnostic in generated text is at the guest file's line" "exit $rc, want 1 at $lline:$lcol: $out" ;;
 esac
 
+# ---- readers of a nested form ------------------------------------------------------
+# nested_project imports two readers with :read. `(query …)` reads raw text with
+# its own strings and comments, each holding a `)`, as a call of a function only
+# the reader's module has; `(sum …)` adds numbers and Coil forms written after
+# `~`, one of them a `(sum …)` of its own. 137 is 1+2+5+14+10+100+5.
+out=$(cd $R/nested_project && "$COIL" run 2>&1); rc=$?
+case "$rc|$out" in
+  "0| select name, email from users -- a comment with a )"*"where note <> ')' and id = 3"*"137") ok "nested: readers read their lists, holes and all" ;;
+  *) bad "nested: readers read their lists, holes and all" "exit $rc: $out" ;;
+esac
+
+# nested_case TEXT: check the module TEXT, written as src/main.coil of a copy of
+# nested_project, and leave its output in $out and status in $rc.
+nested_case() {
+  rm -rf "$WORK/nested"; cp -R $R/nested_project "$WORK/nested"
+  printf '%s\n' "$1" > "$WORK/nested/src/main.coil"
+  out=$(cd "$WORK/nested" && "$COIL" check 2>&1); rc=$?
+}
+# where NEEDLE: the line:column of NEEDLE's first byte in the case's main.coil.
+where() {
+  awk -v N="$1" 'i = index($0, N) { print NR ":" i; exit }' "$WORK/nested/src/main.coil"
+}
+nested_expect() {
+  local name=$1 needle=$2 at=$3
+  case "$rc|$out" in
+    "1|"*"$needle"*"src/main.coil:$at"*) ok "$name" ;;
+    *) bad "$name" "exit $rc, want 1 with [$needle] at $at: $out" ;;
+  esac
+}
+
+nested_case '(module nested.main)
+(import "nested.sum" :read [sum])
+(defn f [(y i64)] (-> i64) (sum 1 ~(+ y "s")))'
+nested_expect "nested: an error in a hole is where the hole is" "has type String but expected i64" "$(where '"s"')"
+
+nested_case '(module nested.main)
+(import "nested.sum" :read [sum])
+(defn f [] (-> String) (sum 1 2))'
+nested_expect "nested: an error in what a reader made is at its list" "declared return type is String" "$(where '(sum 1')"
+
+nested_case '(module nested.main)
+(import "nested.sum" :read [sum])
+(defn f [] (-> i64) (sum 1 2 ~x y))'
+nested_expect "nested: a reader's own error is where it says" "sum: expected a number" "$(where ' y)' | awk -F: '{print $1 ":" $2 + 1}')"
+
+nested_case '(module nested.main)
+(import "nested.query" :read [query])
+(defn f [] (-> String) (query select (a, b'
+nested_expect "nested: a list its reader reads to the end of the file is never closed" "\`(query\` is never closed" "$(where '(query select')"
+
+nested_case '(module nested.main)
+(import "nested.sum" :read [query])
+(defn f [] (-> i64) 1)'
+nested_expect "nested: :read names a head the module reads" "nested.sum has no reader of \`(query …)\`" "$(where 'query]')"
+
+nested_case '(module nested.main)
+(defn f [] (-> i64) (sum 1 2))
+(import "nested.sum" :read [sum])'
+nested_expect "nested: before its import, a head is Coil" "call to undefined function 'sum'" "$(where '(sum 1')"
+
+# coil fmt and coil balance keep what a nested reader reads as it is written,
+# where the compiler says it is, and lay out or repair the Coil around it.
+nested_case '(module nested.main)
+(import "nested.query" :read [query])
+(import "nested.sum" :read [sum])
+(defn   users [] (-> String)
+      (query select (a, b) from t -- a ) here
+         where x = 3))
+(defn total [(x i64)] (-> i64) (let [z    (sum 1 ~x)] (+ z  (sum 2, 3))))'
+want='(module nested.main)
+(import "nested.query" :read [query])
+(import "nested.sum" :read [sum])
+
+(defn users [] (-> String)
+  (query select (a, b) from t -- a ) here
+         where x = 3))
+
+(defn total [(x i64)] (-> i64)
+  (let [z (sum 1 ~x)] (+ z (sum 2, 3))))'
+out=$(cd "$WORK/nested" && "$COIL" fmt --stdout src/main.coil 2>&1); rc=$?
+[ "$rc|$out" = "0|$want" ] && ok "nested: fmt lays out what is around a reader's text, and keeps the text" \
+  || bad "nested: fmt lays out what is around a reader's text, and keeps the text" "exit $rc: $out"
+
+nested_case '(module nested.main)
+(import "nested.query" :read [query])
+(defn f [] (-> i64)
+  (+ 1 2)
+(defn users [] (-> String)
+  (query select ((a from t -- )
+    )))'
+out=$(cd "$WORK/nested" && "$COIL" balance src/main.coil 2>&1); rc=$?
+case "$rc|$out" in
+  "0|"*"(+ 1 2))"*"(query select ((a from t -- )
+    ))))") ok "nested: balance repairs the Coil around a reader's text, and not the text" ;;
+  *) bad "nested: balance repairs the Coil around a reader's text, and not the text" "exit $rc: $out" ;;
+esac
+
+nested_case '(module nested.main)
+(import "nested.query" :read [query])
+(defn users [] (-> String)
+  (query select (a from t -- ))))'
+out=$(cd "$WORK/nested" && "$COIL" balance src/main.coil 2>&1); rc=$?
+case "$rc|$out" in
+  "2|"*"cannot repair this file"*"src/main.coil:$(where '(query')") ok "nested: balance does not guess at a list its reader cannot read" ;;
+  *) bad "nested: balance does not guess at a list its reader cannot read" "exit $rc: $out" ;;
+esac
+
 # ---- a precompiled provider -------------------------------------------------------
 if out=$(python3 scripts/tests/provider-artifacts.py "$COIL" 2>&1); then
   printf '%s\n' "$out" | grep '^ok'

@@ -29,6 +29,9 @@
 (import "loom.memory" :as memory)
 (import "loom.faults" :as faults)
 (import "coil.fs" :as fs :use [File])
+(import "coil.subprocess" :as subprocess)
+(import "coil.time" :as time)
+(import "coil.cancellation" :as cancellation)
 
 ;;; ---- the heap, and a heap of its own for one piece of work ----------------
 ;;; What Loom code allocates comes from the process heap, unless the thread
@@ -1802,6 +1805,131 @@
         (Ok [items] (Ok (each-by-itself (syntax-array-items items))))
         (Err [e] (Err e))))))
 
+;;; ---- a source read a form at a time ---------------------------------------
+;;; TEXT read as `read-forms-located` reads it, a form at a time
+;;; (coil.reader's Stream), so the loader can say, after each, which list heads
+;;; the rest has read by a nested reader. HOOK is the address of the C function
+;;; the stream calls with the address of its NestedCall (nested-call-*). What
+;;; reading takes is the stream's until it is closed.
+(defstruct FormStream
+  [(stream rd/Stream) (scratch (ptr HeapArena)) (found (ArrayList rd/LineDirective))])
+
+(defn form-stream-open [(text String) (source i64) (floor i64) (hook i64)] (-> (ptr FormStream))
+  (let [src (syntax-owned text)
+        scratch (read-scratch-take!)
+        work (primitive/make-dyn alloc/Allocator scratch)
+        out (alloc/box! (heap) FormStream (primitive/zeroed FormStream))]
+    (set! (.scratch out) scratch)
+    (set! (.found out) (ArrayList::new [rd/LineDirective] work))
+    (set! (.stream out) (rd/stream-new (syntax-home) work src source floor (rd/default-reader-config)
+                                       (field out found) hook))
+    out))
+
+;;; The stream's next form, or None at the end of its text.
+(defn form-stream-next [(fs (ptr FormStream))] (-> (Result (Option (ptr Sexp)) Diag))
+  (match (rd/stream-next (field fs stream))
+    (Ok [found]
+      (match found
+        (Some [form] (Ok (Some (alloc/box! (syntax-home) Sexp form))))
+        (None [] (Ok None))))
+    (Err [d] (Err d))))
+
+;;; The stream reads on from byte AT.
+(defn form-stream-seek! [(fs (ptr FormStream)) (at i64)] (-> void)
+  (set! (.pos (field fs stream)) at)
+  (do))
+
+;;; Where the stream reads on from: the end of the form it read last.
+(defn form-stream-pos [(fs (ptr FormStream))] (-> i64) (.pos (load (field fs stream))))
+
+;;; From here on the stream reads `(NAME …)` with its hook.
+(defn form-stream-head! [(fs (ptr FormStream)) (name String)] (-> void)
+  (rd/stream-head! (field fs stream) name))
+
+;;; What PROGRAM (a path, or a name on PATH) run with ARGS in this directory
+;;; prints, read through a pipe, whatever its exit status; none when it cannot
+;;; be run or a signal ends it. Its standard error is passed over, as its input
+;;; is closed.
+(defn program-output [(program String) (args (List String))] (-> (Option String))
+  (let [a (malloc-allocator)
+        n (len args)
+        argv (match (alloc/alloc [String] a (if (= n 0) 1 n))
+               (Some [xs] xs)
+               (None [] (panic "loom.rt: no memory for a command's arguments")))
+        result (primitive/alloc-stack subprocess/RunResult)]
+    (for i (range 0 n) (store! (primitive/index (data argv) i) (get args i)))
+    (let [out
+            (match (time/Duration::millis 2000)
+              (Err [_] None)
+              (Ok [grace]
+                (match (subprocess/run a result
+                         (subprocess/RunOptions :program program
+                                                :args (slice::new [String] (data argv) n)
+                                                :cwd ""
+                                                :stdout-limit (* 1024 (* 1024 1024))
+                                                :stderr-limit 65536
+                                                :deadline None
+                                                :cancellation (primitive/cast (ptr cancellation/Cancellation) 0)
+                                                :terminate-grace grace))
+                  (Err [_] None)
+                  (Ok [_]
+                    (let [said (match (load (field result status))
+                                 (subprocess/ExitStatus::Exited [_]
+                                   (if (load (field result stdout-truncated))
+                                       None
+                                       (Some (copy-text-into (heap) (cast String (load (field result stdout)))))))
+                                 (subprocess/ExitStatus::Signaled [_] None))]
+                      (subprocess/RunResult::free a result)
+                      said)))))]
+      (alloc/free [String] a argv)
+      out)))
+
+;;; The lists the stream's hook has read pushed onto OUT, two numbers each:
+;;; where the `(` is and the end of the `)` (reader.coil: stream-spans).
+(defn form-stream-spans! [(fs (ptr FormStream)) (out (List i64))] (-> void)
+  (let [spans (rd/stream-spans (field fs stream))]
+    (for i (range 0 (len spans)) (push out (get spans i))))
+  (do))
+
+;;; The stream done with: the line directives its text held pushed onto DIRS,
+;;; in order, as read-forms-located pushes them, and what it read with given back.
+(defn form-stream-close! [(fs (ptr FormStream)) (dirs (List (ptr rd/LineDirective)))] (-> void)
+  (let [found (.found fs)]
+    (for i (range 0 (len found))
+      (let [d (get found i)
+            (mut kept) d]
+        (set! (.name kept) (copy-text-into (heap) (.name d)))
+        (push dirs (alloc/box! (heap) rd/LineDirective kept)))))
+  (read-scratch-give! (.scratch fs))
+  (alloc/destroy [FormStream] (heap) fs)
+  (do))
+
+;;; The stream done with, its line directives left unread.
+(defn form-stream-drop! [(fs (ptr FormStream))] (-> void)
+  (read-scratch-give! (.scratch fs))
+  (alloc/destroy [FormStream] (heap) fs)
+  (do))
+
+;;; What a stream asks its hook, at the address CALL: the head, the list's `(`,
+;;; and the end of the head, where its nested reader reads from.
+(defn nested-call-head [(call i64)] (-> String) (.head (load (primitive/cast (ptr rd/NestedCall) call))))
+(defn nested-call-open [(call i64)] (-> i64) (.open (load (primitive/cast (ptr rd/NestedCall) call))))
+(defn nested-call-at [(call i64)] (-> i64) (.at (load (primitive/cast (ptr rd/NestedCall) call))))
+
+;;; The hook's answer to CALL: the list reads as FORM, and its reader stopped at END.
+(defn nested-call-answer! [(call i64) (form (ptr Sexp)) (end i64)] (-> void)
+  (let [c (primitive/cast (ptr rd/NestedCall) call)]
+    (set! (.form c) form)
+    (set! (.end c) end)
+    (do)))
+
+;;; The hook's answer to CALL: reading the list failed, D.
+(defn nested-call-fail! [(call i64) (d Diag)] (-> void)
+  (let [c (primitive/cast (ptr rd/NestedCall) call)]
+    (set! (.failed c) true)
+    (set! (.diag c) d)
+    (do)))
+
 ;;; TEXT's forms read with UNQUOTE and SPLICE as the reader's unquote and
 ;;; unquote-splicing characters, or the reader's own when UNQUOTE is -1. The
 ;;; forms are read from a copy of TEXT, which they keep.
@@ -2509,6 +2637,20 @@
     (rd/SexpKind::KSeg [dc] (rd/stamp-source-list-below (.parts dc) source floor))
     (_ 0))
   0)
+
+;;; What a nested reader made of `(HEAD …)` (load.loom: read_nested_form), placed:
+;;; each node in it from no source of the program that was there before the
+;;; reader ran (FLOOR) but the file it read, SOURCE (its reader's template's,
+;;; or none), placed at the list, LO..HI of that file. What it read from the file
+;;; is where it is, and what it read from text of its own is in that text.
+(defn relocate-made! [(s (ptr Sexp)) (source i64) (floor i64) (lo i64) (hi i64)] (-> void)
+  (let [from (load (field s source))]
+    (when (and (!= from source) (< from floor))
+      (store! (field s source) source)
+      (store! (field s lo) lo)
+      (store! (field s hi) hi)))
+  (for item (syntax-items-from s 0) (relocate-made! item source floor lo hi))
+  (do))
 
 ;;; ---- images of a state (loom.image) ---------------------------------------------------
 ;;; V, and all it reaches, as an image's bytes another process loads; the
