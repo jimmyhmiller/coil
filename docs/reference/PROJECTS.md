@@ -70,7 +70,7 @@ inputs and metaprograms as a bare `coil build`, and writes
 | `[cc]` | `sources`, `include-dirs`, `flags` | C sources compiled and linked in |
 | `[native-dependencies]` | `NAME = { pkg-config … }` or `{ flags-command … }` | Discovered native libraries |
 | `[test]`, `[test.suites.NAME]` | `roots`, `suffixes`, `default` | Test discovery (see TESTING.md) |
-| `[lint]` | `rules` | Extra lint rule files |
+| `[lint]` | `rules` | Extra lint rules, by module name (`myapp.lint.no-todo`) |
 | `[metaprograms]` | `use` | Metaprogram namespaces applied to every compile |
 | `[readers]` | `".ext" = "namespace"` | Reader metaprogram for a file suffix |
 | `[modules]` | `"namespace" = "path"` | Map a non-Coil file to a module name |
@@ -298,7 +298,7 @@ A package can build more than its main executable:
 
 ```toml
 [artifacts.runtime]
-kind  = "object"                  # a relocatable object, like `coil emit-obj`
+kind  = "object"                  # a relocatable object, like `coil build --emit obj`
 entry = "src/runtime.coil"
 out   = "build/runtime.o"
 
@@ -448,7 +448,7 @@ imported like any module.
   program they read into, and what compiling them took is freed once that code
   exists, unless a reader reflects on its own program (`code-field-count`,
   `definition-source` and the other semantic operations), which keeps it. A
-  provider precompiled with `coil build-provider` may not reflect.
+  provider precompiled with `coil dev build-provider` may not reflect.
 - A provider can hand text to the built-in configurable s-expression reader:
   ``(primitive/code-read source `(reader-config :unquote #\, :splice #\@))``.
   Forms read from the file's own text are located in the file. Forms read from
@@ -550,25 +550,3 @@ import. Language syntax, the built-in types and the compiler primitives remain.
 The choice covers the whole program, so a dependency cannot bring back
 `coil.io` or anything else.
 
-## Updating the toolchain
-
-`coil update` downloads a complete compiler-and-library toolchain, verifies it,
-and atomically switches `~/.local/bin/coil` to it.
-
-```sh
-export COIL_UPDATE_URL=https://example.com/coil/v1/channels/nightly.json
-coil update
-coil update --rollback      # switch back to the previous toolchain
-```
-
-| Variable | Meaning |
-|---|---|
-| `COIL_UPDATE_URL` | Absolute HTTPS URL of the channel manifest (schema v1) |
-| `COIL_UPDATE_HEADERS` | Extra request headers, one `Name: value` per line |
-| `COIL_UPDATE_HEADERS_FILE` | The same, read from a file (use one or the other) |
-| `COIL_UPDATE_CA_FILE` | CA bundle for a private endpoint |
-
-Toolchains are unpacked under `~/.local/lib/coil/toolchains/nightly/<commit>`.
-Coil checks the download's size and SHA-256 before extraction, and runs the new
-compiler's `--version` before switching. Headers go only to the
-manifest's own origin; redirects and cross-origin artifacts are refused.

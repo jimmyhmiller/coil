@@ -5,11 +5,11 @@ compiler. It consumes the **same monomorphized `Program`** the native backends
 consume — the output of `parse -> resolve -> check -> mono` — compiles each
 mono'd function to a compact stack-bytecode ISA, and executes it on a small VM
 with a **real memory model**. It is reached only through the additive
-`coil interp <file>` driver subcommand; the compile pipeline and the native
+`coil dev interp <file>` driver subcommand; the compile pipeline and the native
 backends are byte-unchanged.
 
-    coil interp src/examples/fib.coil ; echo $?     # => 55
-    coil interp src/examples/extern.coil            # => prints 12345 (via libc putchar)
+    coil dev interp src/examples/fib.coil ; echo $?     # => 55
+    coil dev interp src/examples/extern.coil            # => prints 12345 (via libc putchar)
 
 `main`'s `i64` return **is** the process exit code. Program stdout goes to real
 stdout (the VM calls real libc).
@@ -224,7 +224,7 @@ at run time, the way libffi does:
   on the aligned 8-byte word containing the value), and inline-IR scratch
   memory is per run, so interpreted threads run concurrently.
 
-`coil interp` resolves symbols among the images loaded in its own process: libc,
+`coil dev interp` resolves symbols among the images loaded in its own process: libc,
 libm and the system libraries. A program's own C library must be loaded into the
 process (for instance with `DYLD_INSERT_LIBRARIES`/`LD_PRELOAD`); an `export-c`
 symbol of the interpreted program is not visible to C by name.
@@ -273,7 +273,7 @@ The interpreter is a lane of the runtime corpus (`tests/corpus`, see
 python3 scripts/oracle.py corpus interp --compiler <coil-bin>
 ```
 
-which runs each of the eight corpus programs under `coil interp` and compares
+which runs each of the eight corpus programs under `coil dev interp` and compares
 its stdout and exit status with the program's reference, the output its compiled
 arm64 and LLVM builds agree on. Runtime equality with the compiled program is the
 contract. `numerics.coil` computes with 128-bit integers, which the interpreter

@@ -19,7 +19,7 @@ cd "$work" || exit 1
 
 "$cap" "$rewrite" build hello.coil -o hello --timings > out 2> err
 status=$?
-check "a build with --timings succeeds and says what it wrote" $([ $status = 0 ] && grep -qx "wrote hello" out; echo $?)
+check "a build with --timings succeeds and says what it wrote" $([ $status = 0 ] && grep -Eq "^ +Built  hello  " err; echo $?)
 check "the table opens with a blank line, the title and the header" \
   $([ "$(sed -n 1p err)" = "" ] && sed -n 2p err | grep -Eq '^coil timings \(inclusive; wall [0-9]+\.[0-9]{2}ms; threaded spans can exceed wall\)$' \
     && [ "$(sed -n 3p err)" = "      ms     %  calls  phase" ]; echo $?)

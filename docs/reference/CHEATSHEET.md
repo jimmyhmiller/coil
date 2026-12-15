@@ -15,7 +15,7 @@ coil test tests.coil               # run deftest / defprop
 coil lint app.coil --fix           # apply the standard fixes
 coil fmt                           # format the project in place
 coil repl
-coil namespace coil.arraylist      # a library module's API
+coil doc coil.arraylist            # a library module's API
 ```
 
 ## A program

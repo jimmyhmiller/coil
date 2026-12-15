@@ -124,7 +124,7 @@ Use this format:
   If the driver cannot be *executed* at all you get a different message naming it
   — that used to be reported as `exit status: 127`, which read as a missing
   library rather than a missing binary.
-- `coil doc file.coil` — markdown for that module's `;;`-documented definitions
+- `coil doc file.coil --documented` — markdown for that module's `;;;`-documented definitions
   (a `;;` block directly above a definition is its doc; a single `;` is not).
 - The compiler is **self-hosted** (written in Coil, in `src/compiler/`). Its tests
   are two tiers, both serial; `docs/reference/COMPILER_TESTS.md` describes every
@@ -194,7 +194,7 @@ Use this format:
     and **silent in a negative one** (`… && bad || ok`), where "the pipe died"
     reads identically to "the thing is absent" — such a check can never fail.
   - **Absence tests with no haystack.** Before concluding a string is missing,
-    prove the output exists: `coil emit-ir` writes diagnostics to **stdout** and
+    prove the output exists: `coil build --emit llvm-ir` writes diagnostics to **stdout** and
     exits non-zero, so a failed build yields a few hundred bytes that trivially
     lack whatever you grepped for. Check the exit status, and sniff for something
     that must be present (e.g. `target datalayout`).

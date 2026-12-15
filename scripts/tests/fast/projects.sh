@@ -74,7 +74,7 @@ esac
 
 echo "== app: build, artifacts and dependencies"
 run "$APP" "$COIL" build
-expect 0 "wrote build/debug/pfapp" "a bare build builds the package and its artifacts (src/banner.coil, a header-less script, declares no module)"
+expect 0 "Built  build/debug/pfapp" "a bare build builds the package and its artifacts (src/banner.coil, a header-less script, declares no module)"
 [ -x "$APP/build/tools/tool" ] && [ -f "$APP/build/runtime.o" ] \
   && ok "the executable and object artifacts are written where the manifest says" \
   || bad "artifact outputs" "$(ls -R "$APP/build" 2>&1)"
@@ -106,7 +106,7 @@ case "$symbols" in
   *) bad "object artifact symbol" "$symbols" ;;
 esac
 run "$APP" "$COIL" build --release
-expect 0 "wrote build/release/pfapp" "--release builds into build/release"
+expect 0 "Built  build/release/pfapp  (optimized)" "--release builds into build/release"
 run "$APP" ./build/release/pfapp overflow
 expect 0 "-9223372036854775807" "a release build wraps on overflow"
 # A profile that starts from release and says nothing more builds what
@@ -131,7 +131,7 @@ echo "== app: profiles, install"
 run "$APP" "$COIL" build --profile safe
 expect 0 "build/safe/pfapp" "--profile safe builds into build/safe"
 run "$APP" "$COIL" build --profile safe src/main.coil
-expect 0 "wrote build/safe/main" "--profile safe builds a named file into build/safe too"
+expect 0 "Built  build/safe/main" "--profile safe builds a named file into build/safe too"
 # The safe profile's align-functions = 64: the entry LLVM writes starts at a multiple of 64.
 entry=$(nm "$APP/build/safe/pfapp" 2>&1)
 entry=$(awk '$2 == "T" && $3 ~ /^_?main$/ { print tolower(substr($1, length($1) - 1)) }' <<<"$entry")
@@ -144,7 +144,7 @@ run "$APP" ./build/safe/pfapp overflow
   && ok "the safe profile's coil.safety traps the overflow" \
   || bad "the safe profile traps" "exit $RC: $OUT"
 run "$APP" "$COIL" install --root "$W/installed"
-expect 0 "installed pfapp -> $W/installed/bin/pfapp" "install --root installs the package executable"
+expect 0 "Installed  pfapp  $W/installed/bin/pfapp" "install --root installs the package executable"
 run "$W" ./installed/bin/pfapp
 expect 0 "dialect 42" "the installed executable runs"
 
@@ -303,7 +303,7 @@ expect 0 "[test/sample.txt] found" "run beside a pointer runs its package, start
 run "$W" "$COIL" run pointer -- pointer/test/sample.txt
 expect 0 "[pointer/test/sample.txt] found" "run DIR follows a pointer in DIR and starts the program where it was typed"
 run "$P" "$COIL" build
-[ "$RC" = 0 ] && case "$OUT" in *"wrote /"*"/pointer/app/build/debug/pfptr"*) true ;; *) false ;; esac \
+[ "$RC" = 0 ] && case "$OUT" in *"Built  /"*"/pointer/app/build/debug/pfptr"*) true ;; *) false ;; esac \
   && ok "build beside a pointer builds the package and names the output absolutely" \
   || bad "build beside a pointer" "exit $RC: $OUT"
 run "$P" "$COIL" build app/src/main.coil -o pfptr-here

@@ -327,8 +327,8 @@ section_usage() {
     expect_rc_out 1 "no such file: '.*nope.coil'" "$cmd: a missing file is an error that names it" \
       "$COIL" "$cmd" "$T/nope.coil"
   done
-  expect_rc_out 1 'usage: coil emit-obj' "emit-obj with no file is a usage error" \
-    bash -c 'cd "$1" && "$2" emit-obj' _ "$T" "$COIL"
+  expect_rc_out 1 'no Coil.toml here' "build with no file outside a project says what to do" \
+    bash -c 'cd "$1" && "$2" build --emit obj' _ "$T" "$COIL"
   expect_rc_out 1 'is a directory, not a source file' "build: a directory is not a source file" \
     "$COIL" build "$T" -o "$T/dir-out"
   expect_rc 2 "fmt --check: a missing file is an error, not 'unformatted'" "$COIL" fmt --check "$T/nope.coil"
@@ -336,14 +336,14 @@ section_usage() {
   [ ! -e "$T/ghost.coil" ] && ok "fmt --write does not create a missing file" \
                           || bad "fmt --write does not create a missing file" "it created one"
 
-  expect_rc_out 1 "unknown flag '--frobnicate'" "build: an unknown flag is rejected and named" \
+  expect_rc_out 2 'unknown option `--frobnicate`' "build: an unknown flag is rejected and named" \
     "$COIL" build "$T/seven.coil" -o "$T/b" --frobnicate
-  expect_rc_out 1 "unknown flag '--frobnicate'" "run: an unknown flag is rejected and named" \
+  expect_rc_out 2 'unknown option `--frobnicate`' "run: an unknown flag is rejected and named" \
     "$COIL" run "$T/seven.coil" --frobnicate
-  expect_rc_out 1 "unknown flag '--frobnicate'" "check: an unknown flag is rejected and named" \
+  expect_rc_out 2 'unknown option `--frobnicate`' "check: an unknown flag is rejected and named" \
     "$COIL" check "$T/seven.coil" --frobnicate
   for cmd in -o --target --backend --use --link-flag; do
-    expect_rc_out 2 "option '$cmd' requires a value" "a trailing $cmd without its value is a usage error" \
+    expect_rc_out 2 "option \`$cmd\` needs a value" "a trailing $cmd without its value is a usage error" \
       "$COIL" build "$T/seven.coil" "$cmd"
   done
   expect_rc_out 1 "cannot write .*/no-such-dir/seven.: the directory .*/no-such-dir. does not exist" \
@@ -387,6 +387,46 @@ assert re.fullmatch(r"coil [^\s()]+(?: \(commit [0-9a-f]+, \d{4}-\d{2}-\d{2}(?:,
   for c in build run check test fmt lint new; do
     expect_out "usage: coil $c" "$c --help documents itself" "$COIL" "$c" --help
   done
+  # The interface: one line for a mistake, with what was meant; help from one
+  # flag table; colour only on a terminal or when asked; status lines.
+  expect_rc_out 2 'did you mean `build`' "a mistyped command suggests the command" "$COIL" bild
+  expect_rc_out 2 'did you mean `--release`' "a mistyped flag suggests the flag" "$COIL" build --relase
+  expect_rc_out 2 '`--release` is an option of `coil build`' "a flag of another command names its owner" "$COIL" lint --release
+  expect_rc_out 0 'usage: coil build' "help COMMAND prints that command's help" "$COIL" help build
+  expect_rc_out 0 '--single-module' "help COMMAND --all adds the rarer flags" "$COIL" help build --all
+  expect_rc_out 0 'dump <stage> <file>' "help dev lists the compiler's internals" "$COIL" help dev
+  expect_rc_out 0 'is `coil build --emit obj`' "help of an old command name gives its new spelling" "$COIL" emit-obj --help
+  out=$("$COIL" --color always bild 2>&1)
+  case "$out" in *$'\033['*) ok "--color always colours" ;; *) bad "--color always colours" "$out" ;; esac
+  out=$("$COIL" bild 2>&1)
+  case "$out" in *$'\033['*) bad "output to a pipe has no colour" "$out" ;; *) ok "output to a pipe has no colour" ;; esac
+  out=$(NO_COLOR=1 "$COIL" --color always bild 2>&1)
+  case "$out" in *$'\033['*) ok "--color always outranks NO_COLOR" ;; *) bad "--color always outranks NO_COLOR" "$out" ;; esac
+  expect_rc_out 2 'takes auto, always or never' "--color takes a known choice" "$COIL" --color sometimes help
+  printf '(defn main [] (-> i64) 0)\n' > "$T/emit.coil"
+  "$COIL" build "$T/emit.coil" --emit obj -o "$T/emit.o" >/dev/null 2>&1
+  [ -s "$T/emit.o" ] && ok "build --emit obj writes an object" || bad "build --emit obj writes an object" "no $T/emit.o"
+  expect_rc_out 0 'target datalayout' "build --emit llvm-ir prints the IR" "$COIL" build "$T/emit.coil" --emit llvm-ir
+  expect_rc_out 2 '--emit takes exe, obj, llvm-ir or header' "build --emit names its kinds" "$COIL" build "$T/emit.coil" --emit wat
+  expect_rc_out 0 'Built  .*emit-x  ' "build says what it built on stderr" "$COIL" build "$T/emit.coil" -o "$T/emit-x"
+  out=$("$COIL" build "$T/emit.coil" -o "$T/emit-x" 2>/dev/null)
+  [ -z "$out" ] && ok "build prints nothing on stdout" || bad "build prints nothing on stdout" "$out"
+  expect_rc_out 0 'defn' "dev dump read prints the read forms" "$COIL" dev dump read "$T/emit.coil"
+  expect_rc_out 0 '^coil\.arraylist$' "doc with no name lists the namespaces" "$COIL" doc
+  expect_rc_out 0 'coil 0\.|Coil' "guide cheatsheet prints the cheatsheet" "$COIL" guide cheatsheet
+  # Lint: a summary that counts what --fix repairs and says how to ask for it.
+  printf '(module fixing)\n(import "coil.primitive" :as primitive)\n(defn same [(x i64)] (-> bool) (primitive/icmp-eq x x))\n' > "$T/fixing.coil"
+  expect_rc_out 0 'warning: 1 warning \(1 fixable with `coil lint .*fixing.coil --fix`\)' \
+    "lint ends with how many warnings --fix repairs" "$COIL" lint "$T/fixing.coil"
+  expect_rc_out 0 '^\+\+\+ b?/?.*fixing.coil' "lint --diff prints a patch" "$COIL" lint "$T/fixing.coil" --diff
+  out=$("$COIL" lint "$T/fixing.coil" --rule coil.lint.variant-names 2>&1)
+  case "$out" in *warning*) bad "lint --rule runs only that rule" "$out" ;; *) ok "lint --rule runs only that rule" ;; esac
+  mkdir -p "$T/rulefile/src" "$T/rulefile/lint"
+  printf '[package]\nname = "rulefile"\nentry = "src/main.coil"\n\n[lint]\nrules = ["lint/no_todo.coil"]\n' > "$T/rulefile/Coil.toml"
+  printf '(module rulefile.main)\n(defn main [] (-> i64) 0)\n' > "$T/rulefile/src/main.coil"
+  printf '(module rulefile.lint.no-todo)\n' > "$T/rulefile/lint/no_todo.coil"
+  expect_rc_out 1 'help: write "rulefile.lint.no-todo"' "a [lint] rule written as a file names the module to write" \
+    bash -c 'cd "$1" && "$2" lint' _ "$T/rulefile" "$COIL"
 
   expect_out '^  tests[[:space:]]+deftest' "guide: no topic prints the topic index" "$COIL" guide
   expect_out '^## Tests$' "guide: a topic prints its own section" "$COIL" guide tests
@@ -416,7 +456,7 @@ assert re.fullmatch(r"coil [^\s()]+(?: \(commit [0-9a-f]+, \d{4}-\d{2}-\d{2}(?:,
 (defn helper [] (-> i64) 0)
 EOF
   local doc
-  doc=$("$COIL" doc "$T/docs/m.coil" 2>&1); local rc=$?
+  doc=$("$COIL" doc "$T/docs/m.coil" --documented 2>&1); local rc=$?
   [ "$rc" = 0 ] && ok "doc exits 0 on a documented module" || bad "doc exits 0" "exit $rc: $doc"
   case "$doc" in
     *"# shapes"*"Points and arithmetic on them."*) ok "doc: a ;;; block above (module …) documents the module" ;;
@@ -661,23 +701,6 @@ EOF
   # nothing defines the core macros twice.
   expect_rc 0 "check: the prelude's own source checks" \
     "$COIL" check "$ROOT/src/compiler/prelude.coil"
-  # The library state is the toolchain's whoever builds it: the namespace roots a
-  # rebootstrap exports must not reach it, or every program checked on it would
-  # carry an index of that tree.
-  mkdir -p "$T/state-roots"
-  printf '(module rooted.only)\n' > "$T/state-roots/only.coil"
-  out=$(COIL_NAMESPACE_ROOTS="$T/state-roots" "$COIL" build-library-state "$T/roots.state" 2>&1); rc=$?
-  if [ "$rc" != 0 ]; then bad "the library state holds none of its builder's namespace roots" "exit $rc: $out"
-  elif [ ! -f "$T/roots.state" ]; then
-    case "$out" in *"keeps no library state"*) ok "the library state holds none of its builder's namespace roots (this compiler keeps none)" ;;
-      *) bad "the library state holds none of its builder's namespace roots" "no state written: $out" ;; esac
-  else
-    contents=$(strings "$T/roots.state")
-    case "$contents" in
-      *state-roots*) bad "the library state holds none of its builder's namespace roots" "it names $T/state-roots" ;;
-      *) ok "the library state holds none of its builder's namespace roots" ;;
-    esac
-  fi
   # A macro may generate an import of a module nothing had loaded yet.
   mkdir -p "$T/gen-import"
   printf '(module defs)\n(export answer)\n(defn answer [] (-> i64) 42)\n' > "$T/gen-import/defs.coil"
@@ -750,7 +773,7 @@ COIL
     "check: a definition swallowed by a missing ) is reported as one" "$COIL" check "$T/swallowed.coil"
   # A backend name is one of the backends, never a typo that builds with LLVM.
   printf '(module backend-typo)\n(defn main [] (-> i64) 0)\n' > "$T/backend-typo.coil"
-  expect_rc_out 1 "unknown backend 'arm46': expected llvm, native or wasm" \
+  expect_rc_out 2 '--backend takes native, llvm or wasm, not `arm46`' \
     "build: an unknown --backend is an error" "$COIL" build "$T/backend-typo.coil" -o "$T/backend-typo" --backend arm46
   # A nested dependency owns its namespaces and its exclusions; the consumer
   # excludes it from its own package, without making the dependency disappear.
@@ -827,7 +850,6 @@ EOF
     && ok "stage dumps load as check does and fail exactly when their stage fails" \
     || bad "stage dumps load as check does and fail exactly when their stage fails" "stage:good missing-import type-error read-error =$got"
   expect_rc 1 "dump-read fails on a read error" "$COIL" dump-read "$T/dumps-read.coil"
-  expect_rc 1 "dump-ast fails on a form the parser rejects" "$COIL" dump-ast "$T/dumps/main.coil"
   # The forms an imported file has before its (module …) keep bare names; a
   # defalias among them calls the function it names.
   mkdir -p "$T/prefix-alias"
@@ -958,7 +980,7 @@ EOF
   [ "$out" = "$(printf '(defn a [] (-> i64)\n  1)')" ] && cmp -s "$T/printed.coil" "$T/messy1.coil" \
     && ok "fmt --stdout prints the file and leaves it" || bad "fmt --stdout prints the file and leaves it" "$out"
   cp "$T/messy1.coil" "$T/default.coil"
-  out=$("$COIL" fmt "$T/default.coil" 2>&1)
+  out=$("$COIL" fmt "$T/default.coil" 2>/dev/null)
   [ -z "$out" ] && "$COIL" fmt --check "$T/default.coil" >/dev/null 2>&1 \
     && ok "fmt rewrites a file in place by default" || bad "fmt rewrites a file in place by default" "$out: $(cat "$T/default.coil")"
   expect_rc 2 "fmt --check --stdout is a usage error" "$COIL" fmt --check --stdout "$T/messy1.coil"

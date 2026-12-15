@@ -6,7 +6,7 @@ and x86-64 (SysV) via the C-ABI thunk — plus the tooling to ship a library:
 
 - `coil build <f> --lib`     → a static archive (`.a`)
 - `coil build <f> --shared`  → a shared library (`.dylib`/`.so`)
-- `coil cheader <f>` / `coil build <f> --emit-header <h>` → a C header (prototypes + struct
+- `coil build <f> --emit header` / `coil build <f> --emit-header <h>` → a C header (prototypes + struct
   typedefs) for the export set — the inverse of `coil cimport`.
 
 Verified end to end: a C client `#include`s the generated header, links the generated
@@ -127,7 +127,7 @@ already work and are unchanged throughout.
 
 Phases 3 (library output modes `--lib`/`--shared`), 4 (`--emit-header`), and 5
 (freestanding entry as an export, so a bare-metal image internalizes its rest) are not
-yet built. Today, `coil emit-obj` already produces an object whose exported symbols C
+yet built. Today, `coil build --emit obj` already produces an object whose exported symbols C
 can link against (that's what the end-to-end test does); `--lib`/`--shared`/headers are
 conveniences on top.
 
@@ -252,7 +252,7 @@ Coil names are kebab-case and module-qualified (`shapes.make-point`); C symbols 
 ## Build modes (library output)
 
 Exports are only useful if the output is something C can link. Add output modes to the
-driver (today: executable from `coil build`, object from `coil emit-obj`):
+driver (today: executable from `coil build`, object from `coil build --emit obj`):
 
 - `coil build --lib libfoo.a` — a **static archive** of the object (no `main` required;
   exports are the public symbols). The host `ar` writes it; a `--target` whose objects
@@ -262,7 +262,7 @@ driver (today: executable from `coil build`, object from `coil emit-obj`):
 - `coil build --shared libfoo.{dylib,so}` — a **shared library** (drives `cc -shared`;
   exported symbols are the dynamic surface; the rest stay internal/hidden, which also
   helps load time).
-- `coil emit-obj` already emits an object; it simply honors exports now.
+- `coil build --emit obj` already emits an object; it simply honors exports now.
 - `coil build` (executable) may also export (a plugin host whose symbols a `dlopen`'d
   module resolves, or a callback C resolves by name) — `main` plus the exports.
 
@@ -273,7 +273,7 @@ for C to call").
 
 The export manifest is exactly the information a C header needs, so:
 
-- `coil build --lib … --emit-header foo.h` (or a standalone `coil cheader file.coil`)
+- `coil build --lib … --emit-header foo.h` (or a standalone `coil build file.coil --emit header`)
   walks the `export-c` set and emits:
   - include guards / `extern "C"` for C++;
   - a `typedef struct { … } Point;` for each `:c` struct/array reachable from an
@@ -324,7 +324,7 @@ that makes "Coil as a C library" pleasant rather than possible.
 2. **ABI checking at the boundary.** Reuse `check_c_abi_types`; reject non-C types and
    non-C conventions with located errors; symbol-uniqueness check.
 3. **Library output modes.** `--lib` (archive) and `--shared` (dylib), plus visibility.
-4. **Header generation.** `--emit-header` / `coil cheader`, including the `:c` structs.
+4. **Header generation.** `--emit-header` / `coil build --emit header`, including the `:c` structs.
 5. **Freestanding entry as an export.** Mark bare-metal entries with `export-c`,
    internalize the rest of the image, drop the freestanding linkage special-case.
 

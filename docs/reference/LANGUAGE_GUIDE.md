@@ -21,7 +21,7 @@ Other references:
 | The REPL and the in-process JIT | [STATEFUL_JIT.md](STATEFUL_JIT.md) · `coil guide jit` |
 | WebAssembly | [WASM.md](WASM.md) · `coil guide wasm` |
 | Metaprogram details | [METAPROGRAMS.md](METAPROGRAMS.md) |
-| One namespace's API | `coil namespace coil.arraylist` |
+| One namespace's API | `coil doc coil.arraylist` |
 
 ## Tour
 
@@ -93,7 +93,7 @@ type is a compile error. One too big for an `i64`, up to 128 bits, needs that
 context: `(: 18446744073709551615 u64)`. A hex, octal or binary literal is a bit
 pattern, so `0xFFFFFFFFFFFFFFFF` fills an `i64` as `-1`. The 128-bit integers,
 `i128` and `u128`, are supported by the LLVM and native backends; the wasm
-backend and `coil interp` refuse a program that computes with them, with an error
+backend and `coil dev interp` refuse a program that computes with them, with an error
 at the first place it does, and so does the interpreted metaprogram engine
 (`COIL_META_INTERP=1`) for a macro or `comptime` that computes with them.
 A string's escapes are `\n \t \r \0 \" \\` and `\xHEX;`, hex digits closed by
@@ -1963,7 +1963,7 @@ class (integer vs float vs struct vs pointer), arity, varargs, or calling
 convention. On wasm, where an import is typed per symbol, every declaration of a
 symbol must agree exactly.
 
-`coil namespaces` lists the standard library, and `coil namespace NAME` prints one
+`coil doc` lists the standard library, and `coil doc NAME` prints one
 namespace's definitions and docs.
 
 ## Compile time
@@ -2039,8 +2039,8 @@ again
   `(for child form …)` walk it, and iterator consumers such as `any?` and `reduce`
   accept it. To build a list, push onto a `CodeBuilder` from
   `primitive/code-list-new` and splice it with `~@`.
-- `coil dump-hygiene FILE` prints the expanded program with scope information, and
-  `--trace-macros` logs each expansion.
+- `coil expand FILE` prints the program after expansion, and `coil dev dump
+  hygiene FILE` the same with scope information.
 - A macro called at top level returns top-level forms, a `(do …)` for several: it is
   how a program generates definitions.
 
@@ -2318,7 +2318,7 @@ compiles. `coil lint` is `coil check --use coil.lint.default`. Add opt-in lints 
   is not inlined. As in C, a local the function changes after the first return
   has an unspecified value at the second; keep such state in memory, or write it
   with `primitive/volatile-store!`. Calling one through a function pointer is not
-  covered. Wasm and `coil interp` refuse such a call. On Linux, `sigsetjmp` is
+  covered. Wasm and `coil dev interp` refuse such a call. On Linux, `sigsetjmp` is
   glibc's `__sigsetjmp`.
 - A calling convention is a value of `coil.cc.NativeCc`, `(cc/NativeCc::C)`, `(cc/NativeCc::Fast)`,
   `(cc/NativeCc::Cold)`, `(cc/NativeCc::Tail)` or `(cc/NativeCc::SwiftTail)`, under `(import "coil.cc" :as cc)`,
@@ -2352,8 +2352,8 @@ compiles. `coil lint` is `coil check --use coil.lint.default`. Add opt-in lints 
 ```
 
 A run of `;;;` lines directly above a definition is its documentation, and one
-directly above `(module …)` documents the module. `coil doc FILE` prints a
-module's documented API as Markdown, and checkers can read it with
+directly above `(module …)` documents the module. `coil doc FILE --documented`
+prints a module's documented API as Markdown, and checkers can read it with
 `primitive/code-doc`.
 
 ## Line directives

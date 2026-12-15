@@ -111,7 +111,7 @@ With FORCE, refresh regardless of the cache."
     (if (and entry (not force)
              (< (- (float-time) (car entry)) coil-doc-cache-ttl))
         (cdr entry)
-      (let* ((text (coil--run "namespace" namespace))
+      (let* ((text (coil--run "doc" namespace))
              (defs (and text (coil--parse-namespace-doc text namespace))))
         (puthash namespace (cons (float-time) defs) coil--namespace-cache)
         defs))))
@@ -133,7 +133,7 @@ namespace another buffer imports."
   "Every namespace the toolchain bundles, plus this project's own."
   (or coil--all-namespaces
       (setq coil--all-namespaces
-            (append (split-string (or (coil--run "namespaces") "") "\n" t)
+            (append (split-string (or (coil--run "doc") "") "\n" t)
                     (coil--project-namespaces)))))
 
 (defun coil--project-namespaces ()
@@ -469,7 +469,7 @@ scope under the right local name, and the language's own vocabulary."
   (interactive
    (list (completing-read "Coil namespace: " (coil-all-namespaces) nil nil
                           (coil--namespace-at-point))))
-  (let ((text (coil--run "namespace" namespace)))
+  (let ((text (coil--run "doc" namespace)))
     (unless text (user-error "No such namespace: %s" namespace))
     (let ((buffer (get-buffer-create (format "*coil-ns: %s*" namespace))))
       (with-current-buffer buffer
@@ -531,7 +531,7 @@ scope under the right local name, and the language's own vocabulary."
                           (coil--guide-topics) nil nil
                           (coil-symbol-at-point))))
   (let* ((text (if (string-empty-p topic)
-                   (coil--run "cheatsheet")
+                   (coil--run "guide" "cheatsheet")
                  (or (coil--run "guide" topic)
                      (coil--run "guide" "--search" topic))))
          (buffer (get-buffer-create "*coil-guide*")))
