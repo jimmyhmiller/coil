@@ -1354,7 +1354,7 @@ open(sys.argv[1], "w").write(
 (defn main [] (-> i64) (f))
 ' > "$T/old-variants.coil"
   expect_rc_out 1 "write cc/NativeCc::C" "a variant named by its module is an error naming the fix" "$COIL" check "$T/old-variants.coil"
-  "$COIL" lint "$T/old-variants.coil" --use coil.lint.variant-names --fix >/dev/null 2>&1
+  "$COIL" lint "$T/old-variants.coil" --rule coil.lint.variant-names --fix >/dev/null 2>&1
   case "$(cat "$T/old-variants.coil")" in
     *':use [IoError]'*'(defn f :cc (cc/NativeCc::C) :inline (coil.core.InlinePolicy::Always)'*)
       expect_rc 6 "the variant-names lint fixes a program that no longer checks" "$COIL" run "$T/old-variants.coil" ;;
@@ -1368,7 +1368,7 @@ open(sys.argv[1], "w").write(
 (defn bad [] (-> i64) true)
 (defn main [] (-> i64) 0)
 ' > "$T/staged.coil"
-  staged_out=$("$COIL" lint "$T/staged.coil" --use coil.lint.variant-names --fix 2>&1 </dev/null); rc=$?
+  staged_out=$("$COIL" lint "$T/staged.coil" --rule coil.lint.variant-names --fix 2>&1 </dev/null); rc=$?
   case "$rc:$(cat "$T/staged.coil"):$staged_out" in
     1:*':lower (cc/Lowering::Shim)'*'it now also reports'*"body has type bool"*)
       ok "a fix that lets checking go further is kept, and says what it revealed" ;;
@@ -1482,7 +1482,7 @@ open(sys.argv[1], "w").write(
 (defn pass [(m Code)] (-> Code) m)
 (meta/register-transform pass :modules (phase/OwnModules))
 ' > "$T/old-library/src/pass.coil"
-  (cd "$T/old-library" && "$COIL" check --use coil.lint.variant-names --fix >/dev/null 2>&1 </dev/null)
+  (cd "$T/old-library" && "$COIL" lint --rule coil.lint.variant-names --fix >/dev/null 2>&1 </dev/null)
   case "$(cat "$T/old-library/src/pass.coil")" in
     *'(meta/register-transform pass :modules (phase/Modules::OwnModules))'*)
       expect_rc 0 "a library whose registration names a variant by its module is fixed" sh -c 'cd "$1" && "$2" check' _ "$T/old-library" "$COIL" ;;
@@ -1507,10 +1507,10 @@ open(sys.argv[1], "w").write(
 (defn light [(l Light)] (-> i64) (match l (Light/Red [] 1) (Green [] 2)))
 (defn main [] (-> i64) (+ (area (shapes/Shape/Circle :r 2)) (+ (light (Light/Green)) (twice (match (Option/Some 0) (Some [v] v) (None [] 0))))))
 ' > "$T/slash-variants/src/sv/main.coil"
-  expect_rc_out 1 "'cc/NativeCc/C' names a variant with '/'; a variant is joined to its sum with '::': write cc/NativeCc::C. To rewrite every variant in your project, run: coil lint --use coil.lint.variant-names --fix" \
+  expect_rc_out 1 "'cc/NativeCc/C' names a variant with '/'; a variant is joined to its sum with '::': write cc/NativeCc::C. To rewrite every variant in your project, run: coil lint --rule coil.lint.variant-names --fix" \
     "a variant joined to its sum by '/' is an error naming the fix" sh -c 'cd "$1" && "$2" check' _ "$T/slash-variants" "$COIL"
   # The command the error names fixes them, and says only what is left.
-  out=$(cd "$T/slash-variants" && "$COIL" lint --use coil.lint.variant-names --fix 2>&1 </dev/null)
+  out=$(cd "$T/slash-variants" && "$COIL" lint --rule coil.lint.variant-names --fix 2>&1 </dev/null)
   case "$out" in *error*) bad "a --fix that mends every error does not print them" "$out" ;;
     *) ok "a --fix that mends every error does not print them" ;; esac
   case "$(cat "$T/slash-variants/src/sv/main.coil")" in

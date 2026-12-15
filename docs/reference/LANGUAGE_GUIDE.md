@@ -765,7 +765,7 @@ one:
      it, name the sum.
 - `:use` and `export` name a sum, never a variant: a variant is in scope where
   its sum is, and published with it.
-- `coil lint --use coil.lint.variant-names --fix` rewrites a
+- `coil lint --rule coil.lint.variant-names --fix` rewrites a
   project that still joins variants to their sums with `/` (`Option/Some`,
   `cc/NativeCc/C`), or names them by their modules (`cc/C`, `io/Errno`, `:use
   [Ok]`); give it a file to rewrite just that one.
