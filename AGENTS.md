@@ -234,6 +234,9 @@ Use this format:
   *in* Coil rather than part of the language belongs there — keeping them out is
   what stops them from being mistaken for the API surface. `src/examples/*.coil`
   is the exception: those are feature demos the language guide points at.
+  **coil-experiments is out of scope.** It is a grab bag, not a consumer Coil
+  must keep building: a change here never migrates, fixes or pushes it, even
+  when the change breaks it. Work there only when explicitly asked.
 - `src/compiler/` — the compiler itself. Entry points sit at its root (`main*.coil`,
   `driver.coil`, which dispatches commands, `jit_api.coil` for `coil.jit`, `prelude.coil`
   for `coil.core`), with `pipeline.coil`, what compiling a program takes, shared by every
