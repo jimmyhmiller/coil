@@ -19,16 +19,21 @@ macro before checking, and by default a metaprogram after.
   called at top level returns top-level forms, a `(do …)` for several, so it is also how
   to generate definitions: `(gen-open-flags)`. `(comptime E)` and `derive` are macros
   ([COMPTIME.md](COMPTIME.md)).
-- **Checkers / transformers**: *register* them at top level: `(checker lint-icmp)` /
-  `(transform desugar-inc)`. The compiler runs them during compilation. A **checker is
-  handed the program as a list of modules**: `((name form…) …)`, one record per module
-  (head = module name symbol, rest = its top-level forms). The checker owns the loop and
-  decides which modules to look at. A **transformer** receives the same module-shaped
-  input and returns a `do` bundle of module records (see “Transforms” below).
+- **Checkers / transformers**: *register* them at top level with a macro of the
+  library's: `(meta/register-checker lint-icmp)` and `(meta/register-transform
+  desugar-inc)` from `coil.meta`, `(lint/register-lint lint-icmp)` from `coil.lint`
+  for a lint. The compiler runs them during compilation. A **checker takes nothing, or
+  the program, and returns `void`**: `[] (-> void)` or `[(program Code)] (-> void)`.
+  It asks the compiler what it needs (`(meta/uses-of 'if)`: every form the program's
+  own modules wrote headed by `if`), or walks the program it is handed: a list of
+  modules, `((name form…) …)`, one record per module (head = module name symbol, rest =
+  its top-level forms), the checker owning the loop and deciding which modules to look
+  at. A **transformer** receives the same module-shaped input and returns a `do` bundle
+  of module records (see “Transforms” below).
 - **Dialects**: *import* a module that contains those registrations: one
   `(import "safe_dialect")` applies its whole stack.
 - **From the CLI, optionally**: `coil run app.coil --use lint.coil` imports a
-  metaprogram module (which self-registers its `(checker …)`) **without editing the
+  metaprogram module (which registers its own checker) **without editing the
   source**. Repeatable; works on `run` and `build`. This is how you run a linter on
   demand: `coil run app.coil --use lint.coil`.
 
@@ -43,25 +48,32 @@ collection loop over hand-written `(modules i n)` recursion:
 
 ```coil
 (import "coil.primitive" :as primitive)
+(import "coil.meta" :as meta)
 
-(defn walk-form [(form Code)] (-> Code)
+(defn walk-form [(form Code)] (-> void)
   ; Replace this with the check to perform on each top-level form.
-  form)
+  0)
 
-(defn walk-module [(module Code)] (-> Code)
-  (do
-    ; The record head is the module name; its O(1) rest view contains the forms.
-    (for form (iter (primitive/code-rest module))
-      (walk-form form))
-    `0))
+(defn walk-module [(module Code)] (-> void)
+  ; The record head is the module name; its O(1) rest view contains the forms.
+  (for [form (iter (primitive/code-rest module))]
+    (walk-form form)))
 
-(defn check-program [(modules Code)] (-> Code)
-  (do
-    (for module (iter modules) (walk-module module))
-    `0))
+(defn check-program [(program Code)] (-> void)
+  (for [module (iter program)] (walk-module module)))
 
-(checker check-program)
+(meta/register-checker check-program)
 ```
+
+`(meta/uses-of NAME)` answers the commonest walk without one: the forms the
+program's own modules wrote headed by NAME, every module's, in the order they are
+written. A quoted name, `'len`, is found by its spelling, whatever each `len` names
+where it is written; a quasiquoted one, `` `len ``, by what it names in the module the
+checker is written in, however a module spells it (`len`, `s/len`, a `:rename`).
+Core syntax (`if`, `let*`, `match`) is found by its spelling either way. A
+quasiquoted name that names nothing there is an error, and so is asking where the
+checked program is not held (a checker before expansion, a macro): never an empty
+answer.
 
 Iteration preserves syntax identity and source provenance. `iter` itself allocates no
 collection, and advancing a `Code` iterator replaces its remaining O(1) view, so the
@@ -356,8 +368,8 @@ New API this project added (all shipped):
   `coil lint FILE --use coil.lint.import-aliases --diff` (replace `--diff` with
   `--fix` to apply). It replaces wildcard imports with aliases and qualifies
   references while preserving local shadowing and the facade's exported spelling.
-- **Transforms are MODULE-SHAPED and may ADD/REMOVE top-level forms.** `(transform
-  FN)` hands FN the program as `((name form…) …)` (one record per module, like a
+- **Transforms are MODULE-SHAPED and may ADD/REMOVE top-level forms.**
+  `(meta/register-transform FN)` hands FN the program as `((name form…) …)` (one record per module, like a
   checker) and FN returns those records **`do`-wrapped**: `` `(do ~@records) ``. Every
   form in a returned module record is tagged with that module, so a transform may EMIT
   new top-level defns (a GC dialect's per-type `trace-T`, a root table, a runtime
@@ -373,15 +385,16 @@ New API this project added (all shipped):
   run after expansion and have access to the checked model. A phase is a value of
   `coil.phase.Phase`, written under `(import "coil.phase" :as phase)`. Add
   `:phase (phase/Phase::BeforeExpand)` to run on the loaded surface syntax instead:
-  `(checker raw-depth :phase (phase/Phase::BeforeExpand))` or `(transform surface-pass :phase
-  (phase/Phase::BeforeExpand))`. Syntax transforms
+  `(meta/register-checker raw-depth :phase (phase/Phase::BeforeExpand))` or
+  `(meta/register-transform surface-pass :phase (phase/Phase::BeforeExpand))`. Syntax transforms
   reach a fixpoint before syntax checkers run; their output then undergoes normal macro
-  expansion. A transform may instead use `(transform lower :phase (phase/Phase::AfterExpand))` to
+  expansion. A transform may instead use `(meta/register-transform lower :phase (phase/Phase::AfterExpand))` to
   see the result of ordinary macro expansion exactly once, before resolution and
   typechecking. Its output goes directly into the semantic pipeline and is not expanded
   again, so it must not rely on newly emitted macro calls. Semantic reflection is empty
-  in both boundary phases, and registrations must be literal top-level forms rather
-  than generated retroactively.
+  in both boundary phases, and registrations must be top-level forms of the module,
+  written there or made by a macro called there, rather than generated
+  retroactively.
 - **Which modules it reads.** A checker or transform is handed every module of the
   program, the standard library's among them. A compile normally builds on the
   toolchain's library state, where the library is compiled already, and those
@@ -389,8 +402,8 @@ New API this project added (all shipped):
   the compile start again from source, so it sees them. One that reads and changes
   only the program's own modules says so with `:modules (phase/Modules::OwnModules)`, a
   `coil.phase.Modules` value (the default is `(phase/Modules::AllModules)`), and runs on the
-  state, handed the program's modules alone: `(transform add-test-main :phase
-  (phase/Phase::AfterExpand) :modules (phase/Modules::OwnModules))`. The promise is the
+  state, handed the program's modules alone: `(meta/register-transform add-test-main
+  :phase (phase/Phase::AfterExpand) :modules (phase/Modules::OwnModules))`. The promise is the
   registration's to keep; a transform that rewrites library code must not make it.
 - **`(primitive/binding-of NODE)` → the local-binding identity** a reference resolves to (an
   i64; 0 = a global const/function), recorded by the type-checker per reference.
@@ -402,7 +415,7 @@ New API this project added (all shipped):
   **instantiation** `(Gen A B)`, not only a bare name, and substitute the type
   parameters — `code-field-type (Pair i64 (ptr u8)) 1` → `(ptr u8)`. So a derive/
   trace generator sees concrete field types through a generic.
-- **`(transform FN)`** — there is ONE kind of transform, and it is semantic. It runs
+- **`(meta/register-transform FN)`** — there is ONE kind of transform, and it is semantic. It runs
   to a fixpoint: each round it reads the checked program (via `code-decl` etc.) to
   decide its rewrite, then the pipeline re-resolves + re-typechecks. It also TOLERATES
   a program that doesn't yet typecheck: the model is then **partial**. Every
@@ -419,7 +432,7 @@ New API this project added (all shipped):
   strict check happens once, after the fixpoint. So one primitive covers
   both type-aware rewrites and syntactic desugarings: rewriting a marker by the
   wrapped call's real return type, or `inc`→`iadd` (`tests/meta/safe_dialect.coil`).
-- **`(transform-once FN)`** — the single-pass semantic variant. It receives the
+- **`(meta/register-transform-once FN)`** — the single-pass semantic variant. It receives the
   same checked program and its output still receives the authoritative strict
   resolve/typecheck, but Coil does not execute it a second time to prove a
   fixpoint. Use it only when one traversal is the complete rewrite.
@@ -529,8 +542,13 @@ New API this project added (all shipped):
   always the caller's choice.
   `tests/jit/host_environment*.coil` embed an environment and hand it
   to a session.
-- **`(checker FN)` / `(transform FN)`** — register a whole-program metaprogram.
-- **A dialect is a single import.** A module that contains `(checker …)`/`(transform …)`
+- **`(meta/register-checker FN)` / `(meta/register-transform FN)` /
+  `(lint/register-lint FN)`** — register a whole-program metaprogram. Each is a macro
+  over the declaration `(register-metaprogram :checker FN option…)` (or `:transform`,
+  `:transform-once`), which is what the loader reads; a program written with the
+  `checker` and `transform` forms they replaced is rewritten by
+  `coil lint --use coil.lint.metaprograms --fix`.
+- **A dialect is a single import.** A module that contains checker and transform
   registrations *is* a dialect — importing it applies the whole stack (import order =
   pass order; transformers run before checkers). No new syntax; the module is the
   manifest. See `tests/meta/safe_dialect.coil`.

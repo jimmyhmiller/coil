@@ -60,7 +60,7 @@ They keep system code linear:
   (try
     (let [a (alloc/malloc-allocator)
           cwd (try-or! (os/current-dir a) 1)]
-      (println "{}" (as-str cwd))
+      (println "{}" cwd)
       0)))
 ```
 

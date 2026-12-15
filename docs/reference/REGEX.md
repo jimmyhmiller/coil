@@ -22,7 +22,7 @@ in the executable, and the haystack expression is evaluated exactly once.
           (Some [path] (println "path {}" path))
           (None [] 0)))
       (None [] 0))
-    (for span (re/find-iter "[a-z]+" line)
+    (for [span (re/find-iter "[a-z]+" line)]
       (println "word {}" (re/span-bytes line span))))
   0)
 ```

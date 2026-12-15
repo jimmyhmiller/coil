@@ -64,7 +64,7 @@ Per the Clojure style guide, the head symbol decides how a broken form lines up:
 | `let`/`loop`/… — binding vector laid out in **pairs** | `(let [a 1`<br>`      b 2]`<br>`  body)` |
 | `cond` — clauses in **pairs**, aligned | `(cond t1 r1`<br>`      t2 r2)` |
 | `case` — scrutinee on the head line, one clause pair per line at +2 | `(case n`<br>`  0 "zero"`<br>`  "many")` |
-| `for PATTERN COLL` — pattern and collection on the head line, body +2 | `(for x xs`<br>`  body)` |
+| `for` — binding vector laid out in **pairs**, like `let`'s, body +2 | `(for [x xs`<br>`      y (ys x)]`<br>`  body)` |
 | `block`/`scope` (after the label), `try`, `defer` — one body form hangs on the head line, several go +2 | `(block :found`<br>`  (for …)`<br>`  0)` |
 | `impl`/`deftrait` methods, `fn` — laid out like a `defn`, the name as head | `(impl Drop T`<br>`  (drop [(t T)] (-> void)`<br>`    body))` |
 | `deftest`/`defprop` — name (and parameters) on the head line, body +2 | `(deftest name`<br>`  body)` |

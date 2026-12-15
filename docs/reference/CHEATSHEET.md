@@ -44,7 +44,7 @@ coil doc coil.arraylist            # a library module's API
     (shift! (mut p) 1)
     (push! (mut xs) (area (Circle 1)))
     (push! (mut xs) (area (Square 2)))
-    (for a xs (println "area {}" a))
+    (for [a xs] (println "area {}" a))
     (println "norm2 {}" (norm2 p))
     (free! (mut xs))
     0))
@@ -84,12 +84,12 @@ text nothing writes (`len`, `sub`, `find`, `split`, `trim`; build one with
 (if test then else)                  ; both branches, same type
 (cond a 1 b 2 :else 3)   (case n 1 "one" 2 "two" "many")
 (when test body…)   (unless test body…)
-(for x xs …)   (for i (range 0 n) …)   (while test …)
+(for [x xs] …)   (for [i (range 0 n)] …)   (while test …)
 (block :done … (return-from :done v))
 (match v (Some [x] x) (None [] 0))   ; exhaustive; (_ …) catches the rest
 (Point :x 1 :y 2)   (.x p)   (set! (.x p) 5)   (Circle 3)
 (len xs) (get xs i) (set! (mut xs) i v) (push! (mut xs) v) (pop! (mut xs))
-(at xs i) (for (ref x) xs …)       ; lend an element; get/for copy, so not an owner
+(at xs i) (for [(ref x) xs] …)       ; lend an element; get/for copy, so not an owner
 (move-out! (mut xs) i) (init! (mut xs) i v)   ; take an element out, fill an empty slot
 (println "{} {:?} {:.2}" a b f)
 (cast i64 f)   (: 200 u8)

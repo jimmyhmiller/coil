@@ -25,7 +25,7 @@ for fixture in ('avec-get','verify-control','emitter'):
  d=out/fixture;d.mkdir(exist_ok=True)
  is_emit=fixture.startswith('emitter')
  kernel=(r/'docs/benchmarks/emission-workload/kernel.coil').read_text() if is_emit else (lib/'benchmarks/compiler-gaps/verify-graph.coil').read_text()
- runner=(r/'docs/benchmarks/fixed-limit-summary/runner.coil').read_text() if is_emit else (lib/'benchmarks/compiler-gaps/verify-graph-runner.coil').read_text().replace('(for [i 0 128]','(for [i 0 4096]').replace('(* expected 128)','(* expected 4096)')
+ runner=(r/'docs/benchmarks/fixed-limit-summary/runner.coil').read_text() if is_emit else (lib/'benchmarks/compiler-gaps/verify-graph-runner.coil').read_text().replace('(for [i (range 0 128)]','(for [i (range 0 4096)]').replace('(* expected 128)','(* expected 4096)')
  if fixture=='avec-get':
   kernel=(lib/'benchmarks/compiler-gaps/avec-get.coil').read_text()
   runner=(lib/'benchmarks/compiler-gaps/avec-get-runner.coil').read_text()

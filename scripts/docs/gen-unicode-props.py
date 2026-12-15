@@ -386,7 +386,7 @@ def render_test(sums: list[int]) -> str:
 
 (defn block-hash [(block i64)] (-> i64)
   (let [(mut h) -3750763034362895579]
-    (for cp (range (* block {BLOCK}) (* (+ block 1) {BLOCK}))
+    (for [cp (range (* block {BLOCK}) (* (+ block 1) {BLOCK}))]
       (match (string/Rune::new (cast u32 cp))
         (None [] 0)
         (Some [r]

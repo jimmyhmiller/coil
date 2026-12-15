@@ -35,7 +35,7 @@ BASE['COIL_LIBRARY_STATE'] = '0'
 LIBRARY = '''(module unitsettings.lib)
 (defn small [(x i64)] (-> i64) (+ (* x 3) 1))
 (defn total [(n i64)] (-> i64)
-  (let [(mut s) 0] (for [i 0 n] (set! s (+ s (small i)))) s))
+  (let [(mut s) 0] (for [i (range 0 n)] (set! s (+ s (small i)))) s))
 '''
 
 

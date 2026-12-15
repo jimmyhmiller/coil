@@ -213,7 +213,7 @@ for variant in plain cc; do
 (module pfargv.main)
 (import "coil.string" :use [from-cstr])
 (defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
-  (for [i 1 (cast i64 argc)] (println "[{}]" (from-cstr (load (index argv i)))))
+  (for [i (range 1 (cast i64 argc))] (println "[{}]" (from-cstr (load (index argv i)))))
   0)
 EOF
   run "$ARGV" "$COIL" run -- "a(b)" "two words" '$(echo injected)' ""
@@ -291,7 +291,7 @@ cat > "$P/app/src/main.coil" <<'EOF'
 (import "coil.string" :use [from-cstr])
 (extern access :cc (coil.cc.NativeCc::C) [(ptr i8) i32] (-> i32))
 (defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
-  (for [i 1 (cast i64 argc)]
+  (for [i (range 1 (cast i64 argc))]
     (println "[{}] {}"
              (from-cstr (load (index argv i)))
              (if (= (access (load (index argv i)) 0) 0) "found" "missing")))

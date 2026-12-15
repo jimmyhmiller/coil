@@ -53,7 +53,7 @@ Other references:
     (push! (mut areas) (area (Circle 2)))
     (push! (mut areas) (area (Rect :width 2 :height 5)))
     (println "{:?} is {} blocks away" p (manhattan p))
-    (for a areas (println "area {}" a))
+    (for [a areas] (println "area {}" a))
     (free! (mut areas))
     0))
 ```
@@ -179,12 +179,12 @@ any number of operands, folding left: `(+ a b c)` is `(+ (+ a b) c)`.
 (defn main [] (-> i64)
   (let [limit 5
         (mut total) 0]
-    (for i (range 0 limit)
+    (for [i (range 0 limit)]
       (set! total (+ total i)))
     (println "total={} sign={}" total (classify total))
     (println "{}" (case total 10 "ten" 11 "eleven" "other"))
     (let [found (block :search
-                  (for i (range 1 100)
+                  (for [i (range 1 100)]
                     (when (= (% i 7) 0) (return-from :search i)))
                   -1)]
       (println "first multiple of 7: {}" found))
@@ -212,10 +212,15 @@ first multiple of 7: 7
 - `cond` takes flat test/value pairs; `:else` is always true. `case` compares one
   value against keys with `=`, and a lone final clause is the default.
 - `when` evaluates its body if the test holds; `unless` if it fails.
-- `for x coll` walks anything `Iterable`, and `(range lo hi)` is half-open. The
-  binding may be a pattern: `(for (Point :x x) points …)`. Over a slice, an array
-  or a list, `x` is a copy of each element; `(for (ref x) coll)` lends each one
-  where it lies instead (see Ownership).
+- `(for [x coll] body…)` walks anything `Iterable`, and `(range lo hi)` is
+  half-open: `(for [i (range 0 n)] …)` counts, reading `n` once. The binding may
+  be a pattern: `(for [(Point :x x) points] …)`. Over a slice, an array or a list,
+  `x` is a copy of each element; `(for [(ref x) coll] …)` lends each one where it
+  lies instead (see Ownership). The vector takes more, as Clojure's `doseq` does:
+  another binding and collection nests a loop inside, `:let [y …]` binds,
+  `:when test` skips to the next element and `:while test` ends the loop it
+  follows: `(for [row rows :when (live? row) cell (cells row) :let [w (weight cell)]] …)`.
+  `(continue)` goes on to the next element, `(break)` leaves the innermost loop.
   `while`, `loop` with `(break value)` and `(continue)`, and labelled
   `(block :name … (return-from :name value))` cover everything else, and
   `labels` with `goto` (below) covers what no nesting of them says.
@@ -254,7 +259,7 @@ label outside it, or through a macro such as `try!` that leaves it. `scope` is a
       (defer (set! log (+ log 2)))
       (return-from :work 0))
     (println "{}" log))
-  (for key (range 1 3)
+  (for [key (range 1 3)]
     (match (lookup key)
       (Ok [v] (println "found {}" v))
       (Err [_] (println "missing {}" key))))
@@ -885,7 +890,7 @@ unwraps an `Ok` or returns the `Err`, and `(try? o)` does the same for `Option`:
   (if (empty? s)
       (Err (Empty))
       (let [(mut n) 0 (mut bad) -1]
-        (for i (range 0 (len s))
+        (for [i (range 0 (len s))]
           (let [c (get s i)]
             (if (and (>= c #\0) (<= c #\9))
                 (set! n (+ (* n 10) (- (cast i64 c) #\0)))
@@ -1436,11 +1441,11 @@ closing later.txt
 - Structs, sums and arrays that contain owners get generated drop code, run in
   reverse field order. Drops run on every exit path: fall-through, `break`,
   `return-from`, and reassignment.
-- A slice, an array or a list keeps its elements. `(get xs i)` and `(for x xs)`
+- A slice, an array or a list keeps its elements. `(get xs i)` and `(for [x xs])`
   copy one, as Zig's `items[i]` and `for (items) |x|` do, which an element that
   owns something can't be: the checker refuses that read where it is written (in a
   generic function, at the instance whose element type owns) and names the form
-  to use. `(at xs i)` and `(for (ref x) xs)` lend a `(ref T)` to the element where
+  to use. `(at xs i)` and `(for [(ref x) xs])` lend a `(ref T)` to the element where
   it lies, like `&items[i]` and `|*x|`; `(move-out! xs i)` takes it, leaving its
   slot for `init!`. Moving an owner out of a reference is refused, unless it is a
   `(mut T)` parameter that gets the part back before the function returns (see
@@ -1457,7 +1462,7 @@ closing later.txt
 
 (defn main [] (-> i64)
   (let [(mut files) [(File :name "a") (File :name "b")]]
-    (for (ref f) files (println "open {}" (.name f)))
+    (for [(ref f) files] (println "open {}" (.name f)))
     (println "first {}" (.name (at files 0)))
     (let [b (move-out! (mut files) 1)]
       (println "took {}" (.name b))
@@ -1554,7 +1559,7 @@ the value it needs a `const`.
 (defn program [] (-> (slice Op)) PROGRAM)
 
 (defn main [] (-> i64)
-  (for op (program)
+  (for [op (program)]
     (match op (Push [n] (println "push {}" n)) (Pop [] (println "pop"))))
   (println "{}" (get SQUARES 2))
   0)
@@ -1599,7 +1604,7 @@ pop
           total (reduce (fn [acc n] (+ acc n)) 0 (take 2 (skip 1 xs)))]
       (println "evens={} total={}" evens total))
 
-    (for (Indexed :index i :value n) (enumerate [10 20])
+    (for [(Indexed :index i :value n) (enumerate [10 20])]
       (println "{}: {}" i n))
 
     (set! (mut ages) 7 42)
@@ -1620,8 +1625,8 @@ evens=3 total=10
 7 -> 42
 ```
 
-- `(get xs i)` and `(for x xs)` copy an element; for one that owns something,
-  `(at xs i)` and `(for (ref x) xs)` lend it and `(move-out! xs i)` takes it (see
+- `(get xs i)` and `(for [x xs])` copy an element; for one that owns something,
+  `(at xs i)` and `(for [(ref x) xs])` lend it and `(move-out! xs i)` takes it (see
   Ownership). A list has `at` too.
 - Iterator adapters are lazy and never allocate: `map`, `filter`, `take`, `skip`,
   `enumerate` (yielding `.index`/`.value` pairs), `chain`, `zip`, `range`.
@@ -1757,7 +1762,7 @@ what a builder or `format` made. Its operations need no import.
         line (: "  name=coil, kind=compiler  " String)
         text (trim line)]
     (println "{} {} {:?}" (len text) (starts-with? text "name=") (find text ","))
-    (for piece (split text ", ") (println "[{}]" piece))
+    (for [piece (split text ", ")] (println "[{}]" piece))
     (println "{}" (sub text 5 9))
     (let [(mut b) (StringBuilder::from a "hello")]
       (push-str! (mut b) ", world")
@@ -1815,7 +1820,7 @@ v-2
 (defn main [] (-> i64)
   (let [text "Ἀθῆναι, Москва & Zürich"
         (mut letters) 0]
-    (for r (runes text)
+    (for [r (runes text)]
       (when (u/letter? r) (set! letters (+ letters 1))))
     (let [a (malloc-allocator)
           folded (u/string-case-fold a text)]
@@ -2017,7 +2022,7 @@ quotes it, `~x` inserts a value, and `~@xs` splices a list.
      (set! ~b tmp)))
 
 (defn repeat [(n Code) & (body Code)] (-> Code)
-  `(for _ (range 0 ~n) ~@body))
+  `(for [_ (range 0 ~n)] ~@body))
 
 (defn main [] (-> i64)
   (let [(mut tmp) 1 (mut other) 2]
@@ -2041,7 +2046,7 @@ again
   quasiquote for a name that should mean what it means where the macro is written.
 - `& (body Code)` collects the remaining arguments as one Code list.
 - `Code` is an immutable collection: `(len form)`, `(get form i)` and
-  `(for child form …)` walk it, and iterator consumers such as `any?` and `reduce`
+  `(for [child form] …)` walk it, and iterator consumers such as `any?` and `reduce`
   accept it. To build a list, push onto a `CodeBuilder` from
   `primitive/code-list-new` and splice it with `~@`.
 - `coil expand FILE` prints the program after expansion, and `coil dev dump
@@ -2069,7 +2074,7 @@ scope, whatever it is called.
 (defderive FieldNames
   (struct [T]
     (let [(mut arms) (primitive/code-list-new)]
-      (for i (range 0 (primitive/code-field-count T))
+      (for [i (range 0 (primitive/code-field-count T))]
         (push! (mut arms) `~i)
         (push! (mut arms) `~(primitive/code-str (primitive/code-field-name T i))))
       `(impl FieldNames ~T
@@ -2081,7 +2086,7 @@ scope, whatever it is called.
 
 (defn main [] (-> i64)
   (let [p (Point :x 1 :y 2 :z 3)]
-    (for i (range 0 3) (println "{}" (field-name p i))))
+    (for [i (range 0 3)] (println "{}" (field-name p i))))
   0)
 ```
 
@@ -2100,27 +2105,67 @@ own and not core's.
 
 ## Metaprograms: lints and transforms
 
-A **checker** is a function over the whole program that reports problems. A
-**transform** rewrites the whole program. Both are ordinary Coil functions of type
-`[(modules Code)] (-> Code)`, registered at top level. They run whenever a build
-loads their module: through an import, through `--use NAME` on the command line,
-or through `[metaprograms] use = [...]` in `Coil.toml`.
+A **checker** is a function over the whole program that reports problems; a
+**lint** is a checker that suggests fixes. A **transform** rewrites the whole
+program. Both are ordinary Coil functions, registered at top level by a macro:
+`(lint/register-lint f)` from `coil.lint`, `(meta/register-checker f)` and
+`(meta/register-transform f)` from `coil.meta`. They run whenever a build loads
+their module: through an import, through `--use NAME` on the command line, or
+through `[metaprograms] use = [...]` in `Coil.toml`. A **reader**, which turns
+another file format into Coil forms, is registered the same way, with
+`(meta/register-reader f)` (see the projects guide).
 
-The program arrives as a list of modules, `((module-name form…) …)`, and includes
-the standard library. `coil.meta/user-forms` returns just the forms the user
-wrote, and `user-module?` tells a transform which modules to leave alone.
+A checker takes nothing, or the program, and returns `void`: `[] (-> void)` or
+`[(program Code)] (-> void)`. A transform takes the program and returns it:
+`[(program Code)] (-> Code)`. The program arrives as a list of modules,
+`((module-name form…) …)`, and includes the standard library.
+`coil.meta/user-forms` returns just the forms the user wrote, and `user-module?`
+tells a transform which modules to leave alone.
 
 ### A lint with an automatic fix
 
-This checker finds three or more nested `if`s and proposes an equivalent `cond`.
-`primitive/suggest` reports a warning together with a replacement built from the
-author's own nodes. Plain `coil lint` then prints the fix, and `coil lint --fix`
-applies it, keeping the original text and comments of every reused node.
+`(meta/uses-of 'if)` is every form the program's own modules wrote headed by
+`if`. This lint finds the ones that only turn their condition into a `bool`, and
+`lint/suggest` reports each with a replacement built from the author's own nodes.
+Plain `coil lint` then prints the fix, and `coil lint --fix` applies it, keeping
+the original text and comments of every reused node.
+
+```
+(module myapp.lint.redundant-if)
+(import "coil.meta" :as meta)
+(import "coil.lint" :as lint)
+
+(defn redundant-if [] (-> void)
+  (for [[_ condition & branches :as form] (meta/uses-of 'if)
+        :when (= branches `(true false))]
+    (lint/suggest form "Use the condition directly" condition)))
+
+(lint/register-lint redundant-if)
+```
+
+```
+$ coil lint src/main.coil --use myapp.lint.redundant-if
+warning: Use the condition directly
+  --> src/main.coil:3:3
+help: try: (> n 0)
+$ coil lint src/main.coil --use myapp.lint.redundant-if --fix
+```
+
+A quoted name, `'len`, is found by its spelling: every `(len …)`, whatever each
+`len` names where it is written. A quasiquoted one, `` `len ``, means what it means
+in the lint's module, as a name in a macro's template does, and finds every call of
+that, however it is written: `len`, `s/len`, a `:rename`. Core syntax (`if`,
+`let*`, `match`) is found by its spelling either way. A quasiquoted name that names
+nothing is an error, not an empty answer.
+
+A lint that walks the program itself takes it. This one finds three or more
+nested `if`s and proposes an equivalent `cond`:
 
 ```
 (module myapp.lint.cond)
 (import "coil.primitive" :as primitive)
 (import "coil.meta" :use [user-forms])
+(import "coil.lint" :as lint)
 
 (defn hand-written-if? [(f Code)] (-> bool)
   (and (primitive/code-list? f)
@@ -2143,30 +2188,22 @@ applies it, keeping the original text and comments of every reused node.
     `(cond ~@clauses)))
 
 (defn walk [(f Code)] (-> void)
-  (when (>= (chain-length f) 3)
-    (primitive/suggest f "three or more nested ifs read better as a cond" (as-cond f)))
-  (for child f (walk child)))
+  (if (>= (chain-length f) 3)
+      (lint/suggest f "three or more nested ifs read better as a cond" (as-cond f))
+      (for [child f] (walk child))))
 
-(defn nested-ifs [(modules Code)] (-> Code)
-  (for form (user-forms modules) (walk form))
-  `0)
+(defn nested-ifs [(program Code)] (-> void)
+  (for [form (user-forms program)] (walk form)))
 
-(checker nested-ifs)
-```
-
-```
-$ coil lint src/main.coil --use myapp.lint.cond
-warning: three or more nested ifs read better as a cond
-  --> src/main.coil:3:3
-help: try: (cond (= n 1) "one" (= n 2) "two" (= n 3) "three" :else "many")
-$ coil lint src/main.coil --use myapp.lint.cond --fix
+(lint/register-lint nested-ifs)
 ```
 
 `lint --fix` applies each checker run's suggestions as one transaction: all of
 them or none. That keeps coordinated edits together, such as a signature and the
-rewrites of its calls. When a checker's suggestions are independent of each other,
-call `(primitive/suggest-transaction)` before each one. Then a fix that does not
-compile is dropped alone and reported, and the rest still land.
+rewrites of its calls. `lint/suggest` opens a transaction of its own for each
+suggestion, so a fix that does not compile is dropped alone and reported, and the
+rest still land; `primitive/suggest` adds to the one open, and
+`(primitive/suggest-transaction)` opens the next.
 
 `--fix` repeats until nothing changes. Each round is one full analysis of the
 program, which costs about what `coil check` does, and a round whose fixes do not
@@ -2237,6 +2274,7 @@ source location and hygiene. A transform returns the list of modules.
 ```
 (module myapp.inc)
 (import "coil.primitive" :as primitive)
+(import "coil.meta" :as meta)
 
 (defn inc-call? [(f Code)] (-> bool)
   (and (primitive/code-list? f) (= (len f) 2) (= (get f 0) `inc)))
@@ -2248,16 +2286,16 @@ source location and hygiene. A transform returns the list of modules.
   (cond (inc-call? f) `(+ ~(rewrite (get f 1)) 1)
         (mentions-inc? f)
           (let [(mut kids) (primitive/code-list-new)]
-            (for child f (push! (mut kids) (rewrite child)))
+            (for [child f] (push! (mut kids) (rewrite child)))
             (primitive/code-list-like f `(~@kids)))
         :else f))
 
-(defn desugar-inc [(modules Code)] (-> Code)
+(defn desugar-inc [(program Code)] (-> Code)
   (let [(mut out) (primitive/code-list-new)]
-    (for m modules (push! (mut out) (rewrite m)))
+    (for [m program] (push! (mut out) (rewrite m)))
     `(~@out)))
 
-(transform desugar-inc)
+(meta/register-transform desugar-inc)
 ```
 
 A module that does `(import "myapp.inc")` can now write `(inc (inc 40))`.
@@ -2267,8 +2305,8 @@ again after each round. A transform may receive code that doesn't type-check yet
 that is how `inc` becomes valid. Checkers run afterwards, once.
 `:phase (phase/Phase::BeforeExpand)`, a `coil.phase.Phase` value under `(import
 "coil.phase" :as phase)`, runs a checker or transform on the source before macro
-expansion; see [METAPROGRAMS.md](METAPROGRAMS.md) for phases, `transform-once`, and
-the full reflection API.
+expansion; see [METAPROGRAMS.md](METAPROGRAMS.md) for phases,
+`register-transform-once`, and the full reflection API.
 
 A checker or transform is handed every module of the program, the standard
 library's among them. One that reads and changes only the program's own modules
@@ -2280,7 +2318,10 @@ The bundled lints are in `coil.lint.*`. Checkers are ordinary metaprograms and
 `coil check` runs them over every source of the project: `--use` adds one, `--diff`
 prints what they suggest as a patch and `--fix` applies it, keeping only what
 compiles. `coil lint` is `coil check --use coil.lint.default`. Add opt-in lints with `--use`, for example
-`coil.lint.no-star-imports` and `coil.lint.allocator`.
+`coil.lint.no-star-imports` and `coil.lint.allocator`. Two rewrite a program
+written before a change to the language: `coil.lint.for` the `for` of a binding
+and collection written bare, and `coil.lint.metaprograms` the `checker` and
+`transform` forms and the imports of `coil.lint.names`.
 
 ## FFI
 
@@ -2480,7 +2521,7 @@ wherever the cell is wanted:
   (primitive/alloc-thread-local i64 100))
 
 (defn count-calls [(arg (ptr i8))] (-> (ptr i8))
-  (for _ (range 0 3) (store! (calls) (+ (load (calls)) 1)))
+  (for [_ (range 0 3)] (store! (calls) (+ (load (calls)) 1)))
   (store! (cast (ptr i64) arg) (load (calls)))
   arg)
 

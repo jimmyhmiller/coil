@@ -57,9 +57,9 @@ A String has no default unit of iteration. Each unit is asked for by name:
 ```coil
 (len s)                          ; bytes, O(1)
 (byte-at s i)                    ; byte I
-(for b (bytes s) ...)            ; u8s
-(for r (runes s) ...)            ; Runes, Unicode scalar values
-(for ch (grapheme/chars s) ...)  ; extended grapheme clusters (coil.unicode.grapheme)
+(for [b (bytes s)] ...)            ; u8s
+(for [r (runes s)] ...)            ; Runes, Unicode scalar values
+(for [ch (grapheme/chars s)] ...)  ; extended grapheme clusters (coil.unicode.grapheme)
 ```
 
 ## Operations

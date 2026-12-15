@@ -293,7 +293,7 @@ esac
 # program's modules alone.
 mkdir -p "$WORK/count"
 count_transform() {
-  printf '(module count-sink)\n(import "coil.primitive" :as primitive)\n(import "coil.phase" :as phase)\n(defn count-modules [(modules Code)] (-> Code)\n  (eprintln "transform saw {} modules" (primitive/code-count modules))\n  `(do ~@modules))\n(transform count-modules%s)\n' "$1" \
+  printf '(module count-sink)\n(import "coil.primitive" :as primitive)\n(import "coil.phase" :as phase)\n(import "coil.meta" :as meta)\n(defn count-modules [(modules Code)] (-> Code)\n  (eprintln "transform saw {} modules" (primitive/code-count modules))\n  `(do ~@modules))\n(meta/register-transform count-modules%s)\n' "$1" \
     > "$WORK/count/count_sink.coil"
 }
 printf '(module counted)\n(import "count-sink" :use *)\n(defn main [] (-> i64) 0)\n' > "$WORK/count/counted.coil"

@@ -103,7 +103,7 @@ This means ordinary read-only collection code can use syntax directly:
 ```coil
 (empty? form)
 (get form 0)
-(for child (iter form)
+(for [child (iter form)]
   (inspect child))
 ```
 
@@ -147,7 +147,7 @@ These helpers are concrete by design. Coil cannot yet express the associated-typ
 equality required to prove that an arbitrary iterator's `Item` equals an arbitrary
 sink's `Push.E`, and macro expansion is not a sound substitute across staged trait
 environments. Ordinary concrete loops still use the same vocabulary for every
-collection: `(for item (iter source) (push! (mut destination) item))`.
+collection: `(for [item (iter source)] (push! (mut destination) item))`.
 
 ## Why this representation
 
@@ -232,7 +232,7 @@ Rejected. Trying slice impls when an array receiver has no impl sounds convenien
 but it changes trait selection and coercion globally, creates precedence questions for
 direct array impls, and hides a borrow/spill. Const generics or an explicit standard
 array-view API should solve arrays comprehensively. Today use a slice where a generic
-Iterable is needed, or `(for-in [x (over array N)] ...)` when `N` is explicit.
+Iterable is needed, or `(for [x (over array N)] ...)` when `N` is explicit.
 
 ### A generic `extend!`
 

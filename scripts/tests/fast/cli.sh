@@ -126,7 +126,7 @@ EOF
 (import "coil.args" :as args)
 (defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
   (args/init! argc argv)
-  (for i (range 1 (args/count)) (println "[{}]" (args/nth i)))
+  (for [i (range 1 (args/count))] (println "[{}]" (args/nth i)))
   (args/count))
 EOF
   local out rc
@@ -291,7 +291,7 @@ EOF
   (if (= n 0) (exit code) (descend (- n 1) code)))
 (defn main [] (-> i64)
   (let [(mut head) (cast (ptr Node) 0)]
-    (for _ (range 0 1000000)
+    (for [_ (range 0 1000000)]
       (let [n (cast (ptr Node) (malloc 8))]
         (set! (.next n) head)
         (set! head n)))
@@ -611,7 +611,7 @@ section_check() {
   done
   # A generic body that copies an element out of a slice is refused at the
   # instance whose element type owns something, at the read.
-  printf '(module element-copy)\n(defstruct Owner [(value i64)])\n(impl Drop Owner (drop [(self (mut Owner))] (-> void) 0))\n(defn count-all [T] [(xs (slice T))] (-> i64) (let [(mut n) 0] (for x xs (set! n (+ n 1))) n))\n(defn main [] (-> i64) (let [os [(Owner :value 1)]] (count-all os)))\n' > "$T/element-copy.coil"
+  printf '(module element-copy)\n(defstruct Owner [(value i64)])\n(impl Drop Owner (drop [(self (mut Owner))] (-> void) 0))\n(defn count-all [T] [(xs (slice T))] (-> i64) (let [(mut n) 0] (for [x xs] (set! n (+ n 1))) n))\n(defn main [] (-> i64) (let [os [(Owner :value 1)]] (count-all os)))\n' > "$T/element-copy.coil"
   expect_rc_out 1 "in 'element-copy.count-all__element-copy.Owner': this reads a element-copy.Owner by value" \
     "build: a generic copy of an owning element is refused at its instance" "$COIL" build "$T/element-copy.coil" -o "$T/element-copy"
   expect_rc_out 1 "element-copy.coil:4:64" \
@@ -654,7 +654,7 @@ EOF
   cp "$ROOT/src/stdlib/primitive.coil" "$ROOT/src/stdlib/cc.coil" "$ROOT/src/stdlib/phase.coil" "$T/no-stdlib/src/"
   printf '[package]\nname = "nostd"\nentry = "src/a.coil"\nsource-roots = ["src"]\n\n[language]\nstdlib = false\nprelude = "tiny.core"\n' > "$T/no-stdlib/Coil.toml"
   printf '(module tiny.core)\n(import "coil.primitive" :use * :reexport)\n(defn* answer [] (-> i64) 42)\n' > "$T/no-stdlib/src/tiny.coil"
-  printf '(module nostd.a)\n(import "coil.phase" :as phase)\n(defn* keep [(program Code)] (-> Code) program)\n(transform keep :phase (phase/Phase::AfterExpand))\n(defn* main [] (-> i64) (answer))\n' > "$T/no-stdlib/src/a.coil"
+  printf '(module nostd.a)\n(import "coil.phase" :as phase)\n(defn* keep [(program Code)] (-> Code) program)\n(register-metaprogram :transform keep :phase (phase/Phase::AfterExpand))\n(defn* main [] (-> i64) (answer))\n' > "$T/no-stdlib/src/a.coil"
   out=$(cd "$T/no-stdlib" && "$COIL" run 2>&1); rc=$?
   [ "$rc" = 42 ] && ok "a transform runs in a program with no bundled library" \
     || bad "a transform runs in a program with no bundled library" "exit $rc: $out"
@@ -662,7 +662,7 @@ EOF
   # not check yet (markers the transform would have rewritten are undefined).
   mkdir -p "$T/tx-error/src"
   printf '[package]\nname = "txe"\nentry = "src/main.coil"\n' > "$T/tx-error/Coil.toml"
-  printf '(module txe.xf)\n(import "coil.primitive" :as primitive)\n(defn rewrite [(modules Code)] (-> Code) (primitive/error "the transform gave up") modules)\n(transform rewrite)\n' > "$T/tx-error/src/xf.coil"
+  printf '(module txe.xf)\n(import "coil.primitive" :as primitive)\n(import "coil.meta" :as meta)\n(defn rewrite [(modules Code)] (-> Code) (primitive/error "the transform gave up") modules)\n(meta/register-transform rewrite)\n' > "$T/tx-error/src/xf.coil"
   printf '(module txe.main)\n(import "txe.xf")\n(defn main [] (-> i64) (marker-one) (marker-two))\n' > "$T/tx-error/src/main.coil"
   out=$(cd "$T/tx-error" && "$COIL" check 2>&1); rc=$?
   case "$out" in
@@ -739,13 +739,13 @@ COIL
     "$COIL" check "$T/mmio-old.coil"
   # A registration's :phase is a coil.phase.Phase value, resolved where it is
   # written; any spelling of it works and nothing else does.
-  printf '(module phase-case)\n(import "coil.phase" :as p)\n(defn pass [(m Code)] (-> Code) `(do ~@m))\n(transform pass :phase (p/Phase::BeforeExpand))\n(defn main [] (-> i64) 7)\n' > "$T/phase-alias.coil"
+  printf '(module phase-case)\n(import "coil.phase" :as p)\n(import "coil.meta" :as meta)\n(defn pass [(m Code)] (-> Code) `(do ~@m))\n(meta/register-transform pass :phase (p/Phase::BeforeExpand))\n(defn main [] (-> i64) 7)\n' > "$T/phase-alias.coil"
   expect_rc 7 "a transform's :phase may be written through any alias of coil.phase" "$COIL" run "$T/phase-alias.coil"
-  printf '(module phase-case)\n(defn pass [(m Code)] (-> Code) `(do ~@m))\n(transform pass :phase before-expand)\n(defn main [] (-> i64) 0)\n' > "$T/phase-old.coil"
-  expect_rc_out 1 "transform: :phase takes a coil.phase.Phase" "a :phase that is not a coil.phase.Phase is an error" \
+  printf '(module phase-case)\n(import "coil.meta" :as meta)\n(defn pass [(m Code)] (-> Code) `(do ~@m))\n(meta/register-transform pass :phase before-expand)\n(defn main [] (-> i64) 0)\n' > "$T/phase-old.coil"
+  expect_rc_out 1 "register-transform: :phase takes a coil.phase.Phase" "a :phase that is not a coil.phase.Phase is an error" \
     "$COIL" check "$T/phase-old.coil"
-  printf '(module phase-case)\n(import "coil.phase" :as phase)\n(defn lint [(m Code)] (-> Code) `0)\n(checker lint :phase (phase/Phase::AfterExpand))\n(defn main [] (-> i64) 0)\n' > "$T/phase-checker.coil"
-  expect_rc_out 1 "checker: a checker's :phase is \\(BeforeExpand\\), or none" "a checker runs before expansion or on the checked program" \
+  printf '(module phase-case)\n(import "coil.phase" :as phase)\n(import "coil.meta" :as meta)\n(defn lint [] (-> void) 0)\n(meta/register-checker lint :phase (phase/Phase::AfterExpand))\n(defn main [] (-> i64) 0)\n' > "$T/phase-checker.coil"
+  expect_rc_out 1 "register-checker: a checker's :phase is \\(BeforeExpand\\), or none" "a checker runs before expansion or on the checked program" \
     "$COIL" check "$T/phase-checker.coil"
   # A module's imports govern its own code wherever that code is: an impl method,
   # a constant's value, a static assertion's condition. None of their names says
@@ -1241,6 +1241,7 @@ open(sys.argv[1], "w").write(
   printf '%s' '(module tools.gen)
 (import "coil.primitive" :as primitive)
 (import "coil.phase" :as phase)
+(import "coil.meta" :as meta)
 (defn mine? [(m Code)] (-> bool)
   (let [n (primitive/code-source (primitive/code-nth m 0))]
     (or (= n "app") (= n "app.other"))))
@@ -1259,7 +1260,7 @@ open(sys.argv[1], "w").write(
       m
       (let [out (primitive/code-list-new)
             (mut seen) false]
-        (for [i 0 (primitive/code-count m)]
+        (for [i (range 0 (primitive/code-count m))]
           (when (adds? (primitive/code-nth m i)) (set! seen true))
           (primitive/code-list-push! out (primitive/code-nth m i)))
         (unless seen
@@ -1270,26 +1271,25 @@ open(sys.argv[1], "w").write(
         (primitive/code-list-like m (primitive/code-list-done out)))))
 (defn gen [(modules Code)] (-> Code)
   (let [out (primitive/code-list-new)]
-    (for [i 0 (primitive/code-count modules)]
+    (for [i (range 0 (primitive/code-count modules))]
       (primitive/code-list-push! out (with-generated (primitive/code-nth modules i))))
     `(do ~@(primitive/code-list-done out))))
-(transform gen :phase (phase/Phase::BeforeExpand))
+(meta/register-transform gen :phase (phase/Phase::BeforeExpand))
 (defn judge-node [(n Code) (file (slice u8))] (-> i64)
   (when (and (primitive/code-from-user? n) (= (primitive/code-file n) file))
     (primitive/report n "the transform'"'"'s form counts as the user'"'"'s"))
   (when (primitive/code-list? n)
-    (for [i 0 (primitive/code-count n)] (judge-node (primitive/code-nth n i) file)))
+    (for [i (range 0 (primitive/code-count n))] (judge-node (primitive/code-nth n i) file)))
   0)
-(defn judge [(modules Code)] (-> Code)
-  (for [i 0 (primitive/code-count modules)]
+(defn judge [(modules Code)] (-> void)
+  (for [i (range 0 (primitive/code-count modules))]
     (let [m (primitive/code-nth modules i)]
       (when (mine? m)
-        (for [k 1 (primitive/code-count m)]
+        (for [k (range 1 (primitive/code-count m))]
           (let [f (primitive/code-nth m k)]
             (when (adds? f)
-              (judge-node f (primitive/code-file (primitive/code-nth m (- (primitive/code-count m) 2))))))))))
-  `0)
-(checker judge)
+              (judge-node f (primitive/code-file (primitive/code-nth m (- (primitive/code-count m) 2)))))))))))
+(meta/register-checker judge)
 ' > "$T/lint-transform/tools/gen.coil"
   printf '(module app)\n(import "tools.gen")\n(import "app.other" :as other)\n(defn main [] (-> i64) (+ (generated) (other/twice 1)))\n' > "$T/lint-transform/src/app.coil"
   printf '(module app.other)\n(defn twice [(n i64)] (-> i64) (* n (generated)))\n' > "$T/lint-transform/src/app/other.coil"
@@ -1374,18 +1374,93 @@ open(sys.argv[1], "w").write(
       ok "a fix that lets checking go further is kept, and says what it revealed" ;;
     *) bad "a fix that lets checking go further is kept, and says what it revealed" "exit $rc: $staged_out" ;;
   esac
+  # A for written before its binding was a vector no longer checks, and the
+  # migration lint rewrites it, before expansion, into one that does: a bare
+  # binding, a counting vector, for-in, and a vector the old for destructured.
+  printf '%s' '(module old-for)
+(defn f [(xs (slice i64))] (-> i64)
+  (let [(mut t) 0]
+    (for x xs (set! t (+ t x)))
+    (for [i 0 3] (set! t (+ t i)))
+    (for-in [a [10 20]] (set! t (+ t a)))
+    (for [a b]
+      [[1 2] [3 4]]
+      (set! t (+ t (* a b))))
+    t))
+(defn main [] (-> i64) (f [1 2]))
+' > "$T/old-for.coil"
+  expect_rc_out 1 "coil lint --use coil.lint.for --fix" "a for written the old way is an error naming the fix" "$COIL" check "$T/old-for.coil"
+  "$COIL" check --use coil.lint.for --fix "$T/old-for.coil" >/dev/null 2>&1
+  case "$(cat "$T/old-for.coil")" in
+    *'(for [x xs] (set! t'*'(for [i (range 0 3)]'*'(for [a [10 20]]'*'(for [[a b] [[1 2] [3 4]]]'*)
+      expect_rc 50 "the for lint fixes a program that no longer checks" "$COIL" run "$T/old-for.coil" ;;
+    *) bad "the for lint fixes a program that no longer checks" "$(cat "$T/old-for.coil")" ;;
+  esac
+  # A checker registered by the form the compiler knew by name, returning Code,
+  # importing coil.lint by its old name: the metaprograms lint makes it a lint
+  # registered by coil.lint's macro, taking nothing and returning void.
+  mkdir -p "$T/old-meta/rules"
+  printf '[package]\nname = "om"\nentry = "main.coil"\nsource-roots = [".", "rules"]\n' > "$T/old-meta/Coil.toml"
+  printf '%s' '(module no-shout)
+(import "coil.primitive" :as primitive)
+(import "coil.lint.names" :as lint)
+(defn no-shout [(modules Code)] (-> Code)
+  (primitive/gensym)
+  `0)
+(checker no-shout)
+' > "$T/old-meta/rules/no_shout.coil"
+  printf '%s' '(module main)
+(defn main [] (-> i64) 3)
+' > "$T/old-meta/main.coil"
+  expect_rc_out 1 "coil lint --use coil.lint.metaprograms --fix" "a checker registered the old way is an error naming the fix" sh -c 'cd "$1" && "$2" check main.coil --use no-shout' _ "$T/old-meta" "$COIL"
+  (cd "$T/old-meta" && "$COIL" check rules/no_shout.coil --use coil.lint.metaprograms --fix >/dev/null 2>&1 </dev/null)
+  case "$(cat "$T/old-meta/rules/no_shout.coil")" in
+    *'(import "coil.lint" :as lint)'*'(defn no-shout [] (-> void)'*'(lint/register-lint no-shout)'*)
+      case "$(cat "$T/old-meta/rules/no_shout.coil")" in
+        *'`0'*) bad "the metaprograms lint makes an old checker a lint" "$(cat "$T/old-meta/rules/no_shout.coil")" ;;
+        *) expect_rc 0 "the metaprograms lint makes an old checker a lint" sh -c 'cd "$1" && "$2" check main.coil --use no-shout' _ "$T/old-meta" "$COIL" ;;
+      esac ;;
+    *) bad "the metaprograms lint makes an old checker a lint" "$(cat "$T/old-meta/rules/no_shout.coil")" ;;
+  esac
+  # uses-of: a quoted name finds the forms headed by its spelling, a
+  # quasiquoted one every call of what it names here, however it is written.
+  mkdir -p "$T/uses-of/rules"
+  printf '[package]\nname = "uo"\nentry = "main.coil"\nsource-roots = [".", "rules"]\n' > "$T/uses-of/Coil.toml"
+  printf '%s' '(module redundant-if)
+(import "coil.meta" :as meta)
+(import "coil.lint" :as lint)
+(import "coil.primitive" :as primitive)
+(defn redundant-if [] (-> void)
+  (for [[_ condition & branches :as form] (meta/uses-of (quote if))
+        :when (= branches `(true false))]
+    (lint/suggest form "Use the condition directly" condition))
+  (for [form (meta/uses-of `primitive/code-count)]
+    (primitive/warn form "a count")))
+(lint/register-lint redundant-if)
+' > "$T/uses-of/rules/redundant_if.coil"
+  printf '%s' '(module main)
+(import "coil.primitive" :as p :rename [[code-count how-many]])
+(defn positive? [(n i64)] (-> bool) (if (> n 0) true false))
+(defn main [] (-> i64) (if (positive? 3) 4 5))
+' > "$T/uses-of/main.coil"
+  uses_out=$(cd "$T/uses-of" && "$COIL" check main.coil --use redundant-if 2>&1 </dev/null); rc=$?
+  case "$rc:$uses_out" in
+    0:*'Use the condition directly'*'(> n 0)'*) ok "uses-of finds the forms a quoted name heads" ;;
+    *) bad "uses-of finds the forms a quoted name heads" "exit $rc: $uses_out" ;;
+  esac
   # A wrong registration does not stop the checkers of the program as written,
   # which may be what fixes it, and a library (no entry) is fixed as a program is.
   mkdir -p "$T/old-library/src"
   printf '[package]\nname = "oldlib"\nsource-roots = ["src"]\n' > "$T/old-library/Coil.toml"
   printf '%s' '(module oldlib.pass)
 (import "coil.phase" :as phase)
+(import "coil.meta" :as meta)
 (defn pass [(m Code)] (-> Code) m)
-(transform pass :modules (phase/OwnModules))
+(meta/register-transform pass :modules (phase/OwnModules))
 ' > "$T/old-library/src/pass.coil"
   (cd "$T/old-library" && "$COIL" check --use coil.lint.variant-names --fix >/dev/null 2>&1 </dev/null)
   case "$(cat "$T/old-library/src/pass.coil")" in
-    *'(transform pass :modules (phase/Modules::OwnModules))'*)
+    *'(meta/register-transform pass :modules (phase/Modules::OwnModules))'*)
       expect_rc 0 "a library whose registration names a variant by its module is fixed" sh -c 'cd "$1" && "$2" check' _ "$T/old-library" "$COIL" ;;
     *) bad "a library whose registration names a variant by its module is fixed" "$(cat "$T/old-library/src/pass.coil")" ;;
   esac
@@ -2503,7 +2578,7 @@ section_debuginfo() {
     '  (Stage :name name :wall (+ n 41) :cpu (+ n 51)))' \
     '(defn checkpoint :inline (Never) [(n i64)] (-> i64)' \
     '  (let [(mut sum) 0]' \
-    '    (for v [(: 1 i64) 2 3] (set! sum (+ sum v)))' \
+    '    (for [v [(: 1 i64) 2 3]] (set! sum (+ sum v)))' \
     '    (let [stage (stage-begin "release" n)]' \
     '      (set! sum (+ sum (.wall stage)))' \
     '      (- (+ sum (.cpu stage)) 100))))' \
@@ -2784,7 +2859,7 @@ EOF
   elif [ "$HOST_OS-$HOST_ARCH" = Linux-x86_64 ]; then
     jit_body='(defn make-code [] (-> (ptr u8))
   (let [code (mmap (cast (ptr u8) 0) 4096 7 34 -1 0)]
-    (for [i 0 6] (store! (index code i) (get [(cast u8 184) (cast u8 42) (cast u8 0) (cast u8 0) (cast u8 0) (cast u8 195)] i)))
+    (for [i (range 0 6)] (store! (index code i) (get [(cast u8 184) (cast u8 42) (cast u8 0) (cast u8 0) (cast u8 0) (cast u8 195)] i)))
     code))'
   fi
   if [ -n "$jit_body" ]; then

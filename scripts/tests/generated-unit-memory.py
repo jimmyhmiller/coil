@@ -30,14 +30,14 @@ def provider_source(units: int) -> str:
         '(import "coil.string" :use *) (import "coil.slice" :use *) (import "coil.alloc" :use *) '
         '(import "coil.primitive" :as p) '
         '(defn read-source [(context Code)] (-> Code) '
-        f'(let [a (meta/expansion-allocator)] (for [i 0 {units}] '
+        f'(let [a (meta/expansion-allocator)] (for [i (range 0 {units})] '
         '(let [name (format a "generated.memory.unit{}" i) '
         'symbol (format a "value{}" i) declaration (format a "(module {}) " name) '
         'exported (format a "{}(extern {} :cc (coil.cc.NativeCc::C) [] (-> i64)) (export {})" declaration symbol symbol) '
         'body (format a "{}(defn {} [] (-> i64) {})" declaration symbol i)] '
         '(meta/generated-unit! name exported body)) 0)) '
         + f" (p/code-read {json.dumps(facade)} context)) "
-        + '(reader-provider "generated.memory.reader" read-source)')
+        + '(meta/register-reader read-source)')
 
 
 def build_peak(compiler: str, directory: Path, units: int) -> int:

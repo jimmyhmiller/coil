@@ -263,7 +263,7 @@ run_both 42 '(module app) (import "coil.primitive" :as p)
 (defn main [] (-> i64) (answer app))'
 run_both 42 '(module app) (import "coil.primitive" :as p)(defn sum-range [(x Code)] (-> Code)
   (let [(mut end) 10 (mut total) 0]
-    (for i (range 3 (load end))
+    (for [i (range 3 (load end))]
       (set! total (+ (load total) i))
       (set! end 0))
     (p/code-lift (load total))))
@@ -1187,7 +1187,7 @@ run_both 42 '(module app)
 (defn generated [(unused Code)] (-> Code)
   (block :done
     (let [value (block :done (return-from :done 21) 0)]
-      (for [i 0 3]
+      (for [i (range 0 3)]
         (block :inner
           (when (= i 2) (return-from :done `~(* value i)))))
       `1)))
@@ -1588,16 +1588,16 @@ run_both 42 '(import "coil.primitive" :as p)
   (let [builder (p/code-list-new)]
     (do
       (p/code-list-push! builder `+)
-      (for [i 0 (p/code-count items)]
+      (for [i (range 0 (p/code-count items))]
         (p/code-list-push! builder (p/code-nth items i)))
-      (for [i 1 0] (p/code-list-push! builder `99))
+      (for [i (range 1 0)] (p/code-list-push! builder `99))
       (p/code-list-done builder))))
 (defn main [] (-> i64) (make (7 14 21)))'
 
 run_both 42 '(import "coil.primitive" :as p)
 (defn make [] (-> Code)
   (let [(mut idx) 0]
-    (for [i 0 2] (set! idx (+ (load idx) 1)))
+    (for [i (range 0 2)] (set! idx (+ (load idx) 1)))
     (let [(mut idx) 9] (store! idx 11))
     (p/code-nth `(7 8 42) (load idx))))
 (defn main [] (-> i64) (make))'
@@ -1635,7 +1635,7 @@ run_both 42 '(import "coil.primitive" :as p)
 (defn make [(items Code)] (-> Code)
   (let [out (p/code-list-new) (mut visits) 0]
     (p/code-list-push! out `+)
-    (for [i 0 (p/code-count items)]
+    (for [i (range 0 (p/code-count items))]
       (do (when (= i 0) (continue))
           (when (= i 3) (break)))
       (while true (set! visits (+ (load visits) 1)) (break))
@@ -1647,11 +1647,11 @@ run_both 42 '(import "coil.primitive" :as p)
 (defn make [(items Code)] (-> Code)
   (let [out (p/code-list-new)]
     (p/code-list-push! out `+)
-    (for item (p/code-rest items)
+    (for [item (p/code-rest items)]
       (when (= (p/code-int item) 0) (continue))
       (when (= (p/code-int item) 100) (break))
       (p/code-list-push! out item))
-    (for-in [item `[7]] (p/code-list-push! out item))
+    (for [item `[7]] (p/code-list-push! out item))
     (p/code-list-done out)))
 (defn main [] (-> i64) (make (999 14 0 21 100 1000)))'
 
@@ -1798,7 +1798,7 @@ entry = "main.coil"
 TOML
     cat > reader.coil <<'COIL'
 (module fixture.reader)
-(reader-provider "fixture.reader" decode)
+(import "coil.meta" :as meta) (meta/register-reader decode)
 (defn decode [(context Code)] (-> Code)
   `(do (do (module fixture.data)) (do (depends-on "input.txt"))))
 COIL
@@ -1828,13 +1828,13 @@ COIL
   (get (slice/subslice (.name table) 1 3) 0))
 (defn is-mark? [(byte u8)] (-> bool)
   (and (= (cast i64 byte) 35) (= (cast u8 291) #\#)))
-(reader-provider "fixture.reader" decode)
+(import "coil.meta" :as meta) (meta/register-reader decode)
 (defn noop [] (-> void))
 (defn append-entry! [(table (mut Table)) (value i64)] (-> void)
   (push! (mut (.entries table)) (Entry :value value :ready true)))
 (defn flags-ok? [(flags (mut (al/ArrayList bool)))] (-> bool)
   (let [(mut count) 0]
-    (for flag flags
+    (for [flag flags]
       (when flag (set! count (+ count 1))))
     (let [(mut before) (and (not (get flags 0)) (= (.len flags) 2) (= count 1))]
       (set! (.len flags) 1)
@@ -1868,7 +1868,7 @@ COIL
     (p/code-eq `(~@items) `(42))))
 (defn vector-sum [(items (slice i64))] (-> i64)
   (let [(mut sum) 0]
-    (for item items (set! sum (+ sum item)))
+    (for [item items] (set! sum (+ sum item)))
     (if (= (len items) 0) 0 (+ sum (get items 0)))))
 (defn clear-ok? [(table (mut Table))] (-> bool)
   (let [capacity (.cap (.entries table))
@@ -2015,7 +2015,7 @@ COIL
     done
     cat > reader.coil <<'COIL'
 (module fixture.reader)
-(reader-provider "fixture.reader" decode)
+(import "coil.meta" :as meta) (meta/register-reader decode)
 (defn decode [(context Code)] (-> Code)
   (missing context))
 COIL
@@ -2023,7 +2023,7 @@ COIL
     grep -F 'undefined compile-time function' diagnostic >/dev/null
     grep -F 'reader.coil:4:4' diagnostic >/dev/null
 
-    printf '%s\n' '(module fixture.reader)' '(reader-provider "fixture.reader" decode)' > reader.coil
+    printf '%s\n' '(module fixture.reader)' '(import "coil.meta" :as meta) (meta/register-reader decode)' > reader.coil
     if ../rewrite check >diagnostic 2>&1; then exit 1; fi
     grep -F 'fixture.reader.decode: reader entry must name a compile-time function' diagnostic >/dev/null
     grep -F 'main.coil:1:14' diagnostic >/dev/null
@@ -2044,12 +2044,12 @@ TOML
     cat > reader.coil <<'COIL'
 (module fixture.reader)
 (import "fixture.nested" :as nested)
-(reader-provider "fixture.reader" decode)
+(import "coil.meta" :as meta) (meta/register-reader decode)
 (defn decode [(context Code)] (-> Code) `(module fixture.data))
 COIL
     cat > nested.coil <<'COIL'
 (module fixture.nested-reader)
-(reader-provider "fixture.nested-reader" decode)
+(import "coil.meta" :as meta) (meta/register-reader decode)
 (defn decode [(context Code)] (-> Code) `(module fixture.nested))
 COIL
     printf ')\n' > data.nested
@@ -2101,7 +2101,7 @@ TOML
     cat > reader.coil <<'COIL'
 (module fixture.reader)
 (import "coil.primitive" :as p)
-(reader-provider "fixture.reader" decode)
+(import "coil.meta" :as meta) (meta/register-reader decode)
 (defn decode [(context Code)] (-> Code)
   (let [source (p/code-nth context 2)]
     (if (= (p/code-str source) "other")

@@ -1,7 +1,7 @@
 # Metaprograms: a checker and a lint
 
 A metaprogram is a Coil function that runs at compile time over the whole
-program. Registering one with `(checker f)` runs it after type checking, so it can
+program. Registering one with `(meta/register-checker f)` runs it after type checking, so it can
 ask the compiler what a call resolved to (`code-decl`) and which local a name
 refers to (`binding-of`). Importing the module that registers it switches it on.
 

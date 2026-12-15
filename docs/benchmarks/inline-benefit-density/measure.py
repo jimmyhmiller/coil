@@ -22,8 +22,8 @@ for fixture in ['verify-graph','emitter']:
  if fixture=='verify-graph':kernel.write_bytes((lib/'benchmarks/compiler-gaps/verify-graph.coil').read_bytes())
  runner=d/'runner.coil'
  if fixture=='verify-graph':
-  src=(lib/'benchmarks/compiler-gaps/verify-graph-runner.coil').read_text();assert '(for [i 0 128]' in src
-  runner.write_text(src.replace('(for [i 0 128]','(for [i 0 4096]').replace('(* expected 128)','(* expected 4096)'))
+  src=(lib/'benchmarks/compiler-gaps/verify-graph-runner.coil').read_text();assert '(for [i (range 0 128)]' in src
+  runner.write_text(src.replace('(for [i (range 0 128)]','(for [i (range 0 4096)]').replace('(* expected 128)','(* expected 4096)'))
  else:runner.write_bytes((r/'docs/benchmarks/fixed-limit-summary/runner.coil').read_bytes())
  rows=[dict(name=name,compiler=str(c),backend=b,generation=[],cpu=[],wall=[]) for name,c,b in [('before',old,'stogir'),('density',new,'stogir'),('llvm',new,'llvm')]]
  # Four rotating generation samples after excluded warmups for small verifier;

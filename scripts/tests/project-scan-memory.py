@@ -100,6 +100,7 @@ def project_scan(compiler: str, work: Path) -> None:
 MAGIC = """(module app.magic)
 (import "coil.primitive" :as primitive)
 (import "coil.phase" :as phase)
+(import "coil.meta" :as meta)
 
 (defn magic-call? [(f Code)] (-> bool)
   (and (primitive/code-list? f) (= (len f) 1) (= (get f 0) `magic)))
@@ -111,16 +112,16 @@ MAGIC = """(module app.magic)
   (cond (magic-call? f) `43
         (mentions-magic? f)
           (let [(mut kids) (primitive/code-list-new)]
-            (for child f (push! (mut kids) (rewrite child)))
+            (for [child f] (push! (mut kids) (rewrite child)))
             (primitive/code-list-like f `(~@kids)))
         :else f))
 
 (defn desugar-magic [(modules Code)] (-> Code)
   (let [(mut out) (primitive/code-list-new)]
-    (for m modules (push! (mut out) (rewrite m)))
+    (for [m modules] (push! (mut out) (rewrite m)))
     `(~@out)))
 
-(transform desugar-magic :phase (phase/Phase::AfterExpand))
+(meta/register-transform desugar-magic :phase (phase/Phase::AfterExpand))
 """
 def load_arena_bytes(compiler: str, root: Path, source: Path, output: Path) -> int:
     env = os.environ.copy()

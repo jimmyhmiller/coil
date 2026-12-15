@@ -29,9 +29,9 @@ for fixture in ['verify-graph','prepare-graph']:
  source=original_runner.read_text()
  original_calls=128 if fixture=='verify-graph' else 32
  calls=original_calls*32
- loop='(for [i 0 '+str(original_calls)+']';checksum='(* expected '+str(original_calls)+')'
+ loop='(for [i (range 0 '+str(original_calls)+')]';checksum='(* expected '+str(original_calls)+')'
  assert loop in source and checksum in source,fixture
- runner_source.write_text(source.replace(loop,'(for [i 0 '+str(calls)+']').replace(checksum,'(* expected '+str(calls)+')'))
+ runner_source.write_text(source.replace(loop,'(for [i (range 0 '+str(calls)+')]').replace(checksum,'(* expected '+str(calls)+')'))
  run([old,'emit-obj',runner_source,'--backend','llvm','-O3','--no-debug','-o',d/'runner.o'])
  for row in rows:
   run(['cc',d/'runner.o',d/(row['name']+'.o'),'-lm','-o',d/row['name']])

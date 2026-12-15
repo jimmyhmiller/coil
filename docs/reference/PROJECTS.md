@@ -164,7 +164,7 @@ A module's checkers, transforms and `provide-core` act on whoever imports it,
 so the interface carries them as written, with the functions they name (which
 take Code, so they are macros, copied as source). The consumer's compile runs
 them as it would from source; in that program the unit's own module is its
-interface, since its code is already compiled. A `reader-provider` form acts on
+interface, since its code is already compiled. A reader's registration acts on
 no importer and needs nothing: a reader is compiled from its module's source.
 `build-unit` refuses a module whose metaprograms generate a public generic
 function, macro, computed constant or generic impl, and one with a `def` that
@@ -423,8 +423,9 @@ With that, `src/data/people.json` is the module `myproj.data.people.json`:
 ```text
 (module myproj.readers.json)
 (import "coil.primitive" :as primitive)
+(import "coil.meta" :as meta)
 
-(reader-provider "myproj.readers.json" read-json)
+(meta/register-reader read-json)
 
 ;;; `context` is (read-context PATH SOURCE ROLE INPUTS ARGS (read-package MANIFEST)).
 (defn read-json [(context Code)] (-> Code)
@@ -448,6 +449,10 @@ With that, `src/data/people.json` is the module `myproj.data.people.json`:
   when a namespace is found nowhere else, Coil reads each dependency's
   reader-served entry once and uses the one whose output declares
   `(module NAME)`.
+- `(meta/register-reader f)` makes its module a reader, `f` a `[(context Code)]
+  (-> Code)` function in scope there. A reader whose function lives in another
+  module names it through an import: `(import "rd.json" :as json)` then
+  `(meta/register-reader json/read-json)`. A module registers one reader.
 - Reader modules are read by Coil's ordinary reader. Their output may omit
   `(module …)`; the loader supplies the indexed name.
 - A reader that reads files of its own (a C reader's sources and headers)
@@ -473,7 +478,7 @@ With that, `src/data/people.json` is the module `myproj.data.people.json`:
 - `--use NAME` on the command line can install a reader for the entry file
   itself.
 - Repeating a suffix, mapping one file to two names, or naming a module with no
-  `reader-provider` is an error.
+  registered reader is an error.
 
 `[package] casefold = "<module>"` marks one module whose import ASCII-folds
 the importing file's identifiers, for case-insensitive guest languages.

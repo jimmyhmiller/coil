@@ -19,7 +19,7 @@ rebuild facts the compiler already has.
 
 | what the metaprogram did | allocated |
 |---|---|
-| walk every node with `(for e (iter f))` | 8 MiB |
+| walk every node with `(for [e (iter f)])` | 8 MiB |
 | the same walk with `(get f i)` | 688 B |
 | `type-of` on every list node | 19 MiB |
 | `meta/reference-binding` on every reference | 7 MiB |

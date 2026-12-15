@@ -163,7 +163,7 @@ USE = {
     'poke': ('i64', '(do (poke (mut y) u) 7)'), 'poke-num': ('i64', '(do (poke (mut y) u) (num y))'),
     'address': ('i64', '(- (p/cast i64 y) (p/cast i64 y))'), 'deref': ('i64', '(num (p/cast (ptr T) y))'),
     'maybe-set': ('i64', '(do (when (> k 0) (set! y u)) (num y))'),
-    'loop-set': ('i64', '(do (for [i 0 2] (when (= i k) (set! y u))) (num y))'),
+    'loop-set': ('i64', '(do (for [i (range 0 2)] (when (= i k) (set! y u))) (num y))'),
     'some': ('(Option T)', '(Some y)'), 'box': ('(Box T)', '(Box :tag 0 :v y)'),
     'write-num': ('i64', '(do WRITE (num y))'), 'write-give': ('T', '(do WRITE y)'),
     'num-set-num': ('i64', '(let [n (num y)] (set! y u) (+ (* 1000 n) (num y)))'),
@@ -214,7 +214,7 @@ OWNERS = '''(module g)
 (defstruct Box [T] [(tag i64) (v T)])
 (defn made-of [T] [(t T)] (-> T) t)
 (defn end [] (-> i64) (do (print "; made {}" (p/load (made)))
-  (for [i 1 (+ 1 (p/load (made)))] (let [n (p/load (at i))] (when (= n 0) (print " LEAKED{}" i)) (when (> n 1) (print " TWICE{}" i)))) (println "") 0))
+  (for [i (range 1 (+ 1 (p/load (made))))] (let [n (p/load (at i))] (when (= n 0) (print " LEAKED{}" i)) (when (> n 1) (print " TWICE{}" i)))) (println "") 0))
 '''
 
 # What holds the owner: its type, one made, its pattern around the owner's, the other arm.

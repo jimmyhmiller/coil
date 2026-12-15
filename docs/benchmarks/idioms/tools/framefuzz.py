@@ -117,7 +117,7 @@ def render(node):
     if kind == 'if': return '(if %s %s %s)' % (render_cond(node[1]), render(node[2]), render(node[3]))
     if kind == 'let': return '(let [%s %s] %s)' % (node[1], render(node[2]), render(node[3]))
     if kind == 'loop':
-        return '(let [(mut %s) %s] (for [%s 0 %d] (set! %s %s)) %s)' % (
+        return '(let [(mut %s) %s] (for [%s (range 0 %d)] (set! %s %s)) %s)' % (
             node[1], render(node[2]), node[3], node[4], node[1], render(node[5]), node[1])
     if kind == 'early':
         return '(do (when %s (return-from :fn %s)) %s)' % (render_cond(node[1]), render(node[2]), render(node[3]))
@@ -179,7 +179,7 @@ HAND = r'''
 
 (defn hand [] (-> i64)
   (let [(mut bad) (: 0 i64)]
-    (for x [(: 0 i64) 99 100 101 5000 -7]
+    (for [x [(: 0 i64) 99 100 101 5000 -7]]
       (let [got (floats x 1024.0 -3.0)
             want (+ (if (< x 100) 1021 (+ x 7 1021)) 1027 1024)]
         (unless (= got want) (println "floats {}: got {} want {}" x got want) (set! bad (+ bad 1))))
@@ -187,10 +187,10 @@ HAND = r'''
         (unless (= got want) (println "both {}: got {} want {}" x got want) (set! bad (+ bad 1))))
       (let [got (trapping x 9)]
         (unless (= got (+ x 9)) (println "trapping {}: got {}" x got) (set! bad (+ bad 1)))))
-    (for n [(: 0 i64) 1 3 20000]
+    (for [n [(: 0 i64) 1 3 20000]]
       (let [got (deep 5 2 n)
             (mut want) (+ 5 n 2)]
-        (for [k 1 (+ n 1)] (set! want (+ want k 2)))
+        (for [k (range 1 (+ n 1))] (set! want (+ want k 2)))
         (unless (= got want) (println "deep {}: got {} want {}" n got want) (set! bad (+ bad 1)))))
     bad))
 '''

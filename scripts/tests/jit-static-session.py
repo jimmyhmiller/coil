@@ -200,7 +200,7 @@ def make_providers(work: Path) -> Path:
         name (get f 1)
         version (p/syntax->datum (p/code-symbol name (p/code-str (p/code-symbol `_v digits))))
         (mut rest) (p/code-list-new)]
-    (for i (range 2 (len f)) (push! (mut rest) (get f i)))
+    (for [i (range 2 (len f))] (push! (mut rest) (get f i)))
     `(do (defn ~version ~@(p/code-list-done (load rest)))
          (defalias ~name ~version)
          (defn ~entry [] (-> i64) 0))))

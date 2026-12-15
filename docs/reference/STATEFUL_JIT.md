@@ -286,7 +286,7 @@ A session publishes runtime code through one of two backends:
           (jit-compile! (mut s)
             "(defn sum-to [(n i64)] (-> i64)
                (let [(mut total) 0]
-                 (for i (range 0 n) (set! total (+ total i)))
+                 (for [i (range 0 n)] (set! total (+ total i)))
                  total))
              (export-c [sum-to :as \"sum_to\"])")
           (let [sum-to (cast (fnptr (cc/NativeCc::C) [i64] i64) (jit-symbol-address (mut s) "sum_to"))]
@@ -666,7 +666,8 @@ module a function that returns the environment of some modules as text:
 (import "app.core" :as core)
 (import "app.tooling" :use [embed])
 (import "coil.jit.environment" :as env)
-(transform embed)
+(import "coil.meta" :as meta)
+(meta/register-transform embed)
 …
 (let [text (environment)]
   (jit-session-set-environment! (mut session) text)

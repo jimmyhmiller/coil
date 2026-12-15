@@ -33,15 +33,15 @@ def program(specialized):
             body = f'(+ (* x {i + 3}) (- (% x {i + 7}) {i}))'
         elif kind == 1:
             body = (f'(let [(mut total) (: {i} i64)]\n'
-                    f'    (for [k 0 (% x {i % 13 + 5})] (set! total (+ total (f{i - 1} (+ k x)))))\n'
+                    f'    (for [k (range 0 (% x {i % 13 + 5}))] (set! total (+ total (f{i - 1} (+ k x)))))\n'
                     f'    total)')
         elif kind == 2:
             body = f'(if (> x {i}) (f{i - 2} (- x 1)) (+ (f{i // 2} x) (f{i - 1} (+ x 2))))'
         elif kind == 3:
             body = (f'(let [(mut values) (ArrayList::new [i64] (malloc-allocator))\n'
                     f'        (mut total) (: 0 i64)]\n'
-                    f'    (for [k 0 (+ (% x 7) 3)] (push! (mut values) (f{i - 3} (+ x k))))\n'
-                    f'    (for [k 0 (len values)] (set! total (+ total (* (get values k) {i % 9 + 1}))))\n'
+                    f'    (for [k (range 0 (+ (% x 7) 3))] (push! (mut values) (f{i - 3} (+ x k))))\n'
+                    f'    (for [k (range 0 (len values))] (set! total (+ total (* (get values k) {i % 9 + 1}))))\n'
                     f'    (free! (mut values))\n'
                     f'    total)')
         else:

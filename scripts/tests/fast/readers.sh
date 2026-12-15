@@ -115,7 +115,7 @@ mkdir -p "$WORK/two/src" "$WORK/two-artifacts"
 printf '[package]\nname = "two"\nentry = "src/main.coil"\nsource-roots = ["src"]\n\n[readers]\n".aa" = "two.ra"\n".bb" = "two.rb"\n\n[modules]\n"two.da" = "src/d.aa"\n"two.db" = "src/d.bb"\n' \
   > "$WORK/two/Coil.toml"
 for r in ra rb; do
-  printf '(module two.%s)\n(import "coil.primitive" :as p)\n(reader-provider "two.%s" decode)\n(defn decode [(context Code)] (-> Code)\n  (p/code-read (p/code-nth context 2) `(reader-config)))\n' $r $r \
+  printf '(module two.%s)\n(import "coil.primitive" :as p)\n(import "coil.meta" :as meta)\n(meta/register-reader decode)\n(defn decode [(context Code)] (-> Code)\n  (p/code-read (p/code-nth context 2) `(reader-config)))\n' $r $r \
     > "$WORK/two/src/$r.coil"
 done
 echo '(defn a [] (-> i64) 3)' > "$WORK/two/src/d.aa"
@@ -142,7 +142,8 @@ printf '[package]\nname = "rdr"\nentry = "src/main.coil"\n\n[readers]\n".bad" = 
 cat > "$WORK/rdr/src/reader.coil" <<'EOF'
 (module rdr.reader)
 (import "coil.primitive" :as p)
-(reader-provider "rdr.reader" read-bad)
+(import "coil.meta" :as meta)
+(meta/register-reader read-bad)
 (defn read-bad [(context Code)] (-> Code)
   `(defn value [] (-> i64) ~(p/code-symbol `1.5)))
 EOF
@@ -159,7 +160,7 @@ esac
 mkdir -p "$WORK/unread/src"
 printf '[package]\nname = "unread"\nentry = "src/main.coil"\n\n[readers]\n".guest" = "unread.reader"\n\n[modules]\n"unread.data" = "src/data.guest"\n' \
   > "$WORK/unread/Coil.toml"
-printf '(module unread.reader)\n(import "coil.primitive" :as p)\n(reader-provider "unread.reader" decode)\n(defn decode [(context Code)] (-> Code)\n  (p/code-read (p/code-nth context 2) `(reader-config)))\n' \
+printf '(module unread.reader)\n(import "coil.primitive" :as p)\n(import "coil.meta" :as meta)\n(meta/register-reader decode)\n(defn decode [(context Code)] (-> Code)\n  (p/code-read (p/code-nth context 2) `(reader-config)))\n' \
   > "$WORK/unread/src/reader.coil"
 printf '\n  )\n' > "$WORK/unread/src/data.guest"
 printf '(module unread.main)\n(import "unread.data" :as d)\n(defn main [] (-> i64) 0)\n' > "$WORK/unread/src/main.coil"
@@ -178,7 +179,8 @@ printf '[package]\nname = "rdc"\nentry = "src/main.coil"\n\n[readers]\n".bad" = 
 cat > "$WORK/rdc/src/reader.coil" <<'EOF'
 (module rdc.reader)
 (import "coil.primitive" :as p)
-(reader-provider "rdc.reader" read-bad)
+(import "coil.meta" :as meta)
+(meta/register-reader read-bad)
 (defn helper [(n i64)] (-> i64)
   (+ n "not a number"))
 (defn read-bad [(context Code)] (-> Code)

@@ -90,7 +90,7 @@ def differential_check(lane: str, width: int) -> str:
     }
     checks = "\n".join(
         f"      (let [got (v/{op} a b)]\n"
-        f"        (for [i 0 {width}]\n"
+        f"        (for [i (range 0 {width})]\n"
         f"          (let [x (load (p/index ap i)) y (load (p/index bp i))\n"
         f"                count (p/iand (cast u64 y) (cast u64 {bits - 1}))]\n"
         f"            (assert-eq (v/vextract got i) {expected}))))"
@@ -100,14 +100,14 @@ def differential_check(lane: str, width: int) -> str:
   (let [expected-mask (p/alloc-stack u64)
         aa (p/alloc-stack (array {lane} {width})) bb (p/alloc-stack (array {lane} {width}))
         ap (cast (ptr {lane}) aa) bp (cast (ptr {lane}) bb)]
-    (for [round 0 128]
-      (for [i 0 {width}]
+    (for [round (range 0 128)]
+      (for [i (range 0 {width})]
         (store! (p/index ap i) (cast {lane} (next state)))
         (store! (p/index bp i) (cast {lane} (next state))))
       (let [a (v/vloadu [{lane} {width}] ap) b (v/vloadu [{lane} {width}] bp)]
 {checks}
         (store! expected-mask (cast u64 0))
-        (for [i 0 {width}]
+        (for [i (range 0 {width})]
           (when (< (load (p/index ap i)) (load (p/index bp i)))
             (store! expected-mask (p/ior (load expected-mask) (p/ishl (cast u64 1) (cast u64 i))))))
         (assert-eq (v/mask->bits (v/v< a b)) (load expected-mask))
