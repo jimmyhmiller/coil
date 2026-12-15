@@ -213,15 +213,9 @@ Use this format:
   `<prefix>/lib/coil/stdlib`, and a compiler finds its library by walking up from
   its own location (then from the working directory, which is why a stage compiler
   in `/tmp` still uses this checkout). Compilation reports where it searched if the library is missing; there is no
-  environment variable that redirects it. **Adding or renaming a
-  file here means regenerating the manifest:**
-  `python3 scripts/compiler/gen-stdlib-manifest.py`. The manifest in
-  `src/compiler/frontend/stdlib_manifest.coil` lists which modules are the library's; in-repo
-  a missing entry still resolves through the namespace scan, so nothing fails locally
-  and the namespace ships unreachable. COMPREHENSIVE's `installed/allns` step checks
-  it, and the build exports
-  `COIL_STRICT_BUNDLE=1` so the in-repo fallback is a hard error instead of a silent
-  success.
+  environment variable that redirects it. A file here is
+  the library's module it declares, `coil.X`: the compiler reads the directory
+  (`coil namespaces` lists it), so adding or renaming one needs no table.
 - `src/tools/*.coil` — commands that are programs of their own. `coil NAME` runs the
   `coil-NAME` beside the running compiler, then on `PATH`, the way `git NAME` does; dev.py
   builds them beside every compiler it builds. They import only the standard library, so

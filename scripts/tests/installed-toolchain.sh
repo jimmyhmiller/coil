@@ -2,7 +2,7 @@
 # COMPREHENSIVE: the installed toolchain, as a user meets it.
 #
 #   installed-toolchain.sh layout     the prefix layout, PATH resolution, a lonely compiler
-#   installed-toolchain.sh allns      the manifest, and every stdlib namespace from an install
+#   installed-toolchain.sh allns      the library is whole, and every stdlib namespace compiles from an install
 #   installed-toolchain.sh jit-sdk    coil.jit linked into a user program from the install
 #   installed-toolchain.sh repl       `coil repl`: state, redefinition, transactions, errors
 #
@@ -62,14 +62,13 @@ layout() {
 }
 
 allns() {
-  expect_rc 0 "the stdlib manifest matches src/stdlib" python3 scripts/compiler/gen-stdlib-manifest.py --check
-  "$COIL" namespaces > "$T/ns.txt" 2>/dev/null
-  python3 scripts/compiler/gen-stdlib-manifest.py --print-namespaces > "$T/ns-want.txt"
-  if diff -u "$T/ns-want.txt" "$T/ns.txt" > "$T/ns.diff" 2>&1; then
-    ok "the compiler advertises exactly the namespaces in src/stdlib"
+  local missing
+  if missing=$(diff -rq src/stdlib "$PREFIX/lib/coil/stdlib"); then
+    ok "the install holds every file of src/stdlib"
   else
-    bad "the compiler advertises exactly the namespaces in src/stdlib" "$(head -20 "$T/ns.diff")"
+    bad "the install holds every file of src/stdlib" "$missing"
   fi
+  "$COIL" namespaces > "$T/ns.txt" 2>/dev/null
   {
     echo '(module allns)'
     i=0

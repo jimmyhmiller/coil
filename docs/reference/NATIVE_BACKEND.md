@@ -61,8 +61,7 @@ uses LLVM instead.
   edit to a file here is in the next build. An installed toolchain ships it as
   `<lib>/coil/native-backend`, beside the compiler's sources, and a program that
   reads the SDK from source (one importing `coil.jit` with no unit for it) reads
-  these files with the same readers (`sdk-reader-for-suffix`, generated with the
-  SDK's tables by `scripts/compiler/gen-stdlib-manifest.py`):
+  these files with the same readers, its `[readers]`:
   - `lang/` — the languages, each a reader from a file of its own to a Coil
     module: `.ir` (a node set), `.isa` (a machine's instructions and encodings),
     `.abi` (a calling convention), `.lower` (from nodes to instructions),
