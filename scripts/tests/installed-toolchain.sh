@@ -73,7 +73,8 @@ allns() {
     echo '(module allns)'
     i=0
     while read -r ns; do
-      case "$ns" in ""|coil.core|coil.jit|coil.jit.reload|coil.arch.*) continue ;; esac
+      # coil.safety.operations is used instead of coil.safety, never beside it.
+      case "$ns" in ""|coil.core|coil.jit|coil.jit.reload|coil.arch.*|coil.safety.operations) continue ;; esac
       i=$((i + 1))
       echo "(import \"$ns\" :as ns$i)"
     done < "$T/ns.txt"
@@ -83,6 +84,9 @@ allns() {
   [ "$count" -ge 40 ] && ok "$count namespaces to import" || bad "a plausible namespace list" "got $count"
   expect_rc 0 "every advertised namespace compiles from the install, outside the checkout" \
     bash -c 'cd "$1" && env -u COIL_NAMESPACE_ROOTS "$2" check allns.coil' _ "$T" "$COIL"
+  sed '/"coil\.safety"/s/coil\.safety/coil.safety.operations/' "$T/allns.coil" > "$T/alloperations.coil"
+  expect_rc 0 "and with coil.safety.operations in coil.safety's place" \
+    bash -c 'cd "$1" && env -u COIL_NAMESPACE_ROOTS "$2" check alloperations.coil' _ "$T" "$COIL"
   # An architecture's own module is machine code for that architecture, which a
   # build for any other refuses, so it is checked in a build for its own.
   local arch_ns triple
