@@ -167,7 +167,7 @@ case "$rc|$out" in
   *) bad "a type provider says where a value does not fit the shape" "exit $rc: $out" ;;
 esac
 
-# A language made with langkit, which ships with Coil: a project imports it
+# A language made with coil.langkit, of the standard library: a project imports it
 # with no dependency, its grammar file is a module, and what the grammar's
 # reader generates is no source lint holds the author to.
 out=$(cd $R/langkit_project && "$COIL" run 2>&1); rc=$?

@@ -13,7 +13,7 @@ rewrite starts over with a different architecture.
   - Reader providers: CIR → LLVM IR → LLVM in process at `--meta-opt` (else `-O`) → a shared library the compiler opens, cached by what it is in `~/.cache/coil/metaprog` (`src/engine.logic`).
     Code operations are host functions in `src/meta.loom`. There is no interpreter: macros, readers and derivers run as native code.
 - **Languages** (`dsls/`). Each is a lang-kit grammar plus a reader written as a Coil metaprogram.
-  - `dsls/langkit`: vendored lang-kit, unchanged from the upstream commit its NOTICE names. Change it upstream, then copy.
+  - `src/stdlib/langkit` (`coil.langkit.*`): vendored lang-kit, unchanged from the upstream commit its NOTICE names. Change it upstream, then copy.
   - `dsls/expr`: the shared expression sublanguage (types, expressions, patterns, `#( )` syntax quotes, `data`/`record`). Its compiler places generated forms on their source line, so Coil errors point into DSL files.
   - `.logic` (`dsls/logic`): relations with ordered clauses.
     - Premises: joins (`x in xs`, `r(..) -> p`, `r(..) ->* p`), `every … satisfies`, `not`, `P = e`, aggregates (`n = sum e for x in xs`).
@@ -447,7 +447,7 @@ As the reference's metaprogram engine routes it (`../coil/src/compiler/meta/meta
 
 ## Layout of the compiler's own languages (2026-11-23)
 
-- `dsl-fmt` (`[artifacts.dsl-fmt]`, entry `dsls/dslfmt-entry.coil`) lays out every file in the compiler's languages by its extension, with lang-kit's formatter (`dsls/langkit`, vendored from lang-kit a511c19): `dsl-fmt [--check | --write] FILE...`. `tests/dsl-fmt.sh` checks src/ and dsls/ (`--write` lays them out). The formatter changes only whitespace the grammars' space rules matched and refuses a layout that would read differently.
+- `dsl-fmt` (`[artifacts.dsl-fmt]`, entry `dsls/dslfmt-entry.coil`) lays out every file in the compiler's languages by its extension, with lang-kit's formatter (`coil.langkit`, vendored from lang-kit a511c19): `dsl-fmt [--check | --write] FILE...`. `tests/dsl-fmt.sh` checks src/ and dsls/ (`--write` lays them out). The formatter changes only whitespace the grammars' space rules matched and refuses a layout that would read differently.
 - Each language's layout is a `.format` file beside its grammar: `dsls/expr/brackets.format` (rules every language uses: kept line breaks, braces indent, parentheses and brackets align, lined-up comments stay), `dsls/expr/expr.format` (the shared expression language: a statement's and a block value's continuation lines one level in, an if's or while's condition and a record's fields under where they start), `dsls/logic/relations.format` (a relation's head up to `{`, a clause's lines from `yield`, premises under the first), and `dsls/<lang>/<lang>.format` for loom, logic, judge, flow (`.dataflow`), pretty, prims, lanes, object and dwarf (object and dwarf keep the author's spacing within a line: their columns are tables of bytes).
 - lang-kit gained, upstream: formats that share rules (`rules;` files, `use MODULE;`), layout pairs only between grammar tokens (a `{` in a string had opened an indent), and indentation that hangs from where each indent opened (two opened on one line count once).
 - The grammars capture what the layout needs: `@cond` (an if's or while's condition), `@fields` and `@inits` (a record's fields, declared and given), `@ps` (a clause's premises, as pretty's already were); the compilers read through them.

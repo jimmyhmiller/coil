@@ -495,19 +495,19 @@ With that, `src/data/people.json` is the module `myproj.data.people.json`:
 `[package] casefold = "<module>"` marks one module whose import ASCII-folds
 the importing file's identifiers, for case-insensitive guest languages.
 
-### A language of your own: langkit
+### A language of your own: coil.langkit
 
-Coil ships the kit its compiler's own languages are written with, `langkit`:
-PEG grammars, a parser, and source locations. A project imports it like the
-standard library, with no dependency or source root. A grammar is a `.syntax`
-file, which `langkit.syntax/ReadSyntax` reads as a module defining
+The standard library has the kit the compiler's own languages are written
+with, `coil.langkit`: PEG grammars, a parser, source locations, and a
+formatter made from a grammar. A grammar is a `.syntax`
+file, which `coil.langkit.syntax/ReadSyntax` reads as a module defining
 `(grammar alc)`, the parser; a reader parses with it and walks the tree it
 gives. This is the whole of `tests/readers/langkit_project`, a language of
 `NAME = NUMBER;` lines:
 
 ```toml
 [readers]
-".syntax" = "langkit.syntax/ReadSyntax"
+".syntax" = "coil.langkit.syntax/ReadSyntax"
 ".defs" = "demo.defs/Defs"
 ```
 
@@ -528,7 +528,7 @@ Space = ([ \t\r\n] | "#" [^\n]*)*;
 (import "coil.primitive" :as p)
 (import "coil.meta" :as meta)
 (import "coil.readers" :as readers :use [Reader Input Read])
-(import "langkit.peg" :as peg)
+(import "coil.langkit.peg" :as peg)
 (import "demo.defs.syntax" :as defs)
 
 (defstruct Defs [])
@@ -563,7 +563,7 @@ said where it stops, as the grammar's labels name what was expected:
   `word Rule;` the characters that may not follow a keyword.
 - In a reader, `peg/children TREE ID ALC` lists a node's captures in order (node
   0 is the whole file), `peg/text TREE ID TEXT` is the text a node spans, and
-  `(.tag (get (.nodes TREE) ID))` is its tag. `langkit.reader` has helpers for
+  `(.tag (get (.nodes TREE) ID))` is its tag. `coil.langkit.reader` has helpers for
   located failures and decimal literals.
 - What a reader generates is its own, not the author's: lint checks the code
   written in the program's files, and none that a reader made.
