@@ -48,15 +48,15 @@ one: an IR written by LLVM 22 carries `nocreateundeforpoison` on intrinsic
 declarations, which LLVM 21 rejects as an "unterminated attribute group", and that is
 exactly how the Linux CI job's IR fallback broke after the seeds went stale.
 
-Current artifact: emitted at commit `eead4cedc` (2026-12-13) by a compiler built
+Current artifact: emitted at commit `378be923e` (2026-12-14) by a compiler built
 from that commit and linked against LLVM 21.1.8 (Homebrew `llvm@21` on macOS
 arm64); parsed by LLVM 21 `llvm-as` and compiled by LLVM 21 clang for
-x86_64-unknown-linux-gnu. It is the stage0 the Linux ELF seed was refreshed from
+x86_64-unknown-linux-gnu. It is the stage0 the Linux ELF seeds were refreshed from
 (`scripts/compiler/build-linux-ir-stage0.sh`, then `STAGE0=…
-scripts/compiler/refresh-seed.sh` on the x86_64 host): from eead4cedc a variant is
-joined to its sum with `::` (`Option::Some`), which the compiler's own sources and
-metaprograms write and no earlier compiler accepts, so no older Linux binary could
-build the tree.
+scripts/compiler/refresh-seed.sh` on the x86_64 host): from 65f68c5e5 the compiler's
+languages register their readers with `(meta/register-reader f)`, which expands to
+`(register-metaprogram :reader f)`, a declaration no earlier compiler reads, so no
+older Linux binary could build the tree.
 
 ## Rebuilding a stage0 from this IR
 
