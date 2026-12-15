@@ -212,6 +212,36 @@ case "$rc" in
   *) bad "a reader calls functions over the Code its Input holds" "exit $rc: $out" ;;
 esac
 
+# A checker that reads the program as written runs before the program's
+# top-level macro calls are expanded, but a reader runs before either: what the
+# macro calls of its own modules define is there (nested_project's defreader;
+# here a grammar a macro makes), and the checker still reads, and fixes, the
+# rest as written.
+out=$(cd $R/nested_project && "$COIL" lint --rule coil.lint.variant-names 2>&1); rc=$?
+case "$rc" in
+  0) ok "a nested reader reads under a checker of the program as written" ;;
+  *) bad "a nested reader reads under a checker of the program as written" "exit $rc: $out" ;;
+esac
+cp -R $R/langkit_project "$WORK/kept"
+sed -i.bak 's/^".syntax".*$//' "$WORK/kept/Coil.toml"
+sed -i.bak 's/"demo.defs.syntax"/"demo.grammar"/' "$WORK/kept/src/defs.coil"
+cat > "$WORK/kept/src/grammar.coil" <<'COIL'
+(module demo.grammar)
+(import "coil.langkit.syntax" :as syntax)
+(defn generate [] (-> Code)
+  (syntax/define-from (include-str "defs.syntax") "defs.syntax"))
+(generate)
+COIL
+cat >> "$WORK/kept/src/main.coil" <<'COIL'
+
+(defn wide [] (-> (Option i64)) (Option/Some screen/width))
+COIL
+out=$(cd "$WORK/kept" && "$COIL" lint --rule coil.lint.variant-names --fix 2>&1 && "$COIL" run 2>&1); rc=$?
+case "$rc|$out|$(tail -1 "$WORK/kept/src/main.coil")" in
+  "0|"*"80x24: 1920 cells"*"(Option::Some screen/width))") ok "a reader's macros are expanded for it, and the program is fixed as written" ;;
+  *) bad "a reader's macros are expanded for it, and the program is fixed as written" "exit $rc: $out" ;;
+esac
+
 # A reader registered the way it was before a reader was a value: a manifest
 # that names its module, and the registration, say what to write and how to
 # rewrite it; coil.lint.metaprograms rewrites it as fmt lays it out.
