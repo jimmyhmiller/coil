@@ -189,6 +189,29 @@ case "$rc|$out" in
   *) bad "lint holds no author to the code a reader generated" "exit $rc: $out" ;;
 esac
 
+# A reader's read is code that runs while compiling, though only what its
+# Input holds is Code: a function over Code it calls is called, not expanded
+# as a macro of the call's own text, wherever the call is; and so when a
+# whole-program transform has every body expanded, the library's too.
+cat > "$WORK/held.coil" <<'COIL'
+(module held)
+(import "coil.readers" :as readers)
+(import "coil.langkit.syntax" :as syntax)
+(import "coil.safety.operations" :as safety)
+(defstruct Third [])
+(defn third [(c Code)] (-> Code) (get c 2))
+(impl readers/Reader Third
+  (read [(self Third) (input readers/Input)] (-> readers/Read)
+    (let [text (third (.context input))]
+      (readers/read-all input text))))
+(defn main [] (-> i64) 0)
+COIL
+out=$("$COIL" check "$WORK/held.coil" 2>&1); rc=$?
+case "$rc" in
+  0) ok "a reader calls functions over the Code its Input holds" ;;
+  *) bad "a reader calls functions over the Code its Input holds" "exit $rc: $out" ;;
+esac
+
 # A reader registered the way it was before a reader was a value: a manifest
 # that names its module, and the registration, say what to write and how to
 # rewrite it; coil.lint.metaprograms rewrites it as fmt lays it out.
