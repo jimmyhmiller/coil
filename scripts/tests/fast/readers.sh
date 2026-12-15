@@ -172,7 +172,7 @@ esac
 printf '[package]\nname = "old"\nentry = "src/main.coil"\n\n[readers]\n".old" = "old.reader/reader"\n' > "$WORK/old/Coil.toml"
 out=$(cd "$WORK/old" && "$COIL" check 2>&1); rc=$?
 case "$rc|$out" in
-  "1|"*"(meta/register-reader f) is gone"*"coil lint src/reader.coil --rule coil.lint.metaprograms --fix"*)
+  "1|"*"(meta/register-reader f) is gone"*"coil lint "*"old/src/reader.coil --rule coil.lint.metaprograms --fix"*)
     ok "a reader registered the old way names the command that rewrites it" ;;
   *) bad "a reader registered the old way names the command that rewrites it" "exit $rc: $out" ;;
 esac
