@@ -447,6 +447,31 @@ printf '[workspace]\nname = "projfix"\nmembers = ["members/cli", "members/notes"
 run "$WS" "$COIL" check
 expect 1 "'members/notes' has no Coil.toml" "an explicit member without a Coil.toml is a located error"
 cp "$W/Coil.workspace.toml" "$WS/Coil.toml"
+# A manifest above a package has a say in it only as a workspace that names it.
+# BAD is a mistake in what is not a manifest's [workspace] section.
+ABOVE="$W/above"
+BAD='[readers]\n".x" = "some.module"\n'
+mkdir -p "$ABOVE/inner"
+printf '(module inner.main)\n(defn main [] (-> i64) (println "inner runs") 0)\n' > "$ABOVE/inner/main.coil"
+printf '[package]\nname = "inner"\nentry = "main.coil"\n' > "$ABOVE/inner/Coil.toml"
+printf "[package]\nname = \"above\"\n\n$BAD" > "$ABOVE/Coil.toml"
+run "$ABOVE/inner" "$COIL" run
+expect 0 "inner runs" "a mistake in an unrelated package's manifest above is not the package's"
+printf "[workspace]\nname = \"other\"\nmembers = []\n\n$BAD" > "$ABOVE/Coil.toml"
+run "$ABOVE/inner" "$COIL" run
+expect 0 "inner runs" "nor is one in a workspace that does not name it"
+printf "[workspace]\nname = \"whole\"\nmembers = [\n  \"inner\",\n]\n\n$BAD" > "$ABOVE/Coil.toml"
+run "$ABOVE/inner" "$COIL" check
+expect 1 "above/Coil.toml:8: a reader is named by its definition" "a mistake in a member's workspace is an error that names the workspace's manifest"
+printf '[workspace]\nname = "whole"\nmember = ["inner"]\n' > "$ABOVE/Coil.toml"
+run "$ABOVE/inner" "$COIL" check
+expect 1 "above/Coil.toml:3: " "a mistake in a [workspace] section above is an error that names its manifest"
+rm "$ABOVE/Coil.toml"
+mkdir -p "$ABOVE/inner/dep"
+printf '[package]\nnam = "dep"\n' > "$ABOVE/inner/dep/Coil.toml"
+printf '[package]\nname = "inner"\nentry = "main.coil"\n\n[dependencies]\ndep = { path = "dep" }\n' > "$ABOVE/inner/Coil.toml"
+run "$ABOVE/inner" "$COIL" check
+expect 1 "error: dep/Coil.toml:2: unknown key 'nam'" "a mistake in a dependency's manifest names that manifest"
 # A member is given the command line as written: the migration the error names,
 # run at the workspace's root, fixes each member; and a build's flags reach them.
 WSFIX="$W/workspace-fix"
