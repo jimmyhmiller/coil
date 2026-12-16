@@ -165,6 +165,11 @@ silently getting another OS's numbers. (`os-pick-with-none` adds a fourth form f
 bare metal, and a top-level `(os/requires-os)` makes a whole module an error to
 load there, as Rust has no `std::fs` on a `*-none` target.)
 
+An operating system is not always enough: Linux gives `O_DIRECTORY`,
+`O_NOFOLLOW`, `struct epoll_event` and glibc's pthread types different values on
+x86-64 and AArch64. `os-machine-pick` takes `linux-x64 linux-a64 darwin wasm` for
+those, and refuses Linux on any other machine.
+
 ```coil
 (import "coil.primitive" :as primitive)
 (import "coil.os" :as os)

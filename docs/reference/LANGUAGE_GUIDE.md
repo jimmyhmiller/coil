@@ -2658,6 +2658,8 @@ which share its userland), `Wasm` (a wasm module's host) or `BareMetal` (a
 - `(arch-name arch)` spells an architecture as a target triple does, and
   `(os-name os)` an operating system (`none` for bare metal). `coil.os`'s
   `os-pick` takes a form each for Linux, Darwin and wasm, and refuses bare metal.
+  `os-machine-pick` takes two for Linux, x86-64's and AArch64's, for what Linux
+  numbers or lays out by machine.
 
 ## Gotchas
 

@@ -2039,6 +2039,43 @@ arm64-apple-ios18.0-simulator 2 20
 aarch64-unknown-linux-gnu 2 10
 riscv32-unknown-none-elf 4 40
 EOF
+  # What Linux numbers or lays out by machine follows the target's machine too: the
+  # values are glibc's and the kernel's headers', for each. The library keeps its
+  # pthread sizes to itself, so those are read where the program passes them.
+  cat > "$T/machine-values.coil" <<'EOF'
+(module machine-values)
+(import "coil.primitive" :as primitive)
+(import "coil.fs" :as fs)
+(import "coil.sync" :as sync)
+(import "coil.thread" :as thread)
+(import "coil.async-runtime" :as rt)
+(defn by-machine [(x64 Code) (a64 Code)] (-> Code)
+  (match (target-arch)
+    (X86_64 [] x64)
+    (Aarch64 [] a64)
+    (_ (primitive/error "machine-values: no form for this machine"))))
+(static-assert (= fs/O_DIRECTORY (by-machine 65536 16384)) "O_DIRECTORY")
+(static-assert (= fs/O_NOFOLLOW (by-machine 131072 32768)) "O_NOFOLLOW")
+(static-assert (= (primitive/sizeof rt/EpollEventLayout) (by-machine 12 16)) "sizeof(struct epoll_event)")
+(defn body [(arg (ptr i8))] (-> (ptr i8)) arg)
+(defn main [] (-> i64)
+  (let [(mut thread) (zeroed thread/Thread)
+        (mut mutex) (zeroed sync/Mutex)]
+    (sync/Mutex::init (mut mutex))
+    (cast i64 (thread/Thread::spawn-configured (mut thread) (primitive/fnptr-of body) (primitive/cast (ptr i8) 0)
+                                               (thread/ThreadConfig::new 1 0)))))
+EOF
+  local machine attr mutex stack mir what
+  while read -r machine attr mutex stack; do
+    mir=$("$COIL" emit-ir --backend llvm -O0 "$T/machine-values.coil" --target "$machine-unknown-linux-gnu" 2>&1)
+    for what in "sizeof(pthread_attr_t)=, i64 $attr, i64 8)" "sizeof(pthread_mutex_t)=, i64 $mutex, i64 8)" "PTHREAD_STACK_MIN=ret i64 $stack"; do
+      if [[ "$mir" == *"target datalayout"* && "$mir" == *"${what#*=}"* ]]; then ok "$machine Linux: ${what%%=*}"
+      else bad "$machine Linux: ${what%%=*}" "no '${what#*=}' in: $(head -c 400 <<<"$mir")"; fi
+    done
+  done <<EOF
+x86_64 56 40 16384
+aarch64 64 48 131072
+EOF
   # A constant is an expression of the program, so it answers for the target: the
   # size of a struct holding a pointer, where a pointer is 4 bytes.
   cat > "$T/const-target.coil" <<'EOF'
