@@ -177,10 +177,10 @@ EOF
           :else
             (match (jit/jit-session-new-with-options
                      (malloc-allocator)
-                     (jit/JitOptions :toolchain (.toolchain defaults) :backend (jit/Llvm) :opt-level 0))
+                     (jit/JitOptions :toolchain (.toolchain defaults) :backend (jit/JitBackend::Llvm) :opt-level 0))
               (Ok [_] 2)
               (Err [error]
-                   (match error (jit/UnsupportedBackend [_] 0) (jit/InvalidOptLevel [_] 3)))))))
+                   (match error (jit/JitOptionsError::UnsupportedBackend [_] 0) (jit/JitOptionsError::InvalidOptLevel [_] 3)))))))
 EOF
     if (cd "$T/sdk" && "$COIL" build main.coil -o app-native --jit=native) >"$T/sdk-native.log" 2>&1; then
       expect_rc 0 "a --jit=native coil.jit application runs" \
@@ -247,10 +247,16 @@ EOF
   cp -Rp "$PREFIX/lib/coil" "$copy/lib/"
   [ "$HOST_OS" = Darwin ] && codesign -s - --force "$copy/bin/coil" >/dev/null 2>&1
   touch "$T/copied.stamp"
+  # The library files a compile reads (COIL_TRACE: source.register) are the copy's.
+  local library elsewhere
   out=$(cd "$T/sdk" && COIL_TRACE=1 "$copy/bin/coil" check plain.coil 2>&1)
-  case "$out" in
-    *"library-state.used"*) ok "a copied toolchain builds on its library state" ;;
-    *) bad "a copied toolchain builds on its library state" "$(printf '%s\n' "$out" | grep -v '^coil-profile' | tail -5)" ;;
+  library=$(printf '%s\n' "$out" | awk -F'\t' '$2 == "source.register" && $3 ~ /\/(stdlib|compiler)\//  { print $3 }')
+  elsewhere=$(printf '%s\n' "$library" | awk '!/\/copied\/lib\/coil\//')
+  case "$library" in
+    *"/copied/lib/coil/stdlib/"*)
+      [ -z "$elsewhere" ] && ok "a copied toolchain compiles with its own library" \
+        || bad "a copied toolchain compiles with its own library" "it read $(printf '%s\n' "$elsewhere" | head -5)" ;;
+    *) bad "a copied toolchain compiles with its own library" "it read no file of the copy's: $(printf '%s\n' "$out" | tail -5)" ;;
   esac
   # (a rebuilt profile or unit would be written into the copy: checked below)
   expect_rc 0 "a copied toolchain lints" bash -c 'cd "$1" && "$2" lint plain.coil' _ "$T/sdk" "$copy/bin/coil"

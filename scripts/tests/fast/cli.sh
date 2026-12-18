@@ -368,6 +368,10 @@ section_usage() {
                      || bad "build leaves only the requested executable" "$T/a.o exists"
   "$COIL" build --quiet "$T/seven.coil" --backend native -o "$T/a2" >/dev/null 2>&1; "$T/a2"; rc=$?
   [ "$rc" = 7 ] && ok "build FILE with flags on both sides" || bad "build FILE with flags on both sides" "exit $rc"
+  # A flag's value is taken as it is, though it looks like another flag's.
+  rm -f "$T/a3"
+  "$COIL" build --quiet "$T/seven.coil" --link-flag -lm -o "$T/a3" >"$T/a3.log" 2>&1; "$T/a3"; rc=$?
+  [ "$rc" = 7 ] && ok "build --link-flag -lm" || bad "build --link-flag -lm" "exit $rc: $(cat "$T/a3.log")"
 
 }
 

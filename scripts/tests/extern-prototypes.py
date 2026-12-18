@@ -158,25 +158,6 @@ def externs_in(text):
 
 # ---- the host's truth ----
 
-def from_dump(node):
-    """A `coil dump-load` node -- (sym@… "x"), (kw@… "x"), (list@… …), (vec@… …) --
-    as the tree `read_forms` produces for the same source text."""
-    if not isinstance(node, list):
-        return node
-    body = items(node)
-    kind = body[0].split("@")[0] if body else ""
-    args = body[1:]
-    if kind in ("sym", "int"):
-        return args[0].strip('"')
-    if kind == "str":
-        return args[0]
-    if kind == "kw":
-        return ":" + args[0].strip('"')
-    if kind in ("list", "vec"):
-        return [node[0], "(" if kind == "list" else "["] + [from_dump(x) for x in args]
-    return node
-
-
 def host_prototypes(compiler, names, where):
     """`link-name -> signature` for every name in `names` a host header declares."""
     wrapper = os.path.join(where, "prototypes.h")
@@ -187,30 +168,13 @@ def host_prototypes(compiler, names, where):
     with open(probe, "w") as out:
         out.write("(module extern-prototypes)\n")
         out.write(f'(cimport "{wrapper}" :use [{" ".join(sorted(names))}])\n')
-    result = subprocess.run([compiler, "dump-load", probe], capture_output=True, text=True,
-                            timeout=900)
-    if result.returncode != 0 or "(forms" not in result.stdout:
+    # The bindings the cimport wrote, as Coil source, on standard error.
+    result = subprocess.run([compiler, "check", probe], capture_output=True, text=True,
+                            env=dict(os.environ, REWRITE_DUMP_CIMPORT="1"), timeout=900)
+    if result.returncode != 0:
         raise SystemExit(f"cimport of the host headers failed (exit {result.returncode}):\n"
                          f"{result.stdout[-2000:]}{result.stderr[-2000:]}")
-    truth = {}
-
-    def walk(node):
-        if not isinstance(node, list):
-            return
-        body = items(node)
-        if body and body[0] == "tf" and len(body) >= 3 and isinstance(body[1], list) \
-                and '"extern-prototypes"' in items(body[1]):
-            decl = from_dump(body[2])
-            if isinstance(decl, list) and items(decl)[:1] == ["extern"]:
-                sig = extern_signature(decl)
-                truth[sig[0]] = sig
-            return
-        for x in body:
-            walk(x)
-
-    for form in read_forms(result.stdout):
-        walk(form)
-    return truth
+    return {sig[0]: sig for _, sig in externs_in(result.stderr)}
 
 
 def main():
@@ -227,7 +191,9 @@ def main():
 
     declared = {}
     for sub in ("src/compiler", "src/stdlib"):
-        for dirpath, _, names in os.walk(os.path.join(ROOT, sub)):
+        for dirpath, dirs, names in os.walk(os.path.join(ROOT, sub)):
+            # Not the checkouts of other repositories a build makes in .coil.
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
             for name in sorted(names):
                 if name.endswith(".coil") and name != "guide.coil":
                     path = os.path.join(dirpath, name)
