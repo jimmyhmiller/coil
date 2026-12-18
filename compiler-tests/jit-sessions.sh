@@ -511,7 +511,7 @@ other_compiler() {
   ln -s "$coil_root/src/stdlib" "$prefix/lib/coil/stdlib"
   ln -s "$native_backend" "$prefix/lib/coil/native-backend"
   cp "$coil_root/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
-  (cd "$coil_root/src/compiler" && find . -path ./build -prune -o -type f -print | tar cf - -T -) | tar xf - -C "$prefix/lib/coil/compiler"
+  (cd "$coil_root/src/compiler" && find . \( -path ./build -o -path ./.coil \) -prune -o -type f -print | tar cf - -T -) | tar xf - -C "$prefix/lib/coil/compiler"
   python3 "$coil_root/scripts/compiler/native_backend.py" name-beside "$prefix/lib/coil/compiler/Coil.toml"
   model=$prefix/lib/coil/compiler/src/model.loom
   sed -e 's/^  hoist_keys: List\[Text\],$/  SWAPPED/' -e 's/^  hoist_names: List\[Text\],$/  hoist_keys: List[Text],/' -e 's/^  SWAPPED$/  hoist_names: List[Text],/' \
@@ -769,7 +769,7 @@ adopted_anywhere() {
   ln -s "$coil_root/src/stdlib" "$prefix/lib/coil/stdlib"
   ln -s "$native_backend" "$prefix/lib/coil/native-backend"
   cp "$coil_root/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
-  (cd "$coil_root/src/compiler" && find . -path ./build -prune -o -type f -print | tar cf - -T -) | tar xf - -C "$prefix/lib/coil/compiler"
+  (cd "$coil_root/src/compiler" && find . \( -path ./build -o -path ./.coil \) -prune -o -type f -print | tar cf - -T -) | tar xf - -C "$prefix/lib/coil/compiler"
   python3 "$coil_root/scripts/compiler/native_backend.py" name-beside "$prefix/lib/coil/compiler/Coil.toml"
   cp "$here/compiler-tests/jit/adopted_anywhere.coil" "$host/app.coil"
   printf '#!/bin/sh\nexit 1\n' > "$host/other/coil"; chmod +x "$host/other/coil"

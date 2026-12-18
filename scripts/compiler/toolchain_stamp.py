@@ -31,13 +31,14 @@ TREES = ("src/stdlib", "src/compiler")
 
 def sources(root: Path) -> list[tuple[str, Path]]:
     """The files of TREES, not what a build of the compiler's package left in
-    it (src/compiler/build), and the backend's, each with the name it is
+    it (src/compiler/build, and src/compiler/.coil, where it checks out what
+    the package depends on), and the backend's, each with the name it is
     digested under."""
     named = []
     for tree in TREES:
         base = root / tree
         named += [(p.relative_to(root).as_posix(), p) for p in base.rglob("*")
-                  if p.is_file() and "build" not in p.relative_to(base).parts[:1]]
+                  if p.is_file() and p.relative_to(base).parts[0] not in ("build", ".coil")]
     backend = native_backend.checkout()
     named += [("native-backend/" + p.relative_to(backend).as_posix(), p)
               for p in native_backend.sources(backend)]

@@ -221,7 +221,7 @@ def install_library(prefix: Path) -> Path:
         sdk_staged = libdir / f"{name}.incoming"
         shutil.rmtree(sdk_staged, ignore_errors=True)
         if name == "compiler":
-            shutil.copytree(ROOT / "src" / "compiler", sdk_staged, ignore=shutil.ignore_patterns("build"))
+            shutil.copytree(ROOT / "src" / "compiler", sdk_staged, ignore=shutil.ignore_patterns("build", ".coil"))
             native_backend.name_beside(sdk_staged / "Coil.toml")
         else:
             native_backend.copy(native_backend.checkout(), sdk_staged)

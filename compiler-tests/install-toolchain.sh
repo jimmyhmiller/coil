@@ -55,7 +55,7 @@ rm -rf "$prefix/lib/coil/docs"
 # its manifest naming it there, as dev.py install lays them out.
 rm -rf "$prefix/lib/coil/native-backend"
 mkdir -p "$prefix/lib/coil/compiler"
-(cd "$here/src/compiler" && find . -path ./build -prune -o -type f -print | while read -r f; do
+(cd "$here/src/compiler" && find . \( -path ./build -o -path ./.coil \) -prune -o -type f -print | while read -r f; do
    mkdir -p "$prefix/lib/coil/compiler/$(dirname "$f")" && cp "$f" "$prefix/lib/coil/compiler/$f"; done)
 python3 "$here/scripts/compiler/native_backend.py" name-beside "$prefix/lib/coil/compiler/Coil.toml"
 python3 "$here/scripts/compiler/native_backend.py" copy "$prefix/lib/coil/native-backend"
