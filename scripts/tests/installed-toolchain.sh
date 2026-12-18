@@ -155,9 +155,10 @@ EOF
   if (cd "$T/sdk" && "$COIL" build main.coil -o app ${link[@]+"${link[@]}"}) >"$T/sdk.log" 2>&1; then
     expect_rc 0 "coil.jit embeds the installed compiler and keeps static definitions" \
       bash -c 'cd "$1" && PATH="$2:$3:$PATH" ./app' _ "$T/sdk" "$T/no-cc" "$PREFIX/bin"
+    # A function the SDK exports: one it only calls itself may be put in place of its calls.
     local syms; syms=$(nm "$T/sdk/app" 2>/dev/null)
     case "$syms" in
-      *repl-session-new*) ok "importing coil.jit links the compiler SDK" ;;
+      *coil.compiler.jit_api.jit-session-new*) ok "importing coil.jit links the compiler SDK" ;;
       *) bad "importing coil.jit links the compiler SDK" "no SDK symbol in the app" ;;
     esac
   else
@@ -213,7 +214,7 @@ EOF
   local plain; plain=$(nm "$T/sdk/plain.o" 2>&1)
   case "$plain" in
     *"No such file"*|"") bad "an ordinary program links no compiler SDK" "emit-obj produced nothing: $plain" ;;
-    *repl-session-new*) bad "an ordinary program links no compiler SDK" "unexpected SDK symbol" ;;
+    *coil.compiler.jit_api.jit-session-new*) bad "an ordinary program links no compiler SDK" "unexpected SDK symbol" ;;
     *) ok "an ordinary program links no compiler SDK" ;;
   esac
   # Only a build that imports coil.jit looks at the unit: deciding that it is fresh
