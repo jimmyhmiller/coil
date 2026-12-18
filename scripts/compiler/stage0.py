@@ -23,6 +23,9 @@ import sys
 import tempfile
 import tomllib
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import native_backend  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 BINDING_IMPORTS = {
     '(import "coil.binding" :use [let fn defn] :reexport)',
@@ -85,7 +88,7 @@ def run(compiler: Path, arguments: list[str]) -> int:
         library.mkdir(parents=True)
         (library / "stdlib").symlink_to(ROOT / "src/stdlib", target_is_directory=True)
         (library / "compiler").symlink_to(ROOT / "src/compiler", target_is_directory=True)
-        (library / "native-backend").symlink_to(ROOT / "src/native-backend", target_is_directory=True)
+        (library / "native-backend").symlink_to(native_backend.checkout(), target_is_directory=True)
         prelude = ROOT / "src/compiler/prelude.coil"
         if primitive_bindings:
             (library / "prelude.coil").symlink_to(prelude)

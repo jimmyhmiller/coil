@@ -1,6 +1,7 @@
 # Tools for the native backend
 
-Development tools for the backend in `src/native-backend/`, run from anywhere
+Development tools for the native backend (coil-stogir-declarative, which
+`Coil.toml` pins; `scripts/compiler/native_backend.py` prints its checkout), run from anywhere
 after `python3 scripts/dev.py build candidate` (they use
 `build/bin/coil-candidate`). Its tests are `scripts/tests/native-backend.py`.
 

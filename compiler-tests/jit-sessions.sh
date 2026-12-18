@@ -15,6 +15,8 @@
 # Usage: compiler-tests/jit-sessions.sh [-j N] [FIXTURE...]
 here=$(cd "$(dirname "$0")/.." && pwd)
 coil_root=$here
+# The backend, a repository of its own (scripts/compiler/native_backend.py).
+native_backend=$(python3 "$here/scripts/compiler/native_backend.py") || exit 1
 fixtures="$coil_root/tests/jit"
 rewrite="${REWRITE:-$here/src/compiler/build/debug/rewrite}"
 cap="$here/compiler-tests/capped.sh"
@@ -126,7 +128,7 @@ image_roundtrip() {
 }
 export -f image_roundtrip
 export -f run_one group
-export work fixtures rewrite cap coil_root project broken providers here
+export work fixtures rewrite cap coil_root native_backend project broken providers here
 
 # source_graph reads a graph from the files it is given, as the reference's
 # script runs it: a graph that loads, one whose dependency does not read,
@@ -475,7 +477,7 @@ shipped_unit() {
   cp "$rewrite" "$prefix/bin/coil"
   ln -s "$coil_root/src/stdlib" "$prefix/lib/coil/stdlib"
   ln -s "$coil_root/src/compiler" "$prefix/lib/coil/compiler"
-  ln -s "$coil_root/src/native-backend" "$prefix/lib/coil/native-backend"
+  ln -s "$native_backend" "$prefix/lib/coil/native-backend"
   cp "$coil_root/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
   cp "$fixtures/repl_const_eval.coil" "$prefix/host.coil"
   # The library the prefix's own: a COIL_STDLIB the suite runs with would
@@ -507,9 +509,10 @@ other_compiler() {
   mkdir -p "$prefix/bin" "$prefix/lib/coil/compiler" "$work/other_host"
   cp "$rewrite" "$prefix/bin/coil"
   ln -s "$coil_root/src/stdlib" "$prefix/lib/coil/stdlib"
-  ln -s "$coil_root/src/native-backend" "$prefix/lib/coil/native-backend"
+  ln -s "$native_backend" "$prefix/lib/coil/native-backend"
   cp "$coil_root/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
   (cd "$coil_root/src/compiler" && find . -path ./build -prune -o -type f -print | tar cf - -T -) | tar xf - -C "$prefix/lib/coil/compiler"
+  python3 "$coil_root/scripts/compiler/native_backend.py" name-beside "$prefix/lib/coil/compiler/Coil.toml"
   model=$prefix/lib/coil/compiler/src/model.loom
   sed -e 's/^  hoist_keys: List\[Text\],$/  SWAPPED/' -e 's/^  hoist_names: List\[Text\],$/  hoist_keys: List[Text],/' -e 's/^  SWAPPED$/  hoist_names: List[Text],/' \
     "$coil_root/src/compiler/src/model.loom" > "$model"
@@ -744,7 +747,7 @@ without_unit() {
   local out=$work/results/without_unit lib=$work/apart/lib/coil status=0
   mkdir -p "$lib"
   cp -R "$coil_root/src/stdlib" "$lib/stdlib"
-  ln -s "$coil_root/src/native-backend" "$lib/native-backend"
+  ln -s "$native_backend" "$lib/native-backend"
   cp "$coil_root/src/compiler/prelude.coil" "$lib/prelude.coil"
   ln -s "$coil_root/src/compiler" "$lib/compiler"
   if ! COIL_STDLIB=$lib/stdlib CAP_MB=6144 CAP_SECONDS=1200 "$cap" "$rewrite" build "$here/compiler-tests/jit/rejected_instances.coil" -o "$work/without-unit" $JIT_BUILD_FLAGS > "$out.log" 2>&1; then
@@ -764,9 +767,10 @@ adopted_anywhere() {
   mkdir -p "$prefix/bin" "$prefix/lib/coil/compiler" "$host/other"
   cp "$rewrite" "$prefix/bin/coil"
   ln -s "$coil_root/src/stdlib" "$prefix/lib/coil/stdlib"
-  ln -s "$coil_root/src/native-backend" "$prefix/lib/coil/native-backend"
+  ln -s "$native_backend" "$prefix/lib/coil/native-backend"
   cp "$coil_root/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
   (cd "$coil_root/src/compiler" && find . -path ./build -prune -o -type f -print | tar cf - -T -) | tar xf - -C "$prefix/lib/coil/compiler"
+  python3 "$coil_root/scripts/compiler/native_backend.py" name-beside "$prefix/lib/coil/compiler/Coil.toml"
   cp "$here/compiler-tests/jit/adopted_anywhere.coil" "$host/app.coil"
   printf '#!/bin/sh\nexit 1\n' > "$host/other/coil"; chmod +x "$host/other/coil"
   if ! (cd "$host" && env -u COIL_STDLIB CAP_MB=6144 CAP_SECONDS=900 "$cap" "$prefix/bin/coil" build app.coil -o app --emit-state app.state --quiet $JIT_BUILD_FLAGS) > "$out.log" 2>&1; then

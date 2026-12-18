@@ -27,8 +27,8 @@ beside the workspace (whose member modules would be named `coil.<member>.*`):
 its `Coil.toml`, its sources in `src/compiler/src/` (`.loom`, `.logic`,
 `.judge`, `.prims`, `.syntax`, `.pretty`, `.object`, `.dwarf`, ...) and the
 languages' compilers in `src/compiler/dsls/`, beside the prelude
-(`src/compiler/prelude.coil`). `src/stdlib`, `src/native-backend` and the rest of
-`src/` are the library, the backend, examples and tools, as before.
+(`src/compiler/prelude.coil`). `src/stdlib` and the rest of `src/` are the library, examples and tools, as
+before; the native backend is a repository of its own (below).
 
 - Put every decision about the behavior of Coil in `src/compiler/src/`, expressed in one of
   those languages: the entry point, command behavior, package loading, reader
@@ -237,7 +237,7 @@ Use this format:
   command; the rest is grouped by stage: `frontend/` (parser, loader, resolve, expander, check,
   mono), `meta/` (the metaprogram engine, the code operations and the bytecode
   interpreter), `backend/` (LLVM, wasm and native codegen; the native backend itself,
-  with its IR and assembler, is the package `src/native-backend/`),
+  with its IR and assembler, is the package `native-backend`, below),
   `object/` (instruction encoders, Mach-O/ELF/DWARF/wasm writers), `jit/` (with `session.coil`,
   a live session, and `terminal.coil`, the terminal REPL over one), `artifact/` (units and
   artifact identity), `cli/` (one module per command
@@ -245,13 +245,22 @@ Use this format:
   it, and nothing imports a command but `driver.coil`), `support/` and `selftest/`.
   Module names do not follow the folders: a module is found by its declared
   `(module coil.compiler.NAME)`, so moving a file changes no import.
-- `src/native-backend/` — the native backend, CIR and the assembler: a package the
-  workspace depends on. The languages it is written in (`lang/`), the files
-  written in them (`backend/`, `a64/`, `x64/`, `*-direct/`, `cir/`, `native/`),
-  the runtime (`rt/`) and the adapter from CIR (`adapter/`). Its `[readers]` make
-  each file in a language Coil as the compiler compiles, so an edit is in the next
-  build; nothing is generated. Its tests are `tests/`, a project of their own
-  (`scripts/tests/native-backend.py` runs them). See `docs/reference/NATIVE_BACKEND.md`.
+- `native-backend` — the native backend, CIR and the assembler: the repository
+  coil-stogir-declarative (https://github.com/jimmyhmiller/coil-stogir-declarative), where it is developed. `Coil.toml` and
+  `src/compiler/Coil.toml` both name it under `[dependencies]` as a git repository
+  at a pinned commit (`{ git = …, sha = … }`), the same one in both; Coil fetches
+  it when it compiles, and `scripts/compiler/native_backend.py` checks it out under
+  `build/native-backend/<sha>` for the scripts that need its files (install, stage
+  0, the toolchain stamp, its tests). To change the backend, change it there, push,
+  and move both pins here to the new commit; to work on the two together, name a
+  checkout of it in both manifests instead (`{ path = "../coil-stogir-declarative" }`
+  from the root, `"../../coil-stogir-declarative"` from src/compiler). The
+  languages it is written in (`lang/`), the files written in them (`backend/`,
+  `targets/`, `direct/`, `cir/`, `native/`), the runtime (`rt/`) and the adapter
+  from CIR (`adapter/`). Its `[readers]` make each file in a language Coil as the
+  compiler compiles; nothing is generated. Its tests are its `tests/`, which its
+  `tools/check.py` runs (`scripts/tests/native-backend.py` runs that). See
+  `docs/reference/NATIVE_BACKEND.md`.
 - `tests/` — what the two test tiers run: `corpus` (the runtime programs), `diag`
   (diagnostic goldens), `cli`, `projects`, `stdlib`, `meta`, `readers`, `cabi`,
   `wasm`, `simd`, `jit`, `http`, `comprehensive`, plus `prop` and `fuzz` (property

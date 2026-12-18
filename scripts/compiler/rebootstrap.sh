@@ -3,7 +3,8 @@
 # install it.
 #
 # The compiler is the package src/compiler (its Coil.toml, src/ and dsls/,
-# with src/native-backend beside it), a package of its own beside the workspace.
+# with the native backend it pins, scripts/compiler/native_backend.py), a package
+# of its own beside the workspace.
 # Stage zero is any compiler that builds it:
 #   1. $STAGE0, when set;
 #   2. bootstrap/seeds/native/coil-seed (coil-seed-linux-x86_64 on Linux), the

@@ -13,7 +13,8 @@ with one compiler and one output directory, that
     part of the key, and changes no object;
   - a unit of another backend records no native backend settings;
   - the key names every field of the adapter's Settings but those that only
-    show, check or say how many threads.
+    show, check, print or time, say how many threads, or hold what a
+    compilation keeps as it runs.
 """
 from pathlib import Path
 import hashlib
@@ -26,9 +27,12 @@ import tempfile
 
 import stogir_target
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'compiler'))
+import native_backend  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 COMPILER = Path(sys.argv[1] if len(sys.argv) > 1 else os.environ['COIL']).resolve()
-ADAPTER = ROOT / 'src/native-backend/adapter/machine.coil'
+ADAPTER = native_backend.checkout() / 'adapter/machine.coil'
 BASE = {k: v for k, v in os.environ.items() if not k.startswith(('COIL_', 'DECLARATIVE_'))}
 BASE['COIL_LIBRARY_STATE'] = '0'
 
@@ -61,7 +65,9 @@ source = ADAPTER.read_text()
 structure = re.search(r'\(defstruct Settings\s*\[(.*?)\]\)', source, re.S)
 assert structure, 'Settings structure not found'
 fields = re.findall(r'\(([a-z-]+) [^()]*?(?:\([^()]*\))?\)', structure.group(1))
-UNKEYED = {'check', 'show', 'threads', 'times'}
+# What shows, checks, prints each call or times, how many threads, and what a
+# compilation keeps as it runs (timing totals, its literals): none changes code.
+UNKEYED = {'check', 'show', 'threads', 'calls', 'times', 'totals', 'literals'}
 # What the compilation asks for rather than the environment: a unit key records
 # it on a line of its own (units.logic: key_lines' align line).
 ASKED = {'align-loops'}

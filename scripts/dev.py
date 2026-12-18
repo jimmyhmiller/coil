@@ -16,6 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts" / "compiler"))
+import native_backend  # noqa: E402
 import toolchain_stamp  # noqa: E402
 from project_config import PROJECT_VARIABLES, clear as clear_project_config  # noqa: E402
 
@@ -211,15 +212,19 @@ def install_library(prefix: Path) -> Path:
     # `coil.jit` is an optional source-linked compiler SDK. Keep its implementation
     # out of stdlib/ so ordinary programs never discover or link compiler modules.
     # The SDK is the compiler's package (src/compiler: its Coil.toml, src/ and
-    # dsls/, not what a build of it left there) and, beside it where its
-    # manifest names it (../native-backend), the native backend (src/native-backend:
-    # CIR, the assembler and the backend, in the languages its lang/ reads),
-    # without the backend's own tests.
-    for name, ignore in (("compiler", shutil.ignore_patterns("build")),
-                         ("native-backend", shutil.ignore_patterns("tests"))):
+    # dsls/, not what a build of it left there) and, beside it, the native
+    # backend (CIR, the assembler and the backend, in the languages its lang/
+    # reads), a repository of its own (native_backend.py), without its own tests.
+    # The installed manifest names the backend beside it, not where it came from,
+    # so the toolchain needs no network and no other checkout.
+    for name in ("compiler", "native-backend"):
         sdk_staged = libdir / f"{name}.incoming"
         shutil.rmtree(sdk_staged, ignore_errors=True)
-        shutil.copytree(ROOT / "src" / name, sdk_staged, ignore=ignore)
+        if name == "compiler":
+            shutil.copytree(ROOT / "src" / "compiler", sdk_staged, ignore=shutil.ignore_patterns("build"))
+            native_backend.name_beside(sdk_staged / "Coil.toml")
+        else:
+            native_backend.copy(native_backend.checkout(), sdk_staged)
         sdk_live = libdir / name
         sdk_previous = libdir / f"{name}.previous"
         shutil.rmtree(sdk_previous, ignore_errors=True)

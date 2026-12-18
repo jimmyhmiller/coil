@@ -51,13 +51,14 @@ cp "$here/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
 # coil guide's text is embedded in the compiler (library.loom: reference_text).
 rm -rf "$prefix/lib/coil/docs"
 # The SDK: the compiler's package (src/compiler, not what a build of it
-# left there) and, beside it where its Coil.toml names it (../native-backend),
-# the backend, as dev.py install lays them out.
+# left there) and, beside it, the backend (scripts/compiler/native_backend.py),
+# its manifest naming it there, as dev.py install lays them out.
 rm -rf "$prefix/lib/coil/native-backend"
 mkdir -p "$prefix/lib/coil/compiler"
 (cd "$here/src/compiler" && find . -path ./build -prune -o -type f -print | while read -r f; do
    mkdir -p "$prefix/lib/coil/compiler/$(dirname "$f")" && cp "$f" "$prefix/lib/coil/compiler/$f"; done)
-cp -R "$here/src/native-backend" "$prefix/lib/coil/native-backend"
+python3 "$here/scripts/compiler/native_backend.py" name-beside "$prefix/lib/coil/compiler/Coil.toml"
+python3 "$here/scripts/compiler/native_backend.py" copy "$prefix/lib/coil/native-backend"
 # The compiler SDK prebuilt as a unit (units.loom: shipped_unit), so a
 # program that imports coil.jit links it instead of compiling the compiler:
 # a release build's (LLVM) and, where the native backend writes for this

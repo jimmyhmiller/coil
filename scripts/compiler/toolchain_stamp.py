@@ -20,26 +20,33 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import native_backend  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
-# The library, the compiler's package (with the prelude) and the backend.
-TREES = ("src/stdlib", "src/compiler", "src/native-backend")
+# The library and the compiler's package (with the prelude); and the backend,
+# a repository of its own (native_backend.py), as `native-backend/`.
+TREES = ("src/stdlib", "src/compiler")
 
 
-def sources(root: Path) -> list[Path]:
+def sources(root: Path) -> list[tuple[str, Path]]:
     """The files of TREES, not what a build of the compiler's package left in
-    it (src/compiler/build)."""
-    paths = []
+    it (src/compiler/build), and the backend's, each with the name it is
+    digested under."""
+    named = []
     for tree in TREES:
         base = root / tree
-        paths += [p for p in base.rglob("*")
+        named += [(p.relative_to(root).as_posix(), p) for p in base.rglob("*")
                   if p.is_file() and "build" not in p.relative_to(base).parts[:1]]
-    return sorted(paths)
+    backend = native_backend.checkout()
+    named += [("native-backend/" + p.relative_to(backend).as_posix(), p)
+              for p in native_backend.sources(backend)]
+    return sorted(named)
 
 
 def digest(root: Path = ROOT) -> str:
     h = hashlib.sha256()
-    for path in sources(root):
-        rel = path.relative_to(root).as_posix()
+    for rel, path in sources(root):
         h.update(rel.encode() + b"\0")
         h.update(hashlib.sha256(path.read_bytes()).digest())
     return h.hexdigest()
@@ -61,7 +68,7 @@ def stamp_text(root: Path = ROOT) -> str:
         date = _git(root, "show", "-s", "--format=%cI", "HEAD")
         if date:
             lines.append(f"date {date}")
-        if _git(root, "status", "--porcelain", "--", *TREES):
+        if _git(root, "status", "--porcelain", "--", *TREES, *native_backend.MANIFESTS):
             lines.append("dirty")
     return "\n".join(lines) + "\n"
 

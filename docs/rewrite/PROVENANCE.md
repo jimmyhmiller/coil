@@ -1,8 +1,10 @@
 # Where the rewrite's copies came from (before the merge)
 
 Since the merge nothing is copied: the backend, library, prelude and docs the
-compiler reads are the files at coil's own paths (`src/native-backend`,
-`src/stdlib`, `src/compiler/prelude.coil`, `docs/reference`). What follows is
+compiler reads are the files at coil's own paths (`src/stdlib`,
+`src/compiler/prelude.coil`, `docs/reference`), and the backend is the
+repository coil-stogir-declarative, pinned in `Coil.toml` (it was
+`src/native-backend` until then). What follows is
 how the rewrite carried copies of them while it was a repository of its own.
 
 Each copy is the reference repository's (`../coil`, github.com/jimmyhmiller/coil)

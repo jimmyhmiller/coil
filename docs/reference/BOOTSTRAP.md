@@ -2,7 +2,8 @@
 
 The Coil compiler is self-hosted: it is the package `src/compiler`, written in its own
 languages (`.loom`, `.logic`, …, compiled by Coil's readers and metaprograms, with the
-native backend's package `src/native-backend` beside it). A fresh checkout rebuilds a
+native backend, the repository [coil-stogir-declarative](https://github.com/jimmyhmiller/coil-stogir-declarative), which both
+`Coil.toml`s pin as a git dependency). A fresh checkout rebuilds a
 verified compiler from a committed seed. There are two builds:
 
 | Build | Command | Needs | The compiler it builds |

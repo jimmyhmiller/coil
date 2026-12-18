@@ -1,13 +1,15 @@
 # The native backend
 
 `--backend native` is Coil's own code generator. It is written in small
-languages: it is `src/native-backend/` (the languages in `lang/`, and the files
-written in them), a package the compiler depends on, whose readers make each of
+languages: it is the repository [coil-stogir-declarative](https://github.com/jimmyhmiller/coil-stogir-declarative)
+(the languages in `lang/`, and the files written in them), a package the
+compiler depends on at a pinned commit, whose readers make each of
 its files Coil as the compiler compiles (see [Files](#files)). It replaced
 both the tpde backend (a port of TPDE, which `--backend tpde`, `arm64` and `x64`
-named) and the earlier Stogir library, a port of IR; it was developed in the
-coil-stogir-declarative project before it moved here. That history, and the
-credits, are in `src/native-backend/NOTICE`, git and `docs/benchmarks/`.
+named) and the earlier Stogir library, a port of IR. It is developed in
+coil-stogir-declarative; for a while it was a copy here, `src/native-backend`.
+That history, and the credits, are in its NOTICE, the two repositories' git
+and `docs/benchmarks/`.
 The old names are errors that say to use `native`.
 
 It is the default of a debug build (`coil build` without `--release`: `-O0`
@@ -53,8 +55,9 @@ uses LLVM instead.
   on: signatures, layouts and their natural C offsets (which compile-time readback
   walks), statics and their initializers, `export-c` thunks, argument
   classification, string interning, DWARF types, and the Mach-O object.
-- `src/native-backend/` — the backend, CIR and the assembler: a package the
-  workspace's `Coil.toml` depends on, whose own `Coil.toml` gives each file type
+- `native-backend` — the backend, CIR and the assembler: a package the
+  workspace's `Coil.toml` and the compiler's depend on, by git at a pinned commit
+  (`scripts/compiler/native_backend.py` finds its checkout), whose own `Coil.toml` gives each file type
   its language (`[readers]`) and each file its module (`[modules]`). Nothing is
   generated ahead of time: a compile that imports one of its modules runs the
   reader its extension names, as it would for any project's guest files, so an
@@ -243,7 +246,7 @@ Behavioral: runtime equality with the LLVM backend, not equality of code.
   `native-backend-threads.py` and `stogir-x86-sweep.py` cover settings, threads and a
   sweep against LLVM.
 - `scripts/tests/native-backend.py COIL` (COMPREHENSIVE, and on the x86-64 host in
-  `x64/host`): from `src/native-backend/tests`, every rewrite rule and fact against
+  `x64/host`): the backend's own `tools/check.py`, from its checkout: every rewrite rule and fact against
   the nodes' meanings, the toy calculator, an object linked in memory and by the
   system linker, calls with several results and every way of passing an
   argument, CIR's interpreter (made from `cir.ops`), and 2000 random programs

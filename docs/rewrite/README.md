@@ -21,7 +21,7 @@ written before the merge, from a repository of the rewrite's own: its
 | --- | --- |
 | [src/compiler/](../../src/compiler/) | The compiler's package: [Coil.toml](../../src/compiler/Coil.toml), the prelude, and in `src/compiler/src/` the compiler: rules in `.logic` (relations), `.judge` (typing rules), `.prims` (the primitive table), `.lanes` (vector operations), `.dataflow`, `.syntax`, `.object` and `.dwarf` (the object file and debug information layouts), with `.loom` for what connects them |
 | [src/compiler/dsls/](../../src/compiler/dsls/) | Each of those languages: its grammar and its reader, a Coil metaprogram; the vendored lang-kit, `coil.langkit`, is in the standard library (`src/stdlib/langkit`) |
-| [src/native-backend/](../../src/native-backend/) | The native backend (Stogir's declarative backend) |
+| [coil-stogir-declarative](https://github.com/jimmyhmiller/coil-stogir-declarative) | The native backend (Stogir's declarative backend), pinned in `Coil.toml` |
 | [src/stdlib/](../../src/stdlib/), [src/compiler/prelude.coil](../../src/compiler/prelude.coil) | The standard library and the prelude (`coil.core`) every Coil program reads |
 | [docs/reference/](../reference/) | The guides `coil guide` and `coil doc` print, embedded in the compiler |
 | [scripts/native/](../../scripts/native/) | The pinned libcurl build `coil.http.client` links |
