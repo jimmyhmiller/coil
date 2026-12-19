@@ -2405,9 +2405,19 @@ and collection written bare, and `coil.lint.metaprograms` the `checker` and
   covered. Wasm and `coil dev interp` refuse such a call. On Linux, `sigsetjmp` is
   glibc's `__sigsetjmp`.
 - A calling convention is a value of `coil.cc.NativeCc`, `(cc/NativeCc::C)`, `(cc/NativeCc::Fast)`,
-  `(cc/NativeCc::Cold)`, `(cc/NativeCc::Tail)` or `(cc/NativeCc::SwiftTail)`, under `(import "coil.cc" :as cc)`,
+  `(cc/NativeCc::Cold)`, `(cc/NativeCc::Tail)`, `(cc/NativeCc::SwiftTail)` or `(cc/NativeCc::PreserveNone)`,
+  under `(import "coil.cc" :as cc)`,
   or the name of a `defcc` that pins arguments to registers with `:lower (cc/Lowering::Shim)`.
   A function or extern that names none uses `(cc/NativeCc::C)`.
+- `(cc/NativeCc::Tail)` and `(cc/NativeCc::PreserveNone)` are for functions that call each
+  other in tail position: between two under the same one such a call is a jump, whatever
+  each takes, when the arguments are words and floats that fit in registers (six words on
+  x86-64, eight on AArch64, and eight floats). Under `PreserveNone` the function called
+  also keeps no register for its caller, so an interpreter's handlers, which jump from one
+  to the next, save none. Whatever calls the first of them saves them all, so keep it
+  off functions that are called in the ordinary way. A pointer to one has the convention in
+  its type, `(fnptr (cc/NativeCc::PreserveNone) [i64] i64)`; C calls one only through
+  `export-c`, and neither `main` nor a function with `...` can be one.
 - Structs and floats cross the C ABI by value in both directions.
 - `(cast (ptr T) (mut x))` gives C a raw pointer to a local.
 - A Coil function passed to C as a callback is `(fnptr-of f)`. If the callback takes
