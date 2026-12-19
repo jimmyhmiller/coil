@@ -496,6 +496,33 @@ New API this project added (all shipped):
   elaborated no such function (one that did not check). A checker that gives some
   types a rule of their own -- never dropped implicitly, say -- reads it instead of
   redoing the ownership analysis. `tests/meta/drops.coil` prints a program's.
+- **`(primitive/check-form FORM)` → a `primitive/FormCheck`**: in a macro, whether FORM
+  is an expression where the macro was called, and of what type. This is the checker
+  asked while the function around the call is being checked, so FORM sees the caller's
+  locals and their types, its own macros are expanded, and it may be an argument or code
+  the macro made. The answers:
+  - `(Checks FORM TYPE)`: TYPE is spelled as `type-of` spells one, a generic function's
+    type parameters by their names. FORM is the form that was asked about. A macro that
+    gives *this* one back does not have it checked again, so macros that each check what
+    is inside them cost what one check does however deeply they nest. It is checked anew
+    where it is written a second time, inside a loop or an `fn` it was not checked in, or
+    where another type is wanted of it.
+  - `(FailsCheck MESSAGE)`: what the checker says, a string. Nothing is reported. A macro
+    that then gives FORM back gets the ordinary diagnostic, at the author's code.
+  - `(TypeOpen)`: FORM's type waits on code after it, as `(None)` by itself does.
+    `(: FORM TYPE)` settles it.
+  - `(NoBody)`: no function is being checked: a top-level macro, a checker, a transform.
+
+  Asking leaves the program as it was: what is not given back is not in it. Two things do
+  stay: a definition FORM's macros hoisted, and a warning they said. A macro in FORM that
+  fails, with `primitive/error` or a panic, ends the compile as it does anywhere; it is no
+  `FailsCheck`.
+
+  Use it to choose between expansions by whether one checks (`assert-eq` says both values
+  when their type has `Debug`, and the expressions alone when it does not) or by a type
+  (`try!` unwraps a `Result` or an `Option`). It also lets a typed language made of macros
+  hold ordinary Coil: what `check-form` answers is that expression's type. A whole-program
+  rewrite, or one that changes a function's signature, is a transform's.
 - **`(primitive/type-of NODE)` → the expression's inferred type**, a
   `primitive/TypeAnswer`: `(TypeIs TYPE)` with TYPE as `Code` (e.g. `i64`,
   `(ptr i64)`), or `(TypeUnknown)`. This is the type the real type-checker inferred, not

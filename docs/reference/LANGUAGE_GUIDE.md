@@ -879,7 +879,8 @@ like `when`, and `while-let` stops at the first value that does not.
 
 `(Option T)` is `(Some v)` or `(None)`. `(Result T E)` is `(Ok v)` or `(Err e)`.
 Both are ambient, and so are `try` and its forms. Inside `(try …)`, `(try! r)`
-unwraps an `Ok` or returns the `Err`, and `(try? o)` does the same for `Option`:
+unwraps an `Ok` or returns the `Err`, and for an `Option` unwraps a `Some` or
+returns the `None`:
 
 ```coil
 (module example.parsing)
@@ -921,9 +922,10 @@ empty
 
 A nested variant pattern such as `(Err [(NotADigit [at])] …)` matches only when
 the inner variant does; otherwise matching moves on to the next arm. The rest of
-`coil.try` is ambient as well: `(try-or! r fallback)` yields the `Ok` value or
-leaves the enclosing `try` with `fallback`, and `some-or!` and `ensure!` do the
-same for an `Option` and a condition. `coil.result`
+`coil.try` is ambient as well: `(try-or! r fallback)` yields the `Ok` or `Some`
+value or leaves the enclosing `try` with `fallback`, so `(try-or! o (Err e))`
+makes an absent value an error; `ensure!` does the same for a condition.
+`(try? o)` and `(some-or! o fallback)` take an `Option` alone. `coil.result`
 has the combinators: `unwrap-or`, `opt-map`, `res-map`, `map-err`,
 `and-then`, `ok-or`, `some?`, `ok?`. The predicates borrow their argument; the
 others consume it, so an owner passes through: `(map-err r (fn [e] (Wrapped e)))`
@@ -2053,6 +2055,41 @@ again
   hygiene FILE` the same with scope information.
 - A macro called at top level returns top-level forms, a `(do …)` for several: it is
   how a program generates definitions.
+- A macro can ask the type checker about a form with `primitive/check-form`: whether
+  it checks where the macro was called, with the caller's locals, and its type. So a
+  macro can try code and write something else when it does not check:
+
+```coil
+(module example.check-form)
+(import "coil.primitive" :as primitive)
+
+; FORM's value where it can be printed, else its type
+(defn show [(form Code)] (-> Code)
+  (match (primitive/check-form `(println "{:?}" ~form))
+    (primitive/FormCheck::Checks [printing _] printing)
+    (_ (match (primitive/check-form form)
+         (primitive/FormCheck::Checks [_ type]
+           `(println "a value of type {}" ~(primitive/code-source type)))
+         (_ form)))))
+
+(defstruct Opaque [(x i64)])
+
+(defn main [] (-> i64)
+  (let [n 20 o (Opaque :x 1)]
+    (show (+ n 1))
+    (show (Some "s"))
+    (show o)
+    0))
+```
+
+```output
+21
+(Some "s")
+a value of type example.check-form.Opaque
+```
+
+  Give back the form the answer holds, not the one asked about: it is checked already.
+  [METAPROGRAMS.md](METAPROGRAMS.md) lists the other answers.
 
 ### Reflection
 

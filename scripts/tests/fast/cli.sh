@@ -3104,6 +3104,8 @@ EOF
   case "$out" in *"2 passed; 2 failed"*) ok "the summary counts passes and failures" ;; *) bad "the summary counts" "$out" ;; esac
   case "$out" in *"(+ 1 1)"*"suite.coil:3"*) ok "a failed assert-eq names its expression and line" ;;
     *) bad "a failed assert-eq names its expression and line" "$out" ;; esac
+  case "$out" in *"left: 2"*"right: 3"*) ok "a failed assert-eq says both values" ;;
+    *) bad "a failed assert-eq says both values" "$out" ;; esac
 
   cat > "$T/green.coil" <<'EOF'
 (module green)

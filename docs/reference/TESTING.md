@@ -29,8 +29,18 @@ Coil has three kinds of test:
 ```
 
 `deftest`, `assert`, `assert-eq` and `assert-ne` need no import. A failing
-assertion prints the expression and its `file:line`, then aborts. Each test
-runs in its own process, so a failure or crash in one test doesn't stop the
+assertion prints the expression and its `file:line`, and `assert-eq` and
+`assert-ne` the values too when their type has `Debug` (a type without it can
+still be compared), then aborts:
+
+```
+assertion failed: (clamp 42 0 10) == 11
+  at tests/clamp_test.coil:14
+   left: 10
+  right: 11
+```
+
+Each test runs in its own process, so a failure or crash in one test doesn't stop the
 others.
 
 ## Testing compile errors
