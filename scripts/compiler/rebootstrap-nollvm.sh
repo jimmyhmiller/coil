@@ -95,8 +95,11 @@ done
 # No optimizer, assembler or linker can be found. Generating this module
 # is part of the native-only build even on a host without a Wasm runtime.
 echo "=== DIRECT WASM: stage2 builds wasm32 without external tools ==="
-PATH=/nonexistent LLVM_CONFIG=/nonexistent "$S2" build tests/wasm/wasm32.coil \
-  --backend wasm -O2 --print-backend -o "$RUN_DIR/direct.wasm" \
+# This fixture only imports the standard library. Build a copy outside
+# the Git-pinned workspace so package discovery itself needs no git.
+cp tests/wasm/wasm32.coil "$RUN_DIR/wasm32.coil" || exit 1
+(cd "$RUN_DIR" && PATH=/nonexistent LLVM_CONFIG=/nonexistent "$S2" build wasm32.coil \
+  --backend wasm -O2 --print-backend -o direct.wasm) \
   || { echo "direct Wasm emission FAILED"; exit 1; }
 [ -s "$RUN_DIR/direct.wasm" ] || { echo "no direct module written"; exit 1; }
 if command -v wasm-tools >/dev/null && command -v node >/dev/null; then
