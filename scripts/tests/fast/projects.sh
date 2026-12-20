@@ -61,8 +61,10 @@ git -C "$GIT" init -q && git -C "$GIT" add . \
   && git -C "$GIT" -c user.name=coil -c user.email=coil@example.invalid -c commit.gpgsign=false \
        commit -qm initial || { echo "projects: cannot create the git dependency"; exit 2; }
 SHA=$(git -C "$GIT" rev-parse HEAD)
-replace "$W/app/Coil.toml" "@GITLIB_URL@" "$GIT"
-replace "$W/app/Coil.toml" "@GITLIB_SHA@" "$SHA"
+for manifest in app/Coil.toml deps/tools/Coil.toml; do
+  replace "$W/$manifest" "@GITLIB_URL@" "$GIT"
+  replace "$W/$manifest" "@GITLIB_SHA@" "$SHA"
+done
 replace "$W/app/Coil.toml" "@LINK_FLAG@" "$LINK_FLAG"
 APP="$W/app"
 # A default build, and a unit built the same way, use the native backend where
