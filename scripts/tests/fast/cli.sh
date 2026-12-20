@@ -2026,6 +2026,14 @@ EOF
     "$COIL" build "$T/wide.coil" --backend native --target wasm32 -o "$T/wrong"
   expect_rc_out 1 'unknown WebAssembly feature' "a feature typo is rejected before lowering" \
     "$COIL" build "$T/wide.coil" --backend wasm --wasm-features=+simd28 -o "$T/wrong"
+  expect_rc_out 1 'WebAssembly shared libraries are unsupported' "a shared-library request cannot produce a standalone module" \
+    "$COIL" build "$T/wide.coil" --backend wasm --shared -o "$T/wrong"
+  expect_rc_out 1 'exceeds the WebAssembly address space' "a stack larger than wasm32 can address is rejected" \
+    "$COIL" build "$T/wide.coil" --target wasm32 --wasm-stack-size=4096 -o "$T/wrong"
+  expect_rc_out 1 'requires 64-bit pointers' "a 32-bit ABI on a 64-bit target requires another Coil layout" \
+    "$COIL" build "$T/wide.coil" --target x86_64-unknown-linux-gnux32 --emit obj -o "$T/wrong"
+  expect_rc_out 1 'coverage requires --backend llvm' "coverage cannot override the explicit backend" \
+    "$COIL" build "$T/wide.coil" --backend wasm --coverage=all -o "$T/wrong"
   # coil.safety's fault handlers fold their signal ABI for the target, so a cross
   # build need not run anything on this machine.
   expect_rc 0 "coil.safety checks for another target" \
