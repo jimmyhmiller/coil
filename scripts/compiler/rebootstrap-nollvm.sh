@@ -29,18 +29,18 @@ case "$(uname -s):$(uname -m)" in
   Linux:x86_64) SEED=bootstrap/seeds/native/coil-seed-nollvm-linux-x86_64; LINKS="ldd" ;;
   *) echo "the LLVM-free bootstrap is unsupported on $(uname -s) $(uname -m)" >&2; exit 2 ;;
 esac
-# Stage compilers land in /tmp; give /tmp the toolchain library they resolve against.
+# Each stage resolves its library and native dependencies in RUN_DIR.
 . scripts/compiler/stage-lib.sh
 
 RUN_DIR=$(mktemp -d /tmp/coil-rebootstrap-nollvm.XXXXXX) \
   || { echo "cannot create bootstrap stage directory"; exit 1; }
-S1="$RUN_DIR/coil-nl1"
-S2="$RUN_DIR/coil-nl2"
+S1="$RUN_DIR/bin/coil-nl1"
+S2="$RUN_DIR/bin/coil-nl2"
 cleanup_run_dir() {
-  stage_lib_cleanup
   rm -rf "$RUN_DIR"
 }
 trap cleanup_run_dir EXIT
+stage_lib_setup "$RUN_DIR" || { echo "cannot prepare the bootstrap library"; exit 1; }
 
 # A build of the compiler's package by COMPILER, optimized and LLVM-free, to OUT.
 build_with() {
@@ -98,8 +98,11 @@ done
 # No optimizer, assembler or linker can be found. Generating this module
 # is part of the native-only build even on a host without a Wasm runtime.
 echo "=== DIRECT WASM: stage2 builds wasm32 without external tools ==="
-PATH=/nonexistent LLVM_CONFIG=/nonexistent "$S2" build tests/wasm/wasm32.coil \
-  --backend wasm -O2 --print-backend -o "$RUN_DIR/direct.wasm" \
+# This fixture only imports the standard library. Build a copy outside
+# the Git-pinned workspace so package discovery itself needs no git.
+cp tests/wasm/wasm32.coil "$RUN_DIR/wasm32.coil" || exit 1
+(cd "$RUN_DIR" && PATH=/nonexistent LLVM_CONFIG=/nonexistent "$S2" build wasm32.coil \
+  --backend wasm -O2 --print-backend -o direct.wasm) \
   || { echo "direct Wasm emission FAILED"; exit 1; }
 [ -s "$RUN_DIR/direct.wasm" ] || { echo "no direct module written"; exit 1; }
 if command -v wasm-tools >/dev/null && command -v node >/dev/null; then
@@ -118,8 +121,6 @@ case "$refusal" in
   *"links no LLVM"*) echo "  ok" ;;
   *) echo "  FAIL: --backend llvm was not refused as linking no LLVM:"; printf '%s\n' "$refusal"; exit 1 ;;
 esac
-
-stage_lib_cleanup
 
 DEST="${1:-build/bin/coil-nollvm}"
 mkdir -p "$(dirname "$DEST")"
