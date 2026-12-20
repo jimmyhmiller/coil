@@ -451,6 +451,23 @@ nested_case '(module nested.main)
 (defn f [] (-> i64) 1)'
 nested_expect "nested: a file cannot be read by a reader it defines" "nested.main is still being read" "$(where '"nested.main"')"
 
+# coil.safety transforms and reindexes the modules it checks. Keep the
+# two registrations of coil.language valid across that second pass.
+nested_case '(module nested.main)
+(import "coil.language" :as language)
+(import "coil.safety" :as safety)
+(defn main [] (-> i64) 0)'
+out=$(cd "$WORK/nested" && "$COIL" check 2>&1); rc=$?
+[ "$rc" = 0 ] && ok "language: readers survive a safety transform" || bad "language: readers survive a safety transform" "$out"
+nested_case '(module nested.main)
+(reader-form same first)
+(reader-form same second)'
+out=$(cd "$WORK/nested" && "$COIL" check 2>&1); rc=$?
+case "$rc|$out" in
+  "1|"*"already names a reader"*) ok "language: duplicate reader heads are refused" ;;
+  *) bad "language: duplicate reader heads are refused" "exit $rc: $out" ;;
+esac
+
 # coil.language: a language defined in a file and used below it. The text of each
 # may hold what Coil reads otherwise (`)`, an apostrophe, `;`), and a comment
 # that looks like a definition is none. A tag is a call of a function (plus) or a
