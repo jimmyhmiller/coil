@@ -4,6 +4,7 @@
     python3 scripts/dev.py benchmark frontend
     python3 scripts/dev.py benchmark frontend calc-check calc-build --repeat 5
     python3 scripts/dev.py benchmark frontend compiler-check --meta-opt 3 --warmup 1
+    python3 scripts/dev.py benchmark frontend compiler-build compiler-native-release
     ... --compiler build/bin/coil-candidate --save base.json
     ... --compare base.json
 
@@ -44,7 +45,9 @@ def entry(directory):
 PROJECTS = {"hello": None, "calc": "examples/calc", "statemachine": "examples/statemachine",
             "compiler": "src/compiler"}
 DEFAULTS = [f"{p}-check" for p in PROJECTS]
-WORKLOADS = DEFAULTS + ["compiler-lint"] + [f"{p}-{kind}" for p in PROJECTS for kind in ("build", "release")]
+WORKLOADS = DEFAULTS + ["compiler-lint"] + [
+    f"{p}-{kind}" for p in PROJECTS for kind in ("build", "release", "native-release")
+]
 
 # REWRITE_PHASES reports cumulative process CPU and RSS at each boundary.
 PHASES = {"start": "driver.setup", "load": "frontend.load", "transforms": "frontend.transforms",
@@ -102,7 +105,7 @@ def measurements(out, command):
 
 
 def run(compiler, name, scratch, meta_opt):
-    project, kind = name.split("-")
+    project, kind = name.split("-", 1)
     directory = PROJECTS[project]
     cwd = ROOT / directory if directory else scratch
     if kind == "lint":
@@ -114,8 +117,10 @@ def run(compiler, name, scratch, meta_opt):
             args.append(f"--meta-opt={meta_opt}")
         if kind != "check":
             args.extend(["-o", str(scratch / "program")])
-        if kind == "release":
+        if kind in ("release", "native-release"):
             args.append("--release")
+        if kind == "native-release":
+            args.extend(["--backend", "native"])
     env = dict(os.environ, COIL_TRACE="1", REWRITE_PHASES="1", LC_ALL="C")
     cmd = ["/usr/bin/time", "-l" if sys.platform == "darwin" else "-v", compiler, *args]
     started = time.perf_counter()

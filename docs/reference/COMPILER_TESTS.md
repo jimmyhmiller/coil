@@ -222,11 +222,13 @@ cache of compiled readers.
 ```sh
 python3 scripts/dev.py benchmark frontend --warmup 1 --repeat 3 --save base.json
 python3 scripts/dev.py benchmark frontend --warmup 1 --repeat 3 --compare base.json --compiler build/bin/coil-candidate --save candidate.json
-python3 scripts/dev.py benchmark frontend compiler-check compiler-build compiler-release --meta-opt 1
+python3 scripts/dev.py benchmark frontend compiler-check compiler-build compiler-native-release --meta-opt 1
 ```
 
 The `-build` and `-release` workloads compile the same entries through
-linking. The extra `compiler-lint` workload runs without `--timings` or
+linking using the default backend for each profile. For optimized native
+code, `-native-release` explicitly selects `--release --backend native`.
+The extra `compiler-lint` workload runs without `--timings` or
 `--meta-opt`. A failed compilation or a missing measurement fails the run.
 Use `--help` for the workload names and options. The JSON keeps individual
 samples and their medians. Use the same optimization settings, library
