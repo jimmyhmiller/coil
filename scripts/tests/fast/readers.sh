@@ -535,7 +535,7 @@ cat > "$WORK/nested/src/tags.coil" <<'COIL'
 COIL
 out=$(cd "$WORK/nested" && "$COIL" check 2>&1); rc=$?
 case "$rc|$out" in
-  "1|"*"coil.control.while is a macro, and (call …) calls it as the function it is"*"here it names nested.tags.call, which this form does not call"*) ok "language: a tag named call is said to make the built-in form" ;;
+  "1|"*"= note: \`coil.control.while\` is a macro, but \`(call …)\` calls it as a plain function"*"= help: give \`nested.tags.call\` another name"*) ok "language: a tag named call is said to make the built-in form" ;;
   *) bad "language: a tag named call is said to make the built-in form" "exit $rc: $out" ;;
 esac
 nested_case '(module nested.main)
