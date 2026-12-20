@@ -235,9 +235,22 @@ assert.equal(e.__stack_pointer.value, sp);
     run(["node", "-e", script, module, name, expected], f"execute {module.name}")
 
 
-def c_abi(coil: str, work: Path) -> None:
-    """An independent C caller and callee. A mismatched signature in a linked
-    module can become a trapping linker thunk, so exercise both directions."""
+def irregular(coil: str, work: Path) -> None:
+    for arch in ("host", "wasm32", "wasm64"):
+        for backend in ("auto", "llvm"):
+            for level in (0, 2):
+                out = work / f"irregular-{arch}-{backend}-{level}"
+                flags = [] if arch == "host" else ["--target", f"{arch}-unknown-unknown"]
+                run([coil, "build", WASM / "irregular.coil", *flags, "--backend", backend,
+                     f"-O{level}", "-o", out], f"compile {out.name}")
+                if arch == "host":
+                    run([out], f"execute {out.name}")
+                else:
+                    check_export(out, "main", 0)
+    print("ok   u33, i40 and u80 high products and overflow, auto and LLVM O0/O2")
+
+
+def find_clang() -> Path:
     bindir = Path(run([os.getenv("LLVM_CONFIG", "llvm-config"), "--bindir"], "find clang").stdout.strip())
     clang = bindir / "clang"
     if not clang.exists():
@@ -245,6 +258,37 @@ def c_abi(coil: str, work: Path) -> None:
         if not found:
             raise Failed("the C ABI test requires clang with wasm32 and wasm64 support")
         clang = Path(found)
+    return clang
+
+
+def standalone(coil: str, work: Path) -> None:
+    clang = find_clang()
+    linker = next(([tool] for tool in (clang.parent / "wasm-ld", shutil.which("wasm-ld"))
+                   if tool and Path(tool).is_file()), [clang.parent / "lld", "-flavor", "wasm"])
+    host = ROOT / "src/tooling/wasm-host/run-standalone.mjs"
+    for width in (32, 64):
+        obj, module, side = work / "host.o", work / "host.wasm", work / "side.wasm"
+        compile_c = [clang, f"--target=wasm{width}-unknown-unknown", "-O2", "-ffreestanding",
+                     "-fno-builtin", "-c", WASM / "host.c", "-o", obj]
+        link = [*linker, f"-mwasm{width}", "--no-entry", obj]
+        run([*compile_c, "-DSIDE_MODULE"], "compile C library")
+        run([*link, "--import-memory", "--import-table", "--export=via_c", "-o", side], "link C library")
+        run(compile_c, "compile host caller")
+        run([*link, "--export-memory", "--export-table", "--growable-table", "--export=__heap_base",
+             "--export=times2", "--export=token", "--allow-undefined", "-o", module], "link host caller")
+        absent = run(["node", host, module, "abc"], "unknown import", False)
+        if absent.returncode != 2 or "env.via_c" not in absent.stderr:
+            raise Failed(f"missing host import diagnostic: {absent.stderr}")
+        test = run(["node", host, "--c-lib", side, module, "abc"], f"standalone host wasm{width}")
+        if test.stdout != "atexit\n":
+            raise Failed(f"unexpected atexit output: {test.stdout}")
+    print("ok   wasm32/64 standalone host, math, allocation, symbol lookup, C library and callbacks")
+
+
+def c_abi(coil: str, work: Path) -> None:
+    """An independent C caller and callee. A mismatched signature in a linked
+    module can become a trapping linker thunk, so exercise both directions."""
+    clang = find_clang()
     for width in (32, 64):
         target = f"wasm{width}-unknown-unknown"
         obj = work / f"caller-{width}.o"
@@ -357,7 +401,7 @@ def main() -> int:
     if missing:
         print(f"FAIL wasm needs {' and '.join(missing)} on PATH (brew install node wasm-tools)")
         return 1
-    checks = [wasm32_program] if args.quick else [wasm32_program, comparisons, wasm32_safety, wasm64_errno, c_abi, units, externref_misuse]
+    checks = [wasm32_program] if args.quick else [wasm32_program, comparisons, wasm32_safety, wasm64_errno, c_abi, standalone, irregular, units, externref_misuse]
     failures = 0
     with tempfile.TemporaryDirectory(prefix="coil-wasm-", dir=os.environ.get("COIL_TEST_SCRATCH")) as raw:
         for check in checks:

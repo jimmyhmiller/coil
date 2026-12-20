@@ -7,7 +7,9 @@ export function allocator({ memory, __heap_base }) {
   }
   const wide = typeof base === 'bigint', pointerBytes = wide ? 8 : 4;
   const pointer = x => wide ? BigInt(x) : Number(x);
-  const index = x => wide ? Number(x) : Number(x) >>> 0;
+  // WebAssembly JS imports receive signed integers even for size_t. A large
+  // size must fail the range check before any allocation or shrink decision.
+  const index = x => wide ? Number(BigInt.asUintN(64, BigInt(x))) : Number(x) >>> 0;
   const mem = () => new Uint8Array(memory.buffer);
   function storePointer(at, value) {
     const view = new DataView(memory.buffer);

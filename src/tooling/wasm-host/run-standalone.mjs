@@ -28,6 +28,15 @@ const dv = () => new DataView(instance.exports.memory.buffer);
 class ExitSignal {
   constructor(code, immediate = false) { this.code = Number(code); this.immediate = immediate; }
 }
+function region(p, n) {
+  const start = index(p), size = index(n);
+  if (start + size > mem().length) throw new WebAssembly.RuntimeError('out of bounds memory access');
+  return mem().subarray(start, start + size);
+}
+function copy(d, s, n) {
+  region(d, n).set(region(s, n));
+  return d;
+}
 function strlen(p) {
   const start = index(p), end = mem().indexOf(0, start);
   if (end === -1) throw new RangeError('unterminated C string');
@@ -69,13 +78,20 @@ function open(p, flags, va) {
   } catch (e) { return ioError(e.errno); }
 }
 
+// Starting at truncation preserves -0 for negative inputs that round to zero.
+function roundInteger(x, even) {
+  if (Number.isNaN(x)) return NaN;
+  const t = Math.trunc(x), d = Math.abs(x - t);
+  return d > 0.5 || (d === 0.5 && (!even || t % 2 !== 0)) ? t + Math.sign(x) : t;
+}
+
 const libm = {};
 for (const [name, f] of Object.entries({
   sqrt: Math.sqrt, fabs: Math.abs, floor: Math.floor, ceil: Math.ceil, trunc: Math.trunc,
   // C round: halfway cases away from zero (keeps the sign of zero)
-  round: (x) => { const t = Math.trunc(x); return Math.abs(x - t) >= 0.5 ? t + Math.sign(x) : t; },
-  // nearbyint in the default rounding mode: halfway cases to even
-  nearbyint: (x) => { const f = Math.floor(x); const d = x - f; return d > 0.5 || (d === 0.5 && f % 2 !== 0) ? f + 1 : (d === 0 ? x : f); },
+  round: x => roundInteger(x, false),
+  nearbyint: x => roundInteger(x, true),
+  rint: x => roundInteger(x, true),
   // rounded once, as a fused multiply-add is (web/hostlib.js)
   fma: (x, y, z) => fusedMultiplyAdd(x, y, z, 53, -1074),
   copysign: (x, y) => (Math.sign(y) < 0 || Object.is(y, -0) ? -Math.abs(x) : Math.abs(x)),
@@ -83,7 +99,7 @@ for (const [name, f] of Object.entries({
   atan2: Math.atan2, sinh: Math.sinh, cosh: Math.cosh, tanh: Math.tanh, exp: Math.exp,
   exp2: (x) => 2 ** x, log: Math.log, log2: Math.log2, log10: Math.log10,
   // C: pow(1, y) and pow(x, ±0) are 1 even for NaN (JS says NaN)
-  pow: (x, y) => (x === 1 || y === 0 ? 1 : Math.pow(x, y)),
+  pow: (x, y) => (x === 1 || y === 0 || (x === -1 && Math.abs(y) === Infinity) ? 1 : Math.pow(x, y)),
   fmod: (x, y) => x % y,
 })) {
   libm[name] = f;
@@ -92,9 +108,48 @@ for (const [name, f] of Object.entries({
 // fmaf rounds once to f32; rounding the f64 fma again could round twice.
 libm.fmaf = (x, y, z) => Math.fround(fusedMultiplyAdd(x, y, z, 24, -149));
 
+// The search scope is the main module followed by the --c-lib modules.
+// Function pointers use the guest table. Preserve identity for functions
+// already put there by the linker and for repeated dynamic lookups.
+let loaderError, errorBuffer;
+function lookupError(message) {
+  loaderError = message;
+  return pointer(0);
+}
+function dlerror() {
+  if (errorBuffer) { free(errorBuffer); errorBuffer = undefined; }
+  if (!loaderError) return pointer(0);
+  const bytes = Buffer.from(loaderError + '\0');
+  loaderError = undefined;
+  errorBuffer = malloc(bytes.length);
+  if (errorBuffer) mem().set(bytes, index(errorBuffer));
+  return errorBuffer;
+}
+function dlsym(handle, p) {
+  if (handle && handle !== pointer(-2)) return lookupError('only RTLD_DEFAULT is supported');
+  const name = new TextDecoder().decode(mem().subarray(index(p), index(p) + Number(strlen(p))));
+  for (const owner of [instance, ...clibInstances]) {
+    const value = owner.exports[name];
+    if (value instanceof WebAssembly.Global && typeof value.value === typeof pointer(0)) return value.value;
+    if (typeof value !== 'function') continue;
+    const table = instance.exports.__indirect_function_table;
+    if (!table) return lookupError('no exported function table');
+    for (let i = pointer(1); i < table.length; i++) if (table.get(i) === value) return i;
+    try {
+      return table.grow(pointer(1), value);
+    } catch (e) {
+      if (e instanceof RangeError) return lookupError('function table is full');
+      throw e;
+    }
+  }
+  return lookupError('symbol not found: ' + name);
+}
+
 const known = {
+  __proto__: null,
   ...libm,
   __error: errnoCell,
+  __errno_location: errnoCell,
   host_add: (a, b) => a + b,
   host_sub: (a, b) => a - b,
   open,
@@ -124,13 +179,13 @@ const known = {
   realloc: (p, n) => realloc(p, n),
   calloc: (n, k) => calloc(n, k),
   posix_memalign: (p, a, n) => posix_memalign(p, a, n),
-  dlsym: (_handle, _name) => pointer(0),
-  memcpy: (d, s, n) => { mem().copyWithin(index(d), index(s), index(s) + index(n)); return d; },
-  memmove: (d, s, n) => { mem().copyWithin(index(d), index(s), index(s) + index(n)); return d; },
-  memset: (d, c, n) => { mem().fill(Number(c) & 255, index(d), index(d) + index(n)); return d; },
+  dlsym, dlerror,
+  memcpy: copy,
+  memmove: copy,
+  memset: (d, c, n) => { region(d, n).fill(Number(c) & 255); return d; },
   memcmp: (a, b, n) => {
-    const m = mem();
-    for (let i = 0; i < Number(n); i++) { const x = m[index(a) + i], y = m[index(b) + i]; if (x !== y) return x - y; }
+    const left = region(a, n), right = region(b, n);
+    for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return left[i] - right[i];
     return 0;
   },
   strlen,
@@ -151,13 +206,19 @@ for (const lib of clibs) {
     }
   }
 }
-const missing = WebAssembly.Module.imports(module)
-  .filter((i) => i.module === 'env' && i.kind === 'function' && !(i.name in known))
-  .map((i) => i.name);
-if (missing.length) {
-  console.error(`run-standalone: the module imports env functions this host does not provide: ${missing.join(', ')}`);
-  process.exit(2);
+function checkImports(module, env, path) {
+  const missing = WebAssembly.Module.imports(module)
+    .filter(i => i.module !== 'env' || !(i.name in env)
+      || (i.kind === 'function' ? typeof env[i.name] !== 'function'
+        : i.kind === 'memory' ? !(env[i.name] instanceof WebAssembly.Memory)
+        : i.kind === 'table' ? !(env[i.name] instanceof WebAssembly.Table) : true))
+    .map(i => i.module + '.' + i.name + ' (' + i.kind + ')');
+  if (missing.length) {
+    console.error('run-standalone: unsupported imports in ' + path + ': ' + missing.join(', '));
+    process.exit(2);
+  }
 }
+checkImports(module, known, path);
 instance = new WebAssembly.Instance(module, { env: known });
 const { wide, pointerBytes, pointer, index, storePointer, malloc, free, realloc, calloc,
         posix_memalign } = allocator(instance.exports);
@@ -165,10 +226,11 @@ for (const lib of clibs) {
   // a program with no function pointers has no table: give the library its own
   const table = instance.exports.__indirect_function_table
     ?? new WebAssembly.Table({ element: 'anyfunc', initial: pointer(1), address: wide ? 'i64' : 'i32' });
-  const env = { memory: instance.exports.memory, __indirect_function_table: table };
+  const env = { __proto__: null, memory: instance.exports.memory, __indirect_function_table: table };
   for (const i of WebAssembly.Module.imports(lib)) {
     if (i.module === 'env' && i.kind === 'function') env[i.name] = known[i.name] ?? instance.exports[i.name];
   }
+  checkImports(lib, env, clibPaths[clibInstances.length]);
   clibInstances.push(new WebAssembly.Instance(lib, { env }));
 }
 if (typeof instance.exports.main !== 'function') { console.error('module has no exported main'); process.exit(2); }
@@ -178,9 +240,11 @@ let mainArgs = [];
 if (instance.exports.main.length === 2) {
   const all = [path, ...args];
   const argv = malloc(pointerBytes * (all.length + 1));
+  if (!argv) throw new RangeError('not enough memory for argv');
   all.forEach((a, i) => {
     const bytes = Buffer.from(a + '\0');
-    const p = malloc(BigInt(bytes.length));
+    const p = malloc(bytes.length);
+    if (!p) throw new RangeError('not enough memory for argument string');
     mem().set(bytes, index(p));
     storePointer(index(argv) + pointerBytes * i, p);
   });
