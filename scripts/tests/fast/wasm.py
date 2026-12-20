@@ -209,6 +209,19 @@ def comparisons(coil: str, work: Path) -> None:
         built = run([coil, "build", source, "--print-backend", "--backend", requested, "-o", exe], "host selection")
         if f"backend {expected} target " not in built.stdout + built.stderr or run([exe], requested, False).returncode != 17:
             raise Failed(f"wrong {requested} host selection or result: {built.stdout}{built.stderr}")
+        if sys.platform == "linux" and platform.machine().lower() in ("x86_64", "aarch64"):
+            target = f"{platform.machine().lower()}-unknown-linux-gnu"
+            built = run([coil, "build", source, "--print-backend", "--backend", requested, "--target", target,
+                         "-o", exe], "explicit host triple")
+            if (f"backend {expected} target {target}" not in built.stdout + built.stderr
+                    or run([exe], requested, False).returncode != 17):
+                raise Failed(f"wrong explicit {target} selection or result: {built.stdout}{built.stderr}")
+    if sys.platform in ("linux", "darwin"):
+        host = "Linux" if sys.platform == "linux" else "macOS"
+        bad = run([coil, "build", source, "--target", "x86_64-pc-windows-msvc", "-o", exe],
+                  "foreign executable", expect_ok=False)
+        if bad.returncode != 1 or f"on this {host} host" not in bad.stdout + bad.stderr:
+            raise Failed(f"wrong foreign executable diagnostic: {bad.stdout}{bad.stderr}")
     cross = work / "selection.o"
     target = "riscv32-unknown-none-elf"
     built = run([coil, "build", source, "--print-backend", "--backend", "auto", "--target", target,
@@ -374,7 +387,41 @@ def units(coil: str, work: Path) -> None:
             key = app / ".coil/units" / backend / target / "helper/unit.key"
             if not key.is_file() or f"target {target} -O2" not in key.read_text():
                 raise Failed(f"missing or incorrect prebuilt object key in {key}")
-    print("ok   Wasm build-unit, --unit, target mismatch, both widths in one prebuilt project")
+    # Resolve package defaults before loading the unit and computing pointer offsets.
+    # The dependency's own executable defaults must not leak into its consumer.
+    manifest = app / "Coil.toml"
+    package = manifest.read_text()
+    defaults = ('[build]\ntarget = "wasm32-unknown-unknown"\nbackend = "wasm"\n'
+                'wasm-features = "-tail-call"\nwasm-stack-size = 2\noptimization = 1\n')
+    manifest.write_text(package + defaults)
+    dep = helper / "Coil.toml"
+    dep.write_text(dep.read_text() + '[build]\ntarget = "wasm64"\nbackend = "llvm"\n')
+    for name, extra, backend, target, level, features in (
+            ("package", [], "wasm", "wasm32-unknown-unknown", 1, "-tail-call"),
+            ("override", ["--target", "wasm64", "-O0"], "wasm", "wasm64", 0, ""),
+            ("compare", ["--backend", "llvm", "-O2"], "llvm", "wasm32-unknown-unknown", 2, "")):
+        module = work / f"{name}.wasm"
+        built = run([coil, "build", manifest, "--release", "--print-backend", *extra, "-o", module], name)
+        if f"backend {backend} target {target}" not in built.stdout + built.stderr:
+            raise Failed(f"wrong manifest output settings: {built.stdout}{built.stderr}")
+        check_export(module, "main", 27 if target == "wasm64" else 23)
+        key = app / ".coil/units" / backend / target / "helper/unit.key"
+        if f"target {target} -O{level} features {features}\n" not in key.read_text():
+            raise Failed(f"wrong inherited settings in {key}: {key.read_text()}")
+        if name == "package":
+            run(["node", "-e", """
+const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+const e = new WebAssembly.Instance(m).exports;
+require("assert")(e.memory.buffer.byteLength >= 2**21 && e.memory.buffer.byteLength < 2**22);
+""", module], "manifest stack size")
+    for field, error in (('target = "unsupported-target"', "unsupported --target"),
+                         ('backend = "bogus"', "[build] backend"),
+                         ('backend = "wasm"\nwasm-stack-size = 0', "[build] wasm-stack-size")):
+        manifest.write_text(package + f"[build]\n{field}\n")
+        bad = run([coil, "build", app, "-o", work / "bad.wasm"], "bad manifest", expect_ok=False)
+        if bad.returncode != 1 or error not in bad.stdout + bad.stderr:
+            raise Failed(f"missing {error}: {bad.stdout}{bad.stderr}")
+    print("ok   Wasm build-unit, target mismatch, package defaults, CLI overrides and prebuilt dependencies")
 
 
 def wasm32_safety(coil: str, work: Path) -> None:
