@@ -1,53 +1,72 @@
-// run-standalone.mjs — run a standalone memory64 Coil module produced by the
-// native wasm backend (--backend wasm) the way a native binary runs: the program's
-// output goes to stdout/stderr and `main`'s result is the exit status. Node v26
-// has memory64 on by default.
+// Run a Coil wasm32 or wasm64 program in Node. Use a runtime with memory64
+// and table64 for 64-bit programs. The host follows the pointer width for
+// argv, libc pointers and size_t. Unknown imports fail before instantiation.
 //
-//   node run-standalone.mjs [--c-lib <lib.wasm>]... <file.wasm> [args...]
+//   node run-standalone.mjs [--c-lib <lib.wasm>]... [--file PATH]... <file.wasm> [args...]
 //
-// The module's imports follow the C ABI of the LLVM wasm backend (memory64 ⇒
-// pointers and 64-bit integers are BigInt; 32-bit integers, f32 and f64 are
-// Number). This host provides a small libc/libm surface:
-//   write/putchar/puts/exit/abort, malloc/calloc/realloc/posix_memalign/free (a
-//   bump allocator over the module's memory, heap at 8 MiB), dlsym (always "not
-//   found"), memcpy/memmove/memset/memcmp/strlen,
-//   the libm functions coil.math and float `%` call, _exit, and two test callbacks
-//   (host_add/host_sub). An import it does not provide is named before running.
-//
-// `--c-lib` adds a module of real C (clang --target=wasm64, linked with
-// --import-memory --import-table) whose exports satisfy further imports — the
-// way to exercise the C ABI against the compiler that defines it. It shares the
-// program's memory and function table, so C can call back through a Coil
+// Compile C libraries for the same target with --import-memory and
+// --import-table. They can call back through a Coil
 // function pointer.
 import fs from 'node:fs';
-import { fusedMultiplyAdd } from '../../../web/hostlib.js';
+import { allocator } from './memory.mjs';
+import { fusedMultiplyAdd, wasmOpenFlags } from '../../../web/hostlib.js';
 
 const argv = process.argv.slice(2);
 const clibPaths = [];
-while (argv[0] === '--c-lib') { clibPaths.push(argv[1]); argv.splice(0, 2); }
+const files = new Set(), opened = new Set();
+while (argv[0] === '--c-lib' || argv[0] === '--file') {
+  if (argv[0] === '--file') files.add(argv[1]);
+  else clibPaths.push(argv[1]);
+  argv.splice(0, 2);
+}
 const [path, ...args] = argv;
-if (!path) { console.error('usage: node run-standalone.mjs [--c-lib <lib.wasm>]... <file.wasm> [args...]'); process.exit(2); }
+if (!path) { console.error('usage: node run-standalone.mjs [--c-lib <lib.wasm>]... [--file PATH]... <file.wasm> [args...]'); process.exit(2); }
 
 let instance = null;
 const mem = () => new Uint8Array(instance.exports.memory.buffer);
 const dv = () => new DataView(instance.exports.memory.buffer);
-class ExitSignal { constructor(code) { this.code = code; } }
-
-let heap = 0x800000n;                 // 8 MiB — above data (1KiB+) and below the shadow stack (grows down from 16 MiB)
-const blocks = new Map();             // address -> size, so realloc can copy
-function malloc(n) {
-  const size = BigInt(n);
-  const p = heap;
-  heap = (heap + size + 15n) & ~15n;
-  if (heap > 0xC00000n) throw new Error('run-standalone: heap exhausted (8..12 MiB)');
-  blocks.set(p, size);
-  return p;
+class ExitSignal {
+  constructor(code, immediate = false) { this.code = Number(code); this.immediate = immediate; }
 }
-function strlen(p) { const m = mem(); let i = Number(p); while (m[i] !== 0) i++; return BigInt(i - Number(p)); }
-let errnoPtr = 0n;
+function strlen(p) {
+  const start = index(p), end = mem().indexOf(0, start);
+  if (end === -1) throw new RangeError('unterminated C string');
+  return pointer(end - start);
+}
+let errnoPtr;
 function errnoCell() {
-  if (errnoPtr === 0n) errnoPtr = malloc(4n);
+  if (errnoPtr === undefined) errnoPtr = malloc(4);
   return errnoPtr;
+}
+const exitHandlers = [];
+function ioError(errno) {
+  const cell = errnoCell();
+  dv().setInt32(index(cell), Math.abs(errno) || 5, true);
+  return -1;
+}
+
+// File access is opt-in. Use the exact path given to the host, with the
+// Wasm open flag numbering and the mode in the first variadic slot.
+function open(p, flags, va) {
+  const f = wasmOpenFlags(flags);
+  if (!f) return ioError(22);
+  const bytes = mem().subarray(index(p), index(p) + Number(strlen(p)));
+  const name = new TextDecoder().decode(bytes);
+  if (!files.has(name)) return ioError(13);
+  const c = fs.constants;
+  let native = f.access === 'read' ? c.O_RDONLY : f.access === 'write' ? c.O_WRONLY : c.O_RDWR;
+  if (f.append) native |= c.O_APPEND;
+  if (f.nofollow) native |= c.O_NOFOLLOW;
+  if (f.create) native |= c.O_CREAT;
+  if (f.truncate) native |= c.O_TRUNC;
+  if (f.exclusive) native |= c.O_EXCL;
+  if (f.directory) native |= c.O_DIRECTORY;
+  if (f.create && !index(va)) return ioError(22);
+  try {
+    const fd = fs.openSync(name, native, f.create ? dv().getUint32(index(va), true) : 0o666);
+    opened.add(fd);
+    return fd;
+  } catch (e) { return ioError(e.errno); }
 }
 
 const libm = {};
@@ -78,44 +97,40 @@ const known = {
   __error: errnoCell,
   host_add: (a, b) => a + b,
   host_sub: (a, b) => a - b,
+  open,
+  close: fd => {
+    if (!opened.delete(fd)) return ioError(9);
+    try { fs.closeSync(fd); return 0; }
+    catch (e) { return ioError(e.errno); }
+  },
+  read: (fd, p, n) => {
+    if (fd !== 0 && !opened.has(fd)) return pointer(ioError(9));
+    try { return pointer(fs.readSync(fd, mem(), index(p), index(n), null)); }
+    catch (e) { return pointer(ioError(e.errno)); }
+  },
   write: (fd, p, n) => {
-    if (Number(fd) < 0) {
-      dv().setInt32(Number(errnoCell()), 9, true); // EBADF, before Node's range validation.
-      return -1n;
-    }
-    const bytes = mem().slice(Number(p), Number(p) + Number(n));
-    try { return BigInt(fs.writeSync(Number(fd), bytes)); }
-    catch (e) {
-      dv().setInt32(Number(errnoCell()), Math.abs(e.errno) || 5, true);
-      return -1n;
-    }
+    if (fd !== 1 && fd !== 2 && !opened.has(fd)) return pointer(ioError(9));
+    try { return pointer(fs.writeSync(fd, mem(), index(p), index(n))); }
+    catch (e) { return pointer(ioError(e.errno)); }
   },
   putchar: (c) => { fs.writeSync(1, Uint8Array.of(Number(c) & 255)); return c; },
-  puts: (p) => { fs.writeSync(1, mem().slice(Number(p), Number(p) + Number(strlen(p)))); fs.writeSync(1, '\n'); return 0; },
-  exit: (c) => { throw new ExitSignal(Number(c)); },
-  _exit: (c) => { throw new ExitSignal(Number(c)); },
-  abort: () => { throw new ExitSignal(134); },
-  malloc,
-  calloc: (n, k) => { const p = malloc(BigInt(n) * BigInt(k)); mem().fill(0, Number(p), Number(p) + Number(BigInt(n) * BigInt(k))); return p; },
-  realloc: (p, n) => {
-    const q = malloc(n);
-    if (p !== 0n) { const old = blocks.get(p) ?? 0n; const k = old < BigInt(n) ? old : BigInt(n); mem().copyWithin(Number(q), Number(p), Number(p + k)); }
-    return q;
-  },
-  posix_memalign: (out, align, n) => {
-    const al = BigInt(align);
-    heap = (heap + al - 1n) / al * al;
-    dv().setBigUint64(Number(out), malloc(n), true);
-    return 0;
-  },
-  free: (_p) => {},                   // the bump allocator never reclaims
-  dlsym: (_handle, _name) => 0n,      // nothing is loadable in this sandbox: "not found"
-  memcpy: (d, s, n) => { mem().copyWithin(Number(d), Number(s), Number(s) + Number(n)); return d; },
-  memmove: (d, s, n) => { mem().copyWithin(Number(d), Number(s), Number(s) + Number(n)); return d; },
-  memset: (d, c, n) => { mem().fill(Number(c) & 255, Number(d), Number(d) + Number(n)); return d; },
+  puts: (p) => { fs.writeSync(1, mem().slice(index(p), index(p) + index(strlen(p)))); fs.writeSync(1, '\n'); return 0; },
+  exit: (c) => { throw new ExitSignal(c); },
+  _exit: (c) => { throw new ExitSignal(c, true); },
+  abort: () => { throw new ExitSignal(134, true); },
+  atexit: (f) => { exitHandlers.push(f); return 0; },
+  malloc: n => malloc(n),
+  free: p => free(p),
+  realloc: (p, n) => realloc(p, n),
+  calloc: (n, k) => calloc(n, k),
+  posix_memalign: (p, a, n) => posix_memalign(p, a, n),
+  dlsym: (_handle, _name) => pointer(0),
+  memcpy: (d, s, n) => { mem().copyWithin(index(d), index(s), index(s) + index(n)); return d; },
+  memmove: (d, s, n) => { mem().copyWithin(index(d), index(s), index(s) + index(n)); return d; },
+  memset: (d, c, n) => { mem().fill(Number(c) & 255, index(d), index(d) + index(n)); return d; },
   memcmp: (a, b, n) => {
     const m = mem();
-    for (let i = 0; i < Number(n); i++) { const x = m[Number(a) + i], y = m[Number(b) + i]; if (x !== y) return x - y; }
+    for (let i = 0; i < Number(n); i++) { const x = m[index(a) + i], y = m[index(b) + i]; if (x !== y) return x - y; }
     return 0;
   },
   strlen,
@@ -144,10 +159,12 @@ if (missing.length) {
   process.exit(2);
 }
 instance = new WebAssembly.Instance(module, { env: known });
+const { wide, pointerBytes, pointer, index, storePointer, malloc, free, realloc, calloc,
+        posix_memalign } = allocator(instance.exports);
 for (const lib of clibs) {
   // a program with no function pointers has no table: give the library its own
   const table = instance.exports.__indirect_function_table
-    ?? new WebAssembly.Table({ element: 'anyfunc', initial: 1n, address: 'i64' });
+    ?? new WebAssembly.Table({ element: 'anyfunc', initial: pointer(1), address: wide ? 'i64' : 'i32' });
   const env = { memory: instance.exports.memory, __indirect_function_table: table };
   for (const i of WebAssembly.Module.imports(lib)) {
     if (i.module === 'env' && i.kind === 'function') env[i.name] = known[i.name] ?? instance.exports[i.name];
@@ -160,19 +177,27 @@ if (typeof instance.exports.main !== 'function') { console.error('module has no 
 let mainArgs = [];
 if (instance.exports.main.length === 2) {
   const all = [path, ...args];
-  const argv = malloc(BigInt(8 * (all.length + 1)));
+  const argv = malloc(pointerBytes * (all.length + 1));
   all.forEach((a, i) => {
     const bytes = Buffer.from(a + '\0');
     const p = malloc(BigInt(bytes.length));
-    mem().set(bytes, Number(p));
-    dv().setBigUint64(Number(argv) + 8 * i, p, true);
+    mem().set(bytes, index(p));
+    storePointer(index(argv) + pointerBytes * i, p);
   });
-  dv().setBigUint64(Number(argv) + 8 * all.length, 0n, true);
+  storePointer(index(argv) + pointerBytes * all.length, 0);
   mainArgs = [all.length, argv];
 }
 try {
   process.exitCode = Number(BigInt.asUintN(8, BigInt(instance.exports.main(...mainArgs))));
 } catch (e) {
-  if (e instanceof ExitSignal) process.exitCode = e.code;
+  if (e instanceof ExitSignal) {
+    process.exitCode = e.code & 255;
+    if (e.immediate) exitHandlers.length = 0;
+  }
   else throw e;
 }
+while (exitHandlers.length) {
+  const handler = instance.exports.__indirect_function_table.get(exitHandlers.pop());
+  handler();
+}
+for (const fd of opened) fs.closeSync(fd);

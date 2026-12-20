@@ -95,6 +95,22 @@ for lane in native native-quick; do
     || { echo "corpus $lane FAILED"; exit 1; }
 done
 
+# No optimizer, assembler or linker can be found. Generating this module
+# is part of the native-only build even on a host without a Wasm runtime.
+echo "=== DIRECT WASM: stage2 builds wasm32 without external tools ==="
+PATH=/nonexistent LLVM_CONFIG=/nonexistent "$S2" build tests/wasm/wasm32.coil \
+  --backend wasm -O2 --print-backend -o "$RUN_DIR/direct.wasm" \
+  || { echo "direct Wasm emission FAILED"; exit 1; }
+[ -s "$RUN_DIR/direct.wasm" ] || { echo "no direct module written"; exit 1; }
+if command -v wasm-tools >/dev/null && command -v node >/dev/null; then
+  wasm-tools validate "$RUN_DIR/direct.wasm" && \
+    node tests/wasm/run.mjs "$RUN_DIR/direct.wasm" arraylist_record=6 dyn_aggregate_return=42 \
+      externref_roundtrip=7 use_stack=5 aliased=42 aliased_too=42 wide_arith=-5961364165845032648 \
+      niche_layout=8107 thread_local=43 tail_calls=500 || exit 1
+else
+  echo "  emission only. Run FAST with wasm-tools and Node for runtime validation."
+fi
+
 echo "=== REFUSAL: a build through LLVM says the compiler links none ==="
 printf '(defn main [] (-> i64) 0)\n' > "$RUN_DIR/llvm.coil"
 refusal=$("$S2" build "$RUN_DIR/llvm.coil" --backend llvm -o "$RUN_DIR/llvm" 2>&1)

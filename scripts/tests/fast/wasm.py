@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -166,10 +167,16 @@ class Module:
         return None
 
 
-def wasm32_program(coil: str, work: Path) -> None:
-    module = work / "wasm32.wasm"
-    run([coil, "build", WASM / "wasm32.coil", "--target", "wasm32-unknown-unknown", "-o", module, "--quiet"],
-        "build wasm32.coil")
+def wasm32_program(coil: str, work: Path, backend: str = "", level: int = 0) -> None:
+    module = work / f"wasm32-{backend}-{level}.wasm"
+    command = [coil, "build", WASM / "wasm32.coil", "--target", "wasm32-unknown-unknown",
+               "-o", module, "--print-backend", "--quiet", f"-O{level}"]
+    if backend:
+        command.extend(["--backend", backend])
+    built = run(command, "build wasm32.coil")
+    expected = "llvm" if backend == "llvm" else "wasm"
+    if f"backend {expected} target wasm32-unknown-unknown" not in built.stdout + built.stderr:
+        raise Failed(f"backend not reported for {command}: {built.stdout}{built.stderr}")
     run(["wasm-tools", "validate", module], "validate wasm32.wasm")
     binary = Module(module.read_bytes())
     if "__stack_pointer" not in binary.exports:
@@ -181,7 +188,32 @@ def wasm32_program(coil: str, work: Path) -> None:
     ran = run(["node", WASM / "run.mjs", module, *EXPECTED_EXPORTS], "run wasm32.wasm", expect_ok=False)
     if ran.returncode != 0:
         raise Failed(f"wasm32.wasm exports returned the wrong values:\n{ran.stdout}{ran.stderr[-3000:]}")
-    print("ok   wasm32: layout, dyn returns, externref, shadow stack, aliased import, 32-bit size_t, thread-local storage")
+    print(f"ok   wasm32 {expected} O{level}: layout, dyn returns, externref, shadow stack, aliased import, 32-bit size_t, thread-local storage")
+
+
+def comparisons(coil: str, work: Path) -> None:
+    wasm32_program(coil, work, "auto", 2)
+    wasm32_program(coil, work, "llvm", 2)
+    source = work / "selection.coil"
+    source.write_text("(module selection) (defn main [] (-> i64) 17)\n")
+    for requested, expected in [("auto", "native"), ("llvm", "llvm")]:
+        if requested == "auto" and (sys.platform, platform.machine().lower()) not in {
+            ("linux", "x86_64"), ("darwin", "arm64")
+        }:
+            expected = "llvm"
+        exe = work / requested
+        built = run([coil, "build", source, "--print-backend", "--backend", requested, "-o", exe], "host selection")
+        if f"backend {expected} target " not in built.stdout + built.stderr or run([exe], requested, False).returncode != 17:
+            raise Failed(f"wrong {requested} host selection or result: {built.stdout}{built.stderr}")
+    cross = work / "selection.o"
+    target = "riscv32-unknown-none-elf"
+    built = run([coil, "build", source, "--print-backend", "--backend", "auto", "--target", target,
+                 "--emit", "obj", "-o", cross], "automatic LLVM fallback")
+    elf = cross.read_bytes()
+    if (f"backend llvm target {target}" not in built.stdout + built.stderr
+            or elf[:5] != b"\x7fELF\x01" or int.from_bytes(elf[18:20], "little") != 243):
+        raise Failed(f"expected LLVM and a RISC-V32 ELF object: {built.stdout}{built.stderr}")
+    print("ok   backend selection, native and LLVM host execution, automatic RISC-V LLVM object")
 
 
 def wasm32_safety(coil: str, work: Path) -> None:
@@ -244,7 +276,7 @@ def main() -> int:
     if missing:
         print(f"FAIL wasm needs {' and '.join(missing)} on PATH (brew install node wasm-tools)")
         return 1
-    checks = [wasm32_program] if args.quick else [wasm32_program, wasm32_safety, wasm64_errno, externref_misuse]
+    checks = [wasm32_program] if args.quick else [wasm32_program, comparisons, wasm32_safety, wasm64_errno, externref_misuse]
     failures = 0
     with tempfile.TemporaryDirectory(prefix="coil-wasm-", dir=os.environ.get("COIL_TEST_SCRATCH")) as raw:
         for check in checks:

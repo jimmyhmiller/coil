@@ -1,0 +1,133 @@
+// Translate Coil's symbols and the facts known about C calls. Stogir owns
+// validation, ABI encoding, selection, control flow, data and object layout.
+use rewrite.lower *;
+use rewrite.model *;
+use rewrite.load (Compiler);
+use rewrite.target as targets;
+use native-backend.output-target as target;
+use native-backend.module as output;
+use native-backend.wasm as binary;
+use native-backend.view as view;
+use native.cir as cir;
+use native.cir-ops as cop;
+use native-backend.cir.ops as ops;
+
+fn settings(triple: Text, features: Text, stack: i64) -> Ptr[val target::Options] {
+  let opts = loom::raw(target::options(triple));
+  opts.backend = "wasm";
+  opts.features = features;
+  opts.single_thread = not target::enabled?(features, "atomics", false);
+  opts.stack_size = if stack == 0 { targets::wasm_stack_bytes() } else { stack };
+  opts.export_table = true;
+  opts
+}
+
+fn target_mistake(triple: Text, features: Text, stack: i64) -> Text {
+  target::diagnose(loom::heap(), loom::deref(settings(triple, features, stack)))
+}
+
+fn binding(u: Unit, id: i64, public: bool) -> i64 {
+  match u.binding.find(id) { Some(b) => b, None => if public { output::GLOBAL } else { output::LOCAL } }
+}
+
+fn define_function(m: Ptr[val output::Module], u: Unit, l: Lowered) -> Result[bool] {
+  if l.machine != "" or loom::some?(l.trampoline) {
+    reject "WebAssembly cannot execute machine code or a pinned trampoline for {l.name}" at l.at;
+  }
+  let s = output::define!(m, l.symbol, l.body, binding(u, l.symbol, true));
+  s.section = l.section;
+  output::function_abi!(s, l.result_flags, "C");
+  for ty in l.results { output::result!(s, ty); }
+  Ok(true)
+}
+
+fn calls(m: Ptr[val output::Module], l: Lowered) {
+  let s = output::symbol(m, l.symbol);
+  let f = l.body;
+  for v in 0..view::value_count(f) {
+    let op = view::op(f, v);
+    if op != ops::CALL and op != ops::TAILCALL { continue; }
+    let site = output::call_site!(m, s, v);
+    // The frontend marks calls in return position before frame analysis.
+    site.tail_hint = true;
+    match l.c_results.find(v) { Some(flags) => { site.result_flags = flags; }, None => {} }
+    match l.conventions.find(v) { Some(cc) => { site.variadic = cc.variadic; }, None => {} }
+    let id = view::imm(f, v);
+    if id >= 0 and output::symbol(m, id).kind == output::UNDEFINED {
+      output::declare_call!(m, s, v);
+    }
+  }
+}
+
+// C code can also take the address of memcpy, memmove and memset.
+// A real definition in the program wins over each weak runtime body.
+fn memory_routine(m: Ptr[val output::Module], u: Unit, id: i64, action: Text) -> cir::Func {
+  let f = loom::raw(`cir/Func::new`());
+  cir::set_block!(f, cir::new_block!(f));
+  let op = match action { "fill" => cop::OP_MEMSETV, "move" => cop::OP_MEMMOVEV, _ => cop::OP_MEMCPYV };
+  let address = cir::AF_ADDRESS as u32;
+  let dst = cir::arg_flagged!(f, cop::T_I64, false, address);
+  let from = cir::arg_flagged!(f, cop::T_I64, false, if action == "fill" { param_flags(TInt(32, true)) } else { address });
+  let count = cir::arg_flagged!(f, cop::T_I64, false, param_flags(TInt(8 * targets::pointer_bytes(u.arch), true)));
+  cir::op3!(f, op, cop::T_VOID, dst, from, count, 0, 0);
+  cir::ret1!(f, dst);
+  cir::finish!(f);
+  let s = output::define!(m, id, f, output::WEAK);
+  output::function_abi!(s, cir::AF_ADDRESS as i64, "C");
+  output::result!(s, cop::T_I64);
+  f
+}
+
+fn generate(c: Compiler, u: Unit, level: i64, features: Text, stack: i64, object: bool) -> Result[Slice[u8]] {
+  let opts = settings(u.triple, features, stack);
+  opts.output = if object { "object" } else { "wasm" };
+  opts.level = level;
+  let chosen = match binary::resolve(loom::heap(), loom::deref(opts)) {
+    Ok(t) => t, Err(reason) => reject reason at loom::null_syntax()
+  };
+  if len(u.ir_functions) != 0 {
+    reject "direct Wasm requires CIR for every function. Use --backend llvm for raw LLVM IR" at loom::null_syntax();
+  }
+  let m = output::new(loom::heap(), chosen);
+  for name in u.names { output::reserve!(m, name); }
+  for l in u.funcs { try define_function(m, u, l); }
+  for a in u.aliases { output::alias!(m, a.symbol, a.target, binding(u, a.symbol, true)); }
+  for d in u.data {
+    if d.thread_local and target::enabled?(features, "atomics", false) {
+      reject "alloc-thread-local requires unshared WebAssembly memory" at loom::null_syntax();
+    }
+    let s = output::define_data!(m, d.symbol, d.bytes as Slice[u8], d.align, d.writable, binding(u, d.symbol, d.exported));
+    for i in 0..len(d.pointers) { output::reference!(s, d.pointers[i], d.pointees[i], 0); }
+  }
+  let runtime = List[cir::Func]();
+  for id in 0..len(u.names) {
+    if output::symbol(m, id).kind != output::UNDEFINED { continue; }
+    match targets::wasm_memory_op(u.names[id]) {
+      Some(action) => { runtime.push(memory_routine(m, u, id, action)); continue; }
+      None => {}
+    }
+    match u.addressed.find(id) {
+      Some(func) => {
+        let f = prototype(u, c, func);
+        let s = output::external!(m, id, output::FUNCTION);
+        output::parameters!(s, f);
+        output::function_abi!(s, if coil_callee?(func) { coil_result_flags(func.result) } else { c_result_flags(u, func.result) }, "C");
+        for ty in result_cir_types(u, func.result) { output::result!(s, ty); }
+        if func.variadic { output::variadic!(s); }
+        cir::func_free!(f);
+        loom::unbox!(f);
+      }
+      None => {}
+    }
+  }
+  for l in u.funcs { calls(m, l); }
+  for id in 0..len(u.names) {
+    if output::symbol(m, id).kind == output::UNDEFINED { output::external!(m, id, output::DATA); }
+  }
+  let generated = binary::compile(m);
+  for f in runtime { cir::func_free!(f); loom::unbox!(f); }
+  match generated {
+    Ok(bytes) => Ok(bytes),
+    Err(reason) => reject reason at loom::null_syntax(),
+  }
+}
