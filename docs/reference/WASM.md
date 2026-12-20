@@ -181,6 +181,14 @@ records, vectors or 128-bit values from JavaScript.
 | `long long` | i64 | i64 |
 | `float`, `double` | f32, f64 | f32, f64 |
 
+A function taking or returning a fixed-width `i8`, `u8`, `i16` or `u16`
+uses a physical `i32`. At a JavaScript boundary, Coil reads the low bits
+of that value and sends sign-extended or zero-extended results according
+to the declared type. A C boolean result uses bit zero. Return `0` or
+`1` for that result from a host function. A required tail call transfers
+the return ABI directly to the callee, so hosts must also extend narrow
+results according to their signature.
+
 A C variadic function receives one additional pointer after its fixed
 parameters. It points to a buffer of naturally aligned arguments with C
 default promotions. A narrow integer occupies four bytes and a `float`
