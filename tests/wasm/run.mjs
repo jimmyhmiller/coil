@@ -3,6 +3,7 @@
 // The host supplies a bump allocator, write, memcmp, strlen, atexit, the stack
 // protector's failure, and the imports tests/wasm/wasm32.coil declares.
 import fs from "node:fs";
+import assert from "node:assert/strict";
 
 const [file, ...checks] = process.argv.slice(2);
 let instance;
@@ -63,6 +64,11 @@ const env = {
   // Exit handlers run when the program is done, most recent first, as C runs them.
   atexit: (handler) => { exitHandlers.push(handler); return 0; },
   js_get: () => ({ tag: 7 }),
+  js_bit: x => x,
+  js_byte(x) {
+    assert.equal(x, x << 24 >> 24, "outgoing byte must be signed");
+    return (x & 255) | 0x13570000;
+  },
   js_use: (reference) => reference.tag,
   sink: (pointer) => { sunk = Number(pointer); },
   "host.function$1": (n) => n + 1n,
@@ -70,6 +76,11 @@ const env = {
 
 ({ instance } = await WebAssembly.instantiate(fs.readFileSync(file), { env }));
 if (instance.exports.__heap_base) heapTop = Number(instance.exports.__heap_base.value);
+
+for (const x of [0, 1, 2, -1, -2, 128, 255, 256, 0x1234017f, -0x76543211]) {
+  assert.equal(instance.exports.forward_byte(x), x << 24 >> 24, "forwarded byte");
+  assert.equal(instance.exports.receive_bit(x), x & 1 ? 17n : -23n, "imported bool");
+}
 
 let failed = 0;
 // A reference select hands back the very reference it chose, null and undefined included.
