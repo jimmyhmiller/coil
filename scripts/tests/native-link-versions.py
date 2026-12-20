@@ -78,6 +78,16 @@ with tempfile.TemporaryDirectory(prefix='native-link-versions-') as temporary:
            for backend in BACKENDS}
     assert set(env.values()) == {('1', '13.1', sdk)}, env
 
+    # /usr/bin/ld obeys DEVELOPER_DIR. The standalone Command Line
+    # Tools put SDKs directly below it, unlike the full Xcode layout.
+    tools = Path('/Library/Developer/CommandLineTools')
+    settings_file = tools / 'SDKs/MacOSX.sdk/SDKSettings.json'
+    if settings_file.is_file():
+        selected = link(source, temporary / 'command-line-tools', 'native',
+                        DEVELOPER_DIR=str(tools), SDKROOT='')
+        expected = json.loads(settings_file.read_text())['Version']
+        assert selected[2] == expected, f'wrong SDK for {tools}: {selected[2]} vs {expected}'
+
     # An SDK newer than the running system: the driver falls back to the
     # system's version for minos, and so must the direct link. The copy shares
     # the real SDK's contents and only claims a later version.
