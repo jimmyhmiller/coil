@@ -443,8 +443,7 @@ With that, an import of `src/data/people.json`, the module
 ```
 
 - `:using` takes the definition in full (`myproj.readers.json/Json`) or as the
-  file's own imports name it: `json/Json`, or `Json` with `:use [Json]` (or, for
-  a reader of lists as well, `:read [NAME]`). It needs
+  file's own imports name it: `json/Json`, or `Json` with `:use [Json]`. It needs
   no `[readers]`, and stands before one that says otherwise. With no `Coil.toml`,
   a file's name starts at the program's own directory: `data/people.json` is
   `data.people.json`.
@@ -472,9 +471,8 @@ With that, an import of `src/data/people.json`, the module
   and nothing registers it: `[readers]` names it as `MODULE/NAME`. A struct with
   no fields names its one value, which the compiler makes (`Json` is
   `(Json)`); a reader whose value carries something, such as its options, is
-  named by a value of it: `(const strict (Toml :strict true))`. A name the module
-  gives a reader with `defreader`, or a `(language NAME …)`, names that reader. A module may
-  define several, and one may be another module's: `(const reader json/reader)`.
+  named by a value of it: `(const strict (Toml :strict true))`. A
+  `(lang/language NAME …)` defines one named NAME. A module may define several, and one may be another module's: `(const reader json/reader)`.
   Naming anything else (a function, a type with fields, nothing) is an error
   that says so.
 - Reading a file, a reader is given an `Input` of the whole text: its `path`,
@@ -590,17 +588,17 @@ said where it stops, as the grammar's labels name what was expected:
 
 ## Another language inside a Coil file
 
-A reader can also read one list of a Coil file. Import its module with `:read`,
-naming the list heads it reads, and from that import on each list with one of
-those heads is the reader's text, not Coil:
+A reader can also read one list of a Coil file. Import its module, and each list
+headed by one of its readers, as the import names it, is the reader's text, not
+Coil:
 
 ```text
 (module myapp.users)
-(import "myapp.sql" :read [sql])
+(import "myapp.sql" :as sql)
 
 (defn active [(db Db)] (-> Rows)
-  (sql select name, email from users  -- a ) in a comment is the reader's
-       where note <> ')' and id = ~(db/current-id db)))
+  (sql/query select name, email from users  -- a ) in a comment is the reader's
+             where note <> ')' and id = ~(db/current-id db)))
 ```
 
 The reader is given the file's text and the end of the head. It reads as much
@@ -609,8 +607,9 @@ where it stopped. The list's `)` must follow, after any space and Coil
 comments. Nothing in between is tokenized as Coil, so `;`, `,`, `'` and
 unbalanced brackets mean what the reader says they mean.
 
-A reader of a list is a reader as a file's is, a value of a type that
-implements `coil.readers/Reader`, registered under a head with `defreader`:
+A reader of a list is a reader as a file's is: a type that implements
+`coil.readers/Reader`, or a `const` or `def` of one, that the module exports
+(when it has an export list). Nothing registers it:
 
 ```text
 (module myapp.sql)
@@ -624,56 +623,61 @@ implements `coil.readers/Reader`, registered under a head with `defreader`:
     …
     (Read::Done :form `(run-query ~text) :end stop)))
 
-(readers/defreader sql (Sql))
+(const query (Sql))
 ```
 
+- A head is asked of as the file is read, from the import on: `sql/query` is a
+  reader when `query` is one of `myapp.sql`'s. A name of it that is no reader, a
+  function or a macro, is Coil as ever, and so is any head before the import.
+  A module none of whose imports leads to `coil.readers` defines no reader, and
+  is not loaded to be asked.
 - `Read::Done :form F :end E`: the list reads as F, and its text ends at byte
   E. `Read::Failed :lo L :hi H :message M`: an error at bytes L..H of the file.
 - `(readers/coil-form input at)` reads the Coil form written at byte `at`, for
   a guest syntax with holes back into Coil (`~(db/current-id db)` above). It
   answers `(Some (CoilForm :form F :end E))`, or None when only space and
-  comments follow. A list in it that a `:read` import names is read by its
-  reader too.
+  comments follow. A list in it headed by a reader is read by that reader too.
 - Names a reader's template writes resolve in the reader's module, so its
   output may call helpers the importing file never imports. Names read with
   `coil-form` are the file's own.
 - What the reader made is reported at the list. What it read with `coil-form`
   is reported where it is in the file.
-- `defreader HEAD READER` declares `(reader-form HEAD reader-of-HEAD)` and the
-  function the compiler calls. A module may register several heads. The reader
-  can be given a whole file too, by `:using MODULE/HEAD`: `(readers/whole-file?
-  input)` says which it has.
+- The reader can be given a whole file too, by `:using MODULE/NAME`:
+  `(readers/whole-file? input)` says which it has.
 - `Read::Noted :form F :end E :note N` is `Done` and leaves N, a form, for the
   same module's readers of the lists after it in the file: `(readers/notes input)`
   gives a reader the notes before it, in order.
-- `Read::As :head H :at B` leaves the list to the file's reader of H, whose text
-  starts at byte B. `(readers/reads? input H)` says whether the file has one.
+- `Read::Defines :form F :end E :note N :head H` is `Noted`, and makes the lists
+  after it in the file headed H, unqualified, this reader's too. F must define H
+  as a reader, so that other files read `(alias/H …)` with it. This is how
+  `coil.language` defines a language where it is used (below).
 - `(readers/coil-between input lo hi)` reads bytes LO..HI as one Coil form, as
   though nothing followed them.
-- Importing `:read [HEAD]` from a module that has no reader of HEAD is an
-  error, as is one from a module that is itself still being read (a file cannot
-  use a reader it defines), and so is a list that its reader reads to the end of the file.
-  Before its import, a head is ordinary Coil.
-- `coil fmt` and `coil balance` cannot read such a list themselves. They run
-  `coil dev dump read FILE`, which reads the file with the project's readers and
-  ends with a `(nested@SOURCE:LO:HI)` line for each list. They keep those
-  bytes exactly as written, and lay out or repair the Coil around them. Run them
-  inside the project, where its readers are found. `balance` will not repair a
-  file whose reader cannot read one of its lists, because those brackets are the
-  reader's.
+- A reader cannot read a list of a file its module is loaded through: its own
+  module's, or one its module imports. Such a list is an error that says so, as
+  is one that its reader reads to the end of the file.
+- `coil fmt` and `coil balance` cannot read such a list themselves. For a file
+  that imports a module which can define readers, they run `coil dev dump read
+  FILE`, which reads the file with its readers and ends with a
+  `(nested@SOURCE:LO:HI)` line for each list. They keep those bytes exactly as
+  written, and lay out or repair the Coil around them. Run them inside the
+  project, where its modules are found. `balance` will not repair a file whose
+  reader cannot read one of its lists, because those brackets are the reader's.
 - `coil lint --fix` leaves such a file as its fixes wrote it, without laying
   it out.
 
 ## A language defined where it is used
 
-`coil.language` has readers of two lists: `(language NAME GRAMMAR)` defines a
-language, and `(using NAME TEXT)`, anywhere after it in the file, is text in it:
+`coil.language`'s reader `language` reads `(lang/language NAME GRAMMAR)` as a
+language, and `(NAME TEXT)`, anywhere after it in the file, is text in it:
 
 ```coil
 (module demo.main)
-(import "coil.language" :read [language using])
+(import "coil.language" :as lang)
 
-(language calc
+(export calc main)
+
+(lang/language calc
   syntax start Sum;
   space Space;
 
@@ -688,7 +692,7 @@ language, and `(using NAME TEXT)`, anywhere after it in the file, is text in it:
 
 (defn main [] (-> i64)
   (let [x 10]
-    (println "{}" (using calc x + 2 * (3 + 4))))  ; (plus x (times 2 (plus 3 4)))
+    (println "{}" (calc x + 2 * (3 + 4))))  ; (plus x (times 2 (plus 3 4)))
   0)
 ```
 
@@ -704,35 +708,34 @@ list reads as:
   file, which may be a local variable.
 - What the start rule captures must be one form (a whole file's, below, may be many).
 - The grammar says where the text ends: `)` must follow what the start rule
-  matched. A grammar for `using` does not end with `!.`, as a file's does.
+  matched. A grammar for a list does not end with `!.`, as a file's does.
 - A mistake in the grammar is reported where it is written, used or not, and one
   in the text, or in a name or number of it, where it is in the text.
 
-Another file imports the language as the reader it is, and uses it the same way:
+`calc` is a definition of the module, a reader as any other, so another file
+imports the module and uses it as it would any reader:
 
 ```text
 (module demo.other)
-(import "coil.language" :read [using])
-(import "demo.main" :read [calc])
+(import "demo.main" :as m)
 
 (defn f [(y i64)] (-> i64)
-  (using calc y * 2))
+  (m/calc y * 2))
 ```
 
 - A tag there is still the function or macro of the module that defined the
   language, which need not export it, and `$(…)` is a name of the file it is in.
-- `(calc y * 2)` says the same, as with any head a `:read` import names, and
-  `using` takes any such head. In the file that defines `calc`, only `using` does.
-- `(language …)` is a top-level form.
+- `(lang/language …)` is a top-level form, and its name is a definition: the
+  module may have nothing else of that name.
 
 A whole file can be in the language too. An import reads one with `:using`, or
 `[readers]` names the language for a suffix (`".conf" = "demo.conf/conf"`):
 
 ```text
 (module demo.conf)
-(import "coil.language" :read [language])
+(import "coil.language" :as lang)
 
-(language conf
+(lang/language conf
   syntax start File;
 
   File  = Space (@setting($([a-z]+) Blank '=' Blank @text([^\n]*)) Space)*;
