@@ -14,6 +14,8 @@ after `python3 scripts/dev.py build candidate` (they use
   `profile`, time by function.
 - `bisect.sh 'COMMAND'` — which function a trial (`DECLARATIVE_TRIAL`) goes
   wrong in, by halving how many functions it is on for.
+- `random-programs.py COMPILER` — random Coil programs (loops, sums over arrays,
+  matches against searches), each the same from the optimizer, from `-O0` and from LLVM.
 - `debugger.sh [stops]` — what lldb shows in the corpus built with `-g` by the
   backend against LLVM's `-O0 -g` build (`debugger-trace.py` takes one trace).
 - `disasm.py [a64|x64]` — disassemble the `code:` line a fuzzer seed prints.

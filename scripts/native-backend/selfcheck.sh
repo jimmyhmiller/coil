@@ -5,8 +5,9 @@
 set -uo pipefail
 tree=$(cd "$(dirname $0)/../.." && pwd)
 cd "$tree"
-flags=($(scripts/compiler/llvm-link-flags.sh dynamic))
-build/bin/coil-candidate build src/compiler/main.coil --backend native -O2 --release -o build/bin/coil-self $flags >/dev/null 2>&1 || { echo "selfcheck: the compiler did not build"; exit 1; }
-build/bin/coil-candidate emit-obj src/compiler/main.coil --backend native -O2 --no-debug -o build/self1.o >/dev/null 2>&1
-build/bin/coil-self emit-obj src/compiler/main.coil --backend native -O2 --no-debug -o build/self2.o >/dev/null 2>&1 || { echo "selfcheck: the compiler built by the backend failed to compile"; exit 1; }
-cmp -s build/self1.o build/self2.o && echo "selfcheck: the compiler built by the backend rebuilds itself to the same object" || { echo "selfcheck: the objects differ"; exit 1; }
+# The compiler is the package src/compiler; what it writes is named from here.
+cd src/compiler
+$tree/build/bin/coil-candidate build --backend native -O2 --release -o $tree/build/bin/coil-self >/dev/null 2>&1 || { echo "selfcheck: the compiler did not build"; exit 1; }
+$tree/build/bin/coil-candidate emit-obj . --backend native -O2 --no-debug -o $tree/build/self1.o >/dev/null 2>&1
+$tree/build/bin/coil-self emit-obj . --backend native -O2 --no-debug -o $tree/build/self2.o >/dev/null 2>&1 || { echo "selfcheck: the compiler built by the backend failed to compile"; exit 1; }
+cmp -s $tree/build/self1.o $tree/build/self2.o && echo "selfcheck: the compiler built by the backend rebuilds itself to the same object" || { echo "selfcheck: the objects differ"; exit 1; }

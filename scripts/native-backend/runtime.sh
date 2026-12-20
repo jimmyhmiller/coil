@@ -14,8 +14,8 @@ least() { awk 'NR==1||$1<r{r=$1} NR==1||$2<i{i=$2} NR==1||$3<c{c=$3} END{print r
 if [[ "${1:-}" != profile-only ]]; then
   : > build/runtime-ours.txt; : > build/runtime-llvm.txt
   for run in $(seq 1 ${RUNS:-4}); do
-    one build/bin/coil-self check src/compiler/main.coil >> build/runtime-ours.txt
-    one build/bin/coil-candidate check src/compiler/main.coil >> build/runtime-llvm.txt
+    one build/bin/coil-self check src/compiler >> build/runtime-ours.txt
+    one build/bin/coil-candidate check src/compiler >> build/runtime-llvm.txt
   done
   least build/runtime-ours.txt | awk '{printf "native backend: %.2f s  %.1f G instructions  %.1f G cycles\n", $1, $2, $3}'
   least build/runtime-llvm.txt | awk '{printf "llvm:        %.2f s  %.1f G instructions  %.1f G cycles\n", $1, $2, $3}'
@@ -25,7 +25,7 @@ size build/bin/coil-self build/bin/coil-candidate | awk 'NR>1{print "text", $1, 
 if [[ "${1:-}" == profile* ]]; then
   out=$tree/build/runtime-profile; mkdir -p $out
   for which in coil-self coil-candidate; do
-    build/bin/$which check src/compiler/main.coil >/dev/null 2>&1 &
+    build/bin/$which check src/compiler >/dev/null 2>&1 &
     pid=$!
     sleep 0.3
     sample $pid 60 1 -file $out/$which.sample >/dev/null 2>&1
