@@ -289,10 +289,36 @@ def standalone(coil: str, work: Path) -> None:
         absent = run(["node", host, module, "abc"], "unknown import", False)
         if absent.returncode != 2 or "env.via_c" not in absent.stderr:
             raise Failed(f"missing host import diagnostic: {absent.stderr}")
-        test = run(["node", host, "--c-lib", side, module, "abc"], f"standalone host wasm{width}")
+        data = work / "file.txt"
+        data.write_bytes(b"abcdef")
+        test = run(["node", host, "--file", data, "--c-lib", side, module, "abc", data], f"standalone host wasm{width}")
         if test.stdout != "atexit\n":
             raise Failed(f"unexpected atexit output: {test.stdout}")
-    print("ok   wasm32/64 standalone host, math, allocation, symbol lookup, C library and callbacks")
+        if data.read_bytes() != b"abXYef!":
+            raise Failed("incorrect file position or append")
+    print("ok   wasm32/64 standalone host, math, allocation, file I/O, symbol lookup, C library and callbacks")
+
+
+def json_client(coil: str, work: Path) -> None:
+    """Exercise the real parser, allocator, argv, files and formatted output."""
+    source = ROOT / "src/benchmarks/json_tape.coil"
+    fixture = work / "parser-input.json"
+    # Nine tokens per record, plus the array itself. Cross a Wasm page.
+    record = '{"name":"π","values":[null,12,"hey",{}]}'
+    fixture.write_text("[" + ",".join([record] * 1800) + "]", encoding="utf-8")
+    expected = f"{(1800 * 9 + 1) * 3}\n"
+    host = ROOT / "src/tooling/wasm-host/run-standalone.mjs"
+    for width in (32, 64):
+        for backend in ("wasm", "llvm"):
+            module = work / f"json{width}-{backend}.wasm"
+            label = f"JSON client wasm{width} via {backend}"
+            run([coil, "build", source, "-O2", "--backend", backend,
+                 "--target", f"wasm{width}-unknown-unknown", "-o", module], label)
+            run(["wasm-tools", "validate", module], label)
+            actual = run(["node", host, "--file", fixture, module, fixture, "3"], label)
+            if actual.stdout != expected:
+                raise Failed(f"{label} expected {expected!r}, got {actual.stdout!r}")
+    print("ok   JSON tape benchmark, 1,800 records, wasm32/64 direct and LLVM")
 
 
 def c_abi(coil: str, work: Path) -> None:
@@ -411,7 +437,10 @@ def main() -> int:
     if missing:
         print(f"FAIL wasm needs {' and '.join(missing)} on PATH (brew install node wasm-tools)")
         return 1
-    checks = [wasm32_program] if args.quick else [wasm32_program, comparisons, wasm32_safety, wasm64_errno, c_abi, standalone, irregular, units, externref_misuse]
+    checks = [wasm32_program] if args.quick else [
+        wasm32_program, comparisons, wasm32_safety, wasm64_errno, c_abi, standalone,
+        json_client, irregular, units, externref_misuse,
+    ]
     failures = 0
     with tempfile.TemporaryDirectory(prefix="coil-wasm-", dir=os.environ.get("COIL_TEST_SCRATCH")) as raw:
         for check in checks:
