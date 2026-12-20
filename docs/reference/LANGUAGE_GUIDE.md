@@ -1936,7 +1936,7 @@ v-2
 (import "coil.io" :use * :exclude [print])     ; all but these
 (import "coil.fmt" :use * :rename [[fmt fmt-to]])
 (import "myapp.geometry.units" :use [Meters] :reexport) ; importers see Meters too
-(import "myapp.sql" :read [sql])               ; (sql …) is read by myapp.sql's reader
+(import "myapp.sql" :as sql)                   ; (sql/query …) is read by its reader query
 (import "myapp.data.people.json" :using myapp.json/Json :as people) ; a file Json reads
 ```
 
@@ -1958,12 +1958,15 @@ v-2
 - Every name an `(export …)` list gives must be one the module defines (a
   definition its macros generate counts) or re-exports. A name it only imports
   is an error there: an import passes a name on only with `:reexport`.
-- `:read [HEAD …]` hands each list headed by HEAD, from the import on, to
-  the module's reader of it. That reader reads the list's text in its own
-  syntax and answers a Coil form. See "Another language inside a Coil file"
-  in PROJECTS.md (`coil guide project`). `coil.language` has two such readers,
-  `language` and `using`, to define a language in a file and use it there
-  or in the files that import it, or to read whole files (`:using`, below).
+- A list headed by a reader the module defines, as the import names it
+  (`sql/query`), is read by that reader, not as Coil: it reads the list's text in
+  its own syntax and answers a Coil form. A reader is a value whose type
+  implements `coil.readers/Reader`; the module's other names are Coil as ever.
+  See "Another language inside a Coil file" in PROJECTS.md (`coil guide
+  project`). `coil.language`'s reader `language` defines a language in a file,
+  `(lang/language calc …)`; `(calc …)` below it, and `(alias/calc …)` in the
+  files that import it, are text in that language, and it reads whole files too
+  (`:using`, below).
 - `:using READER` imports a file that is not Coil, read by READER: a value or a
   type `MODULE/NAME`, or that name as this file's imports have it (`json/Json`,
   `Json`). The module is named by the file's place: `src/data/people.json` of the
