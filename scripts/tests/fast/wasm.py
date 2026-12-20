@@ -209,6 +209,19 @@ def comparisons(coil: str, work: Path) -> None:
         built = run([coil, "build", source, "--print-backend", "--backend", requested, "-o", exe], "host selection")
         if f"backend {expected} target " not in built.stdout + built.stderr or run([exe], requested, False).returncode != 17:
             raise Failed(f"wrong {requested} host selection or result: {built.stdout}{built.stderr}")
+        if sys.platform == "linux" and platform.machine().lower() in ("x86_64", "aarch64"):
+            target = f"{platform.machine().lower()}-unknown-linux-gnu"
+            built = run([coil, "build", source, "--print-backend", "--backend", requested, "--target", target,
+                         "-o", exe], "explicit host triple")
+            if (f"backend {expected} target {target}" not in built.stdout + built.stderr
+                    or run([exe], requested, False).returncode != 17):
+                raise Failed(f"wrong explicit {target} selection or result: {built.stdout}{built.stderr}")
+    if sys.platform in ("linux", "darwin"):
+        host = "Linux" if sys.platform == "linux" else "macOS"
+        bad = run([coil, "build", source, "--target", "x86_64-pc-windows-msvc", "-o", exe],
+                  "foreign executable", expect_ok=False)
+        if bad.returncode != 1 or f"on this {host} host" not in bad.stdout + bad.stderr:
+            raise Failed(f"wrong foreign executable diagnostic: {bad.stdout}{bad.stderr}")
     cross = work / "selection.o"
     target = "riscv32-unknown-none-elf"
     built = run([coil, "build", source, "--print-backend", "--backend", "auto", "--target", target,
@@ -339,6 +352,56 @@ def c_abi(coil: str, work: Path) -> None:
     print("ok   wasm32/64 C caller and callee, records, i128, callbacks and varargs, both backends O0/O2")
 
 
+def header_abi(coil: str, work: Path) -> None:
+    """Select the C data model before cimport generates records and externs."""
+    header = work / "layout.h"
+    header.write_text("""typedef struct { long value; unsigned long tag; } CPair;
+typedef union { unsigned number; char *pointer; } CSlot;
+typedef union { struct { unsigned first, second; } parts; long long bits; } CNested;
+typedef __SIZE_TYPE__ CSize;
+long through_c(CPair pair, CSize size, int slot, int nested);
+""")
+    peer = work / "peer.c"
+    peer.write_text("""#include "layout.h"
+long through_c(CPair pair, CSize size, int slot, int nested) {
+    if (size != sizeof(CPair) || slot != sizeof(CSlot) || nested != sizeof(CNested))
+        return -1;
+    return pair.value + pair.tag + sizeof(void *);
+}
+""")
+    for target, long_bits, pointer_bits in (
+        ("wasm32", 32, 32), ("wasm64", 64, 64), ("x86_64-pc-windows-msvc", 32, 64),
+        ("riscv32-unknown-none-elf", 32, 32), ("aarch64-unknown-linux-gnu", 64, 64)
+    ):
+        bindings = run([coil, "cimport", header, "--target", target], f"cimport {target}").stdout
+        size = pointer_bits // 8
+        for expected in (f"(defstruct CPair [(value i{long_bits}) (tag u{long_bits})])",
+                         f"(defstruct CSlot :layout (Explicit) :size {size} :align {size} ",
+                         "(defstruct CNested :layout (Explicit) :size 8 :align 8 [])",
+                         f"[CPair u{pointer_bits} i32 i32] (-> i{long_bits})"):
+            if expected not in bindings:
+                raise Failed(f"{target} cimport missing {expected!r}: {bindings}")
+        if not target.startswith("wasm"):
+            continue
+        source = work / "layout.coil"
+        source.write_text(f"""(module layout)
+(import "coil.layout")
+(cimport "{header}" :use [CPair CSlot CNested through_c])
+(defn main [] (-> i64)
+  (let [p (CPair :value -17 :tag 80)]
+    (cast i64 (through_c p (cast u{pointer_bits} (sizeof CPair))
+                         (cast i32 (sizeof CSlot)) (cast i32 (sizeof CNested))))))
+""")
+        obj = work / f"peer-{target}.o"
+        run([find_clang(), f"--target={target}", "-O2", "-ffreestanding", "-c", peer, "-o", obj], "C peer")
+        for backend in ("wasm", "llvm"):
+            module = work / f"layout-{target}-{backend}.wasm"
+            run([coil, "build", source, "--target", target, "--backend", backend, "-O2",
+                 "--link-flag", obj, "-o", module], f"layout {target} {backend}")
+            check_export(module, "main", 63 + size)
+    print("ok   cimport C data models for Wasm, Windows, RV32 and AArch64, linked Wasm C calls")
+
+
 def units(coil: str, work: Path) -> None:
     helper, app = work / "helper", work / "app"
     for root in (helper, app):
@@ -374,7 +437,41 @@ def units(coil: str, work: Path) -> None:
             key = app / ".coil/units" / backend / target / "helper/unit.key"
             if not key.is_file() or f"target {target} -O2" not in key.read_text():
                 raise Failed(f"missing or incorrect prebuilt object key in {key}")
-    print("ok   Wasm build-unit, --unit, target mismatch, both widths in one prebuilt project")
+    # Resolve package defaults before loading the unit and computing pointer offsets.
+    # The dependency's own executable defaults must not leak into its consumer.
+    manifest = app / "Coil.toml"
+    package = manifest.read_text()
+    defaults = ('[build]\ntarget = "wasm32-unknown-unknown"\nbackend = "wasm"\n'
+                'wasm-features = "-tail-call"\nwasm-stack-size = 2\noptimization = 1\n')
+    manifest.write_text(package + defaults)
+    dep = helper / "Coil.toml"
+    dep.write_text(dep.read_text() + '[build]\ntarget = "wasm64"\nbackend = "llvm"\n')
+    for name, extra, backend, target, level, features in (
+            ("package", [], "wasm", "wasm32-unknown-unknown", 1, "-tail-call"),
+            ("override", ["--target", "wasm64", "-O0"], "wasm", "wasm64", 0, ""),
+            ("compare", ["--backend", "llvm", "-O2"], "llvm", "wasm32-unknown-unknown", 2, "")):
+        module = work / f"{name}.wasm"
+        built = run([coil, "build", manifest, "--release", "--print-backend", *extra, "-o", module], name)
+        if f"backend {backend} target {target}" not in built.stdout + built.stderr:
+            raise Failed(f"wrong manifest output settings: {built.stdout}{built.stderr}")
+        check_export(module, "main", 27 if target == "wasm64" else 23)
+        key = app / ".coil/units" / backend / target / "helper/unit.key"
+        if f"target {target} -O{level} features {features}\n" not in key.read_text():
+            raise Failed(f"wrong inherited settings in {key}: {key.read_text()}")
+        if name == "package":
+            run(["node", "-e", """
+const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+const e = new WebAssembly.Instance(m).exports;
+require("assert")(e.memory.buffer.byteLength >= 2**21 && e.memory.buffer.byteLength < 2**22);
+""", module], "manifest stack size")
+    for field, error in (('target = "unsupported-target"', "unsupported --target"),
+                         ('backend = "bogus"', "[build] backend"),
+                         ('backend = "wasm"\nwasm-stack-size = 0', "[build] wasm-stack-size")):
+        manifest.write_text(package + f"[build]\n{field}\n")
+        bad = run([coil, "build", app, "-o", work / "bad.wasm"], "bad manifest", expect_ok=False)
+        if bad.returncode != 1 or error not in bad.stdout + bad.stderr:
+            raise Failed(f"missing {error}: {bad.stdout}{bad.stderr}")
+    print("ok   Wasm build-unit, target mismatch, package defaults, CLI overrides and prebuilt dependencies")
 
 
 def wasm32_safety(coil: str, work: Path) -> None:
@@ -438,7 +535,7 @@ def main() -> int:
         print(f"FAIL wasm needs {' and '.join(missing)} on PATH (brew install node wasm-tools)")
         return 1
     checks = [wasm32_program] if args.quick else [
-        wasm32_program, comparisons, wasm32_safety, wasm64_errno, c_abi, standalone,
+        wasm32_program, comparisons, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone,
         json_client, irregular, units, externref_misuse,
     ]
     failures = 0

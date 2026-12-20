@@ -62,7 +62,7 @@ inputs and metaprograms as a bare `coil build`, and writes
 | `[workspace]` | `name`, `members` | A root that groups several packages (replaces `[package]`) |
 | `[project]` | `path` | Point this directory at a package or workspace in another one (the only section) |
 | `[dependencies]` | `NAME = { path … }` or `{ git … }` | Other Coil packages |
-| `[build]` | `out`, `optimization`, `target`, `debug`, `jit` | Defaults for the package executable |
+| `[build]` | `out`, `optimization`, `target`, `backend`, `wasm-features`, `wasm-stack-size`, `debug`, `jit` | Defaults for the package executable |
 | `[profile.NAME]` | `inherits`, `optimization`, `debug`, `debug-checks`, `single-module`, `align-functions`, `align-loops`, `jit`, `use` | A named build configuration (`--profile NAME`) |
 | `[run]` | `args` | Arguments `coil run` passes to the program |
 | `[artifacts.NAME]` | `kind`, `entry`, `out`, `optimization`, link keys | Extra objects and executables |
@@ -103,12 +103,30 @@ file, a directory, or a pattern in which `*` stands for any run of characters
 out = "build/app"          # the executable's path from Coil.toml, in every profile
 optimization = 2           # the -O level of a release build; an explicit -O flag wins
 target = "wasm32-unknown-unknown"
+backend = "auto"           # auto, native, llvm or wasm
+wasm-features = "-tail-call"
+wasm-stack-size = 16       # MiB
 debug = true               # DWARF in every profile, release builds included
 jit = "native"             # coil.jit without LLVM; same as --jit=native
 
 [run]
 args = ["--verbose"]
 ```
+
+The compiler chooses the target before it lays out pointers or builds
+dependencies. A prebuilt dependency inherits its consumer's target and
+backend. The command line overrides package defaults. An explicit
+`--target` different from the package's target also clears the backend and
+Wasm defaults associated with the old target. Use `--print-backend` to see
+the result. A command requesting LLVM IR or instrumentation selects LLVM
+unless you explicitly request an incompatible backend on the command line.
+
+`backend = "auto"` selects the native backend on supported native targets,
+the direct emitter on WebAssembly and LLVM elsewhere. With no backend
+setting, a release profile also uses LLVM on native targets when the compiler
+links LLVM. The `jit` setting chooses the implementation of `coil.jit`
+linked into a program independently of the output backend. See
+[WebAssembly](WASM.md) for stack, features and linking.
 
 ## Dependencies
 
