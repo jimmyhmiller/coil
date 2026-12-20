@@ -16,6 +16,9 @@ extern int posix_memalign(void **, size, size);
 extern void free(void *);
 extern size strlen(const char *);
 extern int puts(const char *), atexit(void (*)(void));
+extern int printf(const char *, ...), dprintf(int, const char *, ...);
+extern int snprintf(char *, size, const char *, ...);
+extern int vsnprintf(char *, size, const char *, __builtin_va_list);
 extern int open(const char *, int, ...), close(int);
 extern long long lseek(int, long long, int);
 extern __PTRDIFF_TYPE__ read(int, void *, size), write(int, const void *, size);
@@ -25,6 +28,14 @@ static int inc(int n) { return n + 1; }
 int times2(int n) { return n * 2; }
 int token = 17;
 static void done(void) { puts("atexit"); }
+
+static int render(char *out, size n, const char *fmt, ...) {
+    __builtin_va_list args;
+    __builtin_va_start(args, fmt);
+    int len = vsnprintf(out, n, fmt, args);
+    __builtin_va_end(args);
+    return len;
+}
 
 static word bits(double x) {
     union { double f; word u; } v = { x };
@@ -73,8 +84,16 @@ __attribute__((export_name("main"))) int entry(int argc, char **argv) {
     if (read(b, bytes, 3) != 3 || bytes[0] != 'a' || bytes[2] != 'X') return 24;
     if (close(b) || close(a) || lseek(a, 0, 0) != -1 || *__errno_location() != 9) return 25;
     int app = open(argv[2], 1 | 8);
-    if (app < 0 || lseek(app, 1, 0) != 1 || write(app, "!", 1) != 1 ||
+    if (app < 0 || lseek(app, 1, 0) != 1 || dprintf(app, "%c", '!') != 1 ||
         lseek(app, 0, 1) != 7 || close(app)) return 26;
+    char buf[6] = "abcde";
+    if (snprintf(buf, 4, "%s%zu", "x", (size)1234) != 5 ||
+        buf[0] != 'x' || buf[1] != '1' || buf[2] != '2' || buf[3] || buf[4] != 'e') return 27;
+    if (snprintf(0, 0, "%lld", -9000000000ll) != 11) return 28;
+    if (render(buf, sizeof buf, "%c%.*s", 0, 2, "wxyz") != 3 ||
+        buf[0] || buf[1] != 'w' || buf[2] != 'x' || buf[3]) return 29;
+    if (printf("%ld %s %zu %td %llu %.1f %d\n", -3L, argv[1], (size)41,
+               (__PTRDIFF_TYPE__)-13, 10000000007ull, 1.25, 17) < 0) return 30;
     return 0;
 }
 #endif

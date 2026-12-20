@@ -292,8 +292,8 @@ def standalone(coil: str, work: Path) -> None:
         data = work / "file.txt"
         data.write_bytes(b"abcdef")
         test = run(["node", host, "--file", data, "--c-lib", side, module, "abc", data], f"standalone host wasm{width}")
-        if test.stdout != "atexit\n":
-            raise Failed(f"unexpected atexit output: {test.stdout}")
+        if test.stdout != "-3 abc 41 -13 10000000007 1.2 17\natexit\n":
+            raise Failed(f"unexpected printf or atexit output: {test.stdout}")
         if data.read_bytes() != b"abXYef!":
             raise Failed("incorrect file position or append")
     print("ok   wasm32/64 standalone host, math, allocation, file I/O, symbol lookup, C library and callbacks")
