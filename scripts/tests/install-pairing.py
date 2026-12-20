@@ -57,6 +57,9 @@ with tempfile.TemporaryDirectory(prefix="coil-install-pairing-") as raw:
     matched = install(source, dest)
     assert matched.returncode == 0, matched
     assert toolchain_stamp.stamp_digest(toolchain_stamp.stamp_path(dest).read_text()) == toolchain_stamp.digest()
+    lib = dest.parent.parent / "lib/coil"
+    for relative in toolchain_stamp.WASM_HOST:
+        assert (lib / "wasm" / relative).read_bytes() == (ROOT / relative).read_bytes(), relative
 
     # A build from an ancestor of the installed commit is a downgrade.
     head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True,
@@ -69,10 +72,13 @@ with tempfile.TemporaryDirectory(prefix="coil-install-pairing-") as raw:
     assert older.returncode != 0 and "refusing to downgrade" in older.stderr, older
     # So is a build that diverged from it, and one over a commit this checkout
     # has never seen: either would take away what the installed compiler has.
-    sibling = subprocess.run(["git", "-C", str(ROOT), "commit-tree", "HEAD~1^{tree}", "-p", "HEAD~2",
-                              "-m", "install-pairing: a sibling of HEAD~1"],
+    # Make a sibling of HEAD so a depth-two checkout suffices. This
+    # unreferenced test commit needs no user identity on the machine.
+    sibling = subprocess.run(["git", "-C", str(ROOT), "-c", "user.name=Coil install test",
+                              "-c", "user.email=install-test@example.invalid",
+                              "commit-tree", "HEAD^{tree}", "-p", parent,
+                              "-m", "install-pairing: a sibling of HEAD"],
                              text=True, capture_output=True, check=True).stdout.strip()
-    toolchain_stamp.stamp_path(dest).write_text(f"{toolchain_stamp.digest()}\ncommit {parent}\n")
     toolchain_stamp.stamp_path(source).write_text(f"{toolchain_stamp.digest()}\ncommit {sibling}\n")
     diverged = install(source, dest)
     assert diverged.returncode != 0 and "refusing to downgrade" in diverged.stderr, diverged
