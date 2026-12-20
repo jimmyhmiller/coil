@@ -19,6 +19,13 @@ and C argument classification. Use `--print-backend` to see the decision.
 | wasm32 and wasm64, unknown OS | direct [WebAssembly](WASM.md) | Wasm |
 | AArch64 Linux, x86-64 macOS, Apple embedded, Windows x64 or ARM64, bare RISC-V 32 and other supported triples | LLVM | Target machine's format |
 
+The frontend uses the same architecture and OS fields as Stogir before
+lowering arguments and choosing record offsets. A Win32, MinGW or Cygwin
+OS selects the Windows ABI. The vendor alone does not select Mach-O.
+For native Apple arm64, a versioned macOS or Darwin target sets the
+minimum OS in the object and in a direct link, with a floor of macOS 11.
+The x86-64 and AArch64 targets require 64-bit pointers in Coil.
+
 Both native generators and the direct Wasm generator are in every
 compiler. Force `--backend native` or `--backend wasm` to require one.
 `--backend llvm` also accepts native and Wasm targets and needs an

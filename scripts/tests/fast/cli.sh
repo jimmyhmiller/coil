@@ -2058,6 +2058,13 @@ arm64-apple-ios18.0-simulator 2 20
 aarch64-unknown-linux-gnu 2 10
 riscv32-unknown-none-elf 4 40
 x86_64-pc-windows-msvc 3 50
+amd64-pc-win32 3 50
+x86_64-w64-mingw32 3 50
+x86_64-pc-windows-linux 3 50
+aarch64-w64-mingw32 2 50
+aarch64-unknown-darwin 2 20
+aarch64-apple-linux-gnu 2 10
+riscv32-none-elf 4 40
 EOF
   expect_rc_out 0 'backend llvm target x86_64-pc-windows-msvc' "auto can write a Windows C object" \
     "$COIL" build tests/wasm/abi.coil --emit obj --target x86_64-pc-windows-msvc --backend auto --print-backend -o "$T/abi.obj"

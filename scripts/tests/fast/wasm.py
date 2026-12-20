@@ -26,6 +26,7 @@ import argparse
 import os
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -231,6 +232,43 @@ def comparisons(coil: str, work: Path) -> None:
             or elf[:5] != b"\x7fELF\x01" or int.from_bytes(elf[18:20], "little") != 243):
         raise Failed(f"expected LLVM and a RISC-V32 ELF object: {built.stdout}{built.stderr}")
     print("ok   backend selection, native and LLVM host execution, automatic RISC-V LLVM object")
+
+
+def target_models(coil: str, work: Path) -> None:
+    # Check the compiler's own embedded target machine, including triples
+    # that LLVM's command line tools normalize before creating a machine.
+    for triple, magic in (("x86_64-w64-mingw32", b"\x64\x86"),
+                          ("aarch64-w64-mingw32", b"\x64\xaa"),
+                          ("x86_64-pc-windows-linux", b"\x64\x86"),
+                          ("aarch64-apple-linux-gnu", b"\x7fELF\x02"),
+                          ("aarch64-unknown-darwin", b"\xcf\xfa\xed\xfe")):
+        out = work / "alias.o"
+        built = run([coil, "build", WASM / "abi.coil", "--emit", "obj", "--target", triple,
+                     "--backend", "auto", "--print-backend", "-o", out], triple)
+        if f"backend llvm target {triple}" not in built.stdout + built.stderr or not out.read_bytes().startswith(magic):
+            raise Failed(f"wrong ABI or generator for {triple}: {built.stdout}{built.stderr}")
+
+    for version, minimum in (("macosx13.2.5", 0x0D0205), ("darwin23.3", 0x0E0000), ("macos10.15", 0x0B0000)):
+        out = work / "apple.o"
+        triple = f"arm64-apple-{version}"
+        run([coil, "build", WASM / "abi.coil", "--emit", "obj", "--target", triple,
+             "--backend", "native", "-o", out], triple)
+        data = out.read_bytes()
+        pos = 32
+        for _ in range(int.from_bytes(data[16:20], "little")):
+            cmd, size = struct.unpack_from("<II", data, pos)
+            if cmd == 0x32:  # LC_BUILD_VERSION
+                if struct.unpack_from("<II", data, pos + 8) != (1, minimum):
+                    raise Failed(f"wrong deployment minimum for {triple}")
+                break
+            pos += size
+        else:
+            raise Failed(f"no deployment minimum for {triple}")
+    bad = run([coil, "build", WASM / "abi.coil", "--target", "arm64-apple-macosx14..0",
+               "--emit", "obj", "--backend", "native", "-o", out], "malformed version", False)
+    if bad.returncode != 1 or "invalid macOS deployment" not in bad.stderr + bad.stdout:
+        raise Failed(f"expected a deployment target error: {bad.stdout}{bad.stderr}")
+    print("ok   embedded LLVM ABI aliases, native Mach-O minimum OS and malformed versions")
 
 
 def check_export(module: Path, name: str, expected: int) -> None:
@@ -604,7 +642,7 @@ def main() -> int:
         print(f"FAIL wasm needs {' and '.join(missing)} on PATH (brew install node wasm-tools)")
         return 1
     checks = [wasm32_program] if args.quick else [
-        wasm32_program, comparisons, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone, driver,
+        wasm32_program, comparisons, target_models, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone, driver,
         json_client, recursion, irregular, units, externref_misuse,
     ]
     failures = 0
