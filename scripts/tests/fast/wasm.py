@@ -239,14 +239,27 @@ def target_models(coil: str, work: Path) -> None:
     # that LLVM's command line tools normalize before creating a machine.
     for triple, magic in (("x86_64-w64-mingw32", b"\x64\x86"),
                           ("aarch64-w64-mingw32", b"\x64\xaa"),
+                          ("aarch64-windows-gnu-coff", b"\x64\xaa"),
+                          ("x86_64-win32-gnu-coff", b"\x64\x86"),
                           ("x86_64-pc-windows-linux", b"\x64\x86"),
                           ("aarch64-apple-linux-gnu", b"\x7fELF\x02"),
+                          ("x86_64-linux-gnu-macho", b"\xcf\xfa\xed\xfe"),
                           ("aarch64-unknown-darwin", b"\xcf\xfa\xed\xfe")):
         out = work / "alias.o"
         built = run([coil, "build", WASM / "abi.coil", "--emit", "obj", "--target", triple,
                      "--backend", "auto", "--print-backend", "-o", out], triple)
         if f"backend llvm target {triple}" not in built.stdout + built.stderr or not out.read_bytes().startswith(magic):
             raise Failed(f"wrong ABI or generator for {triple}: {built.stdout}{built.stderr}")
+
+    for triple, message in (("x86_64-pc-linux-gnux32-elf", "requires 64-bit pointers"),
+                            ("x86_64-unknown-nacl", "requires 64-bit pointers"),
+                            ("aarch64-unknown-linux-gnu_ilp32", "requires 64-bit pointers"),
+                            ("x86_64-windows-linux-gnu-coff", "COFF object")):
+        out = work / "invalid.o"
+        bad = run([coil, "build", WASM / "abi.coil", "--target", triple, "--backend", "llvm",
+                   "--emit", "obj", "-o", out], triple, False)
+        if bad.returncode != 1 or message not in bad.stderr + bad.stdout or out.exists():
+            raise Failed(f"expected {message} for {triple}: {bad.stdout}{bad.stderr}")
 
     for version, minimum in (("macosx13.2.5", 0x0D0205), ("darwin23.3", 0x0E0000), ("macos10.15", 0x0B0000)):
         out = work / "apple.o"
@@ -268,7 +281,7 @@ def target_models(coil: str, work: Path) -> None:
                "--emit", "obj", "--backend", "native", "-o", out], "malformed version", False)
     if bad.returncode != 1 or "invalid macOS deployment" not in bad.stderr + bad.stdout:
         raise Failed(f"expected a deployment target error: {bad.stdout}{bad.stderr}")
-    print("ok   embedded LLVM ABI aliases, native Mach-O minimum OS and malformed versions")
+    print("ok   LLVM ABI aliases, pointer widths, formats and native Mach-O deployment versions")
 
 
 def check_export(module: Path, name: str, expected: int) -> None:
@@ -387,11 +400,12 @@ def recursion(coil: str, work: Path) -> None:
     structs = (n * (n - 1) * (2 * n - 1) // 6 + 13 * n) % 2**64
     # A slice passed by value previously forced a stack copy on every
     # iteration, even in a tail call with no observable copy address.
-    for program, level, expected in (("structcall", 0, structs), ("slicesum", 2, -5152730677547340032)):
+    slices = -5152730677547340032
+    for program, level, expected in (("structcall", 0, structs), ("slicesum", 0, slices), ("slicesum", 2, slices)):
         source = ROOT / f"src/benchmarks/{program}.coil"
         for arch in ("wasm32", "wasm64"):
             for backend in ("wasm", "llvm"):
-                module = work / f"{program}-{arch}-{backend}.wasm"
+                module = work / f"{program}-{level}-{arch}-{backend}.wasm"
                 flags = ["--wasm-features=-tail-call"] if backend == "wasm" else []
                 run([coil, "build", source, "--target", arch, "--backend", backend, *flags,
                      f"-O{level}", "-o", module], f"compile {module.name}")
@@ -400,7 +414,7 @@ def recursion(coil: str, work: Path) -> None:
                 actual = run(["node", host, module], f"execute {module.name}").stdout
                 if actual != f"{expected}\n":
                     raise Failed(f"{module.name} expected {expected!r}, got {actual!r}")
-    print("ok   O0 pointer and O2 slice tail recursion, direct without tail calls and LLVM, both widths")
+    print("ok   O0 pointer and O0/O2 slice tail recursion, direct without tail calls and LLVM, both widths")
 
 
 def c_abi(coil: str, work: Path) -> None:

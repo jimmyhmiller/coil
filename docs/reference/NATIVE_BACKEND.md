@@ -24,7 +24,11 @@ lowering arguments and choosing record offsets. A Win32, MinGW or Cygwin
 OS selects the Windows ABI. The vendor alone does not select Mach-O.
 For native Apple arm64, a versioned macOS or Darwin target sets the
 minimum OS in the object and in a direct link, with a floor of macOS 11.
-The x86-64 and AArch64 targets require 64-bit pointers in Coil.
+The x86-64 and AArch64 targets require 64-bit pointers in Coil. This
+excludes x32, NaCl and AArch64 ILP32. Object format suffixes such as
+`-coff` on `aarch64-windows-gnu-coff` preserve the OS and calling
+convention. The LLVM object writer also checks pointer size and byte
+order against the actual target machine before it optimizes the module.
 
 Both native generators and the direct Wasm generator are in every
 compiler. Force `--backend native` or `--backend wasm` to require one.

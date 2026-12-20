@@ -206,10 +206,16 @@ An oversized stack is rejected. The engine also limits its own call stack.
 Use `--wasm-features=+simd128,-tail-call` to control direct emission.
 Names are comma-separated. Unknown names are errors.
 
-The LLVM comparison route requests `+simd128,+tail-call` on both Wasm
-widths. Those features also appear on functions in the saved IR. Eligible
+The LLVM comparison route requests `+simd128,+tail-call,+bulk-memory`
+on both Wasm widths. Those features also appear on functions in the
+saved IR. The LLVM module gets Stogir's weak memory and wide integer
+routines so generated calls can link without a target libc. Eligible
 tail calls with matching signatures can thus run in constant stack
-space even at `-O0`. For engines without tail calls, select direct output
+space even at `-O0`. Both emitters can lower a recursive call that
+forwards read-only, private by-value parameters to a loop. Updates to
+multiple arguments are simultaneous. A call requiring new copies
+keeps them live until the callee returns. For engines without tail
+calls, select direct output
 with `--wasm-features=-tail-call`. The direct backend can turn self
 recursion into a loop at every level with that setting.
 
