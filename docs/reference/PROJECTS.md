@@ -621,8 +621,14 @@ implements `coil.readers/Reader`, registered under a head with `defreader`:
   is reported where it is in the file.
 - `defreader HEAD READER` declares `(reader-form HEAD reader-of-HEAD)` and the
   function the compiler calls. A module may register several heads.
+- `Read::Noted :form F :end E :note N` is `Done` and leaves N, a form, for the
+  same module's readers of the lists after it in the file: `(readers/notes input)`
+  gives a reader the notes before it, in order.
+- `(readers/coil-between input lo hi)` reads bytes LO..HI as one Coil form, as
+  though nothing followed them.
 - Importing `:read [HEAD]` from a module that has no reader of HEAD is an
-  error, and so is a list that its reader reads to the end of the file.
+  error, as is one from a module that is itself still being read (a file cannot
+  use a reader it defines), and so is a list that its reader reads to the end of the file.
   Before its import, a head is ordinary Coil.
 - `coil fmt` and `coil balance` cannot read such a list themselves. They run
   `coil dev dump read FILE`, which reads the file with the project's readers and
@@ -633,6 +639,52 @@ implements `coil.readers/Reader`, registered under a head with `defreader`:
   reader's.
 - `coil lint --fix` leaves such a file as its fixes wrote it, without laying
   it out.
+
+## A language defined where it is used
+
+`coil.language` has readers of two lists: `(language NAME GRAMMAR)` defines a
+language, and `(using NAME TEXT)`, anywhere after it in the file, is text in it:
+
+```coil
+(module demo.main)
+(import "coil.language" :read [language using])
+
+(language calc
+  syntax start Sum;
+  space Space;
+
+  Sum     = @plus(Product '+' Sum) | Product;
+  Product = @times(Atom '*' Product) | Atom;
+  Atom    = $([0-9]+ | [a-z]+) Space | '(' Sum ')';
+  Space   = [ \n]*;
+)
+
+(defn plus [(a i64) (b i64)] (-> i64) (+ a b))
+(defn times [(a i64) (b i64)] (-> i64) (* a b))
+
+(defn main [] (-> i64)
+  (let [x 10]
+    (println "{}" (using calc x + 2 * (3 + 4))))  ; (plus x (times 2 (plus 3 4)))
+  0)
+```
+
+The grammar is written as a `.syntax` file's is. What it captures is the Coil the
+list reads as:
+
+- `@tag(…)` is a call of `tag`, a function or macro of the file, given what is
+  captured inside it, in order. A macro gets it unexpanded, so a tag can become a
+  binding, a loop or a definition.
+- A tag that no capture is written inside gets its text, as a string. `'word'`
+  takes the space after it too, so write `@tag("word") Space` to leave that out.
+- `$(…)` is the text itself read as Coil: a number, a string, or a name of the
+  file, which may be a local variable.
+- What the start rule captures must be one form.
+- The grammar says where the text ends: `)` must follow what the start rule
+  matched. A grammar for `using` does not end with `!.`, as a file's does.
+- A mistake in the grammar is reported where it is written, used or not, and one
+  in the text, or in a name or number of it, where it is in the text.
+- A language is its file's own. For one that several files use, write a reader
+  (above), or give the language files of its own with `[readers]`.
 
 ## Custom manifest sections
 

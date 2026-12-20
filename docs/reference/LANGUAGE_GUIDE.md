@@ -1960,7 +1960,8 @@ v-2
 - `:read [HEAD …]` hands each list headed by HEAD, from the import on, to
   the module's reader of it. That reader reads the list's text in its own
   syntax and answers a Coil form. See "Another language inside a Coil file"
-  in PROJECTS.md (`coil guide project`).
+  in PROJECTS.md (`coil guide project`). `coil.language` has two such readers,
+  `language` and `using`, to define a language in a file and use it there.
 - An unknown name that a module you could import defines and exports gets a
   hint naming that module and the import to add, such as
   `(import "coil.prop.stateful" :use [StateMachine])`, or the alias to write it

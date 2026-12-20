@@ -11,6 +11,8 @@
 #   * a reader named by what is no reader is said so;
 #   * an error raised inside a reader names the file and the reader, and a
 #     reader that does not compile is located in the reader;
+#   * a nested reader reads a list of a Coil file, and coil.language's read a
+#     language defined in the file that uses it;
 #   * a cross build compiles its readers for the host;
 #   * text a reader generates is located where its line directives say;
 #   * readers that do not reflect on their program release its compilation, one
@@ -443,6 +445,72 @@ nested_case '(module nested.main)
 (defn f [] (-> i64) (sum 1 2))
 (import "nested.sum" :read [sum])'
 nested_expect "nested: before its import, a head is Coil" "call to undefined function 'sum'" "$(where '(sum 1')"
+
+nested_case '(module nested.main)
+(import "nested.main" :read [sum])
+(defn f [] (-> i64) 1)'
+nested_expect "nested: a file cannot be read by a reader it defines" "nested.main is still being read" "$(where '"nested.main"')"
+
+# coil.language: a language defined in a file and used below it. The text of each
+# may hold what Coil reads otherwise (`)`, an apostrophe, `;`), and a comment
+# that looks like a definition is none. A tag is a call of a function (plus) or a
+# macro (all, given its captures unexpanded), or is given its text (word), and
+# `$` is Coil: here a local variable, a number, and a name next to an operator.
+nested_case '(module nested.main)
+(import "coil.language" :read [language using])
+; the old (language calc was worse
+(language calc  # a comment with a ) and an apostrophe: it'"'"'s
+  syntax start Sum;
+  space Space;
+  Sum = @plus(Atom "+" Space Sum) | Atom;
+  Atom = $([0-9]+ | [a-z]+) Space | @word("<" @text([^>]*) ">") Space | "(" Space Sum ")" Space;
+  Space = ([ \n] | ";" [^\n]*)*;)
+(language steps
+  syntax start All;
+  All = Space @all-of(Step*);
+  Step = @go("go" Space $([0-9]+)) Space | @turn-left("left") Space;
+  Space = [ \n]*;)
+; (language calc again
+(defn plus [(a i64) (b i64)] (-> i64) (+ a b))
+(defn text [(s String)] (-> String) s)
+(defn word [(s String)] (-> i64) (len s))
+(defn all-of [& (steps Code)] (-> Code)
+  (let [(mut sum) `0] (for [s (iter steps)] (set! sum `(+ ~sum ~s))) sum))
+(defn go [(n i64)] (-> i64) n)
+(defn turn-left [(s String)] (-> i64) (len s))
+(defn main [] (-> i64)
+  (let [x 10]
+    (println "{} {}" (using calc x+(2 + 3) ; a guest comment )
+                                 + 1) (using calc x + <it'"'"'s ))>))
+    (println "{} {}" (using steps go 10 left go 20) (using steps)))
+  0)'
+out=$(cd "$WORK/nested" && "$COIL" run 2>&1); rc=$?
+[ "$rc|$out" = "0|16 17
+34 0" ] && ok "language: defined and used in one file" || bad "language: defined and used in one file" "exit $rc: $out"
+
+# language_case NAME NEEDLE AT BODY: BODY, below the language `sums`, is refused
+# with NEEDLE at AT, a text in it whose first byte is the place.
+language_case() {
+  nested_case "(module nested.main)
+(import \"coil.language\" :read [language using])
+(language sums
+  syntax start Sum;
+  Sum = @plus(Atom \"+\" Space Sum) | Atom;
+  Atom = \$([0-9]+ | [a-z]+ | \"(\") Space;
+  Space = [ \\n]*;)
+(defn plus [(a i64) (b i64)] (-> i64) (+ a b))
+$4"
+  nested_expect "language: $1" "$2" "$(where "$3")"
+}
+language_case "a syntax error is where the text goes wrong" "expected one of character in class" "* 2" '(defn f [] (-> i64) (using sums 1 + * 2))'
+language_case "what follows the text is no part of it" "expected one of character in class, '+', ')'" "2))" '(defn f [] (-> i64) (using sums 1 2))'
+language_case "a name in the text is reported there" "unbound variable 'zed'" "zed" '(defn f [] (-> i64) (using sums 1 + zed))'
+language_case "a type error in the text is reported there" "has type String but expected i64" "str)" '(defn f [(str String)] (-> i64) (using sums 1+str))'
+language_case "an undefined one is said so" "no language named sumz is defined before this" "sumz" '(defn f [] (-> i64) (using sumz 1))'
+language_case "two of one name are refused" "already has a language named sums" "sums syntax" '(language sums syntax start A; A = "a";)'
+language_case "a grammar's mistake is reported where it is, unused" "undefined rule" "Missing" '(language other syntax start A; A = Missing;)'
+language_case "its text is one form" "captures 2 forms here" "7 8" '(language two syntax start A; A = $([0-9]) " " $([0-9]);)
+(defn f [] (-> i64) (using two 7 8))'
 
 # coil fmt and coil balance keep what a nested reader reads as it is written,
 # where the compiler says it is, and lay out or repair the Coil around it.
