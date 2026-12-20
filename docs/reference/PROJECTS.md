@@ -408,14 +408,23 @@ it. See the language guide's metaprogram section for writing one.
 
 A reader turns a non-Coil file into Coil forms, so it can be imported like any
 module. It is a type that implements `coil.readers`' `Reader`, or a value of
-one, and `[readers]` names it by its definition, in full:
+one. An import names it with `:using`:
+
+```text
+(import "myproj.readers.json" :as json)
+(import "myproj.data.people.json" :using json/Json :as people)
+```
+
+or the package's `[readers]` names it for every file of a suffix, by its
+definition, in full:
 
 ```toml
 [readers]
 ".json" = "myproj.readers.json/Json"
 ```
 
-With that, `src/data/people.json` is the module `myproj.data.people.json`:
+With that, an import of `src/data/people.json`, the module
+`myproj.data.people.json`, need not say:
 
 ```text
 (module myproj.main)
@@ -433,6 +442,15 @@ With that, `src/data/people.json` is the module `myproj.data.people.json`:
     (readers/read-all input (json-forms (.text input)))))   ; one form, or (do FORM...)
 ```
 
+- `:using` takes the definition in full (`myproj.readers.json/Json`) or as the
+  file's own imports name it: `json/Json`, or `Json` with `:use [Json]`. It needs
+  no `[readers]`, and stands before one that says otherwise. With no `Coil.toml`,
+  a file's name starts at the program's own directory: `data/people.json` is
+  `data.people.json`.
+- A module has one reader. Every import of it names the same one, or, when
+  `[readers]` gives it, may name none; anything else is an error.
+- A reader runs while the file that imports with it is being loaded, so it is
+  defined in another module.
 - A file under a source root whose suffix the package's own `[readers]` maps
   is a module named by its place: the package's name (a workspace member's,
   below its workspace's), the directories below the root, and the file's name,

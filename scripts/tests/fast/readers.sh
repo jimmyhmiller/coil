@@ -11,6 +11,7 @@
 #   * a reader named by what is no reader is said so;
 #   * an error raised inside a reader names the file and the reader, and a
 #     reader that does not compile is located in the reader;
+#   * an import's :using names what reads its file, with or without [readers];
 #   * a nested reader reads a list of a Coil file, and coil.language's read a
 #     language defined in the file that uses it;
 #   * a cross build compiles its readers for the host;
@@ -579,6 +580,64 @@ case "$rc|$out" in
   "2|"*"cannot repair this file"*"src/main.coil:$(where '(query')") ok "nested: balance does not guess at a list its reader cannot read" ;;
   *) bad "nested: balance does not guess at a list its reader cannot read" "exit $rc: $out" ;;
 esac
+
+# ---- a reader an import names -------------------------------------------------------
+# using_project has no [readers]: two modules import one file :using a reader,
+# named through an alias in one and by a :use in the other.
+out=$(cd $R/using_project && "$COIL" run 2>&1); rc=$?
+[ "$rc|$out" = "0|80 1920" ] && ok "using: imports name what reads a file" || bad "using: imports name what reads a file" "exit $rc: $out"
+
+# using_case FORMS: run FORMS as the body of src/main.coil in a copy of
+# using_project, with its [readers] those of $READERS.
+READERS=""
+using_case() {
+  rm -rf "$WORK/nested"; cp -R $R/using_project "$WORK/nested"
+  printf '%s' "$READERS" >> "$WORK/nested/Coil.toml"
+  printf '(module chosen.main)\n%s\n' "$1" > "$WORK/nested/src/main.coil"
+  out=$(cd "$WORK/nested" && "$COIL" run 2>&1); rc=$?
+}
+using_case '(import "chosen.data.screen.defs" :using chosen.defs/tenfold :as screen)
+(defn main [] (-> i64) (println "{}" (+ screen/width 0)) 0)'
+[ "$rc|$out" = "0|800" ] && ok "using: a reader in full, a value that carries something" || bad "using: a reader in full, a value that carries something" "exit $rc: $out"
+
+MAIN='(defn main [] (-> i64) 0)'
+using_case '(import "chosen.data.scren.defs" :using chosen.defs/Defs :as screen)
+'"$MAIN"
+nested_expect "using: a name no file has by its place is said so" "src/data/people.json is chosen.data.people.json" "$(where '(import "chosen.data')"
+using_case '(import "chosen.data.screen.defs" :using Defs :as screen)
+'"$MAIN"
+nested_expect "using: a bare name no import brings in" "no import of this file brings in Defs by name" "$(where 'Defs')"
+using_case '(import "chosen.data.screen.defs" :using chosen.main/Own :as screen)
+'"$MAIN"
+nested_expect "using: a file cannot be read by a reader of the module importing it" "chosen.main is still being loaded" "$(where 'chosen.main/Own')"
+# A module has one reader, whatever order its imports are in.
+using_case '(import "chosen.data.screen.defs" :using chosen.defs/tenfold :as screen)
+(import "chosen.area" :as area)
+'"$MAIN"
+case "$rc|$out" in
+  "1|"*"already read with chosen.defs/tenfold, and this import names chosen.defs/Defs"*) ok "using: two readers of one module are refused" ;;
+  *) bad "using: two readers of one module are refused" "exit $rc: $out" ;;
+esac
+using_case '(import "chosen.area" :as area)
+(import "chosen.data.screen.defs" :as screen)
+'"$MAIN"
+nested_expect "using: an import that leaves the reader out is told it" "add :using chosen.defs/Defs" "$(where '(import "chosen.data')"
+# [readers] is what an import that names none means.
+READERS='[readers]
+".defs" = "chosen.defs/tenfold"
+'
+using_case '(import "chosen.data.screen.defs" :as screen)
+(defn main [] (-> i64) (println "{}" (+ screen/width 0)) 0)'
+[ "$rc|$out" = "0|800" ] && ok "using: an import that names no reader has the one of [readers]" || bad "using: an import that names no reader has the one of [readers]" "exit $rc: $out"
+using_case '(import "chosen.data.screen.defs" :using chosen.defs/Defs :as screen)
+(defn main [] (-> i64) (println "{}" (+ screen/width 0)) 0)'
+[ "$rc|$out" = "0|80" ] && ok "using: an import's reader stands before [readers]" || bad "using: an import's reader stands before [readers]" "exit $rc: $out"
+
+# With no Coil.toml a file is named from the directory of the program's.
+mkdir -p "$WORK/lone/data"; cp $R/using_project/src/data/screen.defs "$WORK/lone/data/"
+sed 's/chosen\.defs/defs/' $R/using_project/src/defs.coil > "$WORK/lone/defs.coil"
+printf '(module lone)\n(import "data.screen.defs" :using defs/Defs :as screen)\n(defn main [] (-> i64) (println "{}" (+ screen/height 0)) 0)\n' > "$WORK/lone/lone.coil"
+expect "using: a program with no Coil.toml" 0 "24" "$COIL" run "$WORK/lone/lone.coil"
 
 # ---- a precompiled reader ---------------------------------------------------------
 if out=$(python3 scripts/tests/provider-artifacts.py "$COIL" 2>&1); then

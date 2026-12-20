@@ -1937,6 +1937,7 @@ v-2
 (import "coil.fmt" :use * :rename [[fmt fmt-to]])
 (import "myapp.geometry.units" :use [Meters] :reexport) ; importers see Meters too
 (import "myapp.sql" :read [sql])               ; (sql …) is read by myapp.sql's reader
+(import "myapp.data.people.json" :using myapp.json/Json :as people) ; a file Json reads
 ```
 
 - An import names a **namespace**, never a file. Coil indexes every `.coil` file
@@ -1963,6 +1964,12 @@ v-2
   in PROJECTS.md (`coil guide project`). `coil.language` has two such readers,
   `language` and `using`, to define a language in a file and use it there
   or in the files that import it.
+- `:using READER` imports a file that is not Coil, read by READER: a value or a
+  type `MODULE/NAME`, or that name as this file's imports have it (`json/Json`,
+  `Json`). The module is named by the file's place: `src/data/people.json` of the
+  package `myapp` is `myapp.data.people.json`. A package can choose a reader for
+  every file of a kind instead. See "Reading other file formats as modules" in
+  PROJECTS.md.
 - An unknown name that a module you could import defines and exports gets a
   hint naming that module and the import to add, such as
   `(import "coil.prop.stateful" :use [StateMachine])`, or the alias to write it
