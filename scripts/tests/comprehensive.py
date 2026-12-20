@@ -8,8 +8,8 @@
 With no `--compiler`, it runs `dev.py build full --no-install` once, installs that
 compiler into a private prefix (which warms its coil.jit unit), and runs every
 step against that one install: FAST, the compile-error tests, the coil.jit SDK and
-REPL, JIT sessions, generated units, the all-namespaces check, the wasm
-self-host, memory caps and the breadth lanes. The user's own `coil` is never
+REPL, JIT sessions, generated units, the all-namespaces check, nested Wasm
+emission, memory caps and the breadth lanes. The user's own `coil` is never
 touched. The x64 steps run on the x86-64 Linux host (`COIL_X64_HOST`, default
 computer.jimmyhmiller.com); when it is unreachable they fail and say so, and
 `--no-x64` leaves them out.
@@ -55,7 +55,7 @@ def build_steps(prefix: Path) -> list[Step]:
     ]
 
 
-def steps(x64: bool) -> list[Step]:
+def steps(x64: bool, emitter_compiler: str = "build/bin/coil-nollvm") -> list[Step]:
     installed = "scripts/tests/installed-toolchain.sh"
     corpus = [PY, "scripts/oracle.py", "corpus"]
     result = [
@@ -83,7 +83,8 @@ def steps(x64: bool) -> list[Step]:
         # seed for this host builds it (scripts/compiler/rebootstrap-nollvm.sh).
         *([Step("bootstrap/nollvm", [PY, "scripts/dev.py", "build", "nollvm",
                                      "--output", "build/bin/coil-nollvm"],
-                whole_compiler=True, memory_gb=HEAVY_LINE_GB)]
+                whole_compiler=True, memory_gb=HEAVY_LINE_GB),
+           Step("wasm/emitter", [PY, "scripts/tests/wasm-emitter.py", "--compiler", emitter_compiler])]
           if (sys.platform == "darwin" and os.uname().machine == "arm64")
           or (sys.platform.startswith("linux") and os.uname().machine == "x86_64") else []),
         Step("install-pairing", [PY, "scripts/tests/install-pairing.py"]),
@@ -148,7 +149,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             compiler = harness.resolve_compiler(args.compiler)
             prefix = installed_prefix(compiler)
-        selected = bind(steps(not args.no_x64), compiler, prefix)
+        # A slice can skip bootstrap/nollvm. Run the nested emitter using
+        # the explicitly supplied compiler in that case, never an old build.
+        emitter = compiler if args.only else "build/bin/coil-nollvm"
+        selected = bind(steps(not args.no_x64, emitter), compiler, prefix)
         status = harness.run_tier(
             "comprehensive", selected, compiler, target_seconds=None,
             memory_gb=MEMORY_LINE_GB, hang_seconds=HANG_SECONDS, refuse_whole_compiler=False,
