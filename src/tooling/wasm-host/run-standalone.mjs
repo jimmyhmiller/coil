@@ -425,8 +425,12 @@ const known = {
   memmove: copy,
   memset: (d, c, n) => { region(d, n).fill(Number(c) & 255); return d; },
   memchr: (p, byte, n) => {
-    const at = region(p, n).indexOf(Number(byte) & 255);
-    return pointer(at < 0 ? 0 : index(p) + at);
+    const bytes = region(p, n);
+    // Use Node's native byte search for large ranges. A Buffer made
+    // from the ArrayBuffer shares exactly this range without copying.
+    const view = bytes.length < 256 ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const at = view.indexOf(Number(byte) & 255);
+    return pointer(at < 0 ? 0 : bytes.byteOffset + at);
   },
   memcmp: (a, b, n) => {
     const left = region(a, n), right = region(b, n);

@@ -72,6 +72,9 @@ __attribute__((export_name("main"))) int entry(int argc, char **argv) {
     if (calloc((size)-1, 17)) return 11;
     p = calloc(50000, 10);
     if (!p || p[0] || p[499999]) return 12;
+    p[0] = p[499999] = 255;
+    if (memchr(p + 1, -1, 499998) || memchr(p + 1, 511, 499999) != p + 499999 ||
+        memchr(p + 499999, -1, 0) || memchr(p, -1, 500000) != p) return 37;
     free(p);
     if (via_c(inc, 13) != 17) return 13;
     callback f = (callback)dlsym(0, "times2");
