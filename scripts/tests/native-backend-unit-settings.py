@@ -12,9 +12,8 @@ with one compiler and one output directory, that
   - how many threads compile (DECLARATIVE_THREADS, COIL_NATIVE_SERIAL) is no
     part of the key, and changes no object;
   - a unit of another backend records no native backend settings;
-  - the key names every field of the adapter's Settings but those that only
-    show, check, print or time, say how many threads, or hold what a
-    compilation keeps as it runs.
+  - the key names every code-changing environment setting, and the Coil
+    compiler does not supply an unkeyed application policy.
 """
 from pathlib import Path
 import hashlib
@@ -71,7 +70,15 @@ UNKEYED = {'check', 'show', 'threads', 'calls', 'times', 'totals', 'literals'}
 # What the compilation asks for rather than the environment: a unit key records
 # it on a line of its own (units.logic: key_lines' align line).
 ASKED = {'align-loops'}
-keyed = [f for f in fields if f not in UNKEYED and f not in ASKED]
+# A Stogir client can provide a policy directly to a module. Coil never
+# does. If it starts doing so, the key must include the policy and profile
+# contents, including imports, before a cached object can be reused.
+CLIENT_ONLY = {'policy'}
+assert 'c"DECLARATIVE_POLICY"' not in source, 'an environment policy needs a unit key'
+for path in (ROOT / 'src/compiler/src').rglob('*.loom'):
+    if re.search(r'\bmodule_policy!\s*\(', path.read_text()):
+        raise AssertionError(f'{path}: include the application policy in the unit key')
+keyed = [f for f in fields if f not in (UNKEYED | ASKED | CLIENT_ONLY)]
 assert len(keyed) >= 7, fields
 VARIABLES = {f: 'DECLARATIVE_' + f.upper().replace('-', '_') for f in keyed}
 for variable in VARIABLES.values():
