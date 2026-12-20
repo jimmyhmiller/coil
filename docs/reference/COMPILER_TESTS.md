@@ -78,7 +78,7 @@ toolchain), and `$COIL_TEST_SCRATCH`, a directory the harness removes afterwards
 | `cli/*` | the command-line contract, one step per area | `scripts/tests/fast/cli.sh`, `tests/cli/` |
 | `projects` | one package using every `Coil.toml` feature, a workspace, a hermetic profile, prebuilt units | `scripts/tests/fast/projects.sh`, `tests/projects/` |
 | `c-abi` | aggregates across the C ABI both ways, five build configurations, extern aliases | `scripts/tests/c-abi.py`, `tests/cabi/` |
-| `wasm` | wasm32 and wasm64 programs under node, validated | `scripts/tests/fast/wasm.py`, `tests/wasm/` |
+| `wasm` | direct and LLVM wasm32 and wasm64 modules, C calls, host imports, CLI run/test, features, packages, prebuilt units and errors under Node and wasm-tools | `scripts/tests/fast/wasm.py`, `tests/wasm/` |
 | `memory/*` | generated units and the namespace index stay within their memory bounds; the REPL's resident set and time per submission are reported | `scripts/tests/generated-unit-memory.py`, `project-scan-memory.py`, `repl-growth.py` |
 | `readers` | reader projects and provider artifacts | `scripts/tests/fast/readers.sh`, `tests/readers/` |
 | `meta` | code->code programs, hygiene both ways, lint suggestions, staged entries, transforms | `scripts/tests/fast/meta.sh`, `tests/meta/` |
@@ -153,7 +153,8 @@ nothing else heavy is running: the build steps peak near 10 GB.
 | `jit/*`, `generated/modules`, `memory/*` | coil.jit sessions, generated units, and their memory bounds at full size |
 | `extern-prototypes`, `aggregates` | whole-compiler checks: C prototypes, no first-class aggregates over 64 bytes in IR |
 | `install-pairing` | install pairing |
-| `bootstrap/nollvm` | the LLVM-free compiler (`dev.py build nollvm`) from this host's seed: it links no libLLVM, reproduces itself, passes the corpus on the native lanes and refuses `--backend llvm` |
+| `wasm/emitter` | builds Stogir’s emitter for both Wasm widths, compares the emitted modules and objects byte for byte with a native emitter, validates them and runs the modules (`scripts/tests/wasm-emitter.py`) |
+| `bootstrap/nollvm` | the LLVM-free compiler (`dev.py build nollvm`) from this host's seed: it links no libLLVM, reproduces itself, passes the native corpus, writes Wasm with no tools on PATH and refuses LLVM object generation |
 | `corpus/*-all`, `corpus/opt3` | every corpus program under `coil.safety`, `-O3` and the interpreted engine |
 | `guide-demos` | every `src/examples` demo builds and exits as `tests/demos.txt` says |
 | `regex-reference`, `prop`, `fuzz`, `simd` | breadth: regex conformance, property tests, the fuzz engine, SIMD in full |
@@ -168,6 +169,26 @@ having run nothing. `--no-x64` leaves it out deliberately.
 With `--compiler`, nothing is built. The JIT steps need an installed compiler
 whose prefix holds the warmed unit; `dev.py install --source build/bin/coil
 --dest <dir>/bin/coil` makes one.
+
+## Output backends
+
+The full Wasm FAST step uses Node 24 or newer, `wasm-tools`, Clang and
+LLD supporting wasm32 and wasm64, and `LLVM_CONFIG` or `llvm-config`.
+For a full compiler, the following commands check target selection,
+ABI interoperability and direct code generation. Run from the Coil root.
+
+```sh
+python3 scripts/tests/fast/wasm.py --compiler build/bin/coil
+python3 scripts/tests/wasm-emitter.py --compiler build/bin/coil --measure
+```
+
+The second command reports time to build, output bytes and median execution
+time over three processes. It checks the result of 50 parses of 1,800 JSON
+records on each backend at O0 and O2, including process startup. Omit
+`--measure` to run the nested emitter check with an LLVM-free compiler.
+Stogir's own `tools/check.py --outputs` additionally compares arbitrary CIR
+against the interpreter, including mutated memory. Its `OUTPUTS.md` lists
+the required tools and the cross-target checks.
 
 ## CI
 

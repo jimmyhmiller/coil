@@ -1,28 +1,42 @@
 # The native backend
 
-`--backend native` is Coil's own code generator. It is written in small
-languages: it is the repository [coil-stogir-declarative](https://github.com/jimmyhmiller/coil-stogir-declarative)
-(the languages in `lang/`, and the files written in them), a package the
-compiler depends on at a pinned commit, whose readers make each of
-its files Coil as the compiler compiles (see [Files](#files)). It replaced
-both the tpde backend (a port of TPDE, which `--backend tpde`, `arm64` and `x64`
-named) and the earlier Stogir library, a port of IR. It is developed in
-coil-stogir-declarative; for a while it was a copy here, `src/native-backend`.
-That history, and the credits, are in its NOTICE, the two repositories' git
-and `docs/benchmarks/`.
-The old names are errors that say to use `native`.
-
-It is the default of a debug build (`coil build` without `--release`: `-O0`
-with DWARF, into `build/debug/`) wherever it compiles for the target, the
-default of the LLVM-free compilers, and what compiles metaprograms, compile-time
-code, `coil repl` and `coil.jit` sessions. No LLVM is anywhere in its path.
+Coil uses [Stogir](https://github.com/jimmyhmiller/coil-stogir-declarative)
+for native machine code, direct WebAssembly and the translation from CIR
+to LLVM IR. Both Coil manifests pin the same commit. Its
+[output guide](https://github.com/jimmyhmiller/coil-stogir-declarative/blob/main/OUTPUTS.md)
+describes the module API for independent clients. Coil's compile-time
+code, macros and native JIT use the native generator on the host.
 
 ## What it compiles for
 
-AArch64 macOS (AAPCS64, Mach-O) and x86-64 Linux (System V, ELF). Every
-compiler carries both, so either is a `--target` away from the other machine.
-Any other target is refused with a message naming both; a debug build for one
-uses LLVM instead.
+With `--backend auto` the target selects the generator before type layout
+and C argument classification. Use `--print-backend` to see the decision.
+
+| Target | Automatic generator | Object |
+| --- | --- | --- |
+| AArch64 macOS | native, Apple AAPCS64 | Mach-O |
+| x86-64 Linux, GNU or musl | native, System V | ELF |
+| wasm32 and wasm64, unknown OS | direct [WebAssembly](WASM.md) | Wasm |
+| AArch64 Linux, x86-64 macOS, Apple embedded, Windows x64 or ARM64, bare RISC-V 32 and other supported triples | LLVM | Target machine's format |
+
+Both native generators and the direct Wasm generator are in every
+compiler. Force `--backend native` or `--backend wasm` to require one.
+`--backend llvm` also accepts native and Wasm targets and needs an
+LLVM-linked compiler for object emission. A compilation error always
+stops the build. A cross link needs the platform's linker, SDK and
+libraries. Use `--emit obj` for a separate link, for example
+
+```sh
+coil build tests/wasm/abi.coil --target wasm32 --backend auto --emit obj --print-backend -o abi.o
+```
+
+Without a backend setting, debug builds follow this table. On a native
+target, an LLVM-linked compiler defaults to LLVM for `--release`. Pass
+`--backend auto` to keep the target-based choice even for release.
+LLVM IR commands and instrumentation select LLVM. See [package
+defaults](PROJECTS.md#build-keys) and [toolchain builds](BOOTSTRAP.md).
+
+### Native optimization levels
 
 - `-O0` and `-O1`: straight from CIR, one function at a time, in one walk: each
   instruction by the first rule that matches it, registers chosen as the code is
@@ -38,23 +52,24 @@ uses LLVM instead.
 
 ## Files
 
-- `src/compiler/backend/codegen_native.coil` — the lowering: the monomorphized
-  `Program` to CIR, one function at a time, then the native backend. It
-  mirrors the LLVM backend's lowering decisions (sum layout `{i32 tag, payload at
-  8}`, or the payload alone at 0 for a sum with a niche, as LayoutDb's
-  `sum-tag-form` says; slices `{ptr, i64}`, divergence, the C convention at every
-  call);
-  `codegen.coil` stays the behavioral spec. For x86-64 it classifies by System V:
-  an aggregate of up to 16 bytes travels per eightbyte (INTEGER dominating SSE
-  within one), a larger one in memory, a result over 16 bytes through a hidden
-  pointer. `tl-elf-object` turns the Mach-O-shaped module into ELF: no `_`
-  prefix, `.L` names for temporaries, explicit RELA addends, relocated constants
-  in `.data.rel.ro`, DWARF relocations against a symbol at the start of `.text`.
-- `src/compiler/backend/codegen_native_ir.coil` — the `llvm-ir` escape hatch (below).
-- `src/compiler/backend/native_module.coil` — the module layer the lowering runs
-  on: signatures, layouts and their natural C offsets (which compile-time readback
-  walks), statics and their initializers, `export-c` thunks, argument
-  classification, string interning, DWARF types, and the Mach-O object.
+The compiler files below live in `src/compiler/src/`.
+
+- `main.loom`, `cli.logic` and `target.logic` select the backend and
+  target, resolve package defaults and check compatibility.
+- `lower.loom` and `abi.logic` lower a monomorphized program to CIR.
+  Signatures, memory layout, static data and per-call ABI choices travel
+  with it. On System V AMD64 an aggregate of up to 16 bytes can travel in
+  registers by eightbyte if enough registers remain for the whole value.
+  Larger arguments travel in memory and larger results use a hidden pointer.
+- `native.loom` and `native-x64.loom` compile CIR for the two native targets.
+  `macho.object`, `elf.object` and `debug.dwarf` describe the objects
+  and debug information.
+- `llvm.loom` adapts compiler data for Stogir's LLVM printer,
+  `llvmdebug.loom` supplies debug metadata and `llvm-object.loom` uses
+  libLLVM for verification, optimization and object emission.
+- `wasm.loom` adapts the same CIR for Stogir's Wasm module and object writers.
+- `inline-ir.loom` translates the [inline LLVM IR](#the-llvm-ir-escape-hatch)
+  supported across backends.
 - `native-backend` — the backend, CIR and the assembler: a package the
   workspace's `Coil.toml` and the compiler's depend on, by git at a pinned commit
   (`scripts/compiler/native_backend.py` finds its checkout), whose own `Coil.toml` gives each file type
@@ -94,10 +109,9 @@ uses LLVM instead.
     each machine.
   - `tests/` — the backend's own tests, a project of its own, with `toy/`, the
     languages' second client, a calculator (see [Gates](#gates)).
-- `src/compiler/object/` — the Mach-O and ELF writers, DWARF, and the encoders the
-  JIT's stubs, `:shim` trampolines and the self-tests use.
-- `src/compiler/jit/jit_elf.coil` — maps an in-memory ELF object into this process
-  for metaprograms: far-call stubs for symbols out of `rel32` reach, and a GOT.
+  - `adapter/output*.coil`, `adapter/llvm*.coil` and `adapter/wasm*.coil`
+    implement the reusable output interface and generators.
+  - `targets/` contains the output descriptions and Wasm helper code.
 
 ## What differs between the machines
 
@@ -121,7 +135,7 @@ uses LLVM instead.
 ## Settings
 
 Read from the environment when compiling. Those that change the code are part
-of a unit's key (`cli/units.coil`).
+of a unit's key (`units.loom` and `units.logic`).
 
 | variable | effect |
 |---|---|
@@ -176,53 +190,20 @@ calls in cold blocks show is stored there instead. Below `-O2` such a call is an
 error.
 
 ## The `llvm-ir` escape hatch
-The corpus' inline-IR surface is finite and straight-line (no control flow, no
-phi). `codegen_native_ir.coil` lowers a small IR subset, with the line tokenizer
-and operand helpers of `native_module.coil`: after `$N/$tN/$ret`
-substitution it parses each line and lowers structurally:
-- `insertvalue`/`extractvalue` on `{ptr,i64}`-shaped aggregates (slices) and
-  cmpxchg results; `undef`/`poison`; `ret`.
-- atomics (`atomicrmw add/sub/xchg`, `cmpxchg`, `load/store atomic seq_cst`);
-  plain (non-atomic) `load`/`store` of any size, chunked in ≤8-byte transfers
-  for aggregates >8 bytes.
-- `bitcast` (same-size reinterpretation only), `inttoptr`, `sext`/`zext`/
-  `trunc` (the `sext i1`→0/-1 mask idiom is handled directly as a two's-
-  complement negation, since a byte-level sign-extend of a 0/1 `TBool` byte
-  gives the wrong answer), `fptosi`/`fptoui`/`sitofp`/`uitofp`/`fptrunc`/
-  `fpext`, `icmp` (all 10 predicates on ≤8-byte operands; `i128` — an opaque
-  16-byte blob, since no native Coil integer exceeds 64 bits — supports only
-  `eq`/`ne` via a 16-byte memory compare), `fcmp` (ordered predicates
-  `oeq`/`one`/`olt`/`ole`/`ogt`/`oge` only), `select` (scalar and
-  vector-mask, a branch-free bitwise blend), `and`/`or`/`xor`/`add`/`sub`/
-  `mul`/`shl`/`fdiv`/`sdiv`/`udiv`/`srem`/`urem` (div/rem scalar only),
-  `getelementptr` (scalar, and vector-of-i32-index for a byte element type).
-- vector ops (`insertelement`, `shufflevector` — general index-mask gather
-  across both operands, not just the `zeroinitializer` splat case,
-  `fadd`/`fsub`/`fmul`/`fdiv <4 x float>`, `@llvm.fma.v4f32`,
-  `@llvm.vector.reduce.fadd.v4f32`, `@llvm.sqrt.v4f32`,
-  `@llvm.masked.gather.v4i8.v4p0`), all scalarized lane-by-lane (this keeps
-  results bit-identical to the LLVM backend's, which is what the runtime corpus
-  gate compares).
-- scalar float math intrinsics (`@llvm.<op>.f32` / `.f64`, the operations
-  `coil.math` is written over; the table is `src/compiler/backend/float_math.coil`):
-  square root, absolute value, the roundings, fused multiply-add, and
-  minimum/maximum are instructions; `copysign` and the transcendentals call
-  the libm function (`sinf`, `atan2`, …). `roundeven` calls C99 `nearbyint`,
-  since macOS libm has no `roundeven`.
-- Inline vector-constant literals (`<i32 1, i32 2, ...>`) and float literals
-  (`float 1.0`) are supported anywhere a value operand is expected — these
-  appear pervasively in real inline-IR (icmp/select comparands, shift
-  amounts, shuffle index masks), not just in exotic call sites.
-Anything outside the subset is a **hard error** naming the unsupported line.
-(`call void asm sideeffect` is freestanding-only: a hard error here.)
 
-This subset was expanded from a narrower one (originally sized to Coil's own
-`slice`/`atomic`/`simd` stdlib helpers) to also cover `lib/paper`'s SIMD
-raytracer (a real external project) — verified end to end by snapshot-diffing
-its rendered output against the LLVM backend byte-for-byte, not just by
-compiling. A per-op test file (`llvm-ir-ops.coil`) covered every op above until
-the test restructure of 2026-10-12 removed it; the ops are now exercised only
-where the corpus and SIMD tests reach them.
+The checker parses `primitive/llvm-ir` with `llvmir.syntax` and
+`llvmir.loom`. For instructions described by `llvmir.logic`,
+`inline-ir.loom` translates the body into CIR once for every backend.
+A branch becomes a CIR edge. Predecessors supply phi values on the way
+out. Each return supplies a value to the join after the expression.
+Aggregates and vectors live in memory, with vector operations lowered
+lane by lane. The translation also handles integer extensions, atomics
+and math intrinsics.
+
+When a valid body needs inline assembly or an instruction without a CIR
+translation, only the LLVM backend can pass it through to LLVM. Other
+backends diagnose the unsupported operation. Target-specific assembly
+also has to be valid for the requested machine.
 
 ## Gates
 
