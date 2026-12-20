@@ -12,7 +12,10 @@ The C compiler is what says where everything goes.
 Usage: c-abi-shapes.py [--compiler COIL] [--count N] [--seed N] [--target TRIPLE] [--backend B]...
 
 --target builds both sides for another target this machine can run (x86_64-apple-macosx11.0.0
-on Apple silicon, under Rosetta).
+on Apple silicon, under Rosetta). For wasm32 and wasm64 the C side uses Clang's
+SIMD128 ABI and Node runs each linked module through the standalone Coil host.
+On Linux use --cross with --target aarch64-unknown-linux-gnu, riscv32-unknown-none-elf
+or x86_64-pc-windows-msvc for freestanding execution. See abi_cross.py.
 """
 from __future__ import annotations
 
@@ -24,6 +27,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import abi_cross
 
 # A struct: its fields, what it is aligned to if it says, and its name.
 INTS = {"u8": "uint8_t", "u16": "uint16_t", "u32": "uint32_t", "u64": "uint64_t"}
@@ -167,7 +172,7 @@ def made_in_coil(result: str) -> str:
     return f"({result} {' '.join(out)})"
 
 
-def program(cases: list[tuple[list[str], str]]) -> tuple[str, str, list[int], list[str]]:
+def program(cases: list[tuple[list[str], str]], cross: bool = False) -> tuple[str, str, list[int], list[str]]:
     """The C file, the Coil file, what each call must give, and what each call is."""
     c_types, coil_types = declarations()
     c = ["#include <stdint.h>", "#include <stdarg.h>", c_types,
@@ -225,9 +230,16 @@ def program(cases: list[tuple[list[str], str]]) -> tuple[str, str, list[int], li
             h = (h * 31 + folded(vs)) % (1 << 64)
         want.append(h)
         said.append(f"Coil calls C, unnamed: {' '.join(t for t, _ in rest)}")
+    if cross:
+        coil.append("(extern check_result :cc (cc/NativeCc::C) [i32 u64 u64] (-> void))")
     for n in range(0, len(calls), 20):
-        coil.append(f"(defn part{n // 20} [] (-> void) " + " ".join(f'(println "{{}}" {c})' for c in calls[n:n + 20]) + " (do))")
-    coil.append(f"(defn main [] (-> i64) {' '.join(f'(part{k})' for k in range((len(calls) + 19) // 20))} 0)")
+        steps = [f"(check_result (: {i} i32) {calls[i]} (: {want[i]} u64))" if cross else f'(println "{{}}" {calls[i]})'
+                 for i in range(n, min(n + 20, len(calls)))]
+        coil.append(f"(defn part{n // 20} [] (-> void) " + " ".join(steps) + " (do))")
+    entry = "check-shapes" if cross else "main"
+    coil.append(f"(defn {entry} [] (-> i64) {' '.join(f'(part{k})' for k in range((len(calls) + 19) // 20))} 0)")
+    if cross:
+        coil.append('(export-c [check-shapes :as "check_shapes"])')
     return "\n".join(c) + "\n", "\n".join(coil) + "\n", want, said
 
 
@@ -238,10 +250,20 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--target")
     parser.add_argument("--backend", action="append")
+    parser.add_argument("--cross", action="store_true")
     args = parser.parse_args()
+    if args.cross and args.target not in abi_cross.TARGETS:
+        parser.error(f"--cross requires --target with one of {abi_cross.TARGETS}")
     rng = random.Random(args.seed)
     cases = [(signature(rng), rng.choice(["u64", f"S{rng.randrange(len(SHAPES))}", f"S{rng.randrange(len(SHAPES))}", "v2u64", "v4f32"])) for _ in range(args.count)]
-    c, coil, want, said = program(cases)
+    if Path(args.compiler).is_file():
+        args.compiler = str(Path(args.compiler).resolve())
+    wasm = bool(args.target and args.target.startswith("wasm"))
+    if wasm or args.cross:
+        # Exercise every vector size and each record as both parameter
+        # and result, independent of the seed and the number of random cases.
+        cases = [([t], t) for t in [*VECTORS, *(f"S{n}" for n in range(len(SHAPES)))]] + cases
+    c, coil, want, said = program(cases, args.cross)
     cc = os.environ.get("CC", "cc")
     target = ["--target", args.target] if args.target else []
     failures = 0
@@ -249,9 +271,19 @@ def main() -> int:
         work = Path(tmp)
         (work / "shapes.c").write_text(c)
         (work / "shapes.coil").write_text(coil)
+        if args.cross:
+            failures = sum(abi_cross.check(work, args.target, args.compiler, backend, said)
+                           for backend in args.backend or ["auto"])
+            return int(failures != 0)
         c_target = ["-target", args.target] if args.target else []
+        if wasm:
+            bindir = subprocess.check_output([os.getenv("LLVM_CONFIG", "llvm-config"), "--bindir"], text=True).strip()
+            clang = Path(bindir) / "clang"
+            cc = str(clang) if clang.is_file() else "clang"
+            c_target += ["-ffreestanding", "-msimd128"]
         subprocess.run([cc, *c_target, "-O1", "-w", "-c", "shapes.c", "-o", "shapes.o"], cwd=work, check=True)
-        for backend in args.backend or (["llvm"] if args.target else [None, "llvm", "native"]):
+        backends = ["wasm", "llvm"] if wasm else ["llvm"] if args.target else [None, "llvm", "native"]
+        for backend in args.backend or backends:
             for flags in (["-O0"], ["-O0", "--no-debug"], ["--release"]):
                 label = f"{backend or 'default'} {' '.join(flags)}"
                 exe = work / "shapes"
@@ -262,12 +294,18 @@ def main() -> int:
                     print(f"FAIL {label}: did not build\n{(build.stdout + build.stderr)[-2000:]}")
                     failures += 1
                     continue
-                ran = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
+                runner = []
+                if wasm:
+                    subprocess.run(["wasm-tools", "validate", exe], check=True)
+                    runner = ["node", str(Path(__file__).resolve().parents[2] / "src/tooling/wasm-host/run-standalone.mjs")]
+                ran = subprocess.run([*runner, str(exe)], capture_output=True, text=True, timeout=120)
                 got = ran.stdout.split()
                 wrong = [k for k, w in enumerate(want) if k >= len(got) or got[k] != str(w)]
                 if ran.returncode != 0 or wrong:
                     failures += 1
                     print(f"FAIL {label}: exit {ran.returncode}, {len(wrong)} of {len(want)} wrong")
+                    if ran.stderr:
+                        print(ran.stderr[-2000:])
                     for k in wrong[:6]:
                         print(f"  {said[k]}: gave {got[k] if k < len(got) else 'nothing'}, not {want[k]}")
                 else:

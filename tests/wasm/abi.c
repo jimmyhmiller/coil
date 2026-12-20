@@ -1,4 +1,4 @@
-/* A separate producer of Wasm C ABI signatures in both directions. */
+/* A separate producer of C ABI signatures in both directions. */
 #include <stdarg.h>
 #include <stdint.h>
 
@@ -8,7 +8,11 @@ typedef struct { double x, y; } Point;
 typedef struct { double x; } Real;
 typedef struct { int64_t a, b, c; } Large;
 typedef struct { Tiny tiny; } Wrapped;
+#ifdef __SIZEOF_INT128__
 typedef unsigned __int128 Wide;
+#else
+typedef unsigned _BitInt(128) Wide;
+#endif
 
 extern Pair coil_flip(Pair);
 extern Wrapped coil_unwrap(Wrapped);
@@ -34,6 +38,12 @@ int64_t c_mix(int tag, ...) {
     if (!tag) return 17;
     va_list ap;
     va_start(ap, tag);
+    if (tag == 2) {
+        Pair p = va_arg(ap, Pair);
+        int n = va_arg(ap, int);
+        va_end(ap);
+        return 3LL * p.x + p.y + n;
+    }
     int a = va_arg(ap, int);
     int b = va_arg(ap, int);
     int c = *va_arg(ap, int32_t *);
@@ -54,7 +64,7 @@ int check_abi(void) {
         Point q = coil_point((Point){i, 7}, (Large){9, i, 3});
         if (q.x != 3*i + 19 || q.y != 10) return 4;
         if (coil_callbacks(i) != 3*i - 6) return 5;
-        if (coil_mix(-13, 64000, &i, 0.25f, p) != 17-13+128000+i*3+1+i+i+7) return 6;
+        if (coil_mix(-13, 64000, &i, 0.25f, p) != 17-13+128000+i*3+1+i+i+7+4*i+7-7) return 6;
         Wide n = ((Wide)(uint32_t)i << 64) | (uint64_t)i;
         if (coil_next128(n) != n + 2) return 7;
     }
