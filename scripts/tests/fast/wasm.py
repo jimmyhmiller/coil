@@ -382,22 +382,25 @@ def json_client(coil: str, work: Path) -> None:
 def recursion(coil: str, work: Path) -> None:
     # 100 million tail calls forwarding a pointer. An ordinary LLVM tail
     # hint still exhausts the engine stack at O0. Compare the entire i64.
-    source = ROOT / "src/benchmarks/structcall.coil"
     host = ROOT / "src/tooling/wasm-host/run-standalone.mjs"
     n = 100_000_000
-    expected = f"{(n * (n - 1) * (2 * n - 1) // 6 + 13 * n) % 2**64}\n"
-    for arch in ("wasm32", "wasm64"):
-        for backend in ("wasm", "llvm"):
-            module = work / f"structcall-{arch}-{backend}.wasm"
-            flags = ["--wasm-features=-tail-call"] if backend == "wasm" else []
-            run([coil, "build", source, "--target", arch, "--backend", backend, *flags,
-                 "-O0", "-o", module], f"compile {module.name}")
-            features = ["--features=-tail-call"] if backend == "wasm" else []
-            run(["wasm-tools", "validate", *features, module], f"validate {module.name}")
-            actual = run(["node", host, module], f"execute {module.name}").stdout
-            if actual != expected:
-                raise Failed(f"{module.name} expected {expected!r}, got {actual!r}")
-    print("ok   O0 pointer tail recursion, direct without tail calls and LLVM, both widths")
+    structs = (n * (n - 1) * (2 * n - 1) // 6 + 13 * n) % 2**64
+    # A slice passed by value previously forced a stack copy on every
+    # iteration, even in a tail call with no observable copy address.
+    for program, level, expected in (("structcall", 0, structs), ("slicesum", 2, -5152730677547340032)):
+        source = ROOT / f"src/benchmarks/{program}.coil"
+        for arch in ("wasm32", "wasm64"):
+            for backend in ("wasm", "llvm"):
+                module = work / f"{program}-{arch}-{backend}.wasm"
+                flags = ["--wasm-features=-tail-call"] if backend == "wasm" else []
+                run([coil, "build", source, "--target", arch, "--backend", backend, *flags,
+                     f"-O{level}", "-o", module], f"compile {module.name}")
+                features = ["--features=-tail-call"] if backend == "wasm" else []
+                run(["wasm-tools", "validate", *features, module], f"validate {module.name}")
+                actual = run(["node", host, module], f"execute {module.name}").stdout
+                if actual != f"{expected}\n":
+                    raise Failed(f"{module.name} expected {expected!r}, got {actual!r}")
+    print("ok   O0 pointer and O2 slice tail recursion, direct without tail calls and LLVM, both widths")
 
 
 def c_abi(coil: str, work: Path) -> None:
