@@ -1,37 +1,15 @@
 #!/usr/bin/env bash
-# Give /tmp the toolchain layout that a stage compiler built into /tmp will look for.
-#
-# A compiler resolves the standard library by walking up from its own location and
-# then from the working directory (src/compiler/frontend/loader.coil, find-stdlib-layout!).
-# The bootstrap builds its stages as /tmp/coil-rb1, /tmp/coil-rl2, … and the gates
-# run them from their own temporary directories, so neither anchor reaches this
-# checkout. Treating /tmp as the prefix — /tmp/lib/coil is its library — makes every
-# stage find the library no matter where it is invoked from.
-#
-# Symlinks, not copies: a stage compiler must read THIS checkout's library, because
-# the entire point of the layout is that a compiler and a library are never two
-# different versions. Source this from the repo root, after the `cd`.
-mkdir -p /tmp/lib/coil
-ln -sfn "$PWD/src/stdlib" /tmp/lib/coil/stdlib
-ln -sfn "$PWD/src/compiler/prelude.coil" /tmp/lib/coil/prelude.coil
-# Every compiler links the hosted HTTP client, so every stage needs the bundled
-# curl archives. A fresh checkout or worktree has none; build-curl.sh copies them
-# from the machine-wide cache (building them once on a miss), here rather than at
-# stage1's link. Native archives are resolved beside the compiler executable, and
-# stage compilers live directly in /tmp, so mirror <prefix>/bin/native there too.
-scripts/native/build-curl.sh >&2 \
-  || { echo "stage-lib: cannot provide the bundled curl archives" >&2; exit 1; }
-ln -sfn "$PWD/build/bin/native" /tmp/native
+# Give each bootstrap its own installed layout. A stage in PREFIX/bin
+# finds its library and prelude even when a test runs outside the checkout.
+# Its caller owns the prefix and removes the whole directory on exit.
+set -euo pipefail
+prefix=${1:?expected a private bootstrap prefix}
+cd "$(dirname "$0")/../.."
+mkdir -p "$prefix/bin" "$prefix/lib/coil"
+ln -s "$PWD/src/stdlib" "$prefix/lib/coil/stdlib"
+ln -s "$PWD/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
+ln -s "$PWD/src/compiler" "$prefix/lib/coil/compiler"
 
-# Remove only the links this checkout installed. Leaving them behind makes a later
-# CLI layout test accidentally discover this checkout through /tmp and report a
-# missing-library case as success.
-stage_lib_cleanup() {
-  [ "$(readlink /tmp/lib/coil/stdlib 2>/dev/null)" = "$PWD/src/stdlib" ] \
-    && rm /tmp/lib/coil/stdlib
-  [ "$(readlink /tmp/lib/coil/prelude.coil 2>/dev/null)" = "$PWD/src/compiler/prelude.coil" ] \
-    && rm /tmp/lib/coil/prelude.coil
-  [ "$(readlink /tmp/native 2>/dev/null)" = "$PWD/build/bin/native" ] \
-    && rm /tmp/native
-  rmdir /tmp/lib/coil /tmp/lib 2>/dev/null || true
-}
+# The hosted HTTP client looks beside the executable for its native archives.
+scripts/native/build-curl.sh >&2
+ln -s "$PWD/build/bin/native" "$prefix/bin/native"

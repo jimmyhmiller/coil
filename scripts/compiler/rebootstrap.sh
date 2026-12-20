@@ -33,25 +33,22 @@ case "$(uname -s):$(uname -m)" in
   Linux:x86_64) SEED=bootstrap/seeds/native/coil-seed-linux-x86_64 ;;
   *) SEED=bootstrap/seeds/native/coil-seed ;;
 esac
-# Stage compilers land in /tmp; give /tmp the toolchain library they resolve against.
-. scripts/compiler/stage-lib.sh
-
 # Each invocation owns its stage artifacts, so overlapping bootstraps cannot
 # replace a compiler while another invocation is executing it.
 RUN_DIR=$(mktemp -d /tmp/coil-rebootstrap.XXXXXX) \
   || { echo "cannot create bootstrap stage directory"; exit 1; }
-RB1="$RUN_DIR/coil-rb1"
-RL2="$RUN_DIR/coil-rl2"
+RB1="$RUN_DIR/bin/coil-rb1"
+RL2="$RUN_DIR/bin/coil-rl2"
 cleanup_run_dir() {
-  stage_lib_cleanup
   rm -rf "$RUN_DIR"
 }
 trap cleanup_run_dir EXIT
+bash scripts/compiler/stage-lib.sh "$RUN_DIR" || exit 1
 
 # A build of the compiler's package (src/compiler) by COMPILER, optimized, to OUT.
 build_with() {
-  local compiler="$1" out="$2"
-  (cd src/compiler && "$compiler" build . --release -o "$out" --quiet)
+  local compiler="$1" out="$2" stdlib="$PWD/src/stdlib"
+  (cd src/compiler && "$compiler" build . --release --stdlib "$stdlib" -o "$out" --quiet)
 }
 
 echo "=== stage1: stage0 builds the compiler ==="
@@ -90,8 +87,6 @@ wait "$stage3_pid" || { echo "stage3 object emission FAILED"; exit 1; }
 cmp "$RUN_DIR/stage2.o" "$RUN_DIR/stage3.o" \
   || { echo "FIXPOINT FAIL: the objects differ"; exit 2; }
 echo "  fixed point: PASS ($(wc -c < "$RUN_DIR/stage2.o") bytes)"
-
-stage_lib_cleanup
 
 DEST="${1:-build/bin/coil}"
 # Install the stage-2 compiler, whose object stage 1's reproduced.

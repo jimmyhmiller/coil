@@ -24,6 +24,20 @@ def install(source: Path, dest: Path) -> subprocess.CompletedProcess:
 
 with tempfile.TemporaryDirectory(prefix="coil-install-pairing-") as raw:
     work = Path(raw)
+    # A bootstrap compiler must also find this checkout's library when
+    # invoked outside it, without any shared paths under the system tmpdir.
+    stage = work / "stage"
+    subprocess.run(["bash", "scripts/compiler/stage-lib.sh", str(stage)], cwd=ROOT, check=True)
+    assert (stage / "bin/native").samefile(ROOT / "build/bin/native")
+    assert (stage / "lib/coil/stdlib").samefile(ROOT / "src/stdlib")
+    stage_compiler = stage / "bin/coil-rb1"
+    shutil.copy2(COMPILER, stage_compiler)
+    (work / "probe.coil").write_text(
+        '(module probe)\n(import "coil.project" :as project)\n'
+        '(defn requested [(m (ptr project/Manifest))] (-> String) (.backend m))\n'
+    )
+    subprocess.run([str(stage_compiler), "check", "probe.coil"], cwd=work, check=True, timeout=60)
+
     source = work / "coil"
     shutil.copy2(COMPILER, source)
     dest = work / "prefix" / "bin" / "coil"

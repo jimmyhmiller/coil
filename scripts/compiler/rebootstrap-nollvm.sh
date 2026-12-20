@@ -29,23 +29,20 @@ case "$(uname -s):$(uname -m)" in
   Linux:x86_64) SEED=bootstrap/seeds/native/coil-seed-nollvm-linux-x86_64; LINKS="ldd" ;;
   *) echo "the LLVM-free bootstrap is unsupported on $(uname -s) $(uname -m)" >&2; exit 2 ;;
 esac
-# Stage compilers land in /tmp; give /tmp the toolchain library they resolve against.
-. scripts/compiler/stage-lib.sh
-
 RUN_DIR=$(mktemp -d /tmp/coil-rebootstrap-nollvm.XXXXXX) \
   || { echo "cannot create bootstrap stage directory"; exit 1; }
-S1="$RUN_DIR/coil-nl1"
-S2="$RUN_DIR/coil-nl2"
+S1="$RUN_DIR/bin/coil-nl1"
+S2="$RUN_DIR/bin/coil-nl2"
 cleanup_run_dir() {
-  stage_lib_cleanup
   rm -rf "$RUN_DIR"
 }
 trap cleanup_run_dir EXIT
+bash scripts/compiler/stage-lib.sh "$RUN_DIR" || exit 1
 
 # A build of the compiler's package by COMPILER, optimized and LLVM-free, to OUT.
 build_with() {
-  local compiler="$1" out="$2"
-  (cd src/compiler && "$compiler" build . --release --jit=native -o "$out" --quiet)
+  local compiler="$1" out="$2" stdlib="$PWD/src/stdlib"
+  (cd src/compiler && "$compiler" build . --release --stdlib "$stdlib" --jit=native -o "$out" --quiet)
 }
 
 echo "=== stage1: stage0 builds the LLVM-free compiler ==="
@@ -118,8 +115,6 @@ case "$refusal" in
   *"links no LLVM"*) echo "  ok" ;;
   *) echo "  FAIL: --backend llvm was not refused as linking no LLVM:"; printf '%s\n' "$refusal"; exit 1 ;;
 esac
-
-stage_lib_cleanup
 
 DEST="${1:-build/bin/coil-nollvm}"
 mkdir -p "$(dirname "$DEST")"
