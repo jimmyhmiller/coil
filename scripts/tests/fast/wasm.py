@@ -352,6 +352,56 @@ def c_abi(coil: str, work: Path) -> None:
     print("ok   wasm32/64 C caller and callee, records, i128, callbacks and varargs, both backends O0/O2")
 
 
+def header_abi(coil: str, work: Path) -> None:
+    """Select the C data model before cimport generates records and externs."""
+    header = work / "layout.h"
+    header.write_text("""typedef struct { long value; unsigned long tag; } CPair;
+typedef union { unsigned number; char *pointer; } CSlot;
+typedef union { struct { unsigned first, second; } parts; long long bits; } CNested;
+typedef __SIZE_TYPE__ CSize;
+long through_c(CPair pair, CSize size, int slot, int nested);
+""")
+    peer = work / "peer.c"
+    peer.write_text("""#include "layout.h"
+long through_c(CPair pair, CSize size, int slot, int nested) {
+    if (size != sizeof(CPair) || slot != sizeof(CSlot) || nested != sizeof(CNested))
+        return -1;
+    return pair.value + pair.tag + sizeof(void *);
+}
+""")
+    for target, long_bits, pointer_bits in (
+        ("wasm32", 32, 32), ("wasm64", 64, 64), ("x86_64-pc-windows-msvc", 32, 64),
+        ("riscv32-unknown-none-elf", 32, 32), ("aarch64-unknown-linux-gnu", 64, 64)
+    ):
+        bindings = run([coil, "cimport", header, "--target", target], f"cimport {target}").stdout
+        size = pointer_bits // 8
+        for expected in (f"(defstruct CPair [(value i{long_bits}) (tag u{long_bits})])",
+                         f"(defstruct CSlot :layout (Explicit) :size {size} :align {size} ",
+                         "(defstruct CNested :layout (Explicit) :size 8 :align 8 [])",
+                         f"[CPair u{pointer_bits} i32 i32] (-> i{long_bits})"):
+            if expected not in bindings:
+                raise Failed(f"{target} cimport missing {expected!r}: {bindings}")
+        if not target.startswith("wasm"):
+            continue
+        source = work / "layout.coil"
+        source.write_text(f"""(module layout)
+(import "coil.layout")
+(cimport "{header}" :use [CPair CSlot CNested through_c])
+(defn main [] (-> i64)
+  (let [p (CPair :value -17 :tag 80)]
+    (cast i64 (through_c p (cast u{pointer_bits} (sizeof CPair))
+                         (cast i32 (sizeof CSlot)) (cast i32 (sizeof CNested))))))
+""")
+        obj = work / f"peer-{target}.o"
+        run([find_clang(), f"--target={target}", "-O2", "-ffreestanding", "-c", peer, "-o", obj], "C peer")
+        for backend in ("wasm", "llvm"):
+            module = work / f"layout-{target}-{backend}.wasm"
+            run([coil, "build", source, "--target", target, "--backend", backend, "-O2",
+                 "--link-flag", obj, "-o", module], f"layout {target} {backend}")
+            check_export(module, "main", 63 + size)
+    print("ok   cimport C data models for Wasm, Windows, RV32 and AArch64, linked Wasm C calls")
+
+
 def units(coil: str, work: Path) -> None:
     helper, app = work / "helper", work / "app"
     for root in (helper, app):
@@ -485,7 +535,7 @@ def main() -> int:
         print(f"FAIL wasm needs {' and '.join(missing)} on PATH (brew install node wasm-tools)")
         return 1
     checks = [wasm32_program] if args.quick else [
-        wasm32_program, comparisons, wasm32_safety, wasm64_errno, c_abi, standalone,
+        wasm32_program, comparisons, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone,
         json_client, irregular, units, externref_misuse,
     ]
     failures = 0

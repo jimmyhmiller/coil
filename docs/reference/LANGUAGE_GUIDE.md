@@ -2431,7 +2431,13 @@ and collection written bare, and `coil.lint.metaprograms` the `checker` and
   classes and arity (integer widths may differ), and no struct by value.
 - `(cimport "header.h" :use [names…])` generates declarations for the listed names
   from a real header, and `coil cimport header.h` prints bindings for a whole
-  header.
+  header. Select the same `--target` when generating bindings separately.
+  For example, `coil cimport layout.h --target wasm32` uses Clang's wasm32
+  data model. In a build the form uses the program target automatically.
+  Pass target SDK paths through `:flags` if the header needs them. Cross builds
+  can fold constants and layouts but cannot execute a target probe on the host.
+  A record containing an anonymous member is opaque with the C size and
+  alignment. Use a C accessor to reach that member.
 - `(declare f [(x T)] (-> R))` declares a Coil function compiled in another unit,
   as prebuilt units use. `(declare g T)` declares a `def` of type `T` another unit
   holds the storage of; reading `g` reads that unit's value.
