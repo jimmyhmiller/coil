@@ -206,6 +206,13 @@ An oversized stack is rejected. The engine also limits its own call stack.
 Use `--wasm-features=+simd128,-tail-call` to control direct emission.
 Names are comma-separated. Unknown names are errors.
 
+The LLVM comparison route requests `+simd128,+tail-call` on both Wasm
+widths. Those features also appear on functions in the saved IR. Eligible
+tail calls with matching signatures can thus run in constant stack
+space even at `-O0`. For engines without tail calls, select direct output
+with `--wasm-features=-tail-call`. The direct backend can turn self
+recursion into a loop at every level with that setting.
+
 | Feature | Default and behavior |
 | --- | --- |
 | `memory64` | Follows the target, including the width of table indices |
