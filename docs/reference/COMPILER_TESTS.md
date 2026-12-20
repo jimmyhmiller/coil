@@ -197,6 +197,42 @@ and two COMPREHENSIVE slices with `--only`: the
 JIT and generated units (after a private install), and SIMD. The
 `linux` job runs the SIMD slice. The rest of COMPREHENSIVE runs locally.
 
+## Profiling the compiler
+
+Run workloads serially on the same checkout, with no other large build
+running. The default workloads check hello, calc, statemachine and the
+compiler. The compiler workload follows the entry in its `Coil.toml`.
+Each sample starts a fresh compiler process. A warmup primes the disk
+cache of compiled readers.
+
+```sh
+python3 scripts/dev.py benchmark frontend --warmup 1 --repeat 3 --save base.json
+python3 scripts/dev.py benchmark frontend --warmup 1 --repeat 3 --compare base.json --compiler build/bin/coil-candidate --save candidate.json
+python3 scripts/dev.py benchmark frontend compiler-check compiler-build compiler-release --meta-opt 1
+```
+
+The `-build` and `-release` workloads compile the same entries through
+linking. The extra `compiler-lint` workload runs without `--timings` or
+`--meta-opt`. A failed compilation or a missing measurement fails the run.
+Use `--help` for the workload names and options. The JSON keeps individual
+samples and their medians. Use the same optimization settings, library
+and cache state for both runs.
+
+- Wall time includes startup. CPU time sums user and system time, which
+  can exceed wall time when compilation uses several threads.
+- The `--timings` spans are inclusive. Reader and macro time can overlap
+  the surrounding phases. Adding all the rows double-counts work.
+- Peak RSS comes from `/usr/bin/time` (GNU time on Linux). macOS also
+  reports retired instructions and peak memory footprint when available.
+  All memory columns use MiB. Each phase shows the highest RSS **so far**
+  and the bytes in use according to malloc **at that boundary**. Mapped
+  memory and unused allocator space can make these two numbers differ.
+
+For a single command, use `REWRITE_PHASES=1 coil check FILE --timings`.
+To inspect the live process, `REWRITE_PHASES=load` stops it after loading.
+Resume it with `kill -CONT PID`. The phase lines on stderr give cumulative
+CPU milliseconds. The benchmark takes successive differences.
+
 ## Manual tools
 
 - `scripts/tests/pipeline-differential.py REFERENCE CANDIDATE` compares

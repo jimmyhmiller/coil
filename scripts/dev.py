@@ -539,7 +539,10 @@ def benchmark(args: argparse.Namespace) -> None:
         "compile-scale": ["bash", "scripts/benchmarks/compile_scale.sh"],
         "frontend": ["python3", "scripts/benchmarks/frontend.py"],
     }[args.kind]
-    execute(*script, *args.names)
+    try:
+        execute(*script, *args.names)
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(error.returncode) from error
 
 
 def example(args: argparse.Namespace) -> None:

@@ -79,9 +79,11 @@ echo "=== stage2: stage1 rebuilds the compiler ==="
 build_with "$RB1" "$RL2" || { echo "stage2 FAILED"; exit 1; }
 
 echo "=== FIXPOINT: the objects stage1 and stage2 make of the compiler ==="
-# The two emissions are independent; run them at once.
-(cd src/compiler && "$RB1" emit-obj . -o "$RUN_DIR/stage2.o" --backend native --quiet) & stage2_pid=$!
-(cd src/compiler && "$RL2" emit-obj . -o "$RUN_DIR/stage3.o" --backend native --quiet) & stage3_pid=$!
+# Both emissions can use the optimized reader libraries the release builds
+# above put in the cache. The native object itself still uses the default
+# optimization level. The two emissions are independent; run them at once.
+(cd src/compiler && "$RB1" emit-obj . -o "$RUN_DIR/stage2.o" --backend native --meta-opt=3 --quiet) & stage2_pid=$!
+(cd src/compiler && "$RL2" emit-obj . -o "$RUN_DIR/stage3.o" --backend native --meta-opt=3 --quiet) & stage3_pid=$!
 wait "$stage2_pid" || { wait "$stage3_pid"; echo "stage2 object emission FAILED"; exit 1; }
 wait "$stage3_pid" || { echo "stage3 object emission FAILED"; exit 1; }
 cmp "$RUN_DIR/stage2.o" "$RUN_DIR/stage3.o" \
