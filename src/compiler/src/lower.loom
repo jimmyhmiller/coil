@@ -660,14 +660,22 @@ fn receive_param(lx: Lx, p: Local, coil: bool) {
       store_bytes(lx, slot, 8, hi, size_of(p.ty) - 8);
       lx.slots.put(p.id, slot as i64);
     }
-    Block(_, _) => fail "a parameter is never an unnamed argument",
+    Block(count, bits) => {
+      let slot = new_slot(lx, p.ty);
+      let stride = bits / 8;
+      for k in 0..count {
+        let w = cir::arg_flagged!(f, cop::T_I64, false, cir::af_size(stride));
+        cir::store_mem!(f, slot, w, k * stride, stride);
+      }
+      lx.slots.put(p.id, slot as i64);
+    }
     WidePair => {
       let slot = new_slot(lx, p.ty);
       cir::store_mem!(f, slot, cir::arg_flagged!(f, cop::T_I128, false, 0 as u32), 0, 16);
       lx.slots.put(p.id, slot as i64);
     }
     Floats(count, bits) => {
-      let slot = new_slot(lx, p.ty);
+      let slot = float_slot(lx, p.ty, bits);
       let ty = float_type(bits);
       for k in 0..count {
         let v = cir::arg_flagged!(f, ty, false, with_next(count - k - 1) | floats_align(p.ty));
@@ -678,8 +686,12 @@ fn receive_param(lx: Lx, p: Local, coil: bool) {
     Indirect => {
       // The caller's private copy is this parameter's storage.
       let v = cir::arg_flagged!(f, cop::T_I64, false, cir::AF_ADDRESS as u32);
-      lx.slots.put(p.id, v as i64);
-      debug_address(lx, p, v);
+      if is_scalar(p.ty) {
+        bind_scalar(lx, p, cir::load_mem!(f, cir_type(p.ty), v, 0, size_of(p.ty), false), true);
+      } else {
+        lx.slots.put(p.id, v as i64);
+        debug_address(lx, p, v);
+      }
     }
     Eightbytes(lo, hi, bytes) => {
       let slot = new_slot(lx, p.ty);
@@ -875,9 +887,12 @@ fn return_value(lx: Lx, v: u32) {
       cir::ret!(f, loom::lent(values));
     }
     Floats(count, bits) => {
+      if is_scalar(t) {
+        cir::ret1!(f, cir::op1_inst!(f, cop::OP_BITCAST, cop::T_V128, v, 0, 0));
+        return;
+      }
       let values = List[u32]();
-      let ty = float_type(bits);
-      for k in 0..count { values.push(cir::load_mem!(f, ty, v, k * (bits / 8), bits / 8, false)); }
+      for k in 0..count { values.push(float_part(lx, v, t, bits, k)); }
       cir::ret!(f, loom::lent(values));
     }
     Indirect => { copy_bytes(lx, lx.sret, v, size_of(t)); cir::ret0!(f); }
@@ -906,7 +921,25 @@ fn new_slot(lx: Lx, t: Type) -> u32 {
   cir::alloca!(lx.f, if size == 0 { 8 } else { size }, if align_of(t) > 8 { align_of(t) } else { 8 })
 }
 
-// BYTES zero bytes at SLOT; nothing for none.
+// A short vector travels in a full SIMD register on Wasm and Windows. Receiving it
+// requires storage for the whole register. Sending it must only read the
+// bytes the source owns, even when the caller supplied the storage.
+fn float_slot(lx: Lx, t: Type, bits: i64) -> u32 {
+  if size_of(t) < bits / 8 { cir::alloca!(lx.f, bits / 8, bits / 8) }
+  else { new_slot(lx, t) }
+}
+
+fn float_part(lx: Lx, addr: u32, t: Type, bits: i64, k: i64) -> u32 {
+  let stride = bits / 8;
+  let slot = if size_of(t) < stride {
+    let tmp = float_slot(lx, t, bits);
+    zero_fill(lx.f, tmp, stride);
+    copy_bytes(lx, tmp, addr, size_of(t));
+    tmp
+  } else { addr };
+  cir::load_mem!(lx.f, float_type(bits), slot, k * stride, stride, false)
+}
+
 // A piece of a value being built: VALUE, of type TY, at OFFSET.
 record Piece { offset: i64, value: u32, ty: Type }
 
@@ -1854,20 +1887,28 @@ fn emit_call(lx: Lx, target: u32, callee: u32, values: List[u32], types: List[Ty
       }
       WidePair => { args.push(cir::load_mem!(f, cop::T_I128, v, 0, 16, false)); flags.push(vf); }
       Block(count, bits) => {
+        let stride = bits / 8;
         for k in 0..count {
-          args.push(if bits == 128 { cir::load_mem!(f, cop::T_I128, v, k * 16, 16, false) }
-                    else if (k + 1) * 8 <= size_of(t) { cir::load_mem!(f, cop::T_I64, v, k * 8, 8, false) }
-                    else { load_bytes(lx, v, k * 8, size_of(t) - k * 8) });
-          flags.push(vf);
+          let off = k * stride;
+          args.push(if bits == 128 { cir::load_mem!(f, cop::T_I128, v, off, 16, false) }
+                    else if off + stride <= size_of(t) { cir::load_mem!(f, cop::T_I64, v, off, stride, false) }
+                    else { load_bytes(lx, v, off, size_of(t) - off) });
+          flags.push(if bits == 32 { vf | cir::af_size(4) } else { vf });
         }
       }
       Floats(count, bits) => {
         for k in 0..count {
-          args.push(cir::load_mem!(f, float_type(bits), v, k * (bits / 8), bits / 8, false));
+          args.push(float_part(lx, v, t, bits, k));
           flags.push(vf | with_next(count - k - 1) | floats_align(t));
         }
       }
-      Indirect => { args.push(v); flags.push(vf | (cir::AF_ADDRESS as u32) | (cir::AF_INDIRECT as u32)); }
+      Indirect => {
+        // lower_args has already made a private copy of each aggregate.
+        let slot = if is_scalar(t) { new_slot(lx, t) } else { v };
+        if is_scalar(t) { store_value(lx, slot, 0, v, t); }
+        args.push(slot);
+        flags.push(vf | (cir::AF_ADDRESS as u32) | (cir::AF_INDIRECT as u32));
+      }
       Eightbytes(lo, hi, bytes) => {
         args.push(eb_load(lx, v, lo, 0, eb_lo_bytes(size_of(t))));
         flags.push(vf);
@@ -1932,7 +1973,8 @@ fn emit_call(lx: Lx, target: u32, callee: u32, values: List[u32], types: List[Ty
       slot
     }
     Floats(count, bits) => {
-      let slot = new_slot(lx, result);
+      if is_scalar(result) { return cir::op1_inst!(f, cop::OP_BITCAST, cop::T_I128, call, 0, 0); }
+      let slot = float_slot(lx, result, bits);
       for k in 0..count { cir::store_mem!(f, slot, cir::call_result(f, call, k), k * (bits / 8), bits / 8); }
       slot
     }
@@ -2670,16 +2712,16 @@ fn coil_class(u: Unit, t: Type) -> AbiClass {
 // CLASS is T's own, TAKEN the registers the arguments before it are in, and UNNAMED
 // whether it is past those a variadic function names.
 fn argument_class(u: Unit, class: AbiClass, t: Type, taken: abi::Taken, unnamed: bool) -> AbiClass {
-  if u.arch == "x86_64" { return abi::sysv_argument(class, taken); }
-  match class {
+  if u.arch == "x86_64" and u.os != "windows" { return abi::sysv_argument(class, taken); }
+  let base = match class {
     Pair => if abi::pair_as_wide?(t, u.os == "darwin") { WidePair } else { class },
-    Floats(_, _) => if unnamed and u.os == "darwin" { abi::unnamed_class(class, t) } else { class },
     _ => class,
-  }
+  };
+  if unnamed { abi::variadic_class(u.arch, u.os, base, t) } else { base }
 }
 
 fn word_flags(u: Unit, t: Type) -> u32 {
-  if targets::wasm_target?(u.triple) { cir::af_size(size_of(t)) } else { 0 as u32 }
+  cir::af_size(abi::word_width(u.arch, u.os, t))
 }
 
 fn result_class(u: Unit, t: Type, coil: bool) -> AbiClass {
@@ -2690,13 +2732,27 @@ fn result_class(u: Unit, t: Type, coil: bool) -> AbiClass {
       None => fail "no WebAssembly result class for {type_text(t)}",
     };
   }
-  classify(u, t)
+  passing_class(u, t, true)
 }
 
+fn classify(u: Unit, t: Type) -> AbiClass { passing_class(u, t, false) }
+
 // A value's class at a call on the unit's machine (abi.logic).
-fn classify(u: Unit, t: Type) -> AbiClass {
+fn passing_class(u: Unit, t: Type, result: bool) -> AbiClass {
+  if u.arch == "riscv32" {
+    return match abi::rv32_class(t, result) {
+      Some(k) => k,
+      None => fail "no RV32 ABI class for {type_text(t)}",
+    };
+  }
+  if u.arch == "x86_64" and u.os == "windows" {
+    return match abi::win64_class(t, result) {
+      Some(k) => k,
+      None => fail "no Windows ABI class for {type_text(t)}",
+    };
+  }
   if targets::wasm_target?(u.triple) {
-    return match abi::wasm_class(t, false) {
+    return match abi::wasm_class(t, result) {
       Some(k) => k,
       None => fail "no WebAssembly argument class for {type_text(t)}",
     };

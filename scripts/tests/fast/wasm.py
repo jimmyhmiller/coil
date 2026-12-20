@@ -272,6 +272,16 @@ def standalone(coil: str, work: Path) -> None:
                      "-fno-builtin", "-c", WASM / "host.c", "-o", obj]
         link = [*linker, f"-mwasm{width}", "--no-entry", obj]
         run([*compile_c, "-DSIDE_MODULE"], "compile C library")
+        # wasm-ld has historically resolved a signature mismatch to a
+        # trapping function with only a warning. Never ship that module.
+        bad = work / "bad_signature.coil"
+        bad.write_text('(module bad_signature) (import "coil.cc" :as cc)\n'
+                       '(extern via_c :cc (cc/NativeCc::C) [] (-> i64))\n'
+                       '(defn main [] (-> i64) (via_c))\n')
+        rejected = run([coil, "build", bad, "--target", f"wasm{width}-unknown-unknown", "--link-flag", obj,
+                        "-o", work / "bad.wasm"], "incompatible C function", False)
+        if not rejected.returncode or "signature mismatch" not in rejected.stdout + rejected.stderr:
+            raise Failed(f"linker accepted an incompatible C signature: {rejected.stdout}{rejected.stderr}")
         run([*link, "--import-memory", "--import-table", "--export=via_c", "-o", side], "link C library")
         run(compile_c, "compile host caller")
         run([*link, "--export-memory", "--export-table", "--growable-table", "--export=__heap_base",

@@ -2005,7 +2005,8 @@ EOF
     (Linux [] `10)
     (Darwin [] `20)
     (Wasm [] `30)
-    (BareMetal [] `40)))
+    (BareMetal [] `40)
+    (Windows [] `50)))
 (defn main [] (-> i64) (+ (arch-code) (os-code)))
 EOF
   # An unoptimized direct Wasm build must implement wide division itself.
@@ -2052,7 +2053,13 @@ arm64-apple-ios18.0 2 20
 arm64-apple-ios18.0-simulator 2 20
 aarch64-unknown-linux-gnu 2 10
 riscv32-unknown-none-elf 4 40
+x86_64-pc-windows-msvc 3 50
 EOF
+  expect_rc_out 0 'backend llvm target x86_64-pc-windows-msvc' "auto can write a Windows C object" \
+    "$COIL" build tests/wasm/abi.coil --emit obj --target x86_64-pc-windows-msvc --backend auto --print-backend -o "$T/abi.obj"
+  echo '(module check-windows) (import "coil.fs" :as fs)' > "$T/check-windows.coil"
+  expect_rc_out 1 'hosted Coil system library is unavailable on Windows' "Windows objects need their own platform layer" \
+    "$COIL" check "$T/check-windows.coil" --target x86_64-pc-windows-msvc
   # What Linux numbers or lays out by machine follows the target's machine too: the
   # values are glibc's and the kernel's headers', for each. The library keeps its
   # pthread sizes to itself, so those are read where the program passes them.
