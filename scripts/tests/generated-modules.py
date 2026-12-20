@@ -217,9 +217,20 @@ with tempfile.TemporaryDirectory(prefix="coil-generated-tests-", dir=os.environ.
     ir = invoke("emit-ir", expected=1)
     if ir.stdout or "requires one module" not in ir.stderr:
         raise AssertionError("emit-ir must reject before emitting partial IR")
-    failure("build", "wasm partition linking", "--target", "wasm32-unknown-unknown", "-o", str(directory / "no.wasm"))
-    if (directory / "no.wasm").exists():
-        raise AssertionError("unsupported wasm build wrote a final artifact")
+    # A direct Wasm program can link multiple generated owners. Both call
+    # the same accessor and observe the same writable cell, even after -r.
+    for arch in ("wasm32", "wasm64"):
+        module = directory / f"{arch}.wasm"
+        flags = ("--backend", "wasm", "--target", f"{arch}-unknown-unknown")
+        invoke("build", *flags, "-o", str(module))
+        run(["wasm-tools", "validate", str(module)], env=environment)
+        run(["node", str(ROOT / "src/tooling/wasm-host/run-standalone.mjs"), str(module)], 42, env=environment)
+        combined = directory / f"{arch}.o"
+        invoke("emit-obj", *flags, "-o", str(combined))
+        run(["wasm-ld", f"-m{arch}", "--no-entry", "--export=main", str(combined), "-o", str(module)], env=environment)
+        run(["node", "-e", "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1])); "
+             "process.exit(Number(new WebAssembly.Instance(m).exports.main()))", str(module)], 42, env=environment)
+    failure("build", "require --backend wasm", "--target", "wasm32", "--backend", "llvm", "-o", str(directory / "no.wasm"))
 
     shared_types = ("generated.shared-types",
         '(module generated.shared-types) (defstruct Pair [(value i64)]) (export Pair)',

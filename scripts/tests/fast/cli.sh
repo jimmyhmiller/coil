@@ -777,7 +777,7 @@ COIL
     "check: a definition swallowed by a missing ) is reported as one" "$COIL" check "$T/swallowed.coil"
   # A backend name is one of the backends, never a typo that builds with LLVM.
   printf '(module backend-typo)\n(defn main [] (-> i64) 0)\n' > "$T/backend-typo.coil"
-  expect_rc_out 2 '--backend takes native, llvm or wasm, not `arm46`' \
+  expect_rc_out 2 '--backend takes auto, native, llvm or wasm, not `arm46`' \
     "build: an unknown --backend is an error" "$COIL" build "$T/backend-typo.coil" -o "$T/backend-typo" --backend arm46
   # A nested dependency owns its namespaces and its exclusions; the consumer
   # excludes it from its own package, without making the dependency disappear.
@@ -2008,22 +2008,32 @@ EOF
     (BareMetal [] `40)))
 (defn main [] (-> i64) (+ (arch-code) (os-code)))
 EOF
-  # A backend that cannot lower a program says so where the program asks for it,
-  # and exits 1: the wasm backend has no 128-bit integers.
+  # An unoptimized direct Wasm build must implement wide division itself.
   cat > "$T/wide.coil" <<'EOF'
 (module wide-int)
 (defn main [] (-> i64)
   (let [big (: 18446744073709551616 i128)]
     (cast i64 (/ big (: 4294967296 i128)))))
 EOF
-  local wide wide_rc
-  wide=$("$COIL" build "$T/wide.coil" --backend wasm --target wasm64-unknown-unknown -o "$T/wide.wasm" 2>&1); wide_rc=$?
-  if [ "$wide_rc" = 1 ] && grep -q 'wasm backend does not support integers wider than 64 bits' <<<"$wide" \
-     && grep -qE -- '--> .*wide.coil:3:16' <<<"$wide"; then
-    ok "the wasm backend refuses a 128-bit integer at its location, exit 1"
-  else
-    bad "the wasm backend refuses a 128-bit integer at its location, exit 1" "exit $wide_rc: $wide"
-  fi
+  expect_rc_out 0 'backend wasm target wasm64-unknown-unknown' "direct Wasm supports wide division" \
+    "$COIL" build "$T/wide.coil" --backend wasm --print-backend --target wasm64-unknown-unknown -o "$T/wide.wasm"
+  expect_rc 0 "direct Wasm divides a value above u64::MAX" \
+    node -e 'const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+             if (new WebAssembly.Instance(m, {}).exports.main() !== 4294967296n) process.exit(1)' "$T/wide.wasm"
+  expect_rc_out 1 'requires a wasm32 or wasm64 target' "the explicit Wasm backend rejects a non-Wasm target" \
+    "$COIL" build "$T/wide.coil" --backend wasm --target x86_64-unknown-linux-gnu -o "$T/wrong"
+  expect_rc_out 1 'native backend cannot emit' "the explicit native backend rejects a Wasm target" \
+    "$COIL" build "$T/wide.coil" --backend native --target wasm32 -o "$T/wrong"
+  expect_rc_out 1 'unknown WebAssembly feature' "a feature typo is rejected before lowering" \
+    "$COIL" build "$T/wide.coil" --backend wasm --wasm-features=+simd28 -o "$T/wrong"
+  expect_rc_out 1 'WebAssembly shared libraries are unsupported' "a shared-library request cannot produce a standalone module" \
+    "$COIL" build "$T/wide.coil" --backend wasm --shared -o "$T/wrong"
+  expect_rc_out 1 'exceeds the WebAssembly address space' "a stack larger than wasm32 can address is rejected" \
+    "$COIL" build "$T/wide.coil" --target wasm32 --wasm-stack-size=4096 -o "$T/wrong"
+  expect_rc_out 1 'requires 64-bit pointers' "a 32-bit ABI on a 64-bit target requires another Coil layout" \
+    "$COIL" build "$T/wide.coil" --target x86_64-unknown-linux-gnux32 --emit obj -o "$T/wrong"
+  expect_rc_out 1 'coverage requires --backend llvm' "coverage cannot override the explicit backend" \
+    "$COIL" build "$T/wide.coil" --backend wasm --coverage=all -o "$T/wrong"
   # coil.safety's fault handlers fold their signal ABI for the target, so a cross
   # build need not run anything on this machine.
   expect_rc 0 "coil.safety checks for another target" \

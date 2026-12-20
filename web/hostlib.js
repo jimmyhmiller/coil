@@ -53,8 +53,10 @@ function exactParts(x) {
   return { mantissa: bits >> 63n ? -mantissa : mantissa, scale };
 }
 export function fusedMultiplyAdd(a, b, c, precision, minExponent) {
+  // An unmodified signaling NaN is not an arithmetic NaN.
+  if (Number.isNaN(a) || Number.isNaN(b) || Number.isNaN(c)) return NaN;
   if (!Number.isFinite(a) || !Number.isFinite(b)) return a * b + c;
-  // A finite product is exact, so an infinite or NaN addend is the result; a*b
+  // A finite product is exact, so an infinite addend is the result. a*b
   // could overflow on its own and meet the opposite infinity.
   if (!Number.isFinite(c)) return c;
   const pa = exactParts(a), pb = exactParts(b), pc = exactParts(c);
