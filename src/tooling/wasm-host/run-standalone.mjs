@@ -13,7 +13,7 @@ import { fusedMultiplyAdd, wasmOpenFlags } from '../../../web/hostlib.js';
 
 const argv = process.argv.slice(2);
 const clibPaths = [];
-const files = new Set(), opened = new Set();
+const files = new Set(), opened = new Map();
 while (argv[0] === '--c-lib' || argv[0] === '--file') {
   if (argv[0] === '--file') files.add(argv[1]);
   else clibPaths.push(argv[1]);
@@ -73,9 +73,51 @@ function open(p, flags, va) {
   if (f.create && !index(va)) return ioError(22);
   try {
     const fd = fs.openSync(name, native, f.create ? dv().getUint32(index(va), true) : 0o666);
-    opened.add(fd);
+    // Node has positioned I/O but no lseek. Keep a cursor per open file
+    // description and use the host cursor only for streams.
+    try {
+      opened.set(fd, { position: fs.fstatSync(fd).isFile() ? 0n : null, append: f.append });
+    } catch (e) {
+      fs.closeSync(fd);
+      throw e;
+    }
     return fd;
   } catch (e) { return ioError(e.errno); }
+}
+
+function lseek(fd, offset, whence) {
+  const file = opened.get(fd);
+  if (!file) return BigInt(ioError(fd >= 0 && fd <= 2 ? 29 : 9));
+  if (file.position === null) return BigInt(ioError(29));
+  try {
+    let position;
+    switch (whence) {
+      case 0: position = offset; break;
+      case 1: position = file.position + offset; break;
+      case 2: position = fs.fstatSync(fd, {bigint: true}).size + offset; break;
+      default: return BigInt(ioError(22));
+    }
+    if (position < 0n) return BigInt(ioError(22));
+    if (position > Number.MAX_SAFE_INTEGER) return BigInt(ioError(75));
+    file.position = position;
+    return position;
+  } catch (e) { return BigInt(ioError(e.errno)); }
+}
+
+function transfer(fd, p, n, writing) {
+  const file = opened.get(fd);
+  if (!file && !(writing ? fd === 1 || fd === 2 : fd === 0)) return pointer(ioError(9));
+  const position = file?.position ?? null;
+  if (position > Number.MAX_SAFE_INTEGER) return pointer(ioError(75));
+  const append = writing && file?.append;
+  const at = position === null || append ? null : Number(position);
+  try {
+    const moved = (writing ? fs.writeSync : fs.readSync)(fd, mem(), index(p), index(n), at);
+    if (position !== null && moved) {
+      file.position = append ? fs.fstatSync(fd, {bigint: true}).size : position + BigInt(moved);
+    }
+    return pointer(moved);
+  } catch (e) { return pointer(ioError(e.errno)); }
 }
 
 // Starting at truncation preserves -0 for negative inputs that round to zero.
@@ -158,16 +200,9 @@ const known = {
     try { fs.closeSync(fd); return 0; }
     catch (e) { return ioError(e.errno); }
   },
-  read: (fd, p, n) => {
-    if (fd !== 0 && !opened.has(fd)) return pointer(ioError(9));
-    try { return pointer(fs.readSync(fd, mem(), index(p), index(n), null)); }
-    catch (e) { return pointer(ioError(e.errno)); }
-  },
-  write: (fd, p, n) => {
-    if (fd !== 1 && fd !== 2 && !opened.has(fd)) return pointer(ioError(9));
-    try { return pointer(fs.writeSync(fd, mem(), index(p), index(n))); }
-    catch (e) { return pointer(ioError(e.errno)); }
-  },
+  lseek,
+  read: (fd, p, n) => transfer(fd, p, n, false),
+  write: (fd, p, n) => transfer(fd, p, n, true),
   putchar: (c) => { fs.writeSync(1, Uint8Array.of(Number(c) & 255)); return c; },
   puts: (p) => { fs.writeSync(1, mem().slice(index(p), index(p) + index(strlen(p)))); fs.writeSync(1, '\n'); return 0; },
   exit: (c) => { throw new ExitSignal(c); },

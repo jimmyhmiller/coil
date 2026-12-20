@@ -16,6 +16,10 @@ extern int posix_memalign(void **, size, size);
 extern void free(void *);
 extern size strlen(const char *);
 extern int puts(const char *), atexit(void (*)(void));
+extern int open(const char *, int, ...), close(int);
+extern long long lseek(int, long long, int);
+extern __PTRDIFF_TYPE__ read(int, void *, size), write(int, const void *, size);
+extern int *__errno_location(void);
 
 static int inc(int n) { return n + 1; }
 int times2(int n) { return n * 2; }
@@ -28,7 +32,7 @@ static word bits(double x) {
 }
 
 __attribute__((export_name("main"))) int entry(int argc, char **argv) {
-    if (argc != 2 || argv[2] || strlen(argv[1]) != 3 || argv[1][0] != 'a') return 1;
+    if (argc != 3 || argv[3] || strlen(argv[1]) != 3 || argv[1][0] != 'a') return 1;
     union { word u; double f; } snan = { 0x7ff0000000000007ull };
     if (!(bits(round(snan.f)) & (1ull << 51))) return 2;
     if (!(bits(fma(1., 1., snan.f)) & (1ull << 51))) return 3;
@@ -59,6 +63,18 @@ __attribute__((export_name("main"))) int entry(int argc, char **argv) {
     if (!via || via(f, 21) != 45) return 16;
     if (dlsym(0, "missing") || !dlerror() || dlerror()) return 17;
     if (atexit(done)) return 18;
+    if (open(argv[1], 0) != -1 || *__errno_location() != 13) return 19;
+    int a = open(argv[2], 2), b = open(argv[2], 0);
+    if (a < 0 || b < 0 || lseek(a, -2, 2) != 4) return 20;
+    char bytes[3];
+    if (read(a, bytes, 2) != 2 || bytes[0] != 'e' || bytes[1] != 'f') return 21;
+    if (lseek(b, 0, 1) || lseek(a, -7, 1) != -1 || lseek(a, 0, 1) != 6) return 22;
+    if (lseek(a, 2, 0) != 2 || write(a, "XY", 2) != 2 || lseek(a, 0, 1) != 4) return 23;
+    if (read(b, bytes, 3) != 3 || bytes[0] != 'a' || bytes[2] != 'X') return 24;
+    if (close(b) || close(a) || lseek(a, 0, 0) != -1 || *__errno_location() != 9) return 25;
+    int app = open(argv[2], 1 | 8);
+    if (app < 0 || lseek(app, 1, 0) != 1 || write(app, "!", 1) != 1 ||
+        lseek(app, 0, 1) != 7 || close(app)) return 26;
     return 0;
 }
 #endif
