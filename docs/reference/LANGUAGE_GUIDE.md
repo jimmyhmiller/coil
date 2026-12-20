@@ -1963,7 +1963,7 @@ v-2
   syntax and answers a Coil form. See "Another language inside a Coil file"
   in PROJECTS.md (`coil guide project`). `coil.language` has two such readers,
   `language` and `using`, to define a language in a file and use it there
-  or in the files that import it.
+  or in the files that import it, or to read whole files (`:using`, below).
 - `:using READER` imports a file that is not Coil, read by READER: a value or a
   type `MODULE/NAME`, or that name as this file's imports have it (`json/Json`,
   `Json`). The module is named by the file's place: `src/data/people.json` of the

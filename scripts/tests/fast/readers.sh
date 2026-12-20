@@ -583,9 +583,11 @@ esac
 
 # ---- a reader an import names -------------------------------------------------------
 # using_project has no [readers]: two modules import one file :using a reader,
-# named through an alias in one and by a :use in the other.
+# named through an alias in one and by a :use in the other; and a file is read in a
+# language (language …) defined, whose name is a macro's too.
 out=$(cd $R/using_project && "$COIL" run 2>&1); rc=$?
-[ "$rc|$out" = "0|80 1920" ] && ok "using: imports name what reads a file" || bad "using: imports name what reads a file" "exit $rc: $out"
+[ "$rc|$out" = "0|80 1920
+local host/8081" ] && ok "using: imports name what reads a file" || bad "using: imports name what reads a file" "exit $rc: $out"
 
 # using_case FORMS: run FORMS as the body of src/main.coil in a copy of
 # using_project, with its [readers] those of $READERS.
@@ -600,6 +602,27 @@ using_case '(import "chosen.data.screen.defs" :using chosen.defs/tenfold :as scr
 (defn main [] (-> i64) (println "{}" (+ screen/width 0)) 0)'
 [ "$rc|$out" = "0|800" ] && ok "using: a reader in full, a value that carries something" || bad "using: a reader in full, a value that carries something" "exit $rc: $out"
 
+# One language reads a list and a file, named as its :read import does.
+using_case '(import "coil.language" :read [using])
+(import "chosen.conf" :read [conf])
+(import "chosen.data.server.conf" :using conf :as server)
+(using conf mine: 2)
+(defn main [] (-> i64) (println "{}" (+ mine server/port)) 0)'
+[ "$rc|$out" = "0|8082" ] && ok "using: a language reads a list and a file" || bad "using: a language reads a list and a file" "exit $rc: $out"
+
+# conf_case NAME TEXT NEEDLE AT: the file TEXT, in that language, is refused at AT.
+conf_case() {
+  rm -rf "$WORK/nested"; cp -R $R/using_project "$WORK/nested"
+  printf "$2" > "$WORK/nested/src/data/server.conf"
+  out=$(cd "$WORK/nested" && "$COIL" run 2>&1); rc=$?
+  case "$rc|$out" in
+    "1|"*"$3"*"data/server.conf:$4"*) ok "using: $1" ;;
+    *) bad "using: $1" "exit $rc, want 1 with [$3] at $4: $out" ;;
+  esac
+}
+conf_case "a file not in its language is refused where it stops" 'host = a\nport 80\n' "expected one of" 2:6
+conf_case "what a file's text names is reported there" 'host = a\nport: zed\n' "unbound variable 'zed'" 2:7
+
 MAIN='(defn main [] (-> i64) 0)'
 using_case '(import "chosen.data.scren.defs" :using chosen.defs/Defs :as screen)
 '"$MAIN"
@@ -607,6 +630,9 @@ nested_expect "using: a name no file has by its place is said so" "src/data/peop
 using_case '(import "chosen.data.screen.defs" :using Defs :as screen)
 '"$MAIN"
 nested_expect "using: a bare name no import brings in" "no import of this file brings in Defs by name" "$(where 'Defs')"
+using_case '(import "chosen.data.screen.defs" :using chosen.defs/Deffs :as screen)
+'"$MAIN"
+nested_expect "using: a reader its module has none of" "chosen.defs defines no Deffs" "$(where '(import "chosen.data')"
 using_case '(import "chosen.data.screen.defs" :using chosen.main/Own :as screen)
 '"$MAIN"
 nested_expect "using: a file cannot be read by a reader of the module importing it" "chosen.main is still being loaded" "$(where 'chosen.main/Own')"
