@@ -23,6 +23,13 @@ extern int open(const char *, int, ...), close(int);
 extern long long lseek(int, long long, int);
 extern __PTRDIFF_TYPE__ read(int, void *, size), write(int, const void *, size);
 extern int *__errno_location(void);
+extern char *getenv(const char *);
+extern int setenv(const char *, const char *, int), unsetenv(const char *);
+extern void *opendir(const char *), *readdir(void *);
+extern int closedir(void *), unlink(const char *);
+extern void *memchr(const void *, int, size);
+typedef struct { long long sec, ns; } Time;
+extern int clock_gettime(int, Time *), nanosleep(const Time *, Time *);
 
 static int inc(int n) { return n + 1; }
 int times2(int n) { return n * 2; }
@@ -43,7 +50,7 @@ static word bits(double x) {
 }
 
 __attribute__((export_name("main"))) int entry(int argc, char **argv) {
-    if (argc != 3 || argv[3] || strlen(argv[1]) != 3 || argv[1][0] != 'a') return 1;
+    if (argc != 5 || argv[5] || strlen(argv[1]) != 3 || argv[1][0] != 'a') return 1;
     union { word u; double f; } snan = { 0x7ff0000000000007ull };
     if (!(bits(round(snan.f)) & (1ull << 51))) return 2;
     if (!(bits(fma(1., 1., snan.f)) & (1ull << 51))) return 3;
@@ -94,6 +101,21 @@ __attribute__((export_name("main"))) int entry(int argc, char **argv) {
         buf[0] || buf[1] != 'w' || buf[2] != 'x' || buf[3]) return 29;
     if (printf("%ld %s %zu %td %llu %.1f %d\n", -3L, argv[1], (size)41,
                (__PTRDIFF_TYPE__)-13, 10000000007ull, 1.25, 17) < 0) return 30;
+    if (memchr(buf, 'x', 3) != &buf[2] || memchr(buf, 'y', 3)) return 31;
+    if (getenv("PATH") || setenv("TEST", "a", 1) || setenv("TEST", "b", 0)
+        || getenv("TEST")[0] != 'a' || setenv("TEST", "c", 1) || getenv("TEST")[0] != 'c'
+        || unsetenv("TEST") || getenv("TEST") || !setenv("BAD=NAME", "", 1)) return 32;
+    Time before, after, pause = {0, 1000};
+    if (clock_gettime(6, &before) || nanosleep(&pause, 0) || clock_gettime(6, &after) ||
+        after.sec < before.sec || (after.sec == before.sec && after.ns < before.ns) ||
+        clock_gettime(0, &after) || after.sec <= 0 || !clock_gettime(1, &after)) return 33;
+    void *dir = opendir(argv[3]);
+    if (!dir) return 34;
+    unsigned char *ent = readdir(dir);
+    if (!ent || ent[20] != 8 || ent[21] != 'z' || ent[22] || readdir(dir) || closedir(dir)) return 35;
+    if (unlink(argv[1]) != -1 || *__errno_location() != 13 || unlink(argv[4])) return 36;
+    /* Leave a descriptor for the host to close at exit. */
+    if (open(argv[2], 0) < 0) return 37;
     return 0;
 }
 #endif

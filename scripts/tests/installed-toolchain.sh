@@ -36,6 +36,9 @@ layout() {
   [ -d "$PREFIX/lib/coil/stdlib" ] && [ -d "$PREFIX/lib/coil/compiler" ] && [ -f "$PREFIX/lib/coil/prelude.coil" ] \
     && ok "the prefix holds the stdlib, the compiler SDK and the prelude" \
     || bad "the prefix holds the stdlib, the compiler SDK and the prelude" "$(ls "$PREFIX/lib/coil")"
+  printf '(module wasm)\n(defn main [] (-> i64) 79)\n' > "$T/wasm.coil"
+  expect_rc 79 "the installed Wasm host runs outside the checkout" \
+    bash -c 'cd "$1" && "$2" run wasm.coil --backend wasm' _ "$T" "$COIL"
   expect_rc 0 "--version names its provenance" \
     python3 -c 'import re, subprocess, sys; p = subprocess.run([sys.argv[1], "--version"], cwd="/", capture_output=True, text=True); assert p.returncode == 0 and re.fullmatch(r"coil [^\s()]+(?: \(commit [0-9a-f]+, \d{4}-\d{2}-\d{2}(?:, dirty)?\))?\n", p.stdout) and not p.stderr, p' "$COIL"
   expect_rc 0 "--print-stdlib-path names the installed library" \
