@@ -4,8 +4,8 @@
 //
 // A variadic import's last argument is the address of the guest's va_list
 // buffer: each argument at its natural size and alignment, an int or narrower
-// integer in 4 bytes, and a long, long long, size_t, pointer or double in 8
-// (wasm64).
+// integer in 4 bytes, a long long or double in 8, and long, size_t
+// and pointers in the guest's pointer width.
 // formatC writes what C's printf writes: floats are formatted from the exact
 // decimal value of the double and rounded half to even, as libc does, which
 // JavaScript's toFixed and toExponential do not.
@@ -155,7 +155,7 @@ function general(x, precision, alternate, upper) {
 
 // FMT formatted over the arguments TAKE(size) reads in order, as a string of
 // bytes (each char one byte). CSTR(address) is a guest C string's bytes.
-export function formatC(fmt, take, cstr) {
+export function formatC(fmt, take, cstr, pointerBytes = 8) {
   let out = '';
   for (let i = 0; i < fmt.length;) {
     if (fmt[i] !== '%') { out += fmt[i++]; continue; }
@@ -171,7 +171,8 @@ export function formatC(fmt, take, cstr) {
     if (precision !== null && precision < 0) precision = null;
     const length = m[4] ?? '';
     const conv = m[5];
-    const bytes = length === '' || length === 'h' || length === 'hh' ? 4 : 8;
+    const bytes = length === 'll' || length === 'j' ? 8
+      : length === 'l' || length === 'z' || length === 't' ? pointerBytes : 4;
     let sign = '', prefix = '', body, numeric = true, zeroPad = flags.includes('0') && !flags.includes('-');
     const signOf = (negative) => negative ? '-' : flags.includes('+') ? '+' : flags.includes(' ') ? ' ' : '';
     switch (conv) {
@@ -204,12 +205,12 @@ export function formatC(fmt, take, cstr) {
       case 's': {
         numeric = false;
         if (length !== '') throw new Error('printf: wide strings are not supported');
-        const text = cstr(take(8));
+        const text = cstr(take(pointerBytes), precision);
         body = precision === null ? text : text.slice(0, precision);
         break;
       }
       case 'p':
-        body = take(8).toString(16);
+        body = take(pointerBytes).toString(16);
         prefix = '0x';
         break;
       case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': {

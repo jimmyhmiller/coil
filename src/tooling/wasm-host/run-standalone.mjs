@@ -9,7 +9,7 @@
 // function pointer.
 import fs from 'node:fs';
 import { allocator } from './memory.mjs';
-import { fusedMultiplyAdd, wasmOpenFlags } from '../../../web/hostlib.js';
+import { formatC, fusedMultiplyAdd, vaReader, wasmOpenFlags } from '../../../web/hostlib.js';
 
 const argv = process.argv.slice(2);
 const clibPaths = [];
@@ -104,20 +104,55 @@ function lseek(fd, offset, whence) {
   } catch (e) { return BigInt(ioError(e.errno)); }
 }
 
-function transfer(fd, p, n, writing) {
+function transfer(fd, bytes, offset, n, writing) {
   const file = opened.get(fd);
-  if (!file && !(writing ? fd === 1 || fd === 2 : fd === 0)) return pointer(ioError(9));
+  if (!file && !(writing ? fd === 1 || fd === 2 : fd === 0)) return ioError(9);
   const position = file?.position ?? null;
-  if (position > Number.MAX_SAFE_INTEGER) return pointer(ioError(75));
+  if (position > Number.MAX_SAFE_INTEGER) return ioError(75);
   const append = writing && file?.append;
   const at = position === null || append ? null : Number(position);
   try {
-    const moved = (writing ? fs.writeSync : fs.readSync)(fd, mem(), index(p), index(n), at);
+    const moved = (writing ? fs.writeSync : fs.readSync)(fd, bytes, offset, n, at);
     if (position !== null && moved) {
       file.position = append ? fs.fstatSync(fd, {bigint: true}).size : position + BigInt(moved);
     }
-    return pointer(moved);
-  } catch (e) { return pointer(ioError(e.errno)); }
+    return moved;
+  } catch (e) { return ioError(e.errno); }
+}
+
+// Preserve bytes, including embedded NULs from %c and non-ASCII %s.
+// A precision-limited string need not be NUL-terminated.
+function byteString(p, limit = null) {
+  const start = index(p);
+  const bytes = mem().subarray(start, limit === null ? undefined : start + limit);
+  const end = bytes.indexOf(0);
+  if (end < 0 && bytes.length !== limit) throw new RangeError('unterminated C string');
+  return Buffer.from(bytes.subarray(0, end < 0 ? bytes.length : end)).toString('latin1');
+}
+function formatted(fmt, va) {
+  return Buffer.from(formatC(byteString(fmt), vaReader(dv, index(va)), byteString, pointerBytes), 'latin1');
+}
+function dprintf(fd, fmt, va) {
+  const bytes = formatted(fmt, va);
+  let offset = 0;
+  while (offset < bytes.length) {
+    const count = transfer(fd, bytes, offset, bytes.length - offset, true);
+    if (count < 0) return -1;
+    if (count === 0) return ioError(5);
+    offset += count;
+  }
+  return bytes.length;
+}
+function snprintf(p, size, fmt, va) {
+  const bytes = formatted(fmt, va);
+  const n = index(size);
+  if (n) {
+    const count = Math.min(n - 1, bytes.length);
+    const dst = region(p, count + 1);
+    dst.set(bytes.subarray(0, count));
+    dst[count] = 0;
+  }
+  return bytes.length;
 }
 
 // Starting at truncation preserves -0 for negative inputs that round to zero.
@@ -201,8 +236,11 @@ const known = {
     catch (e) { return ioError(e.errno); }
   },
   lseek,
-  read: (fd, p, n) => transfer(fd, p, n, false),
-  write: (fd, p, n) => transfer(fd, p, n, true),
+  read: (fd, p, n) => pointer(transfer(fd, mem(), index(p), index(n), false)),
+  write: (fd, p, n) => pointer(transfer(fd, mem(), index(p), index(n), true)),
+  printf: (fmt, va) => dprintf(1, fmt, va),
+  vprintf: (fmt, va) => dprintf(1, fmt, va),
+  dprintf, vdprintf: dprintf, snprintf, vsnprintf: snprintf,
   putchar: (c) => { fs.writeSync(1, Uint8Array.of(Number(c) & 255)); return c; },
   puts: (p) => { fs.writeSync(1, mem().slice(index(p), index(p) + index(strlen(p)))); fs.writeSync(1, '\n'); return 0; },
   exit: (c) => { throw new ExitSignal(c); },
