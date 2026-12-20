@@ -92,10 +92,9 @@ An integer literal takes its width from context. A literal that does not fit its
 type is a compile error. One too big for an `i64`, up to 128 bits, needs that
 context: `(: 18446744073709551615 u64)`. A hex, octal or binary literal is a bit
 pattern, so `0xFFFFFFFFFFFFFFFF` fills an `i64` as `-1`. The 128-bit integers,
-`i128` and `u128`, are supported by the LLVM and native backends; the wasm
-backend and `coil dev interp` refuse a program that computes with them, with an error
-at the first place it does, and so does the interpreted metaprogram engine
-(`COIL_META_INTERP=1`) for a macro or `comptime` that computes with them.
+`i128` and `u128`, work on the native, LLVM and direct WebAssembly backends.
+`coil dev interp` and the interpreted metaprogram engine (`COIL_META_INTERP=1`)
+reject computations with these types.
 A string's escapes are `\n \t \r \0 \" \\` and `\xHEX;`, hex digits closed by
 `;` naming a Unicode scalar (written as UTF-8; in a `c"…"` string at most one
 byte). Any other escape is an error.
@@ -2642,8 +2641,8 @@ question, asked in a macro, and the macro chooses what to expand to with a
 `match`. A `match` that leaves an architecture out is an error, so every target
 is a choice someone made. `(target-os)` is the operating system, a
 `coil.core.Os`: `Linux`, `Darwin` (macOS, and iOS, tvOS, watchOS and visionOS,
-which share its userland), `Wasm` (a wasm module's host) or `BareMetal` (a
-`*-none` triple).
+which share its userland), `Windows` (COFF object generation), `Wasm`
+(a WebAssembly module's host) or `BareMetal` (a `*-none` triple).
 
 ```coil
 (module example.target)
@@ -2666,6 +2665,7 @@ which share its userland), `Wasm` (a wasm module's host) or `BareMetal` (a
     (Darwin [] `512)
     (Linux [] `64)
     (Wasm [] `512)
+    (Windows [] (primitive/error "use a Windows file adapter"))
     (BareMetal [] (primitive/error "bare metal has no files"))))
 
 (const O-CREAT (o-creat))
@@ -2722,7 +2722,9 @@ which share its userland), `Wasm` (a wasm module's host) or `BareMetal` (a
   bytecode interpreter run no machine code.
 - `(arch-name arch)` spells an architecture as a target triple does, and
   `(os-name os)` an operating system (`none` for bare metal). `coil.os`'s
-  `os-pick` takes a form each for Linux, Darwin and wasm, and refuses bare metal.
+  `os-pick` takes a form each for Linux, Darwin and Wasm. Use a `target-os`
+  match for Windows or bare metal. The hosted system library requires
+  Linux, Darwin or an appropriate Wasm host.
   `os-machine-pick` takes two for Linux, x86-64's and AArch64's, for what Linux
   numbers or lays out by machine.
 

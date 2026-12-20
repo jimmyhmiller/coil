@@ -30,6 +30,8 @@ with tempfile.TemporaryDirectory(prefix="coil-install-pairing-") as raw:
     subprocess.run(["bash", "scripts/compiler/stage-lib.sh", str(stage)], cwd=ROOT, check=True)
     assert (stage / "bin/native").samefile(ROOT / "build/bin/native")
     assert (stage / "lib/coil/stdlib").samefile(ROOT / "src/stdlib")
+    for relative in toolchain_stamp.WASM_HOST:
+        assert (stage / "lib/coil/wasm" / relative).samefile(ROOT / relative)
     stage_compiler = stage / "bin/coil-rb1"
     shutil.copy2(COMPILER, stage_compiler)
     (work / "probe.coil").write_text(

@@ -304,7 +304,14 @@ def standalone(coil: str, work: Path) -> None:
             raise Failed(f"missing host import diagnostic: {absent.stderr}")
         data = work / "file.txt"
         data.write_bytes(b"abcdef")
-        test = run(["node", host, "--file", data, "--c-lib", side, module, "abc", data], f"standalone host wasm{width}")
+        directory = work / f"host-{width}"
+        directory.mkdir()
+        entry = directory / "z"
+        entry.write_bytes(b"one")
+        test = run(["node", host, "--file", data, "--file", directory, "--file", entry,
+                    "--c-lib", side, module, "abc", data, directory, entry], f"standalone host wasm{width}")
+        if entry.exists():
+            raise Failed(f"guest did not unlink {entry}")
         if test.stdout != "-3 abc 41 -13 10000000007 1.2 17\natexit\n":
             raise Failed(f"unexpected printf or atexit output: {test.stdout}")
         if data.read_bytes() != b"abXYef!":
@@ -350,6 +357,47 @@ def c_abi(coil: str, work: Path) -> None:
                      "--link-flag", obj, "--link-flag=--export=check_abi", "-o", module], f"link {module.name}")
                 check_export(module, "check_abi", 0)
     print("ok   wasm32/64 C caller and callee, records, i128, callbacks and varargs, both backends O0/O2")
+
+
+def driver(coil: str, work: Path) -> None:
+    # Returning success after emission would pass a successful main without
+    # ever instantiating the module. Require output, nonzero status, isolation
+    # between tests, filtering, parallel execution and failure reporting.
+    probe = work / "run-wasm.coil"
+    probe.write_text('(module run-wasm) (defn main [] (-> i64) 17)\n')
+    suite = work / "test-wasm.coil"
+    suite.write_text("""(module test-wasm)
+(import "coil.primitive" :as p)
+(defn counter [] (-> (ptr i64)) (p/alloc-static i64))
+(defn fresh [] (-> void)
+  (assert (= (load (counter)) 0))
+  (store! (counter) 1))
+(deftest first (fresh))
+(deftest second (fresh))
+(deftest deliberate-failure (assert (= 4 2)))
+""")
+    for width, backend in ((32, "wasm"), (64, "llvm")):
+        flags = ["--target", f"wasm{width}", "--backend", backend]
+        result = run([coil, "run", probe, *flags], f"wasm{width} main", False)
+        if result.returncode != 17:
+            raise Failed(f"main returned {result.returncode}, expected 17: {result.stdout}{result.stderr}")
+        command = [coil, "test", suite, *flags]
+        listed = run([*command, "--list"], "Wasm test discovery")
+        if listed.stdout.splitlines() != ["first", "second", "deliberate-failure"]:
+            raise Failed(f"test listing: {listed.stdout}{listed.stderr}")
+        test = run([*command, "--jobs", 2], "parallel Wasm tests", False)
+        if test.returncode != 1 or "2 passed; 1 failed" not in test.stdout:
+            raise Failed(f"expected two passes and one failure: {test.stdout}{test.stderr}")
+        single = run([*command, "--filter", "second"], "filtered Wasm tests")
+        if "1 passed; 0 failed" not in single.stdout:
+            raise Failed(f"test filter: {single.stdout}{single.stderr}")
+    data = work / "run arguments 'π'.json"
+    data.write_text('{"field": [42]}')
+    proc = run([coil, "run", ROOT / "src/benchmarks/json_tape.coil", "--backend", "wasm",
+                "--wasm-file", data, "--wasm-stack-size=2", "--", data, "3"], "run with file access")
+    if proc.stdout != "12\n":
+        raise Failed(f"wrong argument, file or parser behavior: {proc.stdout}{proc.stderr}")
+    print("ok   Wasm run and test forward arguments, files and failures, with fresh workers per test")
 
 
 def header_abi(coil: str, work: Path) -> None:
@@ -535,7 +583,7 @@ def main() -> int:
         print(f"FAIL wasm needs {' and '.join(missing)} on PATH (brew install node wasm-tools)")
         return 1
     checks = [wasm32_program] if args.quick else [
-        wasm32_program, comparisons, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone,
+        wasm32_program, comparisons, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone, driver,
         json_client, irregular, units, externref_misuse,
     ]
     failures = 0

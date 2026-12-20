@@ -9,6 +9,9 @@ mkdir -p "$prefix/bin" "$prefix/lib/coil"
 ln -s "$PWD/src/stdlib" "$prefix/lib/coil/stdlib"
 ln -s "$PWD/src/compiler/prelude.coil" "$prefix/lib/coil/prelude.coil"
 ln -s "$PWD/src/compiler" "$prefix/lib/coil/compiler"
+mkdir -p "$prefix/lib/coil/wasm/src/tooling"
+ln -s "$PWD/src/tooling/wasm-host" "$prefix/lib/coil/wasm/src/tooling/wasm-host"
+ln -s "$PWD/web" "$prefix/lib/coil/wasm/web"
 
 # The hosted HTTP client looks beside the executable for its native archives.
 scripts/native/build-curl.sh >&2

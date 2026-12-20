@@ -1,28 +1,53 @@
 # WebAssembly
 
-Coil writes browser-ready WebAssembly modules itself, with no separate linker
-and no generated JavaScript glue. You declare the host functions you call,
-export the Coil functions JavaScript calls, and load the `.wasm` file.
+Build a browser module from the `page.coil` example below with
 
 ```sh
-coil build page.coil --target wasm32-unknown-unknown -o page.wasm
+coil build page.coil --target wasm32-unknown-unknown --print-backend -O2 -o page.wasm
+wasm-tools validate page.wasm
 ```
 
-Or set it once for a project:
+The diagnostic `backend wasm target wasm32-unknown-unknown` confirms that
+Stogir wrote the module directly from CIR. The compiler needs neither LLVM
+nor a linker for this single-module build. Both the full and LLVM-free
+toolchains include the emitter. See [Bootstrapping](BOOTSTRAP.md) for builds.
+
+## Selecting a target
+
+| Request | Result |
+| --- | --- |
+| `--backend wasm` alone | Direct Wasm with `wasm32-unknown-unknown` as the default target |
+| `--target wasm32` or `--target wasm64` | Direct Wasm, including release profiles |
+| `--backend auto --target wasm64` | Direct memory64 and table64 output |
+| `--backend llvm --target wasm32` | LLVM object and external link, useful for comparison |
+| `--emit obj` with either Wasm backend | A relocatable Wasm object |
+| `--lib` with either Wasm backend | A static archive of Wasm objects, using `llvm-ar` |
+
+`wasm32` and `wasm64` also accept the full `-unknown-unknown` triples.
+Coil's C interface uses functions in the host's `env` module. A WASI
+triple is rejected. The compiler selects the target before laying out
+pointers, classifying C arguments or running target-dependent macros.
+A failure in one backend never triggers a retry in another.
+
+A package can set the same defaults in `Coil.toml`. Command-line flags take
+precedence. See [Build keys](PROJECTS.md#build-keys).
 
 ```toml
 [build]
 target = "wasm32-unknown-unknown"
+backend = "auto"
+wasm-stack-size = 16
+wasm-features = "-tail-call"
 ```
 
 ## A complete page
 
-The Coil side:
+Save this as `page.coil`.
 
-```text
+```coil
 (module page)
+(import "coil.cc" :as cc)
 
-;;; Host functions: declared but never defined, so each becomes an `env.*` import.
 (extern js_log :cc (cc/NativeCc::C) [(ptr u8) i32] (-> void))
 (extern js_document :cc (cc/NativeCc::C) [] (-> externref))
 (extern js_set_title :cc (cc/NativeCc::C) [externref (ptr u8) i32] (-> void))
@@ -35,19 +60,20 @@ The Coil side:
 (defn add [(a i32) (b i32)] (-> i32) (+ a b))
 (export-c [add :as "add"])
 
-(defn main [] (-> i64)
+(defn start-page [] (-> i64)
   (log "hello from coil")
   (let [title "Coil page"]
     (js_set_title (js_document) (data title) (text-len title)))
   0)
+(export-c [start-page :as "start_page"])
 ```
 
-The JavaScript side:
+Serve `page.wasm` as `application/wasm`. In a JavaScript module, write
 
 ```js
-const memory = () => instance.exports.memory;
-const text = (ptr, len) =>
-  new TextDecoder().decode(new Uint8Array(memory().buffer, ptr, len));
+const text = (ptr, len) => new TextDecoder().decode(
+  new Uint8Array(instance.exports.memory.buffer, Number(ptr), Number(len))
+);
 
 const { instance } = await WebAssembly.instantiateStreaming(fetch("page.wasm"), {
   env: {
@@ -57,83 +83,148 @@ const { instance } = await WebAssembly.instantiateStreaming(fetch("page.wasm"), 
   },
 });
 
-instance.exports.main();                 // returns 0n: an i64 arrives as a BigInt
+instance.exports.start_page();                 // Returns 0n, an i64.
 console.log(instance.exports.add(2, 3)); // 5
 ```
 
-In Node, read the file with `fs.readFile` and call `WebAssembly.instantiate`
-instead of `instantiateStreaming`.
+The module exports `memory`, its entry `main` if it defines one, and the
+functions named by `export-c`. A library of exports can omit `main`.
+Instantiation initializes static data. The host calls the desired export explicitly. This example uses `start_page`.
+The exported `__heap_base` is the first address available to a host
+allocator. The mutable `__stack_pointer` tracks the linear stack. The
+direct emitter also exports `__indirect_function_table` for callbacks.
+A linked module can omit an unused table.
 
-## Exports
+Read a new `memory.buffer` after growth. A string literal is a sequence of
+UTF-8 bytes and can contain zero bytes. Pass `data` and the byte length
+when a function accepts a string. Keep buffers alive while the host uses
+them. Convert Wasm pointers to JavaScript indices only within the safe
+integer range.
 
-`main` and the module's linear `memory` are always exported. Each function
-listed in `(export-c [name :as "js_name"])` is exported under that name.
-Arguments and results are WebAssembly scalars: `i32`, `i64`, `f32`, `f64`
-and `externref`. An `i64` appears in JavaScript as a `BigInt`.
+## Host references
 
-`main` is required, even for a module JavaScript only calls into.
-
-## Calling JavaScript
-
-An `extern … :cc (cc/NativeCc::C)` that is declared but never defined becomes an import
-named `env.<name>`. The module imports only the host functions it calls, so
-unused declarations cost nothing.
-
-Strings and byte buffers cross as a pointer and a length into linear memory.
-Pass `(data s)` and `(len s)`, and decode on the JavaScript side
-with `TextDecoder`, as above. String literals and `alloc-static` storage live
-at fixed addresses in the module's memory and need no setup from JavaScript.
-
-## Holding JavaScript values: `externref`
-
-`externref` is an opaque reference to any JavaScript value: a DOM node, a
-promise, a callback. Use it in `extern` signatures, as a parameter or result,
-and in `let` bindings (including `(mut …)` locals). The engine's garbage
-collector manages it, so you never free one.
-
-You can't store an `externref` in linear memory, which rules out struct
-fields, arrays, and anything behind a pointer. To keep one across calls, give it to a
-host-side table and store the `i32` index the host returns:
+An `externref` holds an opaque host value such as a DOM node, promise or
+callback. Pass or return it directly and keep it in a `let` binding,
+including a mutable local. The engine traces the reference. Fields,
+arrays, linear-memory storage, pointers and type arguments cannot contain
+it. To keep handles in a data structure, implement two imports in the host.
 
 ```js
 const handles = [];
 const env = {
-  js_retain: (ref) => handles.push(ref) - 1,   // Coil keeps the i32
-  js_handle: (i) => handles[i],                // and turns it back into a ref
+  js_retain: ref => handles.push(ref) - 1,
+  js_handle: i => handles[i],
 };
 ```
 
-## The host interface's numbers
+Use an `i32` handle on the Coil side and arrange to release long-lived
+entries in the host when the program no longer needs them.
 
-A few imports take numbers that differ between operating systems. Coil's wasm
-modules use one fixed numbering for them, Darwin's, whatever machine runs the
-module, so a host on another OS translates:
+## Running from the command line
 
-| Import | Values |
-|---|---|
-| `open` flags | `O_RDONLY` 0, `O_WRONLY` 1, `O_RDWR` 2, `O_APPEND` 0x8, `O_NOFOLLOW` 0x100, `O_CREAT` 0x200, `O_TRUNC` 0x400, `O_EXCL` 0x800, `O_DIRECTORY` 0x100000, `O_CLOEXEC` 0x1000000 |
-| `clock_gettime` clock id | 0 = wall clock, 6 = monotonic |
-| `readdir` entry | `d_type` at byte 20, the name at byte 21 |
+`coil run` and `coil test` load the module with the bundled
+[Node host](../../src/tooling/wasm-host/README.md). Use Node 24 or newer,
+with memory64 and table64 enabled for wasm64. From a checkout run
 
-A host should fail a call with a flag or clock id outside the table (setting
-`EINVAL`) rather than pass it on.
+```sh
+printf '[1,2,3]\n' > input.json
+coil run src/benchmarks/json_tape.coil --target wasm32 --wasm-file input.json -- input.json 3
+coil test tests/stdlib/string_test.coil --target wasm64 --jobs 3
+```
 
-A variadic C function (`open`, `printf`, `dprintf`, `snprintf`) is imported
-with one more parameter after its fixed ones: the address of a buffer holding
-the variadic arguments, as LLVM's wasm backend passes them. Each argument sits
-at its natural size and alignment: an `int` or narrower integer in 4 bytes, a
-`long`, `long long`, `size_t`, pointer or `double` in 8. `open`'s mode is the
-first of them, present when the flags include `O_CREAT`.
-`web/hostlib.js` reads them.
-`errno` values are the host's; the ones the library tests (`ENOENT`, `EEXIST`,
-`EINTR`, `EINVAL`) are the same on Linux and Darwin.
+The parser prints `12` for three passes over four tokens. The guest gets
+standard I/O, its own initially empty environment and explicit access to
+each exact path allowed with `--wasm-file`. The guest can modify or remove
+such paths. Tests run in fresh worker instances. An unknown import is
+reported by module and name. For custom imports, instantiate the binary
+with your own host as in the page example.
 
-## Limits
+## Objects and linking
 
-- You can't link native libraries into a wasm module. Everything comes from
-  Coil source or from host imports.
-- There is no libc. Library code that calls a C function turns that call into
-  a host import too: `println` imports `env.write` (and `env.dlsym`), and
-  `malloc-allocator` imports `env.malloc`. Check what a module needs with
-  `wasm-objdump -x -j Import page.wasm`, and supply each one from JavaScript,
-  or keep such code out of the module.
+The direct emitter can write an object without any LLVM tools. When a build
+uses prebuilt units, generated modules, or explicit linker inputs, Coil emits
+objects and invokes `wasm-ld` or `lld -flavor wasm`. The full compiler also
+uses that link path for LLVM-generated Wasm. Install LLD and put it on
+`PATH` or beside the LLVM selected by `LLVM_CONFIG`. Use a linker that
+supports the chosen memory and table width. Mismatched signatures fail the
+link. Undefined functions become host imports.
+
+To link the C interoperability test in a checkout, use
+
+```sh
+clang --target=wasm32-unknown-unknown -ffreestanding -O2 -c tests/wasm/abi.c -o caller.o
+coil build tests/wasm/abi.coil --backend wasm --link-flag caller.o \
+  --link-flag=--export=check_abi -o abi.wasm
+wasm-tools validate abi.wasm
+node -e 'const m = new WebAssembly.Module(require("fs").readFileSync("abi.wasm"))
+         process.exit(new WebAssembly.Instance(m).exports.check_abi())'
+```
+
+Use `coil build FILE --target wasm64 --emit obj -o file.o` to link by hand.
+Pass `-mwasm64` to `wasm-ld` for 64-bit objects. The linker controls stack
+size, memory, table and exports. Use `--no-entry` for a module that the host
+calls. Wasm shared libraries and native object files are unsupported. A
+prebuilt dependency must have the same target width as its consumer.
+
+## ABI and runtime imports
+
+Coil uses the WebAssembly C ABI. `cimport` reads the selected target's
+header layout. Provide target headers or a target sysroot where necessary.
+JavaScript sees `i32`, `f32` and `f64` as numbers, `i64` as BigInt and
+`externref` as the host value. Use C-compatible wrappers when transferring
+records, vectors or 128-bit values from JavaScript.
+
+| C value | wasm32 | wasm64 |
+| --- | --- | --- |
+| Pointer, function-table index, `size_t`, `long` | i32 | i64 |
+| `int`, promoted narrow integer | i32 | i32 |
+| `long long` | i64 | i64 |
+| `float`, `double` | f32, f64 | f32, f64 |
+
+A C variadic function receives one additional pointer after its fixed
+parameters. It points to a buffer of naturally aligned arguments with C
+default promotions. A narrow integer occupies four bytes and a `float`
+becomes a `double`. The mode for `open` is the first variadic argument
+when `O_CREAT` is set. The shared
+[formatter](../../web/hostlib.js) reads both layouts.
+
+The module can import C functions such as `write` or `malloc`. Inspect
+imports with `wasm-tools print` or `WebAssembly.Module.imports`. Provide
+each import in the host or link its definition. The standard library
+uses Darwin numbering at the Wasm interface, independent of the host OS.
+
+| Import | Interface |
+| --- | --- |
+| `open` | `O_RDONLY` 0, `O_WRONLY` 1, `O_RDWR` 2, `O_APPEND` 0x8, `O_NOFOLLOW` 0x100, `O_CREAT` 0x200, `O_TRUNC` 0x400, `O_EXCL` 0x800, `O_DIRECTORY` 0x100000, `O_CLOEXEC` 0x1000000 |
+| `clock_gettime` | 0 for wall time, 6 for monotonic time |
+| `readdir` | Type at byte 20, name at byte 21 |
+
+## Features and memory
+
+`--wasm-stack-size=N` reserves N MiB for the linear stack, 16 by default.
+An oversized stack is rejected. The engine also limits its own call stack.
+Use `--wasm-features=+simd128,-tail-call` to control direct emission.
+Names are comma-separated. Unknown names are errors.
+
+| Feature | Default and behavior |
+| --- | --- |
+| `memory64` | Follows the target, including the width of table indices |
+| `reference-types` and `simd128` | Enabled. Disabling either rejects operations requiring it |
+| `multivalue` | Enabled. Required where a Wasm signature has multiple results |
+| `tail-call` | Enabled. Return-position hints can use call and return when disabled. An explicit required tail transfer needs the feature and a compatible frame |
+| `bulk-memory`, `nontrapping-fptoint` and `sign-ext` | Enabled. Turning them off selects equivalent instruction sequences |
+| `atomics` | Disabled. A private instance permits single-threaded lowering. Enable for shared linear memory and atomic instructions |
+
+`alloc-thread-local` uses instance-local storage with private memory.
+Shared builds reject this operation. When deploying multiple instances
+over shared memory, provide disjoint stacks and coordinate initialization.
+A shared object link requires bulk memory. The bundled Node host runs
+each test with separate memory.
+
+`-O0` uses distinct locals. `-O1` reuses local slots, and `-O2` and `-O3`
+also fold expressions, eliminate dead computations and keep single-use
+expressions on the operand stack. The emitter uses structured branches for
+reducible control flow and a dispatcher for multi-entry loops. A request
+for raw LLVM IR, an incompatible inline machine operation or an unsupported
+feature is diagnosed. See [Compiler tests](COMPILER_TESTS.md) for the
+end-to-end checks and performance comparison.

@@ -8,12 +8,15 @@
 // --import-table. They can call back through a Coil
 // function pointer.
 import fs from 'node:fs';
+import { workerData } from 'node:worker_threads';
+import { children } from './workers.mjs';
 import { allocator } from './memory.mjs';
 import { formatC, fusedMultiplyAdd, vaReader, wasmOpenFlags } from '../../../web/hostlib.js';
 
-const argv = process.argv.slice(2);
-const clibPaths = [];
-const files = new Set(), opened = new Map();
+const child = workerData?.coilChild ? workerData : null;
+const argv = child ? [child.path, ...child.command.slice(1)] : process.argv.slice(2);
+const clibPaths = child?.clibPaths || [];
+const files = child?.files || new Set(), opened = new Map();
 while (argv[0] === '--c-lib' || argv[0] === '--file') {
   if (argv[0] === '--file') files.add(argv[1]);
   else clibPaths.push(argv[1]);
@@ -222,6 +225,167 @@ function dlsym(handle, p) {
   return lookupError('symbol not found: ' + name);
 }
 
+// C argv and envp are arrays of guest pointers terminated by a null.
+// The guest starts with its own environment. No process.env entries are
+// copied into it. Pointers returned by getenv live until their key changes.
+const environment = new Map(child?.environment || []);
+const envPointers = new Map();
+function readCString(p) {
+  const at = index(p);
+  return new TextDecoder().decode(mem().subarray(at, at + index(strlen(p))));
+}
+function cString(value) {
+  const bytes = Buffer.from(value + '\0');
+  const ptr = malloc(bytes.length);
+  if (!ptr) throw new RangeError('not enough memory for string');
+  mem().set(bytes, index(ptr));
+  return ptr;
+}
+function strings(values) {
+  const vector = malloc(pointerBytes * (values.length + 1));
+  if (!vector) throw new RangeError('not enough memory for string array');
+  values.forEach((s, i) => storePointer(index(vector) + pointerBytes * i, cString(s)));
+  storePointer(index(vector) + pointerBytes * values.length, 0);
+  return vector;
+}
+function readVector(p) {
+  const result = [];
+  if (!p) return result;
+  const view = dv();
+  for (let at = index(p); ; at += pointerBytes) {
+    const value = wide ? view.getBigUint64(at, true) : view.getUint32(at, true);
+    if (!value) return result;
+    result.push(readCString(value));
+  }
+}
+function getenv(p) {
+  const key = readCString(p);
+  if (!environment.has(key)) return pointer(0);
+  if (!envPointers.has(key)) envPointers.set(key, cString(environment.get(key)));
+  return envPointers.get(key);
+}
+function unsetenv(p) {
+  const key = readCString(p);
+  if (!key || key.includes('=')) return ioError(22);
+  if (envPointers.has(key)) free(envPointers.get(key));
+  envPointers.delete(key);
+  environment.delete(key);
+  return 0;
+}
+function setenv(p, v, replace) {
+  const key = readCString(p), value = readCString(v);
+  if (!replace && environment.has(key)) return 0;
+  if (unsetenv(p)) return -1;
+  environment.set(key, value);
+  return 0;
+}
+
+const jobs = children();
+function posix_spawnp(pid, file, actions, attributes, av, ev) {
+  if (actions || attributes || readCString(file) !== path) return 95;
+  const command = readVector(av);
+  if (!command.length) return 22;
+  const environment = [];
+  for (const entry of readVector(ev)) {
+    const equal = entry.indexOf('=');
+    if (equal > 0) environment.push([entry.slice(0, equal), entry.slice(equal + 1)]);
+  }
+  const at = index(pid);
+  region(pid, 4);
+  try {
+    const id = jobs.spawn({ module, clibs, clibPaths, files, path, command, environment });
+    dv().setInt32(at, id, true);
+    return 0;
+  } catch (e) {
+    if (e.code === 'ERR_WORKER_INIT_FAILED') return 11;
+    throw e;
+  }
+}
+function waitpid(pid, status, options) {
+  if (pid === 0 || pid < -1 || (options & ~1)) return ioError(22);
+  if (status) region(status, 4);
+  const result = jobs.wait(pid, options & 1);
+  if (!result) return ioError(10);
+  if (result.id && status) dv().setInt32(index(status), result.status, true);
+  return result.id;
+}
+let sigintHandler = 0;
+function sigint() {
+  if (sigintHandler !== 1) instance.exports.__indirect_function_table.get(pointer(sigintHandler))(2);
+}
+function signal(number, handler) {
+  if (number !== 2 || child) return pointer(ioError(22));
+  const previous = sigintHandler;
+  if (previous) process.off('SIGINT', sigint);
+  sigintHandler = index(handler);
+  if (sigintHandler) process.on('SIGINT', sigint);
+  return pointer(previous);
+}
+function clock_gettime(id, ptr) {
+  if (id !== 0 && id !== 6) return ioError(22);
+  const now = id === 0 ? BigInt(Date.now()) * 1000000n : process.hrtime.bigint();
+  const view = dv();
+  region(ptr, 16);
+  view.setBigInt64(index(ptr), now / 1000000000n, true);
+  view.setBigInt64(index(ptr) + 8, now % 1000000000n, true);
+  return 0;
+}
+function nanosleep(request) {
+  const view = dv();
+  const sec = view.getBigInt64(index(request), true);
+  const ns = view.getBigInt64(index(request) + 8, true);
+  if (sec < 0n || ns < 0n || ns >= 1000000000n) return ioError(22);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(sec) * 1000 + Number(ns) / 1000000);
+  return 0;
+}
+
+const directories = new Map();
+function fileOperation(p, operation) {
+  const name = readCString(p);
+  if (!files.has(name)) return ioError(13);
+  try { operation(name); return 0; }
+  catch (e) { return ioError(e.errno); }
+}
+function opendir(p) {
+  let dir;
+  if (fileOperation(p, name => { dir = fs.opendirSync(name, { encoding: 'buffer' }); })) return pointer(0);
+  const handle = malloc(1);
+  if (!handle) { dir.closeSync(); ioError(12); return pointer(0); }
+  directories.set(index(handle), { dir, entry: pointer(0) });
+  return handle;
+}
+function readdir(handle) {
+  const opened = directories.get(index(handle));
+  if (!opened) { ioError(9); return pointer(0); }
+  let item;
+  try { item = opened.dir.readSync(); }
+  catch (e) { ioError(e.errno); return pointer(0); }
+  if (!item) return pointer(0);
+  const name = Buffer.from(item.name);
+  const size = 22 + name.length;
+  const p = realloc(opened.entry, size);
+  if (!p) { ioError(12); return pointer(0); }
+  opened.entry = p;
+  const bytes = region(p, size);
+  bytes.fill(0);
+  const view = dv();
+  view.setUint16(index(p) + 16, size, true);
+  view.setUint16(index(p) + 18, name.length, true);
+  bytes[20] = item.isDirectory() ? 4 : item.isFile() ? 8 : item.isSymbolicLink() ? 10
+    : item.isFIFO() ? 1 : item.isCharacterDevice() ? 2 : item.isBlockDevice() ? 6 : item.isSocket() ? 12 : 0;
+  bytes.set(name, 21);
+  return p;
+}
+function closedir(p) {
+  const dir = directories.get(index(p));
+  if (!dir) return ioError(9);
+  directories.delete(index(p));
+  free(dir.entry);
+  free(p);
+  try { dir.dir.closeSync(); return 0; }
+  catch (e) { return ioError(e.errno); }
+}
+
 const known = {
   __proto__: null,
   ...libm,
@@ -229,6 +393,10 @@ const known = {
   __errno_location: errnoCell,
   host_add: (a, b) => a + b,
   host_sub: (a, b) => a - b,
+  setenv, unsetenv, getenv, posix_spawnp, waitpid, signal,
+  clock_gettime, nanosleep, opendir, readdir, closedir,
+  unlink: p => fileOperation(p, fs.unlinkSync),
+  rmdir: p => fileOperation(p, fs.rmdirSync),
   open,
   close: fd => {
     if (!opened.delete(fd)) return ioError(9);
@@ -256,6 +424,10 @@ const known = {
   memcpy: copy,
   memmove: copy,
   memset: (d, c, n) => { region(d, n).fill(Number(c) & 255); return d; },
+  memchr: (p, byte, n) => {
+    const at = region(p, n).indexOf(Number(byte) & 255);
+    return pointer(at < 0 ? 0 : index(p) + at);
+  },
   memcmp: (a, b, n) => {
     const left = region(a, n), right = region(b, n);
     for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return left[i] - right[i];
@@ -264,10 +436,10 @@ const known = {
   strlen,
 };
 
-const module = new WebAssembly.Module(fs.readFileSync(path));
+const module = child?.module || new WebAssembly.Module(fs.readFileSync(path));
 // C libraries are instantiated after the program (they import its memory and
 // table), so the program's imports of their functions forward lazily.
-const clibs = clibPaths.map((p) => new WebAssembly.Module(fs.readFileSync(p)));
+const clibs = child?.clibs || clibPaths.map((p) => new WebAssembly.Module(fs.readFileSync(p)));
 const clibInstances = [];
 for (const lib of clibs) {
   for (const e of WebAssembly.Module.exports(lib)) {
@@ -308,21 +480,16 @@ for (const lib of clibs) {
 }
 if (typeof instance.exports.main !== 'function') { console.error('module has no exported main'); process.exit(2); }
 
-// main may take (argc, argv): lay argv out as C strings on the heap.
-let mainArgs = [];
-if (instance.exports.main.length === 2) {
-  const all = [path, ...args];
-  const argv = malloc(pointerBytes * (all.length + 1));
-  if (!argv) throw new RangeError('not enough memory for argv');
-  all.forEach((a, i) => {
-    const bytes = Buffer.from(a + '\0');
-    const p = malloc(bytes.length);
-    if (!p) throw new RangeError('not enough memory for argument string');
-    mem().set(bytes, index(p));
-    storePointer(index(argv) + pointerBytes * i, p);
-  });
-  storePointer(index(argv) + pointerBytes * all.length, 0);
-  mainArgs = [all.length, argv];
+// A three-argument main also receives a null-terminated envp.
+const mainArgs = [];
+const arity = instance.exports.main.length;
+if (arity === 2 || arity === 3) {
+  const all = child?.command || [path, ...args];
+  mainArgs.push(all.length, strings(all));
+  if (arity === 3) mainArgs.push(strings(Array.from(environment, ([k, v]) => k + '=' + v)));
+} else if (arity !== 0) {
+  console.error('run-standalone: expected main(), main(argc, argv) or main(argc, argv, envp)');
+  process.exit(2);
 }
 try {
   process.exitCode = Number(BigInt.asUintN(8, BigInt(instance.exports.main(...mainArgs))));
@@ -337,4 +504,5 @@ while (exitHandlers.length) {
   const handler = instance.exports.__indirect_function_table.get(exitHandlers.pop());
   handler();
 }
-for (const fd of opened) fs.closeSync(fd);
+for (const fd of opened.keys()) fs.closeSync(fd);
+for (const { dir } of directories.values()) dir.closeSync();

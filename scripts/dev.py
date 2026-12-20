@@ -220,12 +220,17 @@ def install_library(prefix: Path) -> Path:
     # reads), a repository of its own (native_backend.py), without its own tests.
     # The installed manifest names the backend beside it, not where it came from,
     # so the toolchain needs no network and no other checkout.
-    for name in ("compiler", "native-backend"):
+    for name in ("compiler", "native-backend", "wasm"):
         sdk_staged = libdir / f"{name}.incoming"
         shutil.rmtree(sdk_staged, ignore_errors=True)
         if name == "compiler":
             shutil.copytree(ROOT / "src" / "compiler", sdk_staged, ignore=shutil.ignore_patterns("build", ".coil"))
             native_backend.name_beside(sdk_staged / "Coil.toml")
+        elif name == "wasm":
+            for relative in toolchain_stamp.WASM_HOST:
+                target = sdk_staged / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / relative, target)
         else:
             native_backend.copy(native_backend.checkout(), sdk_staged)
         sdk_live = libdir / name

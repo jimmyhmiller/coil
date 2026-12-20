@@ -27,6 +27,10 @@ ROOT = Path(__file__).resolve().parents[2]
 # The library and the compiler's package (with the prelude); and the backend,
 # a repository of its own (native_backend.py), as `native-backend/`.
 TREES = ("src/stdlib", "src/compiler")
+# Runtime files shipped alongside the library. Keep the relative paths of
+# the web and Node hosts so both can use the same libc helpers.
+WASM_HOST = ("src/tooling/wasm-host/run-standalone.mjs", "src/tooling/wasm-host/memory.mjs",
+             "src/tooling/wasm-host/workers.mjs", "web/hostlib.js", "web/package.json")
 
 
 def sources(root: Path) -> list[tuple[str, Path]]:
@@ -39,6 +43,7 @@ def sources(root: Path) -> list[tuple[str, Path]]:
         base = root / tree
         named += [(p.relative_to(root).as_posix(), p) for p in base.rglob("*")
                   if p.is_file() and p.relative_to(base).parts[0] not in ("build", ".coil")]
+    named += [(path, root / path) for path in WASM_HOST]
     backend = native_backend.checkout()
     named += [("native-backend/" + p.relative_to(backend).as_posix(), p)
               for p in native_backend.sources(backend)]
@@ -69,7 +74,7 @@ def stamp_text(root: Path = ROOT) -> str:
         date = _git(root, "show", "-s", "--format=%cI", "HEAD")
         if date:
             lines.append(f"date {date}")
-        if _git(root, "status", "--porcelain", "--", *TREES, *native_backend.MANIFESTS):
+        if _git(root, "status", "--porcelain", "--", *TREES, *WASM_HOST, *native_backend.MANIFESTS):
             lines.append("dirty")
     return "\n".join(lines) + "\n"
 
