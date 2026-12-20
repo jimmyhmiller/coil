@@ -443,7 +443,8 @@ With that, an import of `src/data/people.json`, the module
 ```
 
 - `:using` takes the definition in full (`myproj.readers.json/Json`) or as the
-  file's own imports name it: `json/Json`, or `Json` with `:use [Json]`. It needs
+  file's own imports name it: `json/Json`, or `Json` with `:use [Json]` (or, for
+  a reader of lists as well, `:read [NAME]`). It needs
   no `[readers]`, and stands before one that says otherwise. With no `Coil.toml`,
   a file's name starts at the program's own directory: `data/people.json` is
   `data.people.json`.
@@ -471,7 +472,8 @@ With that, an import of `src/data/people.json`, the module
   and nothing registers it: `[readers]` names it as `MODULE/NAME`. A struct with
   no fields names its one value, which the compiler makes (`Json` is
   `(Json)`); a reader whose value carries something, such as its options, is
-  named by a value of it: `(const strict (Toml :strict true))`. A module may
+  named by a value of it: `(const strict (Toml :strict true))`. A name the module
+  gives a reader with `defreader`, or a `(language NAME …)`, names that reader. A module may
   define several, and one may be another module's: `(const reader json/reader)`.
   Naming anything else (a function, a type with fields, nothing) is an error
   that says so.
@@ -638,7 +640,9 @@ implements `coil.readers/Reader`, registered under a head with `defreader`:
 - What the reader made is reported at the list. What it read with `coil-form`
   is reported where it is in the file.
 - `defreader HEAD READER` declares `(reader-form HEAD reader-of-HEAD)` and the
-  function the compiler calls. A module may register several heads.
+  function the compiler calls. A module may register several heads. The reader
+  can be given a whole file too, by `:using MODULE/HEAD`: `(readers/whole-file?
+  input)` says which it has.
 - `Read::Noted :form F :end E :note N` is `Done` and leaves N, a form, for the
   same module's readers of the lists after it in the file: `(readers/notes input)`
   gives a reader the notes before it, in order.
@@ -698,7 +702,7 @@ list reads as:
   takes the space after it too, so write `@tag("word") Space` to leave that out.
 - `$(…)` is the text itself read as Coil: a number, a string, or a name of the
   file, which may be a local variable.
-- What the start rule captures must be one form.
+- What the start rule captures must be one form (a whole file's, below, may be many).
 - The grammar says where the text ends: `)` must follow what the start rule
   matched. A grammar for `using` does not end with `!.`, as a file's does.
 - A mistake in the grammar is reported where it is written, used or not, and one
@@ -719,8 +723,39 @@ Another file imports the language as the reader it is, and uses it the same way:
   language, which need not export it, and `$(…)` is a name of the file it is in.
 - `(calc y * 2)` says the same, as with any head a `:read` import names, and
   `using` takes any such head. In the file that defines `calc`, only `using` does.
-- `(language …)` is a top-level form. For a language that has files of its own,
-  see `[readers]` above.
+- `(language …)` is a top-level form.
+
+A whole file can be in the language too. An import reads one with `:using`, or
+`[readers]` names the language for a suffix (`".conf" = "demo.conf/conf"`):
+
+```text
+(module demo.conf)
+(import "coil.language" :read [language])
+
+(language conf
+  syntax start File;
+
+  File  = Space (@setting($([a-z]+) Blank '=' Blank @text([^\n]*)) Space)*;
+  Space = [ \n]*;
+  Blank = ' '*;
+)
+
+(defn setting [(name Code) (value Code)] (-> Code)   ; value is (text "…")
+  `(const ~name ~(get value 1)))
+```
+
+```text
+(module demo.server)
+(import "demo.conf" :as conf)
+(import "demo.data.server.conf" :using conf/conf :as server)   ; host = localhost
+
+(defn main [] (-> i64) (println "{}" server/host) 0)
+```
+
+- The grammar is given the file from its first byte and must read all of it,
+  except space at its end.
+- What the start rule captures, however many forms, are the file's top-level
+  forms, so a tag there is a macro that makes definitions.
 
 ## Custom manifest sections
 
