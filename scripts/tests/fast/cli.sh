@@ -546,11 +546,15 @@ section_check() {
   # several times over for a program of seven. Its load observation says the
   # trace is on.
   local libraries
-  out=$(COIL_TRACE=1 "$COIL" check "$T/seven.coil" 2>&1); rc=$?
+  out=$(COIL_TRACE=1 REWRITE_PHASES=1 "$COIL" check "$T/seven.coil" --timings 2>&1); rc=$?
   libraries=$(grep -c 'coil-trace count meta.library.released' <<<"$out")
   [ "$rc" = 0 ] && grep -q 'arena.live.frontend.load' <<<"$out" && [ "$libraries" = 0 ] \
     && ok "check: a trivial program builds no metaprogram library" \
     || bad "check: a trivial program builds no metaprogram library" "exit $rc, $libraries libraries"
+  [ "$rc" = 0 ] && grep -Eq '^phase check: [0-9]+ ms of CPU; peak [1-9][0-9]* MiB; .*malloc holds [1-9][0-9]* bytes$' <<<"$out" \
+    && grep -Eq '[[:space:]]frontend\.check$' <<<"$out" \
+    && ok "check: profiling reports process CPU, peak RSS, malloc usage and phase timings" \
+    || bad "check: incomplete compiler profile" "exit $rc: $out"
   [ ! -e "$T/seven.o" ] && [ ! -e "$T/seven" ] && ok "check writes no object or executable" \
     || bad "check writes no object or executable" "$(ls "$T")"
   expect_rc 0 "build -o /dev/null checks a good program" "$COIL" build "$T/seven.coil" -o /dev/null
