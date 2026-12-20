@@ -624,6 +624,8 @@ implements `coil.readers/Reader`, registered under a head with `defreader`:
 - `Read::Noted :form F :end E :note N` is `Done` and leaves N, a form, for the
   same module's readers of the lists after it in the file: `(readers/notes input)`
   gives a reader the notes before it, in order.
+- `Read::As :head H :at B` leaves the list to the file's reader of H, whose text
+  starts at byte B. `(readers/reads? input H)` says whether the file has one.
 - `(readers/coil-between input lo hi)` reads bytes LO..HI as one Coil form, as
   though nothing followed them.
 - Importing `:read [HEAD]` from a module that has no reader of HEAD is an
@@ -683,8 +685,24 @@ list reads as:
   matched. A grammar for `using` does not end with `!.`, as a file's does.
 - A mistake in the grammar is reported where it is written, used or not, and one
   in the text, or in a name or number of it, where it is in the text.
-- A language is its file's own. For one that several files use, write a reader
-  (above), or give the language files of its own with `[readers]`.
+
+Another file imports the language as the reader it is, and uses it the same way:
+
+```text
+(module demo.other)
+(import "coil.language" :read [using])
+(import "demo.main" :read [calc])
+
+(defn f [(y i64)] (-> i64)
+  (using calc y * 2))
+```
+
+- A tag there is still the function or macro of the module that defined the
+  language, which need not export it, and `$(…)` is a name of the file it is in.
+- `(calc y * 2)` says the same, as with any head a `:read` import names, and
+  `using` takes any such head. In the file that defines `calc`, only `using` does.
+- `(language …)` is a top-level form. For a language that has files of its own,
+  see `[readers]` above.
 
 ## Custom manifest sections
 

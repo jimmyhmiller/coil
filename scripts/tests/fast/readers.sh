@@ -488,6 +488,27 @@ out=$(cd "$WORK/nested" && "$COIL" run 2>&1); rc=$?
 [ "$rc|$out" = "0|16 17
 34 0" ] && ok "language: defined and used in one file" || bad "language: defined and used in one file" "exit $rc: $out"
 
+# nested.calc's language, in another file: a tag is nested.calc's function or
+# macro, whatever `plus` is here and though it is not exported, and `$` is this
+# file's. `(using calc …)` and `(calc …)` read alike, and a language of this
+# file's own may stand beside it.
+nested_case '(module nested.main)
+(import "coil.language" :read [language using])
+(import "nested.calc" :as c :read [calc])
+(language shout syntax start A; A = @plus([a-z]+);)
+(defn plus [(s String)] (-> i64) (len s))
+(defn main [] (-> i64)
+  (let [x 10]
+    (println "{} {} {} {}" (using calc x + 2 * (3 + 4)) (calc x*2) (using shout abcd) (c/double 4)))
+  0)'
+out=$(cd "$WORK/nested" && "$COIL" run 2>&1); rc=$?
+[ "$rc|$out" = "0|24 20 4 8" ] && ok "language: another file imports it" || bad "language: another file imports it" "exit $rc: $out"
+nested_case '(module nested.main)
+(import "coil.language" :read [using])
+(import "nested.calc" :read [calc])
+(defn f [(str String)] (-> i64) (using calc 1 + 2*str))'
+nested_expect "language: an error in an imported one's text is reported there" "String" "$(where 'str))')"
+
 # language_case NAME NEEDLE AT BODY: BODY, below the language `sums`, is refused
 # with NEEDLE at AT, a text in it whose first byte is the place.
 language_case() {
@@ -506,7 +527,7 @@ language_case "a syntax error is where the text goes wrong" "expected one of cha
 language_case "what follows the text is no part of it" "expected one of character in class, '+', ')'" "2))" '(defn f [] (-> i64) (using sums 1 2))'
 language_case "a name in the text is reported there" "unbound variable 'zed'" "zed" '(defn f [] (-> i64) (using sums 1 + zed))'
 language_case "a type error in the text is reported there" "has type String but expected i64" "str)" '(defn f [(str String)] (-> i64) (using sums 1+str))'
-language_case "an undefined one is said so" "no language named sumz is defined before this" "sumz" '(defn f [] (-> i64) (using sumz 1))'
+language_case "an undefined one is said so" "no language named sumz here" "sumz" '(defn f [] (-> i64) (using sumz 1))'
 language_case "two of one name are refused" "already has a language named sums" "sums syntax" '(language sums syntax start A; A = "a";)'
 language_case "a grammar's mistake is reported where it is, unused" "undefined rule" "Missing" '(language other syntax start A; A = Missing;)'
 language_case "its text is one form" "captures 2 forms here" "7 8" '(language two syntax start A; A = $([0-9]) " " $([0-9]);)
