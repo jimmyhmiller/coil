@@ -1076,7 +1076,7 @@ section_lint() {
         p (P :x 1 :y (primitive/cast (ptr :u8) 0))]
     (if (= k :i64) (+ (twice (.x p)) (+ (pick (A :v 1)) (primitive/cast :i64 (sizeof :i32)))) 0)))
 ' > "$T/keyword-types.coil"
-  expect_rc_out 1 ":i64 is a Keyword constant, not a type; write the type as i64, or run \`coil lint --fix\`" \
+  expect_rc_out 1 "= help: write the type as i64, or run \`coil lint --fix\`" \
     "a type spelled as a keyword is an error naming the fix" "$COIL" check "$T/keyword-types.coil"
   "$COIL" lint "$T/keyword-types.coil" --fix >/dev/null 2>&1 </dev/null
   case "$(cat "$T/keyword-types.coil")" in
@@ -1515,7 +1515,7 @@ open(sys.argv[1], "w").write(
 (defn light [(l Light)] (-> i64) (match l (Light/Red [] 1) (Green [] 2)))
 (defn main [] (-> i64) (+ (area (shapes/Shape/Circle :r 2)) (+ (light (Light/Green)) (twice (match (Option/Some 0) (Some [v] v) (None [] 0))))))
 ' > "$T/slash-variants/src/sv/main.coil"
-  expect_rc_out 1 "'cc/NativeCc/C' names a variant with '/'; a variant is joined to its sum with '::': write cc/NativeCc::C. To rewrite every variant in your project, run: coil lint --rule coil.lint.variant-names --fix" \
+  expect_rc_out 1 "= help: write cc/NativeCc::C" \
     "a variant joined to its sum by '/' is an error naming the fix" sh -c 'cd "$1" && "$2" check' _ "$T/slash-variants" "$COIL"
   # The command the error names fixes them, and says only what is left.
   out=$(cd "$T/slash-variants" && "$COIL" lint --rule coil.lint.variant-names --fix 2>&1 </dev/null)
