@@ -67,6 +67,9 @@ def build_compiler(compiler: str, output: Path) -> None:
     (build/debug/coil-NAME, in the package).
     """
     env = {k: v for k, v in os.environ.items() if k not in PROJECT_VARIABLES}
+    # An installed stage zero can have an older Manifest than the driver
+    # under construction. Use this checkout's library and adjacent prelude.
+    env["COIL_STDLIB"] = str(ROOT / "src" / "stdlib")
     execute(compiler, "build", "--release", "--quiet", env=env, cwd=PACKAGE)
     built = PACKAGE / "build" / "release" / "rewrite"
     output.parent.mkdir(parents=True, exist_ok=True)

@@ -44,8 +44,9 @@ stage_lib_setup "$RUN_DIR" || { echo "cannot prepare the bootstrap library"; exi
 
 # A build of the compiler's package by COMPILER, optimized and LLVM-free, to OUT.
 build_with() {
-  local compiler="$1" out="$2"
-  (cd src/compiler && "$compiler" build . --release --jit=native -o "$out" --quiet)
+  # Stage zero may be installed beside an older project manifest schema.
+  local compiler="$1" out="$2" stdlib="$PWD/src/stdlib"
+  (cd src/compiler && COIL_STDLIB="$stdlib" "$compiler" build . --release --jit=native -o "$out" --quiet)
 }
 
 echo "=== stage1: stage0 builds the LLVM-free compiler ==="

@@ -28,6 +28,13 @@ python3 scripts/dev.py test fast --compiler build/bin/coil-candidate
 The candidate command builds the compiler once with the `coil` on `PATH`. It does not
 run a fixpoint or install anything.
 
+Both candidate and bootstrap builds select this checkout's `src/stdlib`
+and its adjacent compiler prelude when compiling the driver. This lets an
+older stage zero build a driver that reads new fields such as `backend`
+in `coil.project.Manifest`. The stage zero itself must still understand
+the language and dependency declarations used by these sources. A build
+does not change the library of the installed compiler.
+
 `--quick` is the inner loop (at most 60 s); without it, FAST is the pre-push tier.
 Neither builds the compiler. `docs/reference/COMPILER_TESTS.md` describes both, and
 COMPREHENSIVE, which builds once and runs everything that needs a whole-compiler build
