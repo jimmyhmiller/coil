@@ -1,190 +1,267 @@
-# Loom: memory by declaration
+# Memory-safe Loom
 
 Status: proposed, 2026-12-21. Nothing here is built. The syntax is a sketch.
 
-Loom's regions already make short-lived values easy: allocate, end the region,
-and what was stored somewhere older is copied out. This plan does the same for
-long-lived state. A type's declaration says how it lives, the compiler checks
-that, and the copying, rollback and freeing now written by hand are generated.
+## The promise
 
-## What is wrong
+Loom code with no `unsafe` in it:
 
-| Today | Where |
-|---|---|
-| `Compiler` has 239 fields. Copying, settling, releasing and freeing a copy are four hand-written lists of them, about 570 lines | `load.loom`: `clone_compiler`, `settle_layers`, `release_layers`, `free_copy` |
-| Declarations are shared by a state and its copy and changed in place, so a refused submission is undone from logs | `load.loom`: `discard_copy`, `instances_put_back`, `bounds_put_back`; `dispatch.loom`: `unset_impl` |
-| Declarations hold each other, so counts never reach zero and rings are found by trial over all cells | `region.coil`, "cycles" |
-| Thread arenas have no check that nothing kept points into them; the memo tables are reset in case | `engine.loom`: `heap_arena_open!` and what follows it |
+1. never reads or writes memory that was given back, and never gives it back twice;
+2. leaves nothing behind when a submission is refused;
+3. never makes long-lived data point at scratch;
+4. makes nothing without an owner: a region, a draft, a state, a local, or the
+   process where it says so;
+5. shares nothing between threads that can change.
 
-They have one cause: **every named type is a mutable shared reference**, so
-nothing says who owns a value, or whether it may change under someone else.
+It does not promise a limit on memory. A table can still be added to for ever, and
+a compile's peak depends on the program. Those stay measured (`memory_kept`,
+`edits_flat`, `dev.py memory`).
 
-## The model
+What has to be trusted: `dsls/loom`'s runtime, the checker, Coil, and each `unsafe`.
 
-Four kinds of declaration:
+## Today
 
-| Kind | Changes | Lives | May hold |
-|---|---|---|---|
-| `record`, `data` (as now) | yes | in a region, or the process | anything |
-| `value record`, `value data` | never, once built | with what holds it, counted | lasting types |
-| `entity` | never, once declared | with the state that declares it | lasting types |
-| `state` | only while it is a draft | until dropped | tables, facts, lasting types |
+Each of these compiles, with no cast and no pointer in it, and reads memory that
+was given back (run 2026-12-21, coil 1f1ec0791):
 
-**Lasting** types are scalars, `Text`, `Syntax`, values, links to entities, and
-`Seq`, `Option` and frozen maps of those. A `record`, a `List`, a `Ptr` and a
-`Dyn` are not lasting. (`Seq[T]` is a list that no longer changes; `freeze(xs)`
-makes one from a `List`.)
+| Program | Should give | Gives |
+|---|---|---|
+| a local outside a `region` is assigned a record made inside it, and read after | 42 | 533519687776 |
+| `loom::items(xs)`, then `xs` grows, then the slice is read | 42 | 2 |
+| `loom::free_list(b.xs)`, then another name for the list is read | an error | 1 |
+
+The first matters most: a region copies out what was stored in a *field*, and a
+local is not a field. An earlier version of this plan said that no escape from a
+region was unsafe. That was wrong. (The compiler assigns an outer local inside a
+region in one place, `engine.loom`'s `made_after`, and that is an integer.)
+
+The unsafe operations (`Ptr`, `extern fn`, Coil primitives in backticks, frees,
+lent storage, arenas, process words) are 2,119 uses, in 385 of 3,618 functions.
+Eight files have 81% of them, `meta.loom` alone 654. 14 of the 51 files have none.
+
+By hand as well: copying, settling, releasing and freeing a `Compiler`, four lists
+of its 239 fields (about 570 lines of `load.loom`); undoing a refused submission
+from logs; and finding rings by trial over every cell.
+
+## Why not Rust's rules everywhere
+
+Rust makes every changeable reference exclusive. Loom can't take that whole, and
+doesn't need to:
+
+- **It would stop most of the compiler.** 796 functions take a `Compiler` and also a
+  record that holds one (`Fx`, `Walk`, ...). Each would be refused.
+- **Sharing is not what makes memory unsafe.** Freeing is. Two names for one record
+  in a region are safe, as in a language with a collector, because nothing in a
+  region is given back on its own.
+
+So each kind of memory gets the weakest rule that makes it safe, and Rust's rules
+apply where something can be freed, moved or handed over while another name sees it.
+
+| Kind | Declared | Sharing | Freed | Rule from |
+|---|---|---|---|---|
+| Scratch | `record`, `data` | free, changeable | with its region | arenas |
+| Values | `value record`, `value data` | free, never changes | when nothing holds it | `Arc<T>` |
+| Entities | `entity` | links, never changes | when retired and unlinked | safe-coil's pools and handles |
+| Owners | `own T`, `state` | one owner; lent, not copied | when the owner ends | Rust, safe-coil |
+
+What Loom gives up against Rust: two names may change one scratch record. That can
+be a logic mistake. It can't be a memory one.
+
+## The language
+
+### Scratch
+
+As now. One rule is new:
+
+- **R1.** Inside `region { }`, a local from outside it is assigned only plain data
+  (integers, booleans). Anything else leaves as the region's value.
+
+```
+let made = region { build(c) };          // copied out, as now
+region { made = build(c); 0 }            // refused
+```
+
+### Values
 
 ```
 value data Type { TInt(bits: i64, signed: bool), TStruct(def: StructDef, args: Seq[Type]), ... }
-
-entity Func { name: Text, module: Text, form: Syntax, tparams: Seq[Text] }
-
-state Compiler {
-  table functions: Map[Text, Func];        // owns its entities
-  fact  signature: Signature of Func;      // a column: c.signature[f]
-  fact  checked:   Expr of Func;
-  fact  node_type: Type of Node;           // goes when the node goes
-  draft computing: List[Text];             // empty in each new draft
-  config target:   Text;                   // the same in every draft
-}
 ```
+
+- **R2.** A value's fields have **lasting** types: scalars, `Text`, `Syntax`, values,
+  links, and `Seq`, `Option` and frozen maps of those. `record`, `List`, `Ptr` and
+  `own` are not lasting.
+- **R3.** A value's field is never assigned. `Seq[T]` is a list that no longer
+  changes, made by `freeze(xs)`.
+
+A value can only hold what was built before it, so values form no rings, and
+counting is exact for them.
 
 ### Entities and links
 
-Outside its table, naming an entity's type means a **link**, which does not own.
-Nothing new is written at a use: `ECall(func: Func, ...)` holds a link because
-`Func` is an entity.
-
-An entity never changes, so a link is a plain pointer that is right in every
-version of the state, and `f.name` costs what it does now. What does change (a
-signature being resolved, a checked body, bounds, instances) becomes a **fact**,
-kept by the state in a column indexed by the entity.
-
-### Drafts
-
-`draft(c)` makes a state whose tables and columns are layers over `c`'s.
-
-- **Accept** settles the layers into the base.
-- **Reject** drops them. There is nothing to undo, because nothing the base owns
-  was changed.
-
-An accepted state never changes while a draft is open, so it can't point at
-anything of the draft's.
-
-## The type system
-
-Six rules:
-
-1. **Fields last.** Every field of a value or an entity, and every fact, has a
-   lasting type.
-2. **No writes.** A field of a value or an entity is never assigned. `Seq` has no
-   `push`, `put` or `set_at`.
-3. **Every state field has a policy.** `table`, `fact`, `draft` or `config`; a
-   field without one does not compile.
-4. **Only a table makes an entity.** The constructor is `declare`, given the table.
-5. **Retiring takes the facts too.** A retired entity's columns are cleared.
-6. **What a memo keeps lasts.** A tabled relation's answer has a lasting type, and
-   is kept in the layer of the state it was asked of.
-
-What follows from them:
-
-- A refused draft leaves no trace (2, 3).
-- Values form no rings: one can only hold what was built before it (1, 2). Plain
-  counting is exact for them.
-- Every ring therefore passes through an entity.
-
-### Checked by Coil
-
-Loom's reader has no types, and doesn't need them. Rules 1, 2 and 6 become trait
-bounds in the Coil it generates: `value` and `entity` generate
-`(impl loom/Lasting ...)`, only `record` and `data` generate
-`(impl loom/Writable ...)`, and each field and store asks for its bound. Tried by
-hand on 2026-12-21 with the installed compiler:
-
 ```
-error: in 'main': '(ptr proto.Walk)' does not implement 'proto.Lasting' (required by 'proto.must-last!' bound on 'T')
-error: in 'main': 'proto.Func' does not implement 'proto.Writable' (required by 'proto.write-field!' bound on 'R')
+entity Func { name: Text, module: Text, form: Syntax, tparams: Seq[Text] }
 ```
 
-Rules 3 and 4 are syntax, checked by the reader. Rule 5 is generated code.
+- **R4.** Only a state's table makes an entity: `declare c.functions[key] = Func { ... }`.
+- R2 and R3 hold for its fields.
 
-### Left out on purpose
+Anywhere else, the type `Func` is a link, which does not own. An entity never
+changes, so a link is a plain pointer, right in every version of the state, and
+`f.name` costs what it does now. What does change about it is a fact of the state.
 
-- **Lifetimes or borrow checking.** Regions copy out what escapes, so an escape is
-  already safe. Lifetimes would annotate every function to prevent something that
-  can't happen.
-- **A static type for drafts.** Writing to an accepted state is a hard error at run
-  time. A static check would mark every function taking a `Compiler`.
+### States and drafts
 
-## When an entity is given back
+```
+state Compiler {
+  table  functions: Map[Text, Func];       // owns its entities
+  fact   signature: Signature of Func;     // c.signature[f]
+  fact   checked:   Expr of Func;
+  fact   node_type: Type of Node;          // goes when the node goes
+  fresh  computing: List[Text];            // empty in each draft
+  config target:    Text;                  // the same in every draft
+}
 
-Retiring is explicit, but other things may still link to what was retired: live
-code, or a handle the host holds. So at accept, over **only the retired entities
-and what they own**:
+let d = draft(accepted);                   // own draft Compiler: layers over it
+match check(d, forms) {                    // lent
+  Ok(_)  => accepted = accept(d),          // d is used up
+  Err(e) => { drop(d); say(e) }            // d is used up; nothing to undo
+}
+```
 
-1. Count each one's links, less those from the retired set itself.
-2. Keep any with links left over, and whatever those reach in the set.
-3. Give back the rest.
+- **R5.** Each field of a state has a policy: `table`, `fact`, `fresh` or `config`.
+- **R6.** A `state` is an owner: `accept` and `drop` use it up, and neither is
+  allowed while it is lent.
+- **R7.** An accepted state is only read. A function that writes says so, with
+  `c: draft Compiler`; a draft may be passed where a `Compiler` is read.
 
-This is today's trial, confined to a set that is known exactly. It needs no
-search for starting points and no `loose!` telling. A compile-time function that
-still refers to an old declaration keeps it, as now.
+A draft may be lent to many at once, and written through any of them. That is safe
+because a table hands out pointers to values and entities, never to its own
+storage, and an old value is given back only when no call is in the compiler. It is
+what lets those 796 functions stay as they are.
 
-In debug runs a given-back entity's memory is poisoned and its identity checked
-at each link, so a stale link faults where it is used.
+### Owners and loans
 
-## Cost
+For what must go before its region does (a large table), or is not Loom's (a parse
+tree, an LLVM buffer, a mapping):
 
-20,000 entities read in random order, own layer first and then the base's (a C
-model on this Mac, not Loom):
+```
+fn emit(m: Module) -> own Buffer { ... }
+fn write(b: Buffer) { ... }                // lent: read
+fn append(b: mut Buffer, t: Text) { ... }  // lent: this call alone has it
+fn finish(b: own Buffer) { ... }           // given
+```
 
-| | ns a read |
-|---|---|
-| field of the record, as now | 0.9 |
-| paged column with one layer | 1.5 |
-| two hash maps | 3.6 |
+- **R8.** An owner is moved, not copied; is not used after it moved; and is given
+  back when its owner ends. There is no `free`.
+- **R9.** A loan is a parameter, a local or a result. It is never stored, but in a
+  `view record`, which is held to the same rule.
+- **R10.** While a thing is lent it is not moved or given back, and while it is lent
+  `mut` no one else uses it. A loan ends at its last use.
+- **R11.** `items` and `lent` give a loan of the list. The list does not change while
+  it lives. The list must be an `own List`, or a `Seq`: a scratch `List` has other
+  names, so its storage is not lent, and it is read by index or `for`.
 
-So columns are pages indexed by a small number the entity carries, not maps. The
-fields to watch are a function's `params`, `result` and `symbol`, read at a few
-hundred places. They go together in one `Signature` value, so that a caller looks
-once.
+These are safe-coil's rules. No lifetime is ever written: a result borrows from
+what the call was lent, or from the parameter it names.
+
+### Threads, memos, unsafe
+
+- **R12.** Another thread is given values, links, an accepted state, and owners moved
+  to it. Never scratch, and never a draft.
+- **R13.** A tabled relation's answer is lasting, and is kept in the layer of the
+  state it was asked of.
+- **R14.** Raw operations are written in `unsafe { }`, with a comment saying why it
+  holds. `Ptr` may be named anywhere, and followed only there.
+
+## Giving back entities
+
+The one part that no type gives. When nothing is in the compiler, over **only the
+retired entities and what they own**:
+
+1. count the links to each, less those from the retired set itself;
+2. keep each that has some left, and what it reaches in the set;
+3. give back the rest, and their facts.
+
+A handle the host holds counts as a link. Rings pass only through entities (R2, R3),
+so nothing else needs a search.
+
+## What checks it
+
+| Rules | Checked by | When |
+|---|---|---|
+| R4, R5, R14 | Loom's reader | every build |
+| R1, R2, R3, R7, R12, R13 | trait bounds in the Coil that Loom generates (`Plain`, `Lasting`, `Writable`, `Sendable`), so Coil's checker | every build |
+| R6, R8 to R11 | safe-coil's checker, given the Loom modules, with the runtime as its trusted library | a FAST step |
+| giving back | a Redex model, then the runtime's own verifier | before stage 5; in the suites |
+
+Two things were tried on 2026-12-21:
+
+- **Trait bounds work.** A hand-written version refused a scratch record in lasting
+  data, and a write to an entity, each with a located error.
+- **safe-coil's checker runs on what Loom generates.** It took 11 s for a small
+  program with the whole runtime, and reported 5,194 errors, nearly all raw pointers
+  in the runtime. It reported none of the three programs above, because the runtime's
+  signatures don't say what is lent. So the runtime has to be its trusted library,
+  with `items` and the like giving views.
+
+safe-coil stays out of the build itself: it is compiled by Coil, and the compiler
+must build from a seed without it. It is pinned by commit, as the native backend is.
 
 ## Stages
 
-Each lands on its own and leaves the compiler working.
+Each lands alone and leaves the compiler working.
 
 | | Work | Done when |
 |---|---|---|
-| 0 | **Prove the risky part.** In a worktree, make `bounds` a fact of `Func` (few reads, and it has an undo log today) | `bounds_put_back`'s log is gone; the self-build's instructions are within 1% |
-| 1 | **`state`**, with policies on `Compiler` and `Module`. No change to entities | the four hand-written lists are deleted |
-| 2 | **`value` and `Seq`**, from the leaves up: `Type`, then `Expr` | both are `value`; dumps are identical |
-| 3 | **`entity` and facts**: `TraitDef` and `ImplDef`, then `StructDef` and `SumDef`, then `Func` | `discard_copy` only drops layers |
-| 4 | **The confined trial** replaces the general one | "cycles" in `region.coil` is replaced, and the memory suites pass |
-| 5 | **Arenas and memos**: regions replace `heap_arena_*`; memos follow rule 6 | no `memo_reset!` guards an arena |
-| 6 | **Facts that end with a phase**, for builds: a checked body goes once it is lowered | the hand-written retiring of bodies is generated |
+| **0. Prove it** | In a worktree: (a) `bounds` as a fact of `Func`; (b) safe-coil's checker over `tails.loom` with the runtime trusted | (a) the self-build's instructions are within 1%; (b) no false errors, and its time and memory are known |
+| **1. Draw the line** | `unsafe { }`, R1 and R14. Wrap what is there. A count per file that may only fall | the first program above is refused; no raw operation is outside `unsafe` |
+| **2. States** | R5, and R6 and R7 as run-time errors | the four hand-written lists are gone |
+| **3. Values** | R2, R3, `Seq`: `Type`, then `Expr` | both are values |
+| **4. Entities** | R4 and facts: traits and impls, then structs and sums, then functions | refusing a draft only drops layers; the undo logs are gone |
+| **5. Giving back** | The Redex model whole, then the search over retired entities | it agrees with today's trial over the JIT suite, run side by side; then the old one goes |
+| **6. Owners** | R8 to R11, safe-coil in FAST, R6 and R7 made static. Regions and owners replace frees and `heap_arena_*` | all three programs are refused; no `.loom` file calls `free_*`, `release_*` or `heap_arena_*` |
+| **7. Threads and memos** | R12, R13 | no `memo_reset!` guards an arena |
+| **8. Phases** | A fact may end with a phase: a checked body goes once lowered | the hand-written retiring of bodies is gone; a build's peak is no higher |
+| **9. Shrink `unsafe`** | Host calls behind typed wrappers, `meta.loom` first | `unsafe` is only in files that talk to the host, LLVM, the JIT or the native backend |
 
-**If stage 0 misses its 1%,** stop before stage 3. Stages 1, 2 and 5 don't depend
-on facts of entities.
+1 needs nothing before it. 2, 3 and 6 don't need each other. 4 needs 2 and 3; 5 needs
+4; 8 needs 4.
 
-**Checks at every stage:** `scripts/tests/pipeline-differential.py` at `0 differ`;
-`compiler-tests/ownership`; the JIT suite, with `memory_kept`, `edits_kept` and
-`edits_flat`; `LOOM_ARC_VERIFY=1` and `LOOM_REGION_DEBUG=1`. In stage 4 the old
-trial runs beside the new one until the two agree over the JIT suite.
+**If stage 0 fails.** Without (a), a function's hot facts stay fields that are set
+once, and the draft copies an entity it has to change. Without (b), R8 to R11 become a
+checker of Loom's own, written with safe-coil's model as its test.
 
-## Risks
+## How each stage is tested
 
-- **`Local` is a ring of its own**: `parts` and `whole` point at each other. `whole`
-  has to become the binding's id before `Expr` can be a value.
-- **Building `Expr` by mutation.** Any pass that fills in a node after making it has
-  to build it whole. How many do is not counted yet; stage 2 starts by counting.
-- **Saved states.** The image format changes at stages 1 and 3. A state is already
-  refused by a compiler with another layout.
-- **Builds gain little before stage 6.** A build doesn't count references, so stages
-  1 to 5 are for sessions and for correctness.
+- **Refusals.** One file of programs that must be refused, with their errors, as
+  `tests/diag` does. The three above are the first.
+- **Teeth.** Each rule is switched off in turn, and a program in that file must then
+  get through, as safe-coil's `tests/teeth.py` does.
+- **The same compiler.** `pipeline-differential.py` at `0 differ`.
+- **Memory.** `compiler-tests/ownership`, and the JIT suite with `LOOM_ARC_VERIFY=1`
+  and with `LOOM_REGION_DEBUG=1`.
+- **Cost.** Instructions and peak memory of the self-build, before and after.
 
-## How this relates to COMPILER_STATE.md
+## Costs and risks
 
-It keeps that plan's rules for the rewrite: one state, values that are never
-rings, and copying derived from types. It differs in one way: declarations refer
-to each other by a checked link, not by name, so reading one costs no lookup.
+- **Reading a fact.** In a C model, 20,000 entities in random order: 0.9 ns for a
+  field, 1.5 ns for a paged column with a layer, 3.6 ns for two hash maps. So columns
+  are pages. `params`, `result` and `symbol` are read at hundreds of places, and go
+  together in one `Signature`.
+- **Stage 4 is the largest.** `Func`'s changing fields are read all over `check.loom`
+  and `lower.loom`.
+- **`Local` is a ring**: `parts` and `whole` hold each other. `whole` becomes the
+  binding's id before `Expr` can be a value.
+- **Scratch that lives long.** Without `free_list`, a list lasts as long as its region.
+  Where that raises the peak it needs a smaller region or an `own List`.
+- **The other languages** (`.logic`, `.judge` and the rest) share Loom's expression
+  compiler, so they come under R1, R3 and R14 with it.
+- **The native backend** is another repository. Calls into it are `unsafe` until its
+  own signatures say what they keep.
+
+## Related
+
+[COMPILER_STATE.md](COMPILER_STATE.md) set the rules this keeps for the rewrite: one
+state, no rings among values, copying derived from types. Here declarations refer to
+each other by link and not by name.
+[session-memory.md](../rewrite/session-memory.md) is how giving back works today.
