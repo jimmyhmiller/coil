@@ -51,9 +51,8 @@
 ;;; and unsigned int on glibc, where the first key is 0).
 (defn heap-key-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
 
-(defn heap-key [] (-> i64)
-  (let [cell (heap-key-cell)
-        k (atomic/read cell)]
+(defn arena-key [(cell (ptr i64))] (-> i64)
+  (let [k (atomic/read cell)]
     (if (!= k 0)
         (- k 1)
         (let [(mut made) 0]
@@ -73,7 +72,7 @@
 (defn set-arena-slot! [(a i64)] (-> void)
   (when (!= a 0) (arena-hooks-given!))
   (when (or (!= a 0) (!= (atomic/read (heap-key-cell)) 0))
-    (region/setspecific (heap-key) a)
+    (region/setspecific (arena-key (heap-key-cell)) a)
     0)
   (do))
 (extern loom.rt.c-free :as "free" :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
@@ -352,6 +351,7 @@
 (defn spare-chunk-take! [(bytes i64)] (-> i64) (region/spare-chunk-take! bytes))
 (defn spare-chunk-give! [(at i64)] (-> void) (region/spare-chunk-give! at))
 (defn spare-chunks-idle! [] (-> void) (region/spare-chunks-idle!))
+(defn return-chunks! [] (-> void) (region/return-chunks!))
 (defn counting? [] (-> bool) (region/counting?))
 ;;; What is gone, as what a session knows is keyed by it, and how what is
 ;;; known of it is forgotten (loom.region: forgetting).
@@ -464,10 +464,67 @@
   (deallocate [(self (ptr SyntaxScratch)) (memory (ptr i8)) (request (ref alloc/AllocRequest))] (-> i64)
     0))
 
-;;; Where syntax, and text it or a record holds, is made in the process: a
-;;; block while a session counts (loom.blocks), else the heap.
+;;; A native command needs the tree of syntax only through lowering. Keep
+;;; the nodes (including a list's elements) and list headers together in an
+;;; arena of their own. Its strings may still serve as names or data of the
+;;; lowered program, so they stay on the heap. As with blocks, the reader
+;;; passes the element type on each allocation.
+(defstruct SyntaxStorage [(nodes (ptr HeapArena))])
+(defn syntax-key-cell [] (-> (ptr i64)) (primitive/alloc-static i64))
+
+(defn syntax-slot [] (-> i64)
+  (let [k (atomic/read (syntax-key-cell))]
+    (if (= k 0) 0 (region/getspecific (- k 1)))))
+
+(defn syntax-begin! [] (-> void)
+  (when (!= (syntax-slot) 0) (panic "loom.rt: syntax storage already open"))
+  (let [s (alloc/box! (malloc-allocator) SyntaxStorage (SyntaxStorage :nodes (new-heap-arena)))]
+    (when (!= (region/setspecific (arena-key (syntax-key-cell)) (primitive/cast i64 s)) (: 0 i32))
+      (panic "loom.rt: cannot open syntax storage")))
+  (do))
+
+(defn syntax-end! [] (-> void)
+  (let [a (syntax-slot)]
+    (when (!= a 0)
+      (when (!= (region/setspecific (arena-key (syntax-key-cell)) 0) (: 0 i32))
+        (panic "loom.rt: cannot close syntax storage"))
+      (heap-arena-free! (primitive/cast i64 (.nodes (primitive/cast (ptr SyntaxStorage) a))))
+      (loom.rt.c-free (primitive/cast (ptr i8) a))))
+  (do))
+
+(defn syntax-storage [(self (ptr SyntaxStorage)) (type i64)] (-> (dyn Allocator))
+  (if (or (= type (alloc/type-id [Sexp])) (= type (alloc/type-id [(ArrayList Sexp)])))
+      (primitive/make-dyn Allocator (.nodes self))
+      (malloc-allocator)))
+
+(impl Allocator SyntaxStorage
+  (allocate [(self (ptr SyntaxStorage)) (request (ref alloc/AllocRequest))] (-> (Option (ptr i8)))
+    (alloc/raw-alloc (syntax-storage self (.type-id request)) (load request)))
+  (resize [(self (ptr SyntaxStorage)) (memory (ptr i8)) (old (ref alloc/AllocRequest)) (new (ref alloc/AllocRequest))] (-> bool)
+    (alloc/raw-resize (syntax-storage self (.type-id old)) memory (load old) (load new)))
+  (remap [(self (ptr SyntaxStorage)) (memory (ptr i8)) (old (ref alloc/AllocRequest)) (new (ref alloc/AllocRequest))]
+         (-> (Option (ptr i8)))
+    (alloc/raw-remap (syntax-storage self (.type-id old)) memory (load old) (load new)))
+  (deallocate [(self (ptr SyntaxStorage)) (memory (ptr i8)) (request (ref alloc/AllocRequest))] (-> i64)
+    (alloc/raw-free (syntax-storage self (.type-id request)) memory (load request))))
+
+;;; An owner's arena or a counted session has its own lifetime.
 (defn syntax-home [] (-> (dyn Allocator))
-  (if (and (region/counting?) (not (heap-arena?))) (blocks/block-allocator) (heap)))
+  (let [a (syntax-slot)]
+    (cond (heap-arena?) (heap)
+          (region/counting?) (blocks/block-allocator)
+          (!= a 0) (primitive/make-dyn Allocator (primitive/cast (ptr SyntaxStorage) a))
+          :else (malloc-allocator))))
+
+;;; Preserve a source location without keeping any of the tree. Capture
+;;; the expansion now, since it can be the mark on a list's first item.
+(defn syntax-site [(s (ptr Sexp))] (-> (ptr Sexp))
+  (if (null? s)
+      s
+      (let [(mut site) (load s)]
+        (set! (.ctxt site) (made-in s))
+        (set! (.kind site) (rd/SexpKind::KSym ""))
+        (alloc/box! (malloc-allocator) Sexp site))))
 
 ;;; V boxed where syntax being built goes.
 (defn box-in-syntax-heap [T] [(v T)] (-> (ptr T)) (alloc/box! (syntax-heap) T v))
@@ -1615,18 +1672,34 @@
       (located (rd/SexpKind::KList window) at))))
 
 ;;; ---- promoting what a metaprogram returns ----------------------------------------
-;;; A metaprogram's scratch memory lasts until it returns; what it returns is
-;;; promoted into the compiler's: every node, item array and text of the
-;;; syntax that lies in one of the N scratch ranges [lo, hi) at RANGES (2N
-;;; words) is copied to the heap. Syntax outside them is fixed up in place.
+;;; Every node, item array and text of the syntax that lies in the expiring
+;;; chunks is copied out. Syntax outside them is fixed up in place. Keep the
+;;; bounds of the original frame even if promoting into an outer transform
+;;; appends more chunks. The lists and index are shared with its allocator.
+(defstruct ScratchRanges
+  [(starts (List i64)) (ends (List i64)) (anchors (Map i64 i64))
+   (step i64) (first i64) (limit i64)])
 
-(defn in-scratch? [(address i64) (ranges (ptr i64)) (n i64)] (-> bool)
-  (let [(mut found) false]
-    (for [i (range 0 n)]
-      (when (and (>= address (load (primitive/index ranges (* 2 i))))
-                 (< address (load (primitive/index ranges (+ (* 2 i) 1)))))
-        (set! found true)))
-    found))
+(defn contains-address? [(ranges (ref ScratchRanges)) (i i64) (address i64)] (-> bool)
+  (and (>= address (get (.starts ranges) i)) (< address (get (.ends ranges) i))))
+
+;;; The index records the chunk covering each multiple of STEP. Only the
+;;; anchors on either side of ADDRESS can be needed (meta.loom, index_chunk).
+(defn at-anchor? [(ranges (ref ScratchRanges)) (key i64) (address i64)] (-> bool)
+  (match (find (.anchors ranges) key)
+    (Some [i] (and (>= i (.first ranges)) (< i (.limit ranges)) (contains-address? ranges i address)))
+    (None [] false)))
+
+(defn in-scratch? [(address i64) (ranges (ref ScratchRanges))] (-> bool)
+  (let [last (- (.limit ranges) 1)]
+    (cond (< last (.first ranges)) false
+          (contains-address? ranges last address) true
+          (= last (.first ranges)) false
+          :else (let [below (/ address (.step ranges))]
+                  (or (at-anchor? ranges below address) (at-anchor? ranges (+ below 1) address))))))
+
+(defn in-any-chunk? [(address i64) (starts (List i64)) (ends (List i64)) (anchors (Map i64 i64)) (step i64)] (-> bool)
+  (in-scratch? address (ScratchRanges :starts starts :ends ends :anchors anchors :step step :first 0 :limit (len starts))))
 
 ;;; Where syntax promoted out of a scratch goes: the heap, or while a transform
 ;;; pass keeps what its metaprograms return in a scratch of its own (process-
@@ -1635,9 +1708,9 @@
 
 ;;; T, in the heap when it is scratch's or a region's (text the compiler
 ;;; handed the metaprogram): syntax outlives both.
-(defn promote-text [(t String) (ranges (ptr i64)) (n i64)] (-> String)
+(defn promote-text [(t String) (ranges (ref ScratchRanges))] (-> String)
   (if (and (> (len t) 0)
-           (or (in-scratch? (primitive/cast i64 (data t)) ranges n)
+           (or (in-scratch? (primitive/cast i64 (data t)) ranges)
                (> (region/depth-of (primitive/cast i64 (data t))) 0)))
       (copy-text-into (promotion-heap) t)
       t))
@@ -1655,55 +1728,57 @@
     (None [] (panic "loom.rt: no memory for syntax's text"))))
 
 ;;; ITEMS's elements, in the heap when ITEMS or its storage is scratch.
-(defn promote-items [(xs (ptr (ArrayList Sexp))) (ranges (ptr i64)) (n i64)] (-> (ptr (ArrayList Sexp)))
-  (if (or (in-scratch? (primitive/cast i64 xs) ranges n)
-          (in-scratch? (primitive/cast i64 (.data xs)) ranges n))
+(defn promote-items [(xs (ptr (ArrayList Sexp))) (ranges (ref ScratchRanges))] (-> (ptr (ArrayList Sexp)))
+  (if (or (in-scratch? (primitive/cast i64 xs) ranges)
+          (in-scratch? (primitive/cast i64 (.data xs)) ranges))
       (let [(mut out) (ArrayList::new [Sexp] (promotion-heap))]
         (reserve! (mut out) (len (load xs)))
         (for [i (range 0 (len (load xs)))] (push! (mut out) (get (load xs) i)))
         (let [boxed (alloc/box! (promotion-heap) (ArrayList Sexp) (load out))]
-          (for [i (range 0 (len (load boxed)))] (promote-node! (elem boxed i) ranges n))
+          (for [i (range 0 (len (load boxed)))] (promote-node! (elem boxed i) ranges))
           boxed))
-      (do (for [i (range 0 (len (load xs)))] (promote-node! (elem xs i) ranges n))
+      (do (for [i (range 0 (len (load xs)))] (promote-node! (elem xs i) ranges))
           xs)))
 
 ;;; A view or a joined list, laid out as a plain list in the heap.
-(defn flatten-items [(node (ptr Sexp)) (ranges (ptr i64)) (n i64)] (-> (ptr (ArrayList Sexp)))
+(defn flatten-items [(node (ptr Sexp)) (ranges (ref ScratchRanges))] (-> (ptr (ArrayList Sexp)))
   (let [(mut out) (ArrayList::new [Sexp] (promotion-heap))
         count (count node)]
     (reserve! (mut out) count)
     (for [i (range 0 count)] (push! (mut out) (load (nth node i))))
     (let [boxed (alloc/box! (promotion-heap) (ArrayList Sexp) (load out))]
-      (for [i (range 0 (len (load boxed)))] (promote-node! (elem boxed i) ranges n))
+      (for [i (range 0 (len (load boxed)))] (promote-node! (elem boxed i) ranges))
       boxed)))
 
 ;;; NODE's own pointers fixed up in place.
-(defn promote-node! [(node (ptr Sexp)) (ranges (ptr i64)) (n i64)] (-> void)
+(defn promote-node! [(node (ptr Sexp)) (ranges (ref ScratchRanges))] (-> void)
   (let [was (blocks/node-ref node)]
-    (promote-kind! node ranges n)
+    (promote-kind! node ranges)
     ;; changed in place, it holds what it refers to now (loom.blocks)
     (when (blocks/on?) (blocks/changed! node was)))
   0)
 
-(defn promote-kind! [(node (ptr Sexp)) (ranges (ptr i64)) (n i64)] (-> void)
+(defn promote-kind! [(node (ptr Sexp)) (ranges (ref ScratchRanges))] (-> void)
   (match (.kind node)
-    (rd/SexpKind::KSym [s] (set! (.kind node) (rd/SexpKind::KSym (promote-text s ranges n))))
-    (rd/SexpKind::KKw [s] (set! (.kind node) (rd/SexpKind::KKw (promote-text s ranges n))))
-    (rd/SexpKind::KStr [s] (set! (.kind node) (rd/SexpKind::KStr (promote-text s ranges n))))
-    (rd/SexpKind::KCStr [s] (set! (.kind node) (rd/SexpKind::KCStr (promote-text s ranges n))))
-    (rd/SexpKind::KList [xs] (set! (.kind node) (rd/SexpKind::KList (promote-items xs ranges n))))
-    (rd/SexpKind::KVec [xs] (set! (.kind node) (rd/SexpKind::KVec (promote-items xs ranges n))))
-    (rd/SexpKind::KView [_] (set! (.kind node) (rd/SexpKind::KList (flatten-items node ranges n))))
-    (rd/SexpKind::KSeg [_] (set! (.kind node) (rd/SexpKind::KList (flatten-items node ranges n))))
+    (rd/SexpKind::KSym [s] (set! (.kind node) (rd/SexpKind::KSym (promote-text s ranges))))
+    (rd/SexpKind::KKw [s] (set! (.kind node) (rd/SexpKind::KKw (promote-text s ranges))))
+    (rd/SexpKind::KStr [s] (set! (.kind node) (rd/SexpKind::KStr (promote-text s ranges))))
+    (rd/SexpKind::KCStr [s] (set! (.kind node) (rd/SexpKind::KCStr (promote-text s ranges))))
+    (rd/SexpKind::KList [xs] (set! (.kind node) (rd/SexpKind::KList (promote-items xs ranges))))
+    (rd/SexpKind::KVec [xs] (set! (.kind node) (rd/SexpKind::KVec (promote-items xs ranges))))
+    (rd/SexpKind::KView [_] (set! (.kind node) (rd/SexpKind::KList (flatten-items node ranges))))
+    (rd/SexpKind::KSeg [_] (set! (.kind node) (rd/SexpKind::KList (flatten-items node ranges))))
     (_ 0))
   0)
 
 ;;; S promoted: a copy when S itself is scratch.
-(defn promote-syntax [(s (ptr Sexp)) (ranges (ptr i64)) (n i64)] (-> (ptr Sexp))
+(defn promote-syntax [(s (ptr Sexp)) (starts (List i64)) (ends (List i64))
+                      (anchors (Map i64 i64)) (step i64) (first i64)] (-> (ptr Sexp))
   (if (null? s)
       s
-      (let [out (if (in-scratch? (primitive/cast i64 s) ranges n) (alloc/box! (promotion-heap) Sexp (load s)) s)]
-        (promote-node! out ranges n)
+      (let [ranges (ScratchRanges :starts starts :ends ends :anchors anchors :step step :first first :limit (len starts))
+            out (if (in-scratch? (primitive/cast i64 s) ranges) (alloc/box! (promotion-heap) Sexp (load s)) s)]
+        (promote-node! out ranges)
         out)))
 
 ;;; The source text of a node, as Coil prints it.

@@ -551,10 +551,18 @@ section_check() {
   [ "$rc" = 0 ] && grep -q 'arena.live.frontend.load' <<<"$out" && [ "$libraries" = 0 ] \
     && ok "check: a trivial program builds no metaprogram library" \
     || bad "check: a trivial program builds no metaprogram library" "exit $rc, $libraries libraries"
-  [ "$rc" = 0 ] && grep -Eq '^phase check: [0-9]+ ms of CPU; peak [1-9][0-9]* MiB; .*malloc holds [1-9][0-9]* bytes$' <<<"$out" \
-    && grep -Eq '[[:space:]]frontend\.check$' <<<"$out" \
-    && ok "check: profiling reports process CPU, peak RSS, malloc usage and phase timings" \
-    || bad "check: incomplete compiler profile" "exit $rc: $out"
+  # A library returns after checking its declarations, without looking
+  # for a call graph from main. Both paths must finish the check span.
+  printf '(module measurements)\n(defn foo [] (-> i64) 7)\n' > "$T/library-profile.coil"
+  local profile
+  for profile in seven library-profile; do
+    out=$(REWRITE_PHASES=1 "$COIL" check "$T/$profile.coil" --timings 2>&1); rc=$?
+    [ "$rc" = 0 ] && [ "$(grep -c '^phase check:' <<<"$out")" = 1 ] \
+      && grep -Eq '^phase check: [0-9]+ ms of CPU; peak [1-9][0-9]* MiB; .*malloc holds [1-9][0-9]* bytes$' <<<"$out" \
+      && grep -Eq '[[:space:]]frontend\.check$' <<<"$out" \
+      && ok "check: CPU, peak RSS, malloc usage and phase timings for $profile" \
+      || bad "check: incomplete compiler profile for $profile" "exit $rc: $out"
+  done
   [ ! -e "$T/seven.o" ] && [ ! -e "$T/seven" ] && ok "check writes no object or executable" \
     || bad "check writes no object or executable" "$(ls "$T")"
   expect_rc 0 "build -o /dev/null checks a good program" "$COIL" build "$T/seven.coil" -o /dev/null
@@ -1932,10 +1940,16 @@ EOF
     (load (primitive/index a n))))
 (defn main [] (-> i64) (big 1))
 EOF
-  local xlevel
+  local xlevel xline xstatus xdiag
+  xline=$(awk '/^\(defn big / {print NR}' "$T/xframe.coil")
   for xlevel in -O0 -O2; do
-    expect_rc_out 1 "'xframe.big' has 2400000008 bytes of locals" "a frame over 2 GB is an error for x86_64 ($xlevel)" \
-      "$COIL" emit-obj "$T/xframe.coil" --backend native $xlevel --target x86_64-unknown-linux-gnu -o "$T/xframe.o"
+    xdiag=$("$COIL" emit-obj "$T/xframe.coil" --backend native "$xlevel" --target x86_64-unknown-linux-gnu -o "$T/xframe.o" 2>&1)
+    xstatus=$?
+    case "$xstatus:$xdiag" in
+      1:*"'xframe.big' has 2400000008 bytes of locals"*"xframe.coil:$xline:1"*)
+        ok "a frame over 2 GB is reported at the function for x86_64 ($xlevel)" ;;
+      *) bad "a frame over 2 GB is reported at the function for x86_64 ($xlevel)" "exit $xstatus: $xdiag" ;;
+    esac
   done
   if [ "$HOST_OS" = Darwin ]; then
     local out rc kind

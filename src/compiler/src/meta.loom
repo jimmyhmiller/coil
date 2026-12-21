@@ -56,6 +56,7 @@ record MetaState {
   // An expansion's chunks are freed as it returns (scratch_end).
   chunk_starts: List[i64],
   chunk_ends: List[i64],
+  chunk_index: Map[i64, i64],
   cursor: i64,
   limit: i64,
   frames: List[ScratchFrame],
@@ -3975,10 +3976,29 @@ fn meta_allocate(bytes: i64, align: i64) -> Ptr[i8] {
   loom::deref(cell)
 }
 
-// Growing in place: never; the caller allocates anew and copies.
-fn meta_resize(memory: Ptr[i8], old_bytes: i64, old_align: i64, new_bytes: i64, new_align: i64) -> i64 { 0 }
+// Only the most recent allocation of the current frame can change size
+// in place. An inner expansion must never resize its caller's allocation.
+fn resize_scratch?(memory: Ptr[i8], old_bytes: i64, new_bytes: i64, new_align: i64) -> bool {
+  let s = meta_state();
+  let n = len(s.chunk_starts);
+  if n == 0 or len(s.frames) == 0 { return false; }
+  let frame = s.frames[len(s.frames) - 1];
+  if not frame.freed or n <= frame.mark { return false; }
+  let at = memory as i64;
+  let size = if new_bytes <= 0 { 1 } else { new_bytes };
+  let old = if old_bytes <= 0 { 1 } else { old_bytes };
+  if at < s.chunk_starts[n - 1] or s.cursor - at != old or size > s.limit - at { return false; }
+  if new_align > 1 and at % new_align != 0 { return false; }
+  s.cursor = at + size;
+  true
+}
+
+fn meta_resize(memory: Ptr[i8], old_bytes: i64, old_align: i64, new_bytes: i64, new_align: i64) -> i64 {
+  if resize_scratch?(memory, old_bytes, new_bytes, new_align) { 1 } else { 0 }
+}
 
 fn meta_remap(memory: Ptr[i8], old_bytes: i64, old_align: i64, new_bytes: i64, new_align: i64) -> Ptr[i8] {
+  if resize_scratch?(memory, old_bytes, new_bytes, new_align) { return memory; }
   if in_any_chunk?(memory as i64) {
     // Scratch is not freed piece by piece: a new block, the old one's bytes copied.
     let size = if new_bytes <= 0 { 1 } else { new_bytes };
@@ -4029,12 +4049,24 @@ fn scratching?() -> bool {
   len(s.frames) > 0 and s.frames[len(s.frames) - 1].freed
 }
 
+// Scratch chunks are disjoint and each is at least scratch_chunk bytes
+// long. Index every multiple of scratch_chunk inside one. An address in a
+// chunk has either the boundary below it or the one above it in that same
+// chunk, even for an unaligned or oversized allocation. The bounds check
+// matters: memory made without scratch must still go to realloc or free.
+fn index_chunk(s: MetaState, i: i64) {
+  let first = (s.chunk_starts[i] + scratch_chunk - 1) / scratch_chunk;
+  let last = (s.chunk_ends[i] - 1) / scratch_chunk;
+  for k in first..last + 1 { s.chunk_index.put(k, i); }
+}
+
 fn in_any_chunk?(address: i64) -> bool {
   let s = meta_state();
-  for i in 0..len(s.chunk_starts) {
-    if address >= s.chunk_starts[i] and address < s.chunk_ends[i] { return true; }
-  }
-  false
+  loom::in_any_chunk?(address, s.chunk_starts, s.chunk_ends, s.chunk_index, scratch_chunk)
+}
+
+fn promote(s: MetaState, frame: ScratchFrame, node: Syntax) -> Syntax {
+  loom::promote_syntax(node, s.chunk_starts, s.chunk_ends, s.chunk_index, scratch_chunk, frame.mark)
 }
 
 fn scratch_allocate(size: i64, align: i64) -> Ptr[i8] {
@@ -4046,6 +4078,7 @@ fn scratch_allocate(size: i64, align: i64) -> Ptr[i8] {
     if chunk == 0 { fail "out of memory for a metaprogram's scratch ({bytes} bytes)"; }
     s.chunk_starts.push(chunk);
     s.chunk_ends.push(chunk + bytes);
+    index_chunk(s, len(s.chunk_starts) - 1);
     s.limit = chunk + bytes;
     at = (chunk + align - 1) / align * align;
   }
@@ -4057,6 +4090,9 @@ fn scratch_allocate(size: i64, align: i64) -> Ptr[i8] {
 // (loom.rt: spare chunks), or malloc's when one value needed more than one.
 fn give_chunk(s: MetaState, i: i64) {
   let at = s.chunk_starts[i];
+  let first = (at + scratch_chunk - 1) / scratch_chunk;
+  let last = (s.chunk_ends[i] - 1) / scratch_chunk;
+  for k in first..last + 1 { loom::remove(s.chunk_index, k); }
   if s.chunk_ends[i] - at == scratch_chunk { loom::spare_chunk_give!(at); } else { free(at as Ptr[i8]); }
 }
 
@@ -4091,14 +4127,8 @@ fn scratch_end(result: Syntax) -> Syntax {
   if not frame.freed { return result; }
   if len(s.frames) > 0 and s.frames[len(s.frames) - 1].pass { return promoted_into_pass(s, frame, result); }
   let n = len(s.chunk_starts) - frame.mark;
-  let ranges = loom::zeroed_words(2 * n + 1) as Ptr[i64];
-  for i in 0..n {
-    loom::put_word!(ranges, 2 * i, s.chunk_starts[frame.mark + i]);
-    loom::put_word!(ranges, 2 * i + 1, s.chunk_ends[frame.mark + i]);
-  }
-  let promoted = loom::promote_syntax(result, ranges, n);
+  let promoted = promote(s, frame, result);
   for i in 0..n { give_chunk(s, frame.mark + i); }
-  free(ranges as Ptr[i8]);
   s.chunk_starts.truncate(frame.mark);
   s.chunk_ends.truncate(frame.mark);
   s.cursor = frame.cursor;
@@ -4115,29 +4145,25 @@ const promoting_word: i64 = 6;
 // allocates there is past FRAME's chunks, which are then freed alone.
 fn promoted_into_pass(s: MetaState, frame: ScratchFrame, result: Syntax) -> Syntax {
   let n = len(s.chunk_starts) - frame.mark;
-  let ranges = loom::zeroed_words(2 * n + 1) as Ptr[i64];
-  for i in 0..n {
-    loom::put_word!(ranges, 2 * i, s.chunk_starts[frame.mark + i]);
-    loom::put_word!(ranges, 2 * i + 1, s.chunk_ends[frame.mark + i]);
-  }
   s.cursor = frame.cursor;
   s.limit = frame.limit;
   let building = loom::word(3);
   loom::set_word(3, 1);
   loom::set_word(promoting_word, 1);
-  let promoted = loom::promote_syntax(result, ranges, n);
+  let promoted = promote(s, frame, result);
   loom::set_word(promoting_word, 0);
   loom::set_word(3, building);
   for i in 0..n { give_chunk(s, frame.mark + i); }
-  free(ranges as Ptr[i8]);
-  let starts = List[i64]();
-  let ends = List[i64]();
-  for i in 0..len(s.chunk_starts) {
-    if i < frame.mark or i >= frame.mark + n { starts.push(s.chunk_starts[i]); ends.push(s.chunk_ends[i]); }
+  // Moving the scratch made during promotion down over the frame's
+  // chunks changes only these indexes. The pass's older chunks stayed put.
+  let remaining = len(s.chunk_starts) - n;
+  for i in frame.mark..remaining {
+    s.chunk_starts.set_at(i, s.chunk_starts[i + n]);
+    s.chunk_ends.set_at(i, s.chunk_ends[i + n]);
+    index_chunk(s, i);
   }
-  s.chunk_starts.truncate(0);
-  s.chunk_ends.truncate(0);
-  for i in 0..len(starts) { s.chunk_starts.push(starts[i]); s.chunk_ends.push(ends[i]); }
+  s.chunk_starts.truncate(remaining);
+  s.chunk_ends.truncate(remaining);
   promoted
 }
 
@@ -4190,16 +4216,10 @@ fn pass_kept(node: Syntax) -> Syntax {
   let frame = s.frames[len(s.frames) - 1];
   let n = len(s.chunk_starts) - frame.mark;
   if n == 0 { return node; }
-  let ranges = loom::zeroed_words(2 * n + 1) as Ptr[i64];
-  for i in 0..n {
-    loom::put_word!(ranges, 2 * i, s.chunk_starts[frame.mark + i]);
-    loom::put_word!(ranges, 2 * i + 1, s.chunk_ends[frame.mark + i]);
-  }
   let promoted_to = loom::word(promoting_word);
   loom::set_word(promoting_word, 0);
-  let out = loom::promote_syntax(node, ranges, n);
+  let out = promote(s, frame, node);
   loom::set_word(promoting_word, promoted_to);
-  free(ranges as Ptr[i8]);
   out
 }
 
@@ -4240,15 +4260,7 @@ fn kept(node: Syntax) -> Syntax {
   let s = meta_state();
   if not scratching?() { return node; }
   let frame = s.frames[len(s.frames) - 1];
-  let n = len(s.chunk_starts) - frame.mark;
-  let ranges = loom::zeroed_words(2 * n + 1) as Ptr[i64];
-  for i in 0..n {
-    loom::put_word!(ranges, 2 * i, s.chunk_starts[frame.mark + i]);
-    loom::put_word!(ranges, 2 * i + 1, s.chunk_ends[frame.mark + i]);
-  }
-  let out = loom::promote_syntax(node, ranges, n);
-  free(ranges as Ptr[i8]);
-  out
+  promote(s, frame, node)
 }
 
 // (generated-unit! NAME INTERFACE SOURCE): a generated module registered
