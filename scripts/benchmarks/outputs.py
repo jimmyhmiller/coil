@@ -58,6 +58,8 @@ def measure(args, directory: Path) -> list[dict]:
         for target in args.targets:
             wasm = target != "host"
             flags = ["--target", target] if wasm else []
+            if wasm and args.wasm_strip:
+                flags.append("--wasm-strip")
             host = ["node", HOST, *(["--file", fixture] if inputs else [])] if wasm else []
             backends = ("wasm" if wasm else "native", "llvm")
             for level in args.levels:
@@ -85,7 +87,8 @@ def measure(args, directory: Path) -> list[dict]:
                     build, elapsed = statistics.median(builds[b]), statistics.median(runs[b])
                     print(f"{name:14} {target:8} {b:7} O{level} {build:9.2f} {size:9} {elapsed:9.2f}", flush=True)
                     rows.append(dict(program=name, target=target, backend=b, level=level, bytes=size,
-                                     build_ms=builds[b], run_ms=runs[b], result=RESULTS[name]))
+                                     stripped=wasm and args.wasm_strip, build_ms=builds[b],
+                                     run_ms=runs[b], result=RESULTS[name]))
     return rows
 
 
@@ -104,6 +107,8 @@ def main() -> None:
     parser.add_argument("--levels", type=int, choices=range(4), nargs="+", default=[0, 2, 3])
     parser.add_argument("--targets", choices=["host", "wasm32", "wasm64"], nargs="+",
                         default=["host", "wasm32", "wasm64"])
+    parser.add_argument("--wasm-strip", action="store_true",
+                        help="strip the final Wasm module for both backends")
     parser.add_argument("--programs", choices=RESULTS, nargs="+", default=list(RESULTS))
     parser.add_argument("--json", type=Path, help="record tool versions and every sample")
     parser.add_argument("--keep", type=Path, help="put generated executables in a new directory")

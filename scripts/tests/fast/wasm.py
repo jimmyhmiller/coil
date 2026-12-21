@@ -77,13 +77,16 @@ class Module:
         self.types: list[tuple[list[str], list[str]]] = []
         self.imports: list[tuple[str, str, int | None]] = []  # (module, name, function type)
         self.exports: list[str] = []
+        self.custom: list[str] = []
         at = 8
         while at < len(data):
             section = data[at]
             self.at = at + 1
             size = self.uleb()
             body, at = self.at, self.at + size
-            if section == 1:
+            if section == 0:
+                self.custom.append(self.name())
+            elif section == 1:
                 self.read_types()
             elif section == 2:
                 self.read_imports()
@@ -231,6 +234,13 @@ def comparisons(coil: str, work: Path) -> None:
     if (f"backend llvm target {target}" not in built.stdout + built.stderr
             or elf[:5] != b"\x7fELF\x01" or int.from_bytes(elf[18:20], "little") != 243):
         raise Failed(f"expected LLVM and a RISC-V32 ELF object: {built.stdout}{built.stderr}")
+    for flags, reason in (([], "WebAssembly target"),
+                          (["--target", "wasm32", "--emit", "obj"], "final WebAssembly module"),
+                          (["--target", "wasm64", "--lib"], "final WebAssembly module")):
+        bad = run([coil, "build", source, "--wasm-strip", *flags, "-o", work / "bad-strip"],
+                  "invalid strip target", expect_ok=False)
+        if bad.returncode == 0 or reason not in bad.stdout + bad.stderr:
+            raise Failed(f"invalid strip request {flags} returned {bad.stdout}{bad.stderr}")
     print("ok   backend selection, native and LLVM host execution, automatic RISC-V LLVM object")
 
 
@@ -383,13 +393,28 @@ def json_client(coil: str, work: Path) -> None:
         for backend in ("wasm", "llvm"):
             module = work / f"json{width}-{backend}.wasm"
             label = f"JSON client wasm{width} via {backend}"
-            run([coil, "build", source, "-O2", "--backend", backend,
-                 "--target", f"wasm{width}-unknown-unknown", "-o", module], label)
-            run(["wasm-tools", "validate", module], label)
-            actual = run(["node", host, "--file", fixture, module, fixture, "3"], label)
-            if actual.stdout != expected:
-                raise Failed(f"{label} expected {expected!r}, got {actual.stdout!r}")
-    print("ok   JSON tape benchmark, 1,800 records, wasm32/64 direct and LLVM")
+            original = None
+            for flags in ([], ["--wasm-strip"]):
+                run([coil, "build", source, "-O2", "--backend", backend, *flags,
+                     "--target", f"wasm{width}-unknown-unknown", "-o", module], label)
+                run(["wasm-tools", "validate", module], label)
+                actual = run(["node", host, "--file", fixture, module, fixture, "3"], label)
+                if actual.stdout != expected:
+                    raise Failed(f"{label} {flags} expected {expected!r}, got {actual.stdout!r}")
+                parsed = Module(module.read_bytes())
+                if original is None:
+                    original = parsed
+                else:
+                    if "name" in parsed.custom or len(parsed.data) >= len(original.data):
+                        raise Failed(f"{label} stripping did not shrink the module and remove names")
+                    if set(parsed.exports) != set(original.exports):
+                        raise Failed(f"{label} changed exports after stripping")
+                    if [(m, n) for m, n, _ in parsed.imports] != [(m, n) for m, n, _ in original.imports]:
+                        raise Failed(f"{label} changed imports after stripping")
+                    for origin, name, _ in original.imports:
+                        if parsed.import_signature(origin, name) != original.import_signature(origin, name):
+                            raise Failed(f"{label} changed the signature of {origin}.{name}")
+    print("ok   JSON tape benchmark, 1,800 records, wasm32/64 direct and LLVM, named and stripped")
 
 
 def recursion(coil: str, work: Path) -> None:
@@ -575,7 +600,10 @@ def units(coil: str, work: Path) -> None:
         flags = ["--target", target, "--wasm-features=-tail-call", "-O2"]
         run([coil, "build-unit", source, "--backend", "wasm", *flags, "-o", unit], f"build unit for {target}")
         module = work / f"units-{width}.wasm"
-        run([coil, "build", entry, "--unit", unit, *flags, "-o", module], f"link unit for {target}")
+        run([coil, "build", entry, "--unit", unit, *flags, "--wasm-strip", "-o", module],
+            f"link unit for {target}")
+        if "name" in Module(module.read_bytes()).custom:
+            raise Failed(f"linked {target} unit still contains private names")
         check_export(module, "main", 19 + width // 8)
     bad = run([coil, "build", entry, "--target", "wasm64", "--unit", work / "unit32",
                "-o", work / "bad.wasm"], "wrong unit target", expect_ok=False)
