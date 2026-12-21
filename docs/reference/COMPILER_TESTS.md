@@ -1,14 +1,18 @@
 # Testing the Coil compiler
 
-Coil's own tests come in two tiers. Both run their steps one after another and
-report each step's time and memory. Neither ever fails a step: they are there to
-show where the tiers stand, so the steps can be adjusted.
+Run simple checks locally while iterating. Use `--only NAME` for one step or
+`--quick` for a short selection. Avoid pushing repeatedly just to run those
+checks. Once you're confident in the change and expect most checks to pass,
+push and let [CI](#ci) run its jobs. Neither suite is required locally before
+a push or merge.
+
+Both suites run their steps serially. Time and memory warnings do not fail a step.
 
 | Tier | Command | When | Target |
 |---|---|---|---|
-| FAST | `python3 scripts/dev.py test fast --compiler <coil>` | before every push | 5 minutes serial |
+| FAST | `python3 scripts/dev.py test fast --compiler <coil>` | in CI or for a local end-to-end check | 5 minutes serial |
 | quick | `python3 scripts/dev.py test fast --compiler <coil> --quick` | while iterating | 60 s |
-| COMPREHENSIVE | `python3 scripts/dev.py test comprehensive` | before a release or a risky merge | about 25 min, plus the x64 host |
+| COMPREHENSIVE | `python3 scripts/dev.py test comprehensive` | when broader coverage is needed | about 25 min, plus the x64 host |
 
 The tiers test end-to-end behaviour a user can see: programs that run, packages
 that build, diagnostics a user reads, commands and their exit codes. They do not
@@ -20,15 +24,13 @@ area; when it needs a new kind of check, add a step.
 
 ```sh
 python3 scripts/dev.py build candidate                  # build/bin/coil-candidate, once per compiler edit
+python3 scripts/dev.py test fast --compiler build/bin/coil-candidate --only corpus  # one step
 python3 scripts/dev.py test fast --compiler build/bin/coil-candidate --quick   # while iterating
-python3 scripts/dev.py test fast --compiler build/bin/coil-candidate           # before pushing
-python3 scripts/dev.py test comprehensive               # before a release: builds, installs privately, runs all
-python3 scripts/dev.py build full                       # the release: fixpoint, then install
 ```
 
-Neither `build full` nor `test comprehensive` belongs in the inner loop. A change
-to the standard library alone needs no candidate: a compiler under this checkout
-reads `src/stdlib` live.
+For a standard library change alone, a compiler under this checkout reads
+`src/stdlib` live. Save `python3 scripts/dev.py build full` for building and
+installing a release. Keep whole-compiler builds out of the inner loop.
 
 Options after the tier go to its harness:
 

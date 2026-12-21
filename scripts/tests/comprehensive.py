@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""COMPREHENSIVE: the release tier, run before a release or a risky merge.
+"""COMPREHENSIVE covers whole-compiler builds and installed toolchains.
 
     python3 scripts/dev.py test comprehensive              # build, install privately, run all
     python3 scripts/dev.py test comprehensive --no-x64     # without the x64 Linux host

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FAST: the pre-push tier. End-to-end tests of key functionality, run serially.
+"""FAST runs end-to-end tests serially in CI or against a local compiler.
 
     python3 scripts/dev.py test fast --compiler <coil>           # every step, aiming for 5 minutes
     python3 scripts/dev.py test fast --compiler <coil> --quick   # inner loop, aiming for 60 s

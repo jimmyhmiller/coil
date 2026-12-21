@@ -2,6 +2,12 @@
 
 ## Stopping points and delivery
 
+Run simple checks locally while iterating. Avoid repeated pushes just to run
+those checks in CI. Once you're confident in the change and expect most
+checks to pass, push and let CI run its jobs. Neither FAST nor COMPREHENSIVE
+is a required local step before a push or merge. Use the relevant local
+checks when investigating a failure or testing something CI doesn't cover.
+
 Whenever a problem is solved, or work reaches a stopping point with changes in
 this repository, install the resulting Coil toolchain globally, commit the
 changes, and push the commit. Do not leave completed or stopping-point work only
@@ -130,16 +136,16 @@ Use this format:
   are two tiers, both serial; `docs/reference/COMPILER_TESTS.md` describes every
   step. They report each step's time and largest process, and never fail on
   either: read the report to see where the tiers stand.
-  - **FAST**, before every push: `python3 scripts/dev.py test fast --compiler
-    <candidate>`. It aims for 5 minutes and warns past that, and warns for a
-    process past 1.5 GB. It never builds the compiler.
-  - **The inner loop**: build one candidate after compiler edits (`python3
-    scripts/dev.py build candidate`, writing `build/bin/coil-candidate`), then
-    rerun `python3 scripts/dev.py test fast --compiler build/bin/coil-candidate
-    --quick` (aiming for 60 s). `--only NAME` reruns one step, e.g. `--only corpus`.
-  - **COMPREHENSIVE**, before a release or a risky merge: `python3 scripts/dev.py
-    test comprehensive`. It runs `build full` once, installs into a private prefix
-    and runs FAST plus every check that needs a whole-compiler build or an
+  - **During iteration**, build a candidate after compiler edits with
+    `python3 scripts/dev.py build candidate`. Run one relevant step with
+    `python3 scripts/dev.py test fast --compiler build/bin/coil-candidate --only NAME`
+    or use `--quick` for a short selection (aiming for 60 s).
+  - **FAST** runs in CI. To run it locally, use
+    `python3 scripts/dev.py test fast --compiler <candidate>`. It warns after
+    5 minutes or when a process exceeds 1.5 GB. It never builds the compiler.
+  - **COMPREHENSIVE** provides broader coverage when needed. Run it with
+    `python3 scripts/dev.py test comprehensive`. It runs `build full` once,
+    installs into a private prefix and runs FAST plus every check that needs a whole-compiler build or an
     installed toolchain (JIT, generated units, all namespaces, the wasm self-host,
     memory caps, breadth lanes), about 25 minutes. Its x64 step runs on
     `computer.jimmyhmiller.com` over ssh; when that host is unreachable the step

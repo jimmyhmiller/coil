@@ -510,10 +510,10 @@ def verified_test_compiler(raw: str) -> str:
 
 
 def test(args: argparse.Namespace) -> None:
-    """The two test tiers; see docs/reference/TESTING.md ("Testing the compiler").
+    """See docs/reference/COMPILER_TESTS.md for local checks and CI coverage.
 
-    fast           the pre-push tier: <= 270 s serial, never builds the compiler
-    comprehensive  the release tier: builds once, installs privately, runs everything
+    fast           tests an existing compiler, with --quick and --only for iteration
+    comprehensive  builds once and installs privately by default
     """
     script = {"fast": "scripts/tests/fast.py", "comprehensive": "scripts/tests/comprehensive.py"}[args.suite]
     forwarded = list(args.forwarded)
@@ -672,7 +672,7 @@ def parser() -> argparse.ArgumentParser:
     command.set_defaults(func=install)
 
     command = commands.add_parser(
-        "test", help="run a test tier: fast (pre-push) or comprehensive (release)",
+        "test", help="run fast or comprehensive tests, optionally filtered by --only NAME",
         description="Run a test tier. Options after the tier go to its harness: "
                     "--quick, --only NAME, --list, --verbose, --no-x64.")
     command.add_argument("suite", choices=("fast", "comprehensive"))

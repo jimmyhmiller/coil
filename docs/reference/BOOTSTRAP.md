@@ -16,25 +16,24 @@ Both run on macOS arm64 and Linux x86-64, and pick that host's seed.
 ## Fast inner loop
 
 Do not use a full rebootstrap to diagnose ordinary compiler-source or core-operation
-changes. Build one candidate after editing compiler sources, then run the test tiers
-against that candidate as often as needed:
+changes. Build one candidate after editing compiler sources, then choose a
+focused check or the quick suite.
 
 ```sh
 python3 scripts/dev.py build candidate
+python3 scripts/dev.py test fast --compiler build/bin/coil-candidate --only corpus
 python3 scripts/dev.py test fast --compiler build/bin/coil-candidate --quick
-python3 scripts/dev.py test fast --compiler build/bin/coil-candidate
 ```
 
 The candidate command builds the compiler once with the `coil` on `PATH`. It does not
 run a fixpoint or install anything.
 
-`--quick` is the inner loop (at most 60 s); without it, FAST is the pre-push tier.
-Neither builds the compiler. `docs/reference/COMPILER_TESTS.md` describes both, and
-COMPREHENSIVE, which builds once and runs everything that needs a whole-compiler build
-or an installed toolchain.
+CI runs FAST. Once you're confident in the change, push without waiting for
+a full local suite. See [Compiler tests](COMPILER_TESTS.md) for CI coverage
+and optional local checks.
 
-Run `python3 scripts/dev.py build full` once, after FAST is green. It proves the
-fixpoint and installs; it runs no tests.
+To prove the fixpoint and install the compiler, run `python3 scripts/dev.py build full`.
+This command does not run the test suites.
 
 Candidate builds and both bootstraps compile the package against this
 checkout's standard library, even when stage zero comes from an older
