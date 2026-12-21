@@ -196,6 +196,10 @@ Stogir's own `tools/check.py --outputs` additionally compares arbitrary CIR
 against the interpreter, including mutated memory. Its `OUTPUTS.md` lists
 the required tools and the cross-target checks.
 
+For a real DOM and streaming compilation check, run
+`node web/browsertest.mjs --compiler build/bin/coil --with-llvm`. The
+[browser tests](../../web/README.md) include an LLVM-free invocation.
+
 To compare generated programs, run the full arithmetic, calling convention,
 memory, recursion, regex and JSON benchmarks from the repository root.
 

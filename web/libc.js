@@ -96,6 +96,25 @@ function floating(bytes, start, single) {
   return [negative ? -value : value, i + match[0].length, error];
 }
 
+// The archived compiler imports compiler-rt multiplication and memchr.
+// Current Stogir modules define their wide arithmetic in the guest.
+export function compilerRuntime(memory) {
+  const join = (lo, hi) => (hi << 64n) | BigInt.asUintN(64, lo);
+  return {
+    __multi3(dst, alo, ahi, blo, bhi) {
+      const product = join(alo, ahi) * join(blo, bhi);
+      const view = new DataView(memory().buffer);
+      view.setBigUint64(offset(dst), product, true);
+      view.setBigUint64(offset(dst) + 8, product >> 64n, true);
+    },
+    memchr(p, byte, n) {
+      const data = new Uint8Array(memory().buffer, offset(p), offset(n));
+      const at = data.indexOf(byte & 255);
+      return address(p, at < 0 ? 0 : offset(p) + at);
+    },
+  };
+}
+
 export function cLibrary(memory, table, setErrno) {
   const bytes = () => new Uint8Array(memory().buffer);
   const view = () => new DataView(memory().buffer);
