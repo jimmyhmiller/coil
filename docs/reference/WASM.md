@@ -40,6 +40,27 @@ wasm-stack-size = 16
 wasm-features = "-tail-call"
 ```
 
+### Smaller modules
+
+Add `--wasm-strip` to a Wasm `build`, `run` or `test` to remove private
+function names and unused code from the final module. A direct build
+still needs no LLVM tools. LLVM builds and builds linking several
+objects pass `--strip-all` to the Wasm linker. Object and archive
+outputs need their symbols and reject this flag.
+
+At O2 and O3, the direct emitter already removes private functions
+unreachable from exports and static data. Stripping also removes a
+callable body when every call expanded inline and no address escapes.
+The direct emitter keeps explicit imports, export names, references
+in data and the feature declaration. A smaller file can change the
+engine's inlining decisions and make stack traces harder to read.
+Compare both forms when choosing a distribution build.
+
+```sh
+coil build page.coil --target wasm32 -O2 --wasm-strip -o small.wasm
+wasm-tools validate small.wasm
+```
+
 ## A complete page
 
 Save this as `page.coil`.
