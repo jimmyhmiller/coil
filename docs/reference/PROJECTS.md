@@ -641,7 +641,11 @@ A reader of a list is a reader as a file's is: a type that implements
   output may call helpers the importing file never imports. Names read with
   `coil-form` are the file's own.
 - What the reader made is reported at the list. What it read with `coil-form`
-  is reported where it is in the file.
+  is reported where it is in the file, and so is a form it placed with
+  `(primitive/code-at FORM LO HI)`: FORM at bytes LO..HI of the file, so that
+  what goes wrong with it points at the text it stands for. `coil.language`
+  places each form a tag makes at the text the tag matched, in a list or a
+  whole file.
 - The reader can be given a whole file too, by `:using MODULE/NAME`:
   `(readers/whole-file? input)` says which it has.
 - `Read::Noted :form F :end E :note N` is `Done` and leaves N, a form, for the
