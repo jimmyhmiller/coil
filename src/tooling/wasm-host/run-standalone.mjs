@@ -9,6 +9,7 @@
 // function pointer.
 import fs from 'node:fs';
 import { workerData } from 'node:worker_threads';
+import { errno, errorMessage, guestErrno } from './errno.mjs';
 import { children } from './workers.mjs';
 import { allocator } from './memory.mjs';
 import { cLibrary } from '../../../web/libc.js';
@@ -48,13 +49,17 @@ function strlen(p) {
 }
 let errnoPtr;
 function errnoCell() {
-  if (errnoPtr === undefined) errnoPtr = malloc(4);
+  if (errnoPtr === undefined) {
+    const p = calloc(1, 4);
+    if (!p) throw new RangeError('not enough memory for errno');
+    errnoPtr = p;
+  }
   return errnoPtr;
 }
 const exitHandlers = [];
-function ioError(errno) {
+function ioError(code) {
   const cell = errnoCell();
-  dv().setInt32(index(cell), Math.abs(errno) || 5, true);
+  dv().setInt32(index(cell), code, true);
   return -1;
 }
 
@@ -86,7 +91,7 @@ function open(p, flags, va) {
       throw e;
     }
     return fd;
-  } catch (e) { return ioError(e.errno); }
+  } catch (e) { return ioError(guestErrno(e)); }
 }
 
 function lseek(fd, offset, whence) {
@@ -102,17 +107,17 @@ function lseek(fd, offset, whence) {
       default: return BigInt(ioError(22));
     }
     if (position < 0n) return BigInt(ioError(22));
-    if (position > Number.MAX_SAFE_INTEGER) return BigInt(ioError(75));
+    if (position > Number.MAX_SAFE_INTEGER) return BigInt(ioError(errno.EOVERFLOW));
     file.position = position;
     return position;
-  } catch (e) { return BigInt(ioError(e.errno)); }
+  } catch (e) { return BigInt(ioError(guestErrno(e))); }
 }
 
 function transfer(fd, bytes, offset, n, writing) {
   const file = opened.get(fd);
   if (!file && !(writing ? fd === 1 || fd === 2 : fd === 0)) return ioError(9);
   const position = file?.position ?? null;
-  if (position > Number.MAX_SAFE_INTEGER) return ioError(75);
+  if (position > Number.MAX_SAFE_INTEGER) return ioError(errno.EOVERFLOW);
   const append = writing && file?.append;
   const at = position === null || append ? null : Number(position);
   try {
@@ -121,7 +126,7 @@ function transfer(fd, bytes, offset, n, writing) {
       file.position = append ? fs.fstatSync(fd, {bigint: true}).size : position + BigInt(moved);
     }
     return moved;
-  } catch (e) { return ioError(e.errno); }
+  } catch (e) { return ioError(guestErrno(e)); }
 }
 
 // Preserve bytes, including embedded NULs from %c and non-ASCII %s.
@@ -242,6 +247,19 @@ function cString(value) {
   mem().set(bytes, index(ptr));
   return ptr;
 }
+// strerror owns a single buffer per instance, valid until the next call.
+// Allocate its maximum size once, including for unknown signed i32 codes.
+let messagePtr;
+function strerror(code) {
+  if (messagePtr === undefined) {
+    const p = malloc(128);
+    if (!p) { ioError(errno.ENOMEM); return pointer(0); }
+    messagePtr = p;
+  }
+  const bytes = Buffer.from(errorMessage(code) + '\0');
+  region(messagePtr, 128).set(bytes);
+  return messagePtr;
+}
 function strings(values) {
   const vector = malloc(pointerBytes * (values.length + 1));
   if (!vector) throw new RangeError('not enough memory for string array');
@@ -283,7 +301,7 @@ function setenv(p, v, replace) {
 
 const jobs = children();
 function posix_spawnp(pid, file, actions, attributes, av, ev) {
-  if (actions || attributes || readCString(file) !== path) return 95;
+  if (actions || attributes || readCString(file) !== path) return errno.ENOTSUP;
   const command = readVector(av);
   if (!command.length) return 22;
   const environment = [];
@@ -298,7 +316,7 @@ function posix_spawnp(pid, file, actions, attributes, av, ev) {
     dv().setInt32(at, id, true);
     return 0;
   } catch (e) {
-    if (e.code === 'ERR_WORKER_INIT_FAILED') return 11;
+    if (e.code === 'ERR_WORKER_INIT_FAILED') return errno.EAGAIN;
     throw e;
   }
 }
@@ -345,7 +363,7 @@ function fileOperation(p, operation) {
   const name = readCString(p);
   if (!files.has(name)) return ioError(13);
   try { operation(name); return 0; }
-  catch (e) { return ioError(e.errno); }
+  catch (e) { return ioError(guestErrno(e)); }
 }
 function opendir(p) {
   let dir;
@@ -360,7 +378,7 @@ function readdir(handle) {
   if (!opened) { ioError(9); return pointer(0); }
   let item;
   try { item = opened.dir.readSync(); }
-  catch (e) { ioError(e.errno); return pointer(0); }
+  catch (e) { ioError(guestErrno(e)); return pointer(0); }
   if (!item) return pointer(0);
   const name = Buffer.from(item.name);
   const size = 22 + name.length;
@@ -384,13 +402,14 @@ function closedir(p) {
   free(dir.entry);
   free(p);
   try { dir.dir.closeSync(); return 0; }
-  catch (e) { return ioError(e.errno); }
+  catch (e) { return ioError(guestErrno(e)); }
 }
 
 const known = {
   __proto__: null,
   ...libm,
   ...cLibrary(() => instance.exports.memory, () => instance.exports.__indirect_function_table, ioError),
+  strerror,
   __error: errnoCell,
   __errno_location: errnoCell,
   host_add: (a, b) => a + b,
@@ -403,7 +422,7 @@ const known = {
   close: fd => {
     if (!opened.delete(fd)) return ioError(9);
     try { fs.closeSync(fd); return 0; }
-    catch (e) { return ioError(e.errno); }
+    catch (e) { return ioError(guestErrno(e)); }
   },
   lseek,
   read: (fd, p, n) => pointer(transfer(fd, mem(), index(p), index(n), false)),
@@ -473,6 +492,9 @@ checkImports(module, known, path);
 instance = new WebAssembly.Instance(module, { env: known });
 const { wide, pointerBytes, pointer, index, storePointer, malloc, free, realloc, calloc,
         posix_memalign } = allocator(instance.exports);
+// Give errno its own initialized cell before a guest can exhaust the heap.
+if ([module, ...clibs].some(m => WebAssembly.Module.imports(m).some(
+    i => i.name === '__error' || i.name === '__errno_location'))) errnoCell();
 for (const lib of clibs) {
   // a program with no function pointers has no table: give the library its own
   const table = instance.exports.__indirect_function_table

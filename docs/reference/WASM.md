@@ -160,6 +160,13 @@ such paths. Tests run in fresh worker instances. An unknown import is
 reported by module and name. For custom imports, instantiate the binary
 with your own host as in the page example.
 
+The Node host translates system error names to the guest's Darwin errno
+numbers on every platform. For example, `EAGAIN` is 35, `ENOTEMPTY` is
+66 and `EOVERFLOW` is 84. Both `__error` and `__errno_location` return the
+same zero-initialized cell in the instance. `strerror` returns a borrowed,
+NUL-terminated string that remains valid until the next call. Copy it to
+keep the message. Unknown numbers produce `Unknown error N`.
+
 ## Objects and linking
 
 The direct emitter can write an object without any LLVM tools. When a build

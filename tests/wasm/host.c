@@ -23,10 +23,11 @@ extern int open(const char *, int, ...), close(int);
 extern long long lseek(int, long long, int);
 extern __PTRDIFF_TYPE__ read(int, void *, size), write(int, const void *, size);
 extern int *__errno_location(void);
+extern char *strerror(int);
 extern char *getenv(const char *);
 extern int setenv(const char *, const char *, int), unsetenv(const char *);
 extern void *opendir(const char *), *readdir(void *);
-extern int closedir(void *), unlink(const char *);
+extern int closedir(void *), unlink(const char *), rmdir(const char *);
 extern void *memchr(const void *, int, size);
 extern long strtol(const char *, char **, int);
 extern word strtoull(const char *, char **, int);
@@ -107,6 +108,9 @@ static int conversions(void) {
 }
 
 __attribute__((export_name("main"))) int entry(int argc, char **argv) {
+    if (*__errno_location()) return 60;
+    char *message = strerror(0);
+    if (!message || strcmp(message, "Success")) return 61;
     int result = conversions();
     if (result) return result;
     if (argc != 5 || argv[5] || strlen(argv[1]) != 3 || argv[1][0] != 'a') return 1;
@@ -144,8 +148,16 @@ __attribute__((export_name("main"))) int entry(int argc, char **argv) {
     if (dlsym(0, "missing") || !dlerror() || dlerror()) return 17;
     if (atexit(done)) return 18;
     if (open(argv[1], 0) != -1 || *__errno_location() != 13) return 19;
+    if (strcmp(strerror(*__errno_location()), "Permission denied") ||
+        strcmp(strerror(2), "No such file or directory") ||
+        strcmp(strerror(35), "Resource temporarily unavailable") ||
+        strcmp(strerror(-42), "Unknown error -42") ||
+        strerror(10) != message || strcmp(message, "No child processes") ||
+        *__errno_location() != 13) return 57;
     int a = open(argv[2], 2), b = open(argv[2], 0);
     if (a < 0 || b < 0 || lseek(a, -2, 2) != 4) return 20;
+    if (lseek(a, 9007199254740992ll, 0) != -1 || *__errno_location() != 84 ||
+        lseek(a, 0, 1) != 4) return 58;
     char bytes[3];
     if (read(a, bytes, 2) != 2 || bytes[0] != 'e' || bytes[1] != 'f') return 21;
     if (lseek(b, 0, 1) || lseek(a, -7, 1) != -1 || lseek(a, 0, 1) != 6) return 22;
@@ -175,6 +187,9 @@ __attribute__((export_name("main"))) int entry(int argc, char **argv) {
     if (!dir) return 34;
     unsigned char *ent = readdir(dir);
     if (!ent || ent[20] != 8 || ent[21] != 'z' || ent[22] || readdir(dir) || closedir(dir)) return 35;
+    /* ENOTEMPTY is 39 on Linux, 66 in the guest ABI. */
+    if (rmdir(argv[3]) != -1 || *__errno_location() != 66 ||
+        strcmp(strerror(66), "Directory not empty")) return 59;
     if (unlink(argv[1]) != -1 || *__errno_location() != 13 || unlink(argv[4])) return 36;
     /* Leave a descriptor for the host to close at exit. */
     if (open(argv[2], 0) < 0) return 37;

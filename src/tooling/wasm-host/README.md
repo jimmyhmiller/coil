@@ -34,6 +34,11 @@ missing imports and exits with status 2 before invoking the entry point.
   `qsort` and `bsearch` call a C comparator in the exported function table.
   Both operate directly on guest records, including across memory growth. See
   [the import map](run-standalone.mjs) for the exact set.
+- The [guest errno table](errno.mjs) uses Darwin numbers. Node file errors
+  are translated by symbolic code, with `EIO` for an unrecognized error.
+  `__error` and `__errno_location` point to the same guest cell. Each
+  instance owns one `strerror` buffer, reused on the next call. Looking up
+  a message preserves the current error number.
 - File operations require the **exact path** supplied with `--file`.
   In `coil run` and `coil test` use `--wasm-file PATH`. A path can be
   read, created, changed or removed by the program, subject to host OS
