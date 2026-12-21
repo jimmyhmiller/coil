@@ -523,6 +523,46 @@ def recursion(coil: str, work: Path) -> None:
     print("ok   O0 pointer and O0/O2 slice tail recursion, direct without tail calls and LLVM, both widths")
 
 
+def diverging(coil: str, work: Path) -> None:
+    # A declared never call has no return path. Keep the call and its
+    # effects, including a host exception, without adding a second trap.
+    src = WASM / "diverging.coil"
+    ir = work / "diverging.ll"
+    run([coil, "build", src, "--target", "wasm32", "--backend", "llvm", "--emit", "llvm-ir",
+         "--no-debug", "-O0", "-o", ir], "emit diverging call")
+    text = ir.read_text()
+    if not re.search(r'call void @"?host_stop"?\([^)]*\)\s+unreachable', text):
+        raise Failed("the never call needs an unreachable terminator")
+    script = """
+const assert = require("node:assert/strict");
+const code = new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]));
+const stop = new Error("stop");
+const {choose} = new WebAssembly.Instance(code, {env: {
+  host_stop(n) { assert.equal(n, -7n); throw stop; }
+}}).exports;
+assert.equal(choose(41n), 42n);
+assert.throws(() => choose(-7n), e => e === stop);
+assert.equal(choose(0n), 1n);
+"""
+    for width in (32, 64):
+        for backend in ("wasm", "llvm"):
+            out = work / f"diverging-{width}-{backend}.wasm"
+            run([coil, "build", src, "--target", f"wasm{width}", "--backend", backend,
+                 "-O2", "-o", out], f"compile {out.name}")
+            run(["wasm-tools", "validate", out], f"validate {out.name}")
+            run(["node", "-e", script, out], f"execute {out.name}")
+    for backend in ("native", "llvm"):
+        obj = work / f"diverging-{backend}.o"
+        peer = work / f"diverging-{backend}"
+        run([coil, "build", src, "--backend", backend, "--emit", "obj", "-O2", "-o", obj],
+            f"compile {obj.name}")
+        run(["cc", "-O2", WASM / "diverging.c", obj, "-o", peer], f"link {peer.name}")
+        result = run([peer], f"run {peer.name}", expect_ok=False)
+        if result.returncode != 77:
+            raise Failed(f"{peer.name}: expected host_stop(-7), got exit {result.returncode}")
+    print("ok   never calls and returning branch, host C and Wasm exceptions, both writers")
+
+
 def tail_addresses(coil: str, work: Path) -> None:
     # Indirect calls use the C entry. Wrapping a pointer result when
     # both ABIs already agree can turn a tail call into normal recursion.
@@ -828,7 +868,7 @@ def main() -> int:
         return 1
     checks = [wasm32_program] if args.quick else [
         wasm32_program, comparisons, target_models, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone, driver,
-        json_client, recursion, tail_addresses, irregular, wide_casts, programs, units, externref_misuse,
+        json_client, recursion, diverging, tail_addresses, irregular, wide_casts, programs, units, externref_misuse,
     ]
     if args.programs:
         levels = range(4) if args.all_levels else (2,)

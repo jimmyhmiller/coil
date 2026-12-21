@@ -259,6 +259,15 @@ binary prefix. End pointers refer to the first unconsumed byte. The
 host also provides `qsort` and `bsearch` with guest comparators. Pass a C
 function pointer and export `__indirect_function_table` for the callbacks.
 
+### Calls that never return
+
+A host import declared with `(-> never)` must leave the call by throwing
+or terminating execution. The call itself remains observable. For example,
+[the diverging import test](../../tests/wasm/diverging.coil) checks a
+returning branch and a branch that passes its argument to the host and
+propagates the host exception. A normal return from that import violates
+its signature. Use `(-> void)` when the host may return without a value.
+
 ## Features and memory
 
 `--wasm-stack-size=N` reserves N MiB for the linear stack, 16 by default.
