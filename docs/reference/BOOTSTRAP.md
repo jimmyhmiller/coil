@@ -33,7 +33,13 @@ and its adjacent compiler prelude when compiling the driver. This lets an
 older stage zero build a driver that reads new fields such as `backend`
 in `coil.project.Manifest`. The stage zero itself must still understand
 the language and dependency declarations used by these sources. A build
-does not change the library of the installed compiler.
+does not change the library of the installed compiler. To check every
+module of the compiler package by hand with the same library selection,
+run the following from the checkout root.
+
+```sh
+(cd src/compiler && COIL_STDLIB="$PWD/../stdlib" coil check .)
+```
 
 `--quick` is the inner loop (at most 60 s); without it, FAST is the pre-push tier.
 Neither builds the compiler. `docs/reference/COMPILER_TESTS.md` describes both, and

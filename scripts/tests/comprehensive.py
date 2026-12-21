@@ -87,6 +87,11 @@ def steps(x64: bool, emitter_compiler: str = "build/bin/coil-nollvm") -> list[St
            Step("wasm/emitter", [PY, "scripts/tests/wasm-emitter.py", "--compiler", emitter_compiler])]
           if (sys.platform == "darwin" and os.uname().machine == "arm64")
           or (sys.platform.startswith("linux") and os.uname().machine == "x86_64") else []),
+        Step("wasm/programs", [PY, "scripts/tests/fast/wasm.py", "--compiler", "{compiler}", "--programs"]),
+        # Check all modules in the package, including other targets' adapters.
+        # Select the checkout library as in the compiler bootstrap.
+        Step("compiler/check", ["{compiler}", "check", "."], cwd=ROOT / "src/compiler",
+             env={"COIL_STDLIB": str(ROOT / "src/stdlib")}, whole_compiler=True, memory_gb=HEAVY_LINE_GB),
         Step("install-pairing", [PY, "scripts/tests/install-pairing.py"]),
         Step("corpus/safety-all", [*corpus, "safety", "--all"]),
         Step("corpus/opt3", [*corpus, "opt3"]),
