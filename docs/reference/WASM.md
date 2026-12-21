@@ -12,6 +12,19 @@ Stogir wrote the module directly from CIR. The compiler needs neither LLVM
 nor a linker for this single-module build. Both the full and LLVM-free
 toolchains include the emitter. See [Bootstrapping](BOOTSTRAP.md) for builds.
 
+To check a standalone source without any build tools on the search path,
+use the absolute path to an LLVM-free compiler. In a directory containing
+only `page.coil` run
+
+```sh
+PATH=/nonexistent LLVM_CONFIG=/nonexistent /absolute/path/to/coil-nollvm \
+  build page.coil --target wasm32 --print-backend -O2 -o page.wasm
+```
+
+The package manager can still need Git to resolve dependencies declared
+in an enclosing `Coil.toml`. Run validation and the host with their usual
+search path.
+
 ## Selecting a target
 
 | Request | Result |
@@ -267,6 +280,14 @@ or terminating execution. The call itself remains observable. For example,
 returning branch and a branch that passes its argument to the host and
 propagates the host exception. A normal return from that import violates
 its signature. Use `(-> void)` when the host may return without a value.
+
+A return restores the linear stack pointer. Throwing a JavaScript
+exception through guest frames or trapping skips those return paths in
+both backends. The engine unwinds its own call stack, but guest frames
+can remain allocated and earlier stores remain visible. Prefer a normal
+error result for recoverable failures. If a call aborts, discard the
+instance unless the application explicitly knows how to recover its
+state. Restoring only `__stack_pointer` does not undo other changes.
 
 ## Features and memory
 

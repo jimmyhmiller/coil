@@ -232,11 +232,25 @@ record every timing in a table, or `--wasm-strip` to compare deployment
 sizes with both Wasm link paths stripped.
 
 `--targets host --baseline-host /path/to/old/coil` also builds and runs
-both host backends with a second compiler. It explicitly selects the
-backend even on versions that predate `--print-backend`. The JSON report
-records whether the baseline supports the flag. Keep each compiler with
-its own SDK and use the same source files for both. Choose `--builds`
-and `--runs` to control the number of samples.
+both host backends with a second compiler. Pass
+`--baseline-wasm /path/to/old/coil` to compare its LLVM Wasm backend
+with today's LLVM and direct writers. The script explicitly selects the backend even on
+versions that predate `--print-backend`. The JSON report records whether
+each baseline supports the flag. Keep each compiler with its own SDK
+and use the same source files for both. Choose `--builds` and `--runs`
+to control the number of samples. Use `--tape-iterations` to change
+how many times `json_tape` parses its input per process. Under `--keep`,
+each combination gets its own directory, for example
+`wasm32-llvm-O3/slicesum.wasm`. This keeps the linked module name
+independent of the compiler, backend and optimization level.
+
+See [Stogir output measurements](../benchmarks/STOGIR_OUTPUTS.md) for
+the commands, individual samples and checked comparisons. To audit
+the recorded results from the checkout, run
+
+```sh
+python3 scripts/benchmarks/outputs-report.py docs/benchmarks/stogir-outputs --details
+```
 
 ## CI
 
