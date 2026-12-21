@@ -664,6 +664,24 @@ conf_case() {
 conf_case "a file not in its language is refused where it stops" 'host = a\nport 80\n' "expected one of" 2:6
 conf_case "what a file's text names is reported there" 'host = a\nport: zed\n' "unbound variable 'zed'" 2:7
 
+# A form a language's tag makes is placed at the text it stands for
+# (primitive/code-at): a mistake in the form itself, here a macro given more
+# than it takes, is said there.
+rm -rf "$WORK/nested"; cp -R $R/using_project "$WORK/nested"
+cat > "$WORK/nested/src/tagged.coil" <<'COIL'
+(module chosen.tagged)
+(import "coil.language" :as lang)
+(lang/language pairs syntax start F; F = Skip (@one($([a-z]+) " " $([0-9]+)) Skip)* !.; Skip = [\n]*;)
+(defn one [(name Code)] (-> Code) `(const ~name 1))
+COIL
+printf '\n\nb 2\n' > "$WORK/nested/src/data/nums.pairs"
+printf '(module chosen.main)\n(import "chosen.tagged" :as t)\n(import "chosen.data.nums.pairs" :using t/pairs :as nums)\n(defn main [] (-> i64) 0)\n' > "$WORK/nested/src/main.coil"
+out=$(cd "$WORK/nested" && "$COIL" run 2>&1); rc=$?
+case "$rc|$out" in
+  "1|"*"data/nums.pairs:3:1"*) ok "using: a form a tag makes is where its text is" ;;
+  *) bad "using: a form a tag makes is where its text is" "exit $rc, want 1 at 3:1: $out" ;;
+esac
+
 MAIN='(defn main [] (-> i64) 0)'
 using_case '(import "chosen.data.scren.defs" :using chosen.defs/Defs :as screen)
 '"$MAIN"
