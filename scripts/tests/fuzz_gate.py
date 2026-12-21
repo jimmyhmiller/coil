@@ -147,6 +147,23 @@ def main() -> int:
             "CRASHED",
             also="the minimized input, run once more",
         )
+        if sys.platform == "linux":
+            # A system core_pattern pipe can keep a crashed process busy
+            # past a short watchdog, even with a zero core file limit.
+            # Run the original campaign in a new directory to force every
+            # shrink and replay through the worker protocol again.
+            short = tmp / "short-watchdog"
+            short.mkdir()
+            expect_finding(
+                compiler,
+                short,
+                "crash_regress.coil",
+                's = "BOOM"',
+                "CRASHED",
+                "--input-timeout",
+                "1",
+                also="the property CRASHED on this input (signal 11)",
+            )
         expect_finding(
             compiler,
             tmp,

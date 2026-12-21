@@ -317,6 +317,12 @@ value of the argument types.
 | `--corpus DIR`, `--fuzz-dir DIR` | Use a different corpus or campaign directory |
 | `--no-run`, `--keep` | Build the instrumented binary and stop / keep the build directory |
 
+On Linux, `coil fuzz` disables core dumps in its worker processes, including
+the workers that shrink an input. A system crash reporter can hold a worker
+after a fatal signal long enough for the watchdog to classify it as a hang.
+The campaign still records the signal and saves the minimized input. Replay
+it with `coil test` to use your normal debugger and core dump settings.
+
 Everything a campaign writes lives under `.coil/fuzz/<property>/`:
 
 - `corpus/`: the inputs; the next campaign resumes from them.
