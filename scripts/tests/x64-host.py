@@ -39,6 +39,13 @@ cd {dir}/coil
 echo "== bundled libcurl"; scripts/native/build-curl.sh >/dev/null
 echo "== build the Linux compiler from the committed seed, its native-backend fixpoint checked (no install)"
 python3 scripts/dev.py build full --no-install
+# The compiler and workspace pin the same backend but have separate caches.
+# Reuse the bootstrap's Git checkout so a slow second clone cannot consume
+# the first corpus program's build timeout. Coil still checks origin and HEAD.
+if [ -d src/compiler/.coil/deps ]; then
+    mkdir -p .coil/deps
+    cp -R src/compiler/.coil/deps/. .coil/deps/
+fi
 echo "== runtime corpus on Linux, LLVM backend"
 python3 scripts/oracle.py corpus llvm --compiler build/bin/coil
 echo "== runtime corpus on Linux, native backend"
