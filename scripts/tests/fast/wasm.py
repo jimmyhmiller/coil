@@ -523,6 +523,19 @@ def recursion(coil: str, work: Path) -> None:
     print("ok   O0 pointer and O0/O2 slice tail recursion, direct without tail calls and LLVM, both widths")
 
 
+def tail_addresses(coil: str, work: Path) -> None:
+    # Indirect calls use the C entry. Wrapping a pointer result when
+    # both ABIs already agree can turn a tail call into normal recursion.
+    for width in (32, 64):
+        for backend in ("wasm", "llvm"):
+            for level in (0, 2):
+                out = work / f"tail-addresses-{width}-{backend}-O{level}.wasm"
+                run([coil, "build", WASM / "tail-addresses.coil", "--target", f"wasm{width}",
+                     "--backend", backend, f"-O{level}", "-o", out], f"compile {out.name}")
+                check_export(out, "main", 0)
+    print("ok   200,000 indirect tail calls returning a pointer, a reference and a callback")
+
+
 def c_abi(coil: str, work: Path) -> None:
     """An independent C caller and callee. A mismatched signature in a linked
     module can become a trapping linker thunk, so exercise both directions."""
@@ -815,7 +828,7 @@ def main() -> int:
         return 1
     checks = [wasm32_program] if args.quick else [
         wasm32_program, comparisons, target_models, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone, driver,
-        json_client, recursion, irregular, wide_casts, programs, units, externref_misuse,
+        json_client, recursion, tail_addresses, irregular, wide_casts, programs, units, externref_misuse,
     ]
     if args.programs:
         levels = range(4) if args.all_levels else (2,)

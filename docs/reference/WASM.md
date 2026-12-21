@@ -271,7 +271,8 @@ on both Wasm widths. Those features also appear on functions in the
 saved IR. The LLVM module gets Stogir's weak memory and wide integer
 routines so generated calls can link without a target libc. Eligible
 tail calls with matching signatures can thus run in constant stack
-space even at `-O0`. Both emitters can lower a recursive call that
+space even at `-O0`. This includes indirect calls returning data pointers,
+references and callbacks. Both emitters can lower a recursive call that
 forwards read-only, private by-value parameters to a loop. Updates to
 multiple arguments are simultaneous. A call requiring new copies
 keeps them live until the callee returns. For engines without tail
