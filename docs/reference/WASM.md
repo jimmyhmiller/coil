@@ -209,6 +209,11 @@ records, vectors or 128-bit values from JavaScript.
 | `long long` | i64 | i64 |
 | `float`, `double` | f32, f64 | f32, f64 |
 
+Both the internal Coil signature and its C entry use the target width
+for data and function pointers, including nullable results. LLVM IR
+keeps these as pointers. A null result is allowed unless the declaration
+promises a nonnull pointer.
+
 A function taking or returning a fixed-width `i8`, `u8`, `i16` or `u16`
 uses a physical `i32`. At a JavaScript boundary, Coil reads the low bits
 of that value and sends sign-extended or zero-extended results according

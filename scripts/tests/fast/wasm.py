@@ -530,6 +530,13 @@ def c_abi(coil: str, work: Path) -> None:
     for width in (32, 64):
         target = f"wasm{width}-unknown-unknown"
         obj = work / f"caller-{width}.o"
+        ll = work / f"addresses-{width}.ll"
+        run([coil, "build", WASM / "abi.coil", "--target", target, "--backend", "llvm",
+             "-O0", "--no-debug", "--emit", "llvm-ir", "-o", ll], f"read address types for {target}")
+        ir = ll.read_text()
+        for name in ("step", "step-fn", "twice"):
+            if f'define internal ptr @"wasm.abi.{name}"(' not in ir:
+                raise Failed(f"{target} lost pointer result for wasm.abi.{name}")
         run([clang, f"--target={target}", "-O2", "-ffreestanding", "-fno-builtin",
              "-c", WASM / "abi.c", "-o", obj], f"compile C caller for {target}")
         for backend in ("wasm", "llvm"):
