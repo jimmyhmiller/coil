@@ -4,10 +4,13 @@
 Use a release compiler, Node with memory64, wasm-tools and LLVM. Durations
 are process wall times, including the linker or the Node host at startup.
 Each pass alternates backend order. Use --keep DIR to inspect the binaries.
+--baseline-host PATH adds an older compiler to the same host workload.
+This also accepts versions that predate the --print-backend flag.
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 from pathlib import Path
@@ -50,7 +53,7 @@ def measure(args, directory: Path) -> list[dict]:
     fixture = directory / "records.json"
     record = '{"name":"π","values":[null,12,"hey",{}]}'
     fixture.write_text("[" + ",".join([record] * 1800) + "]", encoding="utf-8")
-    print("program        target   backend opt  build-ms     bytes    run-ms", flush=True)
+    print("program        target   backend         opt  build-ms     bytes    run-ms", flush=True)
     rows = []
     for name in args.programs:
         source = ROOT / "src/benchmarks" / (name + ".coil")
@@ -61,16 +64,22 @@ def measure(args, directory: Path) -> list[dict]:
             if wasm and args.wasm_strip:
                 flags.append("--wasm-strip")
             host = ["node", HOST, *(["--file", fixture] if inputs else [])] if wasm else []
-            backends = ("wasm" if wasm else "native", "llvm")
+            routes = {b: (args.compiler, b) for b in ("wasm" if wasm else "native", "llvm")}
+            if not wasm and args.baseline_host:
+                routes.update({f"baseline-{b}": (args.baseline_host, b) for b in ("native", "llvm")})
+            backends = list(routes)
             for level in args.levels:
                 paths = {b: directory / f"{name}-{target}-{b}-O{level}{'.wasm' if wasm else ''}" for b in backends}
                 builds = {b: [] for b in backends}
                 runs = {b: [] for b in backends}
                 for i in range(args.builds):
                     for b in (backends if i % 2 == 0 else reversed(backends)):
-                        ms, out, err = timed([args.compiler, "build", source, *flags, "--no-debug",
-                                              "--print-backend", "--backend", b, f"-O{level}", "-o", paths[b]])
-                        if f"backend {b} target " not in out + err:
+                        compiler, backend = routes[b]
+                        report = compiler == args.compiler or args.baseline_reports
+                        trace = ["--print-backend"] if report else []
+                        ms, out, err = timed([compiler, "build", source, *flags, "--no-debug", *trace,
+                                              "--backend", backend, f"-O{level}", "-o", paths[b]])
+                        if report and f"backend {backend} target " not in out + err:
                             raise SystemExit(f"{paths[b].name}: unexpected backend\n{out}{err}")
                         builds[b].append(ms)
                 if wasm:
@@ -85,11 +94,21 @@ def measure(args, directory: Path) -> list[dict]:
                 for b in backends:
                     size = paths[b].stat().st_size
                     build, elapsed = statistics.median(builds[b]), statistics.median(runs[b])
-                    print(f"{name:14} {target:8} {b:7} O{level} {build:9.2f} {size:9} {elapsed:9.2f}", flush=True)
+                    print(f"{name:14} {target:8} {b:15} O{level} {build:9.2f} {size:9} {elapsed:9.2f}", flush=True)
                     rows.append(dict(program=name, target=target, backend=b, level=level, bytes=size,
                                      stripped=wasm and args.wasm_strip, build_ms=builds[b],
                                      run_ms=runs[b], result=RESULTS[name]))
     return rows
+
+
+def write_csv(path: Path, rows: list[dict]) -> None:
+    fields = ("program", "target", "backend", "level", "stripped", "bytes", "result")
+    with path.open("w", newline="") as dest:
+        writer = csv.writer(dest, lineterminator="\n")
+        writer.writerow([*fields, *(f"build_{i + 1}_ms" for i in range(len(rows[0]["build_ms"]))),
+                         *(f"run_{i + 1}_ms" for i in range(len(rows[0]["run_ms"])))])
+        for row in rows:
+            writer.writerow([*(row[k] for k in fields), *row["build_ms"], *row["run_ms"]])
 
 
 def positive(s: str) -> int:
@@ -110,12 +129,24 @@ def main() -> None:
     parser.add_argument("--wasm-strip", action="store_true",
                         help="strip the final Wasm module for both backends")
     parser.add_argument("--programs", choices=RESULTS, nargs="+", default=list(RESULTS))
+    parser.add_argument("--baseline-host", type=Path, metavar="COMPILER",
+                        help="also measure this compiler on the selected host programs and backends")
+    parser.add_argument("--csv", type=Path, help="write all build and run samples to a CSV file")
     parser.add_argument("--json", type=Path, help="record tool versions and every sample")
     parser.add_argument("--keep", type=Path, help="put generated executables in a new directory")
     args = parser.parse_args()
     args.compiler = args.compiler.resolve(strict=True)
     versions = {"system": platform.platform(), "compiler": timed([args.compiler, "--version"])[1].strip(),
                 "llvm": timed([os.getenv("LLVM_CONFIG", "llvm-config"), "--version"])[1].strip()}
+    args.baseline_reports = False
+    if args.baseline_host:
+        if "host" not in args.targets:
+            parser.error("--baseline-host needs host in --targets")
+        args.baseline_host = args.baseline_host.resolve(strict=True)
+        versions["baseline"] = timed([args.baseline_host, "--version"])[1].strip()
+        _, out, err = timed([args.baseline_host, "help", "build", "--all"])
+        args.baseline_reports = "--print-backend" in out + err
+        versions["baseline_reports_backend"] = args.baseline_reports
     if any(t != "host" for t in args.targets):
         for tool in ["node", "wasm-tools"]:
             versions[tool] = timed([tool, "--version"])[1].strip()
@@ -126,6 +157,8 @@ def main() -> None:
     else:
         with tempfile.TemporaryDirectory(prefix="coil-outputs-") as directory:
             rows = measure(args, Path(directory))
+    if args.csv:
+        write_csv(args.csv, rows)
     if args.json:
         args.json.write_text(json.dumps({"versions": versions, "samples": rows}, indent=2) + "\n")
 
