@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import { execSync } from 'node:child_process';
 import { formatC, fusedMultiplyAdd, vaReader, wasmOpenFlags } from '../../../web/hostlib.js';
+import { cLibrary } from '../../../web/libc.js';
 
 const [wasmPath, ...coilArgs] = process.argv.slice(2);
 if (!wasmPath) { console.error('usage: run-coil-wasm.mjs <wasm> <coil-args...>'); process.exit(2); }
@@ -451,7 +452,6 @@ const env = {
     return 0;
   },
   // string
-  atol:(p)=>{ const m=u8(); let e=Number(p), t=''; while(m[e]!==0)t+=String.fromCharCode(m[e++]); return BigInt(parseInt(t,10)||0); },
   memchr:(p,c,n)=>{ const m=u8(); const b=Number(p), want=Number(c)&255, end=b+Number(n); for(let i=b;i<end;i++) if(m[i]===want) return BigInt(i); return 0n; },
   // uname(2), in the layout of the host's struct utsname,
   // hands it over: five fields of 256 bytes on Darwin and 65 on Linux.
@@ -465,18 +465,10 @@ const env = {
   pthread_mutex_destroy:()=>0,
   strlen:(p)=>{ const m=u8(); let e=Number(p); while(m[e]!==0)e++; return BigInt(e-Number(p)); },
   snprintf,
-  // strtod MUST set *endptr = first-unparsed byte: the reader computes the consumed
-  // length as (*endptr - nptr) and rejects the token as a symbol if it isn't the full
-  // number. The old stub left endptr untouched, so every float literal (e.g. 0.0 in
-  // fmt.coil) resolved as an unbound variable.
-  strtod:(nptr,endptr)=>{
-    const s=cstr(nptr);
-    const m=s.match(/^[ \t\n\r]*[+-]?(?:\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|inf(?:inity)?|nan)/i);
-    let v=0, consumed=0;
-    if(m){ const p=parseFloat(m[0]); if(!isNaN(p)) v=p; consumed=Buffer.byteLength(m[0],'utf8'); }
-    if(endptr && Number(endptr)!==0) dv().setBigUint64(Number(endptr), BigInt(Number(nptr)+consumed), true);
-    return v;
-  },
+  ...cLibrary(mem, () => instance.exports.__indirect_function_table, error => {
+    const cell = hostErrno();
+    dv().setInt32(Number(cell), error, true);
+  }),
   // libc used by the in-process bytecode interpreter's FFI table (interp.coil). During
   // a compile these are imported but only called if a metaprogram/comptime thunk uses
   // them (macros build Code, folds compute — so mostly unused); implemented for real so
@@ -490,9 +482,6 @@ const env = {
     else { try { fs.writeSync(fd, out); } catch (e) { return hostFail(e); } }
     return out.length; },
   calloc:(n,sz)=>{ const total=BigInt(n)*BigInt(sz); const p=malloc(total===0n?1n:total); u8().fill(0,Number(p),Number(p)+Number(total)); return p; },
-  atoi:(p)=>{ const v=parseInt(cstr(p),10); return isNaN(v)?0:(v|0); },
-  strcmp:(a,b)=>{ const sa=cstr(a),sb=cstr(b); return sa<sb?-1:(sa>sb?1:0); },
-  strtol:(p,endptr,base)=>{ const v=parseInt(cstr(p),Number(base)||10); if(endptr&&Number(endptr)!==0){} return BigInt(isNaN(v)?0:Math.trunc(v)); },
   sqrt:(x)=>Math.sqrt(x), pow:(x,y)=>Math.pow(x,y),
   sqrtf:(x)=>Math.fround(Math.sqrt(x)), floorf:(x)=>Math.fround(Math.floor(x)),
   ceilf:(x)=>Math.fround(Math.ceil(x)), truncf:(x)=>Math.fround(Math.trunc(x)),

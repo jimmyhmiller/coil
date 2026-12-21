@@ -11,6 +11,7 @@
 // an already-compiled Module is cheap; recompiling 3.4 MB is not.
 
 import { Vfs, unpack, normalize } from './vfs.js';
+import { cLibrary } from './libc.js';
 import { formatC, fusedMultiplyAdd, vaReader, wasmOpenFlags } from './hostlib.js';
 
 const PAGE = 65536;
@@ -432,20 +433,7 @@ function makeEnv(run) {
 
     // string / math
     strlen: (p) => { const m = run.u8(); let e = Number(p); while (m[e] !== 0) e++; return BigInt(e - Number(p)); },
-    strcmp: (a, b) => { const sa = run.cstr(a), sb = run.cstr(b); return sa < sb ? -1 : (sa > sb ? 1 : 0); },
-    atoi: (p) => { const v = parseInt(run.cstr(p), 10); return isNaN(v) ? 0 : (v | 0); },
-    strtol: (p, _endptr, base) => { const v = parseInt(run.cstr(p), Number(base) || 10); return BigInt(isNaN(v) ? 0 : Math.trunc(v)); },
-    // strtod MUST set *endptr: the reader takes (*endptr - nptr) as the consumed
-    // length and rejects the token as a symbol if it is not the whole number, so
-    // leaving endptr alone makes every float literal an unbound variable.
-    strtod: (nptr, endptr) => {
-      const s = run.cstr(nptr);
-      const m = s.match(/^[ \t\n\r]*[+-]?(?:\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|inf(?:inity)?|nan)/i);
-      let v = 0, consumed = 0;
-      if (m) { const f = parseFloat(m[0]); if (!isNaN(f)) v = f; consumed = enc.encode(m[0]).length; }
-      if (endptr && Number(endptr) !== 0) run.dv().setBigUint64(Number(endptr), BigInt(Number(nptr) + consumed), true);
-      return v;
-    },
+    ...cLibrary(() => run.mem(), () => run.exports.__indirect_function_table, fail),
     snprintf: (bufPtr, size, fmtPtr, va) => {
       const out = fmtc(fmtPtr, va);
       const n = Number(size);

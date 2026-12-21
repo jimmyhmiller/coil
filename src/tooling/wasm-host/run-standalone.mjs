@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import { workerData } from 'node:worker_threads';
 import { children } from './workers.mjs';
 import { allocator } from './memory.mjs';
+import { cLibrary } from '../../../web/libc.js';
 import { formatC, fusedMultiplyAdd, vaReader, wasmOpenFlags } from '../../../web/hostlib.js';
 
 const child = workerData?.coilChild ? workerData : null;
@@ -389,6 +390,7 @@ function closedir(p) {
 const known = {
   __proto__: null,
   ...libm,
+  ...cLibrary(() => instance.exports.memory, () => instance.exports.__indirect_function_table, ioError),
   __error: errnoCell,
   __errno_location: errnoCell,
   host_add: (a, b) => a + b,

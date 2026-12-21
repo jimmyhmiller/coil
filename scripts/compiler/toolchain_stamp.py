@@ -30,7 +30,7 @@ TREES = ("src/stdlib", "src/compiler")
 # Runtime files shipped alongside the library. Keep the relative paths of
 # the web and Node hosts so both can use the same libc helpers.
 WASM_HOST = ("src/tooling/wasm-host/run-standalone.mjs", "src/tooling/wasm-host/memory.mjs",
-             "src/tooling/wasm-host/workers.mjs", "web/hostlib.js", "web/package.json")
+             "src/tooling/wasm-host/workers.mjs", "web/hostlib.js", "web/libc.js", "web/package.json")
 
 
 def sources(root: Path) -> list[tuple[str, Path]]:
