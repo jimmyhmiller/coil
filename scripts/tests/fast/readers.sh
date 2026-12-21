@@ -470,6 +470,42 @@ case "$rc|$out" in
   *) bad "nested: a reader cannot read a list of a module its module imports" "exit $rc: $out" ;;
 esac
 
+# Discovering that bind/ordinary is a function loads bind before use,
+# reversing their ordinary import order. Both macro calls need the defn
+# in bind, expanded only after its own imports. A failed lookup must also
+# keep the error in use instead of hiding it behind a missing function.
+mkdir -p "$WORK/cycle/src"
+cp "$R/nested_project/Coil.toml" "$WORK/cycle/"
+cat > "$WORK/cycle/src/main.coil" <<'COIL'
+(module nested.main)
+(import "nested.use" :as use)
+(import "nested.bind" :as bind)
+(defn main [] (-> i64) (+ (bind/ordinary) (use/first) (use/second)))
+COIL
+cat > "$WORK/cycle/src/bind.coil" <<'COIL'
+(module nested.bind)
+(import "nested.use" :as use)
+(import "coil.readers" :as readers)
+(defn emit [(name Code)] (-> Code) `(defn ~name [] (-> i64) 3))
+(defn known [] (-> i64) 4)
+(def number (comptime (known)))
+(defn ordinary [] (-> i64) number)
+COIL
+cat > "$WORK/cycle/src/use.coil" <<'COIL'
+(module nested.use)
+(import "nested.bind" :as bind :use [emit])
+(bind/emit first)
+(emit second)
+COIL
+out=$(cd "$WORK/cycle" && "$COIL" run 2>&1); rc=$?
+[ "$rc" = 10 ] && ok "nested: macro declarations in an import cycle" || bad "nested: macro declarations in an import cycle" "exit $rc: $out"
+echo '(bind/missing nope)' >> "$WORK/cycle/src/use.coil"
+out=$(cd "$WORK/cycle" && "$COIL" check 2>&1); rc=$?
+case "$rc|$out" in
+  "1|"*"top-level macro 'bind/missing' is not in scope"*"src/use.coil:5:2"*) ok "nested: preserve a failed import's diagnostic" ;;
+  *) bad "nested: preserve a failed import's diagnostic" "exit $rc: $out" ;;
+esac
+
 # The safety transform reindexes imported modules. The imported language
 # reader must still be available to read the next definition.
 nested_case '(module nested.main)
