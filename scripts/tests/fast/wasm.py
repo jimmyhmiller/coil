@@ -435,7 +435,41 @@ def c_abi(coil: str, work: Path) -> None:
     print("ok   wasm32/64 C caller and callee, records, i128, callbacks and varargs, both backends O0/O2")
 
 
+def shared_scratch(coil: str, work: Path) -> None:
+    """A compiler in another PID namespace can share our PID and TMPDIR."""
+    if sys.platform != "linux" or not Path("/proc/self/ns/pid").is_symlink():
+        return
+    probe = work / "scratch.coil"
+    probe.write_text('(module scratch) (defn main [] (-> i64) 0)\n')
+    # exec preserves the launcher's PID. Leave another build's input
+    # and sibling output in the old PID-only locations before compiling.
+    launcher = """
+import os, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+os.environ["TMPDIR"] = str(root)
+pid = os.getpid()
+link = root / f"coil-rewrite-{pid}-link"
+link.mkdir()
+(link / "program.o").write_bytes(b"other namespace")
+(root / f"app.part-{pid}").write_bytes(b"other namespace")
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+    for name, flags in (("native", ["--backend", "native"]),
+                        ("llvm", ["--backend", "llvm", "--target", "wasm64"]),
+                        ("wasm", ["--backend", "wasm", "--target", "wasm32"])):
+        root = work / ("shared-" + name)
+        root.mkdir()
+        run([sys.executable, "-c", launcher, root, coil, "build", probe, "-o", root / "app", *flags],
+            f"{name} with shared scratch")
+        for pattern in ("coil-rewrite-*-link/program.o", "app.part-*"):
+            if [p.read_bytes() for p in root.glob(pattern)] != [b"other namespace"]:
+                raise Failed(f"{name} changed another compiler's {pattern}")
+    print("ok   native, LLVM and direct Wasm preserve another PID namespace's build files")
+
+
 def driver(coil: str, work: Path) -> None:
+    shared_scratch(coil, work)
     # Returning success after emission would pass a successful main without
     # ever instantiating the module. Require output, nonzero status, isolation
     # between tests, filtering, parallel execution and failure reporting.
