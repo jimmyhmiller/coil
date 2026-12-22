@@ -32,6 +32,7 @@ use rewrite.target as targets;
 use rewrite.inlining as inlining;
 use rewrite.sanitize as sanitize;
 use rewrite.wide as wide;
+use rewrite.primitives as primitives;
 use rewrite.big as big;
 use rewrite.lanes-lower as lanes;
 use rewrite.engine-rules as engine_rules;
@@ -1013,18 +1014,6 @@ fn dead_block(lx: Lx) {
 
 fn int_const(lx: Lx, v: i64) -> u32 { cir::iconst!(lx.f, v) }
 
-// Keep V to the width of integer type T.
-fn canon(lx: Lx, v: u32, t: Type) -> u32 {
-  match t {
-    TInt(bits, signed) => if bits > 64 { wide::canon(lx.f, v, bits, signed) }
-    else if bits == 64 { v }
-    else if signed { cir::op1_inst!(lx.f, cop::OP_SEXT, cop::T_I64, v, bits, 0) }
-    else { cir::op1_inst!(lx.f, cop::OP_ZEXT, cop::T_I64, v, bits, 0) },
-    TBool => cir::op1_inst!(lx.f, cop::OP_ZEXT, cop::T_I64, v, 1, 0),
-    _ => v,
-  }
-}
-
 fn signed?(t: Type) -> bool { match t { TInt(_, s) => s, _ => false } }
 fn int_bits(t: Type) -> i64 { match t { TInt(b, _) => b, TBool => 1, _ => 64 } }
 
@@ -1139,7 +1128,7 @@ fn source_place(at: Syntax) -> Option[u64] {
 fn no_value(lx: Lx) -> u32 { none() }
 fn made_before(lx: Lx, v: i64) -> u32 { v as u32 }
 fn word(lx: Lx, n: i64) -> u32 { cir::iconst!(lx.f, n) }
-fn wide_word(lx: Lx, low: i64, high: i64) -> u32 { wide::wide_const(lx.f, low, high) }
+fn wide_word(lx: Lx, low: i64, high: i64) -> u32 { cir::const!(lx.f, cop::T_I128, low as u64, high as u64) }
 fn float_word(lx: Lx, bits: i64, single: bool) -> u32 {
   if single { cir::const!(lx.f, cop::T_F32, float32_bits(bits) as u64, 0 as u64) } else { cir::const!(lx.f, cop::T_F64, bits as u64, 0 as u64) }
 }
@@ -1160,6 +1149,8 @@ fn function_address(lx: Lx, func: Func, t: Type) -> u32 {
 fn store_word(lx: Lx, p: u32, v: u32, offset: i64) { cir::store_mem!(lx.f, p, v, offset, 8); }
 fn store(lx: Lx, p: u32, v: u32, t: Type) { store_value(lx, p, 0, v, t); }
 fn load_bits(lx: Lx, p: u32, offset: i64, bytes: i64) -> u32 { cir::load_mem!(lx.f, cop::T_I64, p, offset, bytes, false) }
+
+fn symbol_address(lx: Lx, name: Text) -> u32 { cir::sym!(lx.f, symbol_id(lx.u, name), 0) }
 
 fn slot_of(lx: Lx, l: Local) -> u32 {
   match lx.slots.find(l.id) { Some(slot) => slot as u32, None => fail "the address of {l.name}, which is not in memory" }
@@ -1653,94 +1644,104 @@ fn tagged?(t: Type) -> bool {
 // f32 constants are given as their 32-bit pattern, from the f64 the reader keeps.
 fn float32_bits(bits: i64) -> i64 { loom::f64_bits_to_f32_bits(bits) }
 
+// The primitive OP on ARGS, the value of E.
 fn lower_prim(lx: Lx, e: Expr, op: Text, args: List[Expr]) -> u32 {
-  let f = lx.f;
-  // A vector operation: its meaning in vectors.lanes, lane by lane.
-  if starts_with?(op, "vector-") { return lanes::lower_vector(lx, e, op, args); }
-  let rule = match table::primitive_rule(op) {
-    Some(r) => r,
+  match table::primitive_rule(op) {
+    Some(rule) => primitives::primitive(lx, e, op, args, rule),
     None => fail "lowering the unknown primitive {op}",
-  };
-  let operand_type = if len(args) > 0 { args[0].ty } else { e.ty };
-  // (linker-address SYMBOL): the symbol's address, whatever defines it.
-  if op == "linker-address" {
-    return match args[0].kind {
-      EStr(name) => cir::sym!(f, symbol_id(lx.u, name), 0),
-      _ => fail "linker-address of a symbol that is not written",
-    };
   }
-  if rule.strategy == "cast" { return lower_cast(lx, lower(lx, args[0]), args[0].ty, e.ty); }
-  // A (mut x) local's cell written by store!: the local given the value
-  // (storage.logic: cell_use).
-  match storage::cell_use(e) {
-    Some(l) => if storage::register_value?(l.ty) {
-      let v = lower(lx, args[1]);
-      if diverged?(lx, v, args[1].ty) { return none(); }
-      write_local(lx, l, v);
-      return int_const(lx, 0);
-    },
-    None => {}
-  }
-  if rule.strategy == "zeroed" {
-    let slot = new_slot(lx, e.ty);
-    zero_fill(f, slot, round_up(size_of(e.ty), 8));
-    return if aggregate?(e.ty) { slot } else { load_value(lx, slot, 0, e.ty) };
-  }
+}
+
+fn first_type(args: List[Expr], otherwise: Type) -> Type { if len(args) > 0 { args[0].ty } else { otherwise } }
+fn sign_fact(signed: bool) -> i64 { if signed { 1 } else { 0 } }
+
+// What OP, which says whether an operation overflows, says it of.
+fn plain_op(op: i64) -> i64 { if op == cop::OP_ADDO { cop::OP_ADD } else if op == cop::OP_SUBO { cop::OP_SUB } else { cop::OP_MUL } }
+
+// The values of ARGS in turn; None when one never gives a value.
+fn values_of(lx: Lx, args: List[Expr]) -> Option[List[u32]] {
   let values = List[u32]();
   for a in args {
     let v = lower(lx, a);
-    if diverged?(lx, v, a.ty) { return none(); }
+    if diverged?(lx, v, a.ty) { return None; }
     values.push(v);
   }
-  // An integer wider than 128 bits: LLVM's own (big.loom).
-  if computes?(rule.strategy) and (big::big?(operand_type) or big::big?(e.ty)) {
-    return big::big_prim(lx, op, args, values, e.ty);
+  Some(values)
+}
+fn types_of(args: List[Expr]) -> List[Type] {
+  let types = List[Type]();
+  for a in args { types.push(a.ty); }
+  types
+}
+
+fn on_all(lx: Lx, rule: PrimRule, args: List[Expr], result: Type) -> u32 {
+  match values_of(lx, args) {
+    Some(values) => primitives::carry_out(lx, values, types_of(args), first_type(args, result), result, rule),
+    None => none(),
   }
-  if rule.strategy == "host" {
-    let types = List[Type]();
-    for a in args { types.push(a.ty); }
-    return emit_call(lx, host_symbol(lx, op), host_callee(lx, op), values, types, len(args), e.ty, false);
+}
+fn on_two(lx: Lx, a: u32, b: u32, rule: PrimRule, args: List[Expr], result: Type) -> u32 {
+  primitives::carry_out(lx, [a, b], types_of(args), args[0].ty, result, rule)
+}
+fn big_primitive(lx: Lx, e: Expr, op: Text, args: List[Expr]) -> u32 {
+  match values_of(lx, args) { Some(values) => big::big_prim(lx, op, args, values, e.ty), None => none() }
+}
+
+// OP in CIR type CT. 128-bit division is a call of the runtime's routine.
+fn binary(lx: Lx, a: u32, b: u32, op: i64, ct: i64) -> u32 {
+  if ct == cop::T_I128 and (op == cop::OP_SDIV or op == cop::OP_UDIV or op == cop::OP_SREM or op == cop::OP_UREM) {
+    lx.f.has_calls = true;
   }
-  if rule.strategy == "host-into" {
-    let slot = new_slot(lx, e.ty);
-    let all = List[u32]();
-    let types = List[Type]();
-    all.push(slot);
-    types.push(TPtr(e.ty, false));
-    for i in 0..len(args) { all.push(values[i]); types.push(args[i].ty); }
-    emit_call(lx, host_symbol(lx, op), host_callee(lx, op), all, types, len(all), TVoid, false);
-    return slot;
+  cir::op2!(lx.f, op, ct, a, b, 0, 0)
+}
+
+fn zero_filled(lx: Lx, p: u32, bytes: i64) { zero_fill(lx.f, p, round_up(bytes, 8)); }
+
+// What a pointer or a borrow of type T points at.
+fn pointed_at(t: Type) -> Type {
+  match t { TPtr(inner, _) => inner, TRef(_, inner) => inner, _ => fail "what {type_text(t)} points at, which is not a pointer" }
+}
+fn volatile(lx: Lx, v: u32) -> u32 { cir::mark_volatile!(lx.f, v); v }
+
+// The compiler's runtime's conversions between floats and 128-bit integers.
+fn fix_routine(from: Type, to: Type) -> Text {
+  "__fix{if signed?(to) { "" } else { "uns" }}{if size_of(from) == 4 { "sf" } else { "df" }}ti"
+}
+fn float_routine(from: Type, to: Type) -> Text {
+  "__float{if signed?(from) { "" } else { "un" }}ti{if size_of(to) == 4 { "sf" } else { "df" }}"
+}
+
+fn c_call(lx: Lx, symbol: Text, values: List[u32], types: List[Type], result: Type) -> u32 {
+  emit_call(lx, symbol_id(lx.u, symbol), none(), values, types, len(values), result, false)
+}
+fn c_call_one(lx: Lx, v: u32, symbol: Text, t: Type, result: Type) -> u32 { c_call(lx, symbol, [v], [t], result) }
+
+// The compiler's own operation OP, called by code it runs; the result, of an aggregate, in
+// storage the call is given the address of first.
+fn host_call(lx: Lx, e: Expr, op: Text, args: List[Expr]) -> u32 {
+  match values_of(lx, args) {
+    Some(values) => emit_call(lx, host_symbol(lx, op), host_callee(lx, op), values, types_of(args), len(args), e.ty, false),
+    None => none(),
   }
-  // A division while compiling: by zero, it is the program's mistake, said
-  // where the divisor is.
-  if lx.u.compile_time and division?(op) and len(values) == 2 and not is_wide(e.ty) and not is_float(e.ty) {
-    let zero = cir::op2!(f, cop::OP_ICMP, cop::T_I64, values[1], int_const(lx, 0), cir::P_EQ, 0);
-    let failing = cir::new_block!(f);
-    let going = cir::new_block!(f);
-    cir::condbr!(f, zero, failing, going);
-    cir::set_block!(f, failing);
-    let site = List[u32]();
-    site.push(syntax_value(lx, args[1].at));
-    let site_types = List[Type]();
-    site_types.push(TCode);
-    emit_call(lx, host_symbol(lx, "comptime-division-by-zero"), host_callee(lx, "comptime-division-by-zero"), site, site_types, 1, TVoid, false);
-    cir::unreachable!(f);
-    cir::set_block!(f, going);
-  }
-  let arg_types = List[Type]();
-  for a in args { arg_types.push(a.ty); }
-  // --sanitize=undefined: what the operation must not be given, checked
-  // before it runs.
-  if lx.u.sanitizer == "undefined" and len(values) == 2 and len(args) == 2 and is_int(args[0].ty) and not is_wide(args[0].ty) {
-    for check in sanitize::undefined_checks(op, signed?(args[0].ty)) { undefined_guard(lx, op, check, values, args[0].ty); }
-  }
-  // An aggregate loaded from memory and stored is moved (store_loaded).
-  if rule.strategy == "variant-index" { return variant_index(lx, values[0], args[0].ty); }
-  if rule.strategy == "store" and len(args) == 2 and aggregate?(args[1].ty) and loaded?(args[1]) {
-    store_loaded(lx, values[0], values[1], args[1].ty);
-    return int_const(lx, 0);
-  }
-  apply_prim(lx, rule, values, arg_types, e.ty)
+}
+fn host_call_into(lx: Lx, e: Expr, op: Text, args: List[Expr]) -> u32 {
+  let values = match values_of(lx, args) { Some(values) => values, None => return none() };
+  let slot = new_slot(lx, e.ty);
+  let all = [slot];
+  let types = [TPtr(e.ty, false)];
+  for i in 0..len(args) { all.push(values[i]); types.push(args[i].ty); }
+  emit_call(lx, host_symbol(lx, op), host_callee(lx, op), all, types, len(all), TVoid, false);
+  slot
+}
+fn host_refuses(lx: Lx, site: u32, op: Text) {
+  emit_call(lx, host_symbol(lx, op), host_callee(lx, op), [site], [TCode], 1, TVoid, false);
+}
+
+fn reports_undefined(lx: Lx, check: Text) {
+  let report = match sanitize::undefined_report(check) { Some(r) => r, None => fail "--sanitize=undefined: no report for {check}" };
+  c_call(lx, "write", [int_const(lx, 2), text_address(lx, report, true), int_const(lx, len(report))],
+         [TInt(32, true), TPtr(TInt(8, true), false), TInt(64, true)], TInt(64, true));
+  c_call(lx, "abort", List[u32](), List[Type](), TVoid);
 }
 
 // Whether E's value is what memory held: a load, whose aggregate is where it
@@ -1760,172 +1761,6 @@ fn store_loaded(lx: Lx, dst: u32, src: u32, t: Type) {
   if dst == none() or src == none() { return; }
   let bytes = size_of(t);
   if bytes > 0 { cir::op3!(lx.f, cop::OP_MEMMOVEV, cop::T_VOID, dst, src, int_const(lx, bytes), 0, 0); }
-}
-
-// A branch to a report and an abort when VALUES, given to the primitive OP,
-// are what CHECK forbids.
-fn undefined_guard(lx: Lx, op: Text, check: Text, values: List[u32], t: Type) {
-  let f = lx.f;
-  let bits = int_bits(t);
-  let bad = match check {
-    "divisor-zero" => cir::op2!(f, cop::OP_ICMP, cop::T_I64, values[1], int_const(lx, 0), cir::P_EQ, 0),
-    "division-overflow" => {
-      let least = cir::op2!(f, cop::OP_ICMP, cop::T_I64, values[0], int_const(lx, 0 - (1 << (bits - 1))), cir::P_EQ, 0);
-      let minus_one = cir::op2!(f, cop::OP_ICMP, cop::T_I64, values[1], int_const(lx, -1), cir::P_EQ, 0);
-      cir::op2!(f, cop::OP_AND, cop::T_I64, least, minus_one, 0, 0)
-    }
-    "shift-range" => cir::op2!(f, cop::OP_ICMP, cop::T_I64, values[1], int_const(lx, bits), cir::P_UGE, 0),
-    "signed-overflow" => {
-      let overflow = match op {
-        "iadd" => cop::OP_ADDO,
-        "isub" => cop::OP_SUBO,
-        "imul" => cop::OP_MULO,
-        _ => fail "--sanitize=undefined: {op} has no overflow operation",
-      };
-      wide::overflows(f, overflow, values[0], values[1], bits, true)
-    }
-    _ => fail "--sanitize=undefined: no check is named {check}",
-  };
-  let failing = cir::new_block!(f);
-  let going = cir::new_block!(f);
-  cir::condbr!(f, bad, failing, going);
-  cir::set_block!(f, failing);
-  let report = match sanitize::undefined_report(check) { Some(r) => r, None => fail "--sanitize=undefined: no report for {check}" };
-  let args = List[u32]();
-  args.push(int_const(lx, 2));
-  args.push(cir::sym!(f, string_symbol(lx.u, report, true), 0));
-  args.push(int_const(lx, len(report)));
-  let types = List[Type]();
-  types.push(TInt(32, true));
-  types.push(TPtr(TInt(8, true), false));
-  types.push(TInt(64, true));
-  emit_call(lx, symbol_id(lx.u, "write"), none(), args, types, 3, TInt(64, true), false);
-  emit_call(lx, symbol_id(lx.u, "abort"), none(), List[u32](), List[Type](), 0, TVoid, false);
-  cir::unreachable!(f);
-  cir::set_block!(f, going);
-}
-
-// A table primitive carried out on VALUES, of ARG_TYPES, giving RESULT: the
-// strategy its rule names. Vector lanes are carried out this way too.
-fn apply_prim(lx: Lx, table_rule: PrimRule, values: List[u32], arg_types: List[Type], result: Type) -> u32 {
-  let f = lx.f;
-  let operand_type = if len(arg_types) > 0 { arg_types[0] } else { result };
-  // On floats, the rule's lowering for them.
-  let rule = match table_rule.floats { Some(r) => if is_float(operand_type) { r } else { table_rule }, None => table_rule };
-  // An integer wider than a word is a 128-bit value; what CIR has no
-  // operation for is built from its halves (wide.loom).
-  let ct = cir_type(operand_type);
-  let wider = is_wide(operand_type);
-  match rule.strategy {
-    "arith" => canon(lx, wide_op2(lx, rule.op, ct, values[0], values[1]), result),
-    "signed" => {
-      let code = if signed?(operand_type) { rule.op } else { rule.alt };
-      canon(lx, wide_op2(lx, code, ct, values[0], values[1]), result)
-    }
-    "unsigned" => {
-      let bits = int_bits(operand_type);
-      var a = values[0];
-      var b = values[1];
-      if wider {
-        a = wide::canon(f, a, bits, false);
-        b = wide::canon(f, b, bits, false);
-      } else if bits < 64 {
-        a = cir::op1_inst!(f, cop::OP_ZEXT, cop::T_I64, a, bits, 0);
-        b = cir::op1_inst!(f, cop::OP_ZEXT, cop::T_I64, b, bits, 0);
-      }
-      canon(lx, wide_op2(lx, rule.op, ct, a, b), result)
-    }
-    "unary" => canon(lx, cir::op1_inst!(f, rule.op, ct, values[0], 0, 0), result),
-    "bits" => if wider { canon(lx, wide::bits(f, rule.op, values[0]), result) }
-    else { canon(lx, cir::op1_inst!(f, rule.op, cop::T_I64, values[0], int_bits(operand_type), 0), result) },
-    "rotate" => if wider { canon(lx, wide::rotate(f, values[0], values[1], rule.op == cop::OP_ROTL, int_bits(operand_type)), result) }
-    else { canon(lx, cir::op2!(f, rule.op, cop::T_I64, values[0], values[1], int_bits(operand_type), 0), result) },
-    "mulhi" => canon(lx, wide::high_product(f, values[0], values[1], int_bits(operand_type), signed?(operand_type)), result),
-    "overflow" => wide::overflows(f, rule.op, values[0], values[1], int_bits(operand_type), signed?(operand_type)),
-    "libm" => {
-      let wide = match result { TFloat(32) => false, _ => true };
-      let symbol = if wide { rule.symbol } else { "{rule.symbol}f" };
-      let types = List[Type]();
-      for t in arg_types { types.push(t); }
-      emit_call(lx, symbol_id(lx.u, symbol), none(), values, types, len(values), result, false)
-    }
-    "volatile-load" => {
-      if aggregate?(result) { fail "volatile-load of {type_text(result)}: only a scalar is loaded as written"; }
-      let bytes = size_of(result);
-      let v = cir::op1_inst!(f, cop::OP_LOAD, cir_type(result), values[0], 0, bytes | (if signed?(result) { 256 } else { 0 }));
-      cir::mark_volatile!(f, v);
-      v
-    }
-    "volatile-store" => {
-      let t = arg_types[1];
-      if aggregate?(t) { fail "volatile-store! of {type_text(t)}: only a scalar is stored as written"; }
-      let v = cir::op2!(f, cop::OP_STORE, cop::T_VOID, values[0], values[1], 0, size_of(t));
-      cir::mark_volatile!(f, v);
-      int_const(lx, 0)
-    }
-    "load-as" => load_value(lx, values[0], 0, result),
-    "fence" => { cir::op0!(f, cop::OP_FENCE, cop::T_VOID, 0, 0); int_const(lx, 0) }
-    "thread-pointer" => cir::op0!(f, cop::OP_THREAD_POINTER, cop::T_I64, 0, 0),
-    "stack-bytes" => cir::op1_inst!(f, cop::OP_DYNALLOCA, cop::T_I64, values[0], 16, 0),
-    "heap" => {
-      let sizes = List[u32]();
-      let one = match result { TPtr(t, _) => t, _ => fail "alloc-heap gives a pointer" };
-      sizes.push(int_const(lx, size_of(one)));
-      let types = List[Type]();
-      // malloc takes a size_t: the target's word.
-      types.push(TInt(pointer_bytes() * 8, false));
-      emit_call(lx, symbol_id(lx.u, "malloc"), none(), sizes, types, 1, result, false)
-    }
-    "free" => {
-      let types = List[Type]();
-      types.push(arg_types[0]);
-      emit_call(lx, symbol_id(lx.u, "free"), none(), values, types, 1, TVoid, false);
-      int_const(lx, 0)
-    }
-    "compare" => {
-      let predicate = if signed?(operand_type) { rule.op } else { rule.alt };
-      cir::op2!(f, cop::OP_ICMP, cop::T_I64, values[0], values[1], predicate, 0)
-    }
-    "float" => cir::op2!(f, rule.op, cir_type(result), values[0], values[1], 0, 0),
-    "fcompare" => cir::op2!(f, cop::OP_FCMP, cop::T_I64, values[0], values[1], rule.op, 0),
-    "load" => load_value(lx, values[0], 0, result),
-    "store" => { store_value(lx, values[0], 0, values[1], arg_types[1]); int_const(lx, 0) }
-    "index" => {
-      let scale = match operand_type {
-        TPtr(inner, _) => size_of(inner),
-        TRef(_, inner) => size_of(inner),
-        _ => fail "index of a non-pointer",
-      };
-      cir::op2!(f, cop::OP_PTRADD, cop::T_I64, values[0], values[1], scale, 0)
-    }
-    _ => fail "the lowering strategy {rule.strategy} is not implemented",
-  }
-}
-
-// A value of type FROM as type TO: integers extend or truncate, integers and
-// floats convert, pointers and integers keep their bits.
-fn lower_cast(lx: Lx, v: u32, from: Type, to: Type) -> u32 {
-  let f = lx.f;
-  if big::big?(from) or big::big?(to) {
-    if big::big?(from) and big::big?(to) and same_type(from, to) { return v; }
-    return big::big_cast(lx, v, from, to);
-  }
-  if is_wide(from) or is_wide(to) { return wide_cast(lx, v, from, to); }
-  if is_float(from) and is_float(to) {
-    if size_of(from) == size_of(to) { return v; }
-    if size_of(from) < size_of(to) { return cir::op1_inst!(f, cop::OP_FPEXT, cop::T_F64, v, 0, 0); }
-    return cir::op1_inst!(f, cop::OP_FPTRUNC, cop::T_F32, v, 0, 0);
-  }
-  if is_float(from) {
-    let bits = if int_bits(to) > 32 { 64 } else { 32 };
-    let op = if signed?(to) { cop::OP_FPTOSI } else { cop::OP_FPTOUI };
-    return canon(lx, cir::op1_inst!(f, op, cop::T_I64, v, bits, 0), to);
-  }
-  if is_float(to) {
-    let op = if signed?(from) { cop::OP_SITOFP } else { cop::OP_UITOFP };
-    return cir::op1_inst!(f, op, cir_type(to), v, 0, 0);
-  }
-  canon(lx, v, to)
 }
 
 fn zero_bytes(n: i64) -> Text {
@@ -2707,50 +2542,12 @@ fn shim_call(lx: Lx, func: Func, conv: Convention, values: List[u32], types: Lis
   };
   if is_never(result) { never_returned(lx); return none(); }
   if not returns { return none(); }
-  canon(lx, call, result)
+  primitives::canon(lx, call, result)
 }
 
 // ---- integers wider than a word -------------------------------------------------
 
 fn is_wide(t: Type) -> bool { match t { TInt(bits, _) => bits > 64, _ => false } }
-
-// A two-operand operation in CIR type CT. 128-bit division is a call of the
-// runtime's routine.
-fn wide_op2(lx: Lx, op: i64, ct: i64, a: u32, b: u32) -> u32 {
-  if ct == cop::T_I128 and (op == cop::OP_SDIV or op == cop::OP_UDIV or op == cop::OP_SREM or op == cop::OP_UREM) {
-    lx.f.has_calls = true;
-  }
-  cir::op2!(lx.f, op, ct, a, b, 0, 0)
-}
-
-// A conversion to or from an integer wider than a word: integers extend or
-// keep the low half; floats convert through the runtime's routines.
-fn wide_cast(lx: Lx, v: u32, from: Type, to: Type) -> u32 {
-  let f = lx.f;
-  if is_float(from) {
-    let routine = "__fix{if signed?(to) { "" } else { "uns" }}{if size_of(from) == 4 { "sf" } else { "df" }}ti";
-    return canon(lx, runtime_call1(lx, routine, v, from, to), to);
-  }
-  if is_float(to) {
-    let routine = "__float{if signed?(from) { "" } else { "un" }}ti{if size_of(to) == 4 { "sf" } else { "df" }}";
-    return runtime_call1(lx, routine, v, from, to);
-  }
-  match to {
-    TBool => return cir::op2!(f, cop::OP_ICMP, cop::T_I64, v, wide::wide_const(f, 0, 0), cir::P_NE, 0),
-    _ => {}
-  }
-  if is_wide(from) and is_wide(to) { return canon(lx, v, to); }
-  if is_wide(to) { return canon(lx, wide::extended(f, v, signed?(from)), to); }
-  canon(lx, wide::narrowed(f, v), to)
-}
-
-fn runtime_call1(lx: Lx, symbol: Text, v: u32, from: Type, to: Type) -> u32 {
-  let values = List[u32]();
-  values.push(v);
-  let types = List[Type]();
-  types.push(from);
-  emit_call(lx, symbol_id(lx.u, symbol), none(), values, types, 1, to, false)
-}
 
 fn is_some_conv(c: Option[Convention]) -> bool { match c { Some(_) => true, None => false } }
 
