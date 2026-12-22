@@ -1,0 +1,232 @@
+// What each checked expression becomes: CIR, the IR every backend reads.
+//
+// CIR's integers are 64-bit words kept extended from their type's width. A scalar is a
+// CIR value; an aggregate (a struct, sum, slice or array) is the address of its bytes, and
+// whoever keeps one copies it into storage of its own. lower.loom has the operations these
+// rules are written with, and how calls are made.
+use rewrite.model *;
+use rewrite.types *;
+use rewrite.lower *;
+use rewrite.storage *;
+use rewrite.dispatch (pointee);
+use rewrite.wide as wide;
+use rewrite.big as big;
+use rewrite.matching as matching;
+use rewrite.matching (Test);
+use rewrite.ownership as ownership;
+use rewrite.inline-ir as inline;
+use native.cir as cir;
+
+lowering value(lx: Lx, wanted: bool) of e: Expr by e.kind -> value {
+  // ---- constants ----
+  rule int-wide : EInt(v) when is_wide(e.ty) => wide_word()[v, if v < 0 { -1 } else { 0 }];
+  rule int : EInt(v) => word()[v];
+  rule wide : EWide(low, high) => wide_word()[low, high];
+  rule big : EBig(bytes) => big::big_const()[e.ty, bytes];
+  rule true : EBool(true) => 1;
+  rule false : EBool(false) => 0;
+  rule float32 : EFloat(bits) when TFloat(32) = e.ty => float_word()[bits, true];
+  rule float : EFloat(bits) => float_word()[bits, false];
+  rule type-cell : ETypeCell(t) => type_address()[t];
+  rule unit : EUnit => no_value();
+  rule lowered : ELowered(v) => made_before()[v];
+
+  // A slice is its bytes' address and their count.
+  rule string : EStr(text) =>
+    let s = new_slot()[e.ty];
+    do store_word(s, text_address()[text, false])[0];
+    do store_word(s, word()[len(text)])[8];
+    s;
+  rule c-string : ECStr(text) => text_address()[text, true];
+  rule bytes : EBytes(bytes) =>
+    let s = new_slot()[e.ty];
+    do copy_bytes(s, text_address()[bytes, false])[len(bytes)];
+    s;
+
+  // ---- addresses and memory ----
+  rule address-of : EAddrOf(p) => place()[p];
+  rule address : EAddr(l) => slot_of()[l];
+  rule offset : EOffset(p, n) => ADDI(p)[n];
+  rule field : EFieldAddress(p, i) => ADDI(p)[part_offset(pointee(p.ty), -1, i)];
+  rule index : EIndex(p, i, t) => PTRADD(p, i)[size_of(t)];
+  rule stack : EStack(t) => new_slot()[t];
+  rule bytes-of : EBytesOf(x) => x;
+  // A (mut x) local's cell, read: the local itself.
+  rule load-cell : ELoad(_) when cell_use(e) -> l, register_value?(l.ty) => read_local()[l];
+  rule load : ELoad(p) => read_value(p)[0, e.ty];
+  rule store : EStore(p, x) => do store(p, x)[x.ty]; no_value();
+  rule member : EMember(b, variant, i) => read_value(b)[part_offset(b.ty, variant, i), e.ty];
+  rule record : ERecord(fields) => built()[e, -1, fields];
+  rule variant : EVariant(tag, fields) => built()[e, tag, fields];
+  rule global : EGlobal(g) => load_value(global_address()[g])[0, g.ty];
+  rule static : EStatic(storage, init) => static_address()[storage, init];
+  rule thread-local : EThreadLocal(t, init) => thread_local_address()[t, init];
+
+  // ---- locals ----
+  rule local : ELocal(l) => read_local()[l];
+  // Storage alone takes room another such let has left, and leaves it as it ends.
+  rule let-storage : ELet(l, x, body) when aggregate?(l.ty), storage_alone?(x) => bind_storage()[e, l] around body;
+  // Zero bytes are made where the local is, and not elsewhere and copied there.
+  rule let-zeroed : ELet(l, x, body) when aggregate?(l.ty), zero_bytes_alone?(x) => bind_zeroed()[e, l] around body;
+  rule let : ELet(l, x, body) => bind(x)[e, l, body] around body;
+  // An owner's old value is dropped once the new one is made.
+  rule set-owner : ESet(l, x) when owner?(lx, l.ty) =>
+    let v = x;
+    do drop_local()[l];
+    do assign(v)[l];
+    do set_flag()[l, 1];
+    each q in l.parts: do set_flag()[q, 1];
+    no_value();
+  rule set : ESet(l, x) => do assign(x)[l]; no_value();
+  // A place with parts moved out drops what of the old value is still there; those parts
+  // are there again.
+  rule assign-parted : EAssign(p, x) when parted(p) -> pp =>
+    let v = x;
+    let at = place()[p];
+    do drop_rest(at)[p, x.ty, pp];
+    each q in ownership::parts_within(pp.whole, pp.path): do set_flag()[q, 1];
+    do put(at, v)[x];
+    no_value();
+  rule assign : EAssign(p, x) =>
+    let v = x;
+    let at = place()[p];
+    do drop_replaced(at)[p, x.ty];
+    do put(at, v)[x];
+    no_value();
+
+  // ---- control ----
+  rule do-nothing : EDo(items) when len(items) == 0 => no_value();
+  rule do : EDo(items) => each i in 0..len(items) - 1: do items[i]; items[len(items) - 1];
+  rule not : ENot(x) => XOR(x, 1);
+  rule and : EAnd(a, b) {
+    let x = a;
+    x ? more : join(x);
+    more: goto join(b);
+    join(v): v;
+  }
+  rule or : EOr(a, b) {
+    let x = a;
+    x ? join(x) : more;
+    more: goto join(b);
+    join(v): v;
+  }
+  rule if : EIf(c, yes, no) {
+    c ? then : other;
+    then: goto join(yes);
+    other: goto join(no);
+    join(v): v;
+  }
+  rule loop : ELoop(t, body) {
+    target t: again head, leaves exit;
+    goto head;
+    head: do poll()[e.at]; do body; goto head;
+    exit(v: t.ty): v;
+  }
+  rule block : EBlock(t, body) {
+    target t: leaves exit;
+    goto exit(body);
+    exit(v: t.ty): v;
+  }
+  // Each label's part follows the one before it, and is where a goto goes.
+  rule labels : ELabels(ts, parts) {
+    each k in 0..len(ts): target ts[k]: again head[k], leaves exit;
+    do parts[0];
+    goto next;
+    head[k] for k in 0..len(ts): do poll()[parts[k + 1].at]; do parts[k + 1]; goto next;
+    exit: no_value();
+  }
+  rule break : EBreak(t, x) => leave t with x;
+  rule continue : EContinue(t) => again t;
+  rule goto : EGoto(t) => again t;
+  rule unreachable : EUnreachable => unreachable;
+
+  // ---- match ----
+  // By one switch, where a variant alone tells which arm takes it.
+  rule match-switched-rest : EMatch(x, arms) when matching::switched?(arms), matching::any_arm(arms) -> rest {
+    let s = x;
+    switch variant_index(s)[x.ty] { c.tag => body[c.arm] for c in matching::cases(arms); else body[rest] };
+    body[k] for k in 0..len(arms):
+      each b in arms[k].binds: do bind_part(s)[x.ty, b];
+      goto join(arms[k].body);
+    join(v): v;
+  }
+  rule match-switched : EMatch(x, arms) when matching::switched?(arms) {
+    let s = x;
+    switch variant_index(s)[x.ty] { c.tag => body[c.arm] for c in matching::cases(arms); else nowhere };
+    nowhere: unreachable;
+    body[k] for k in 0..len(arms):
+      each b in arms[k].binds: do bind_part(s)[x.ty, b];
+      goto join(arms[k].body);
+    join(v): v;
+  }
+  // Else by asking each arm in turn: its variant, then what its nested patterns want.
+  rule match : EMatch(x, arms) {
+    let s = x;
+    let which = variant_index(s)[x.ty];
+    each arm in arms {
+      every t in matching::tests(arm, x.ty): test(s, which)[t] ? body : next;
+      body:
+        each b in arm.binds: do bind_part(s)[x.ty, b];
+        goto join(arm.body);
+    }
+    unreachable;
+    join(v): v;
+  }
+
+  // ---- ownership ----
+  rule defer : EDefer(cleanup, body) => deferred()[cleanup] around body;
+  rule owned : EOwned(l, holding, body) => owned()[l, holding] around body;
+  rule temporary : ETemporary(l, body) => temporary()[l] around body;
+  rule move : EMove(l) => let v = read_local()[l]; do set_flag()[l, 0]; v;
+  rule move-from : EMoveFrom(x, _) => x;
+  rule move-part : EMovePart(q, x) => let v = x; do set_flag()[q, 0]; v;
+  rule move-out : EMoveOut(l) => let at = slot_of()[l]; do set_flag()[l, 0]; at;
+  // What is left of a value nothing uses: a local's, if it still holds one.
+  rule drop-local : EDrop(x) when ELocal(l) = x.kind => do drop_local()[l]; no_value();
+  rule drop : EDrop(x) => do drop_made(x)[x.ty]; no_value();
+
+  // ---- calls ----
+  // Code run while compiling divides where its author wrote it: a divisor of zero is said
+  // there, not in coil.core's operator.
+  rule divide : ECall(f, args) when lx.u.compile_time, divides(f) -> op => lower_prim()[e, op, args];
+  rule call : ECall(f, args) => call_function()[e, f, args];
+  rule call-pointer : ECallPtr(f, args, _) => call_pointer()[e, f, args];
+  rule call-dyn : EDynCall(x, i, args) => call_method(x)[i, args, e.ty];
+  rule function : EFnAddr(f) => function_address()[f, e.ty];
+  // A trait object: the value's address and its methods'.
+  rule dyn : EMakeDyn(def, methods, p) =>
+    let s = new_slot()[e.ty];
+    do store_word(s, p)[0];
+    do store_word(s, vtable_address()[def, methods])[8];
+    s;
+  rule primitive : EPrim(op, args) => lower_prim()[e, op, args];
+  rule inline-ir : EInlineIr(body, args) => inline::lower_inline_ir()[e, body, args];
+  rule syntax : ESyntax(node) => syntax_value()[node];
+
+  rule defer-mark : EDeferMark(_) => never_lowered()["a defer outside a body"];
+  rule bound-call : EBoundCall(m, _) => never_lowered()["a call of {m.name} through a bound: a generic body is checked as itself, not lowered"];
+}
+
+// Where control goes by a condition: an and, an or and a not by where each part goes, the
+// truth value they would give never made.
+lowering branch(lx: Lx, yes: Block, no: Block) of c: Expr by c.kind -> ends {
+  rule and : EAnd(a, b) { a ? more : no; more: b ? yes : no; }
+  rule or : EOr(a, b) { a ? yes : more; more: b ? yes : no; }
+  rule not : ENot(a) => a ? no : yes;
+  rule other : _ => let x = c; x ? yes : no;
+}
+
+// The address of a place: a local's slot, a member of a place, or what a pointer points at.
+lowering place(lx: Lx) of p: Expr by p.kind -> value {
+  rule local : ELocal(l) => slot_of()[l];
+  rule member : EMember(b, variant, i) => ADDI(place()[b])[part_offset(b.ty, variant, i)];
+  rule load : ELoad(q) => q;
+  rule made : _ when aggregate?(p.ty) => p;
+  rule other : _ => never_lowered()["assigning to something that is not a place"];
+}
+
+// Whether the value at S, whose variant is WHICH, is as an arm's test wants.
+lowering test(lx: Lx, s: u32, which: u32) of t: Test by t -> value {
+  rule variant : IsVariant(n) => ICMP(which, word()[n])[cir::P_EQ];
+  rule part : PartIs(at, size, n) => ICMP(load_bits(s)[at, size], word()[n])[cir::P_EQ];
+}

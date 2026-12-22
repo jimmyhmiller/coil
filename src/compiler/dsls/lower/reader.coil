@@ -1,0 +1,587 @@
+;;; The lowering compiler: a .lowering file's rules, to Coil.
+;;;
+;;; A lowering NAME becomes a function NAME of its parameters and the form, which tries its
+;;; rules in order. Each rule is a function of its own, NAME--RULE, so a deep tree's
+;;; lowering holds one small frame a level, and answers `lowering/PASS` when its premises
+;;; do not hold. What a rule leaves unsaid is lower.rt's: how an operand is lowered, what
+;;; becomes of code no path reaches, how blocks end and what is closed on the way out.
+(module lower.reader)
+(import "coil.primitive" :as p)
+(import "coil.meta" :as meta)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.langkit.peg" :as peg)
+(import "coil.langkit.reader" :as reader)
+(import "expr.compiler" :use *)
+(import "expr.premises" :use *)
+(import "lower.grammar" :as grammar)
+(import "coil.readers" :as readers)
+
+(defstruct ReadLower [])
+
+(impl readers/Reader ReadLower
+  (read [(self ReadLower) (input readers/Input)] (-> readers/Read)
+    (readers/read-all input (read-lower (.context input)))))
+
+(const reader (ReadLower))
+
+;;; A block a step can name: a family's is one of several, by index; one that TAKES a value
+;;; has the variable the value is carried in. CODE is the block, or the family.
+(defstruct Named [(name String) (code Code) (family bool) (takes bool)])
+
+;;; A lowering being compiled, and the rule: the blocks in scope; whether a rule gives a
+;;; value or ends its block; and STOP, what leaves the steps when an operand never gives a
+;;; value.
+(defstruct Lo
+  [(name String)
+   (param-names (ArrayList String))
+   (param-types (ArrayList i64))
+   (state String)
+   (node String)
+   (node-type i64)
+   (by i64)
+   (gives bool)
+   (wanted Code)
+   (blocks (ArrayList Named))
+   (stop Code)])
+
+(defn state [(l (mut Lo))] (-> Code) (sym (.state l)))
+(defn block-sym [(name String)] (-> Code) (sym (p/code-str "block--" name)))
+(defn value-sym [(name String)] (-> Code) (sym (p/code-str "value--" name)))
+(defn nothing [] (-> Code) `(lowering/nothing))
+
+(defn formals [(c (mut Cx)) (l (mut Lo))] (-> Code)
+  (let [(mut out) (p/code-list-new)]
+    (for [i (range 0 (len (.param-names l)))]
+      (push! (mut out)
+             (if (block-param? (mut c) (mut l) i)
+                 `(~(block-sym (get (.param-names l) i)) u32)
+                 `(~(sym (get (.param-names l) i)) ~(compile-type (mut c) (get (.param-types l) i))))))
+    (push! (mut out) `(~(sym (.node l)) ~(compile-type (mut c) (.node-type l))))
+    (p/code-list-done out)))
+
+(defn actuals [(c (mut Cx)) (l (mut Lo))] (-> Code)
+  (let [(mut out) (p/code-list-new)]
+    (for [i (range 0 (len (.param-names l)))]
+      (let [n (get (.param-names l) i)]
+        (push! (mut out) (if (block-param? (mut c) (mut l) i) (block-sym n) (sym n)))))
+    (push! (mut out) (sym (.node l)))
+    (p/code-list-done out)))
+
+(defn named [(c (mut Cx)) (l (mut Lo)) (id i64)] (-> Named)
+  (let [name (ident (mut c) id)
+        (mut i) (- (len (.blocks l)) 1)]
+    (while (and (>= i 0) (!= (.name (get (.blocks l) i)) name)) (set! i (- i 1)))
+    (when (< i 0) (fail (mut c) id (p/code-str "no block here is named '" name "'")))
+    (get (.blocks l) i)))
+
+;;; ---- values ------------------------------------------------------------------------
+
+;;; K with NAME standing for V, made; the steps left when V never comes.
+(defn made [(l (mut Lo)) (name Code) (v Code) (k Code)] (-> Code)
+  `(let [~name ~v]
+     (when (lowering/never-came? ~(state (mut l)) ~name) ~(.stop l))
+     ~k))
+
+;;; A part of the tree, a number, or a value named by a let, as its expression.
+(defn part [(c (mut Cx)) (id i64)] (-> Code)
+  (let [parts (kids (mut c) id)
+        (mut acc) (ident-sym (mut c) (get parts 0))]
+    (for [i (range 1 (len parts))]
+      (let [s (get parts i)
+            x (kid (mut c) s 0)]
+        (set! acc (if (is? (mut c) s "dot")
+                      `(~(sym (p/code-str "." (ident (mut c) x))) ~acc)
+                      `(get ~acc ~(compile-expr (mut c) x))))))
+    acc))
+
+(defn facts-of [(c (mut Cx)) (id i64)] (-> (ArrayList Code))
+  (let [(mut out) (ArrayList::new [Code] (meta/expansion-allocator))]
+    (for [x (kids (mut c) id)] (push! (mut out) (compile-expr (mut c) x)))
+    out))
+
+;;; The CIR type an instruction gives: a word, unless it says.
+(defn result-type [(c (mut Cx)) (id i64)] (-> Code)
+  (if (= (kid-count (mut c) id) 0)
+      `lowering-ops/T-I64
+      (let [t (kid (mut c) id 0)]
+        (if (is? (mut c) t "named")
+            (sym (p/code-str "lowering-ops/T-" (token-text (mut c) (kid (mut c) t 0))))
+            (compile-expr (mut c) (kid (mut c) t 0))))))
+
+;;; Code that makes ID, its operands first in the order written, and runs K on the symbol
+;;; that stands for it.
+(defn value [(c (mut Cx)) (l (mut Lo)) (id i64) (name Code) (k Code)] (-> Code)
+  (originate (mut c) id (value* (mut c) (mut l) id name k)))
+
+(defn value* [(c (mut Cx)) (l (mut Lo)) (id i64) (name Code) (k Code)] (-> Code)
+  (let [t (tag (mut c) id)
+        s (state (mut l))]
+    (cond (= t "part")
+            (let [x (fresh (mut c) "part")]
+              `(let [~x ~(part (mut c) id)
+                     ~name (lowering/operand ~x ~s)]
+                 (when (lowering/absent? ~x ~s ~name) ~(.stop l))
+                 ~k))
+          (= t "const") (let [n (integer-value (mut c) id)] `(let [~name (lowering/word ~s ~n)] ~k))
+          (= t "instr")
+            (let [operands (kids (mut c) (kid (mut c) id 1))
+                  facts (facts-of (mut c) (kid (mut c) id 2))
+                  op (sym (p/code-str "lowering-ops/OP-" (token-text (mut c) (kid (mut c) id 0))))
+                  names (operand-names (mut c) operands)
+                  imm (if (> (len facts) 0) (get facts 0) `0)
+                  imm2 (if (> (len facts) 1) (get facts 1) `0)
+                  ty (result-type (mut c) (kid (mut c) id 3))
+                  n (len operands)]
+              (when (> (len facts) 2) (fail (mut c) id "an instruction has at most two facts"))
+              (when (> n 3) (fail (mut c) id "an instruction has at most three operands"))
+              (operands-then (mut c) (mut l) operands names 0
+                             `(let [~name (~(sym (p/code-str "lowering/instruction-" n)) ~s ~op ~ty ~@names ~imm ~imm2)] ~k)))
+          :else
+            (let [operands (kids (mut c) (kid (mut c) id 1))
+                  names (operand-names (mut c) operands)]
+              (operands-then (mut c) (mut l) operands names 0
+                             (made (mut l) name
+                                   `(~(sym (qual-text (mut c) (kid (mut c) id 0))) ~s ~@names
+                                                                                 ~@(listed (facts-of (mut c) (kid (mut c) id 2))))
+                                   k))))))
+
+(defn listed [(xs (ArrayList Code))] (-> Code)
+  (let [(mut out) (p/code-list-new)]
+    (for [x xs] (push! (mut out) x))
+    (p/code-list-done out)))
+
+(defn operand-names [(c (mut Cx)) (ids (ArrayList i64))] (-> Code)
+  (let [(mut out) (p/code-list-new)]
+    (for [_ ids] (push! (mut out) (fresh (mut c) "operand")))
+    (p/code-list-done out)))
+
+(defn operands-then [(c (mut Cx)) (l (mut Lo)) (ids (ArrayList i64)) (names Code) (i i64) (k Code)] (-> Code)
+  (if (>= i (len ids))
+      k
+      (value (mut c) (mut l) (get ids i) (p/code-nth names i) (operands-then (mut c) (mut l) ids names (+ i 1) k))))
+
+;;; ID as what stands for the whole form: a part of the tree is wanted if the form is.
+(defn whole [(c (mut Cx)) (l (mut Lo)) (id i64) (name Code) (k Code)] (-> Code)
+  (if (is? (mut c) id "part")
+      (originate (mut c) id `(let [~name (lowering/whole ~(part (mut c) id) ~(state (mut l)) ~(.wanted l))] ~k))
+      (value (mut c) (mut l) id name k)))
+
+;;; ---- steps -------------------------------------------------------------------------
+
+(defn block-code [(c (mut Cx)) (l (mut Lo)) (place i64)] (-> Code)
+  (let [b (named (mut c) (mut l) (kid (mut c) place 0))
+        at (kid (mut c) place 1)]
+    (if (.family b)
+        (do (when (= (kid-count (mut c) at) 0) (fail (mut c) place "this names several blocks: say which, by index"))
+            `(get ~(.code b) ~(compile-expr (mut c) (kid (mut c) at 0))))
+        (do (when (> (kid-count (mut c) at) 0) (fail (mut c) place "this names one block"))
+            (.code b)))))
+
+;;; Code that gives PLACE its value, if it is given one, then K.
+(defn giving [(c (mut Cx)) (l (mut Lo)) (place i64) (k Code)] (-> Code)
+  (let [b (named (mut c) (mut l) (kid (mut c) place 0))
+        given (kid (mut c) place 2)]
+    (if (= (kid-count (mut c) given) 0)
+        k
+        (let [v (fresh (mut c) "given")]
+          (unless (.takes b) (fail (mut c) place "this block takes no value"))
+          (whole (mut c) (mut l) (kid (mut c) given 0) v
+                 `(do (lowering/carry! ~(state (mut l)) ~(value-sym (.name b)) ~v) ~k))))))
+
+(defn source-code [(c (mut Cx)) (id i64)] (-> Code)
+  (if (is? (mut c) id "span")
+      `(range ~(compile-expr (mut c) (kid (mut c) id 0)) ~(compile-expr (mut c) (kid (mut c) id 1)))
+      (compile-expr (mut c) id)))
+
+;;; Whether step ID says where control goes, after which nothing in its block runs.
+(defn goes? [(c (mut Cx)) (id i64)] (-> bool)
+  (let [t (tag (mut c) id)]
+    (or (= t "goto") (or (= t "leave") (or (= t "again") (or (= t "dead") (or (= t "switch") (or (= t "branch") (= t "all")))))))))
+
+;;; Step ID, then K. LAST: what the step gives, if it gives a value, is the rule's.
+(defn step [(c (mut Cx)) (l (mut Lo)) (id i64) (last bool) (k Code)] (-> Code)
+  (originate (mut c) id (step* (mut c) (mut l) id last k)))
+
+(defn step* [(c (mut Cx)) (l (mut Lo)) (id i64) (last bool) (k Code)] (-> Code)
+  (let [t (tag (mut c) id)
+        s (state (mut l))]
+    (when (and (goes? (mut c) id) (not last)) (fail (mut c) id "control has gone on from here: this is its block's last step"))
+    (cond (= t "slet") (value (mut c) (mut l) (kid (mut c) id 1) (binder-sym (mut c) (kid (mut c) id 0)) k)
+          (= t "sdo")
+            (let [v (kid (mut c) id 0)]
+              (cond (is? (mut c) v "part") `(do (lowering/whole ~(part (mut c) v) ~s false) ~k)
+                    (is? (mut c) v "op") (operation (mut c) (mut l) v `0 false k)
+                    :else (value (mut c) (mut l) v (fresh (mut c) "done") k)))
+          (= t "seach")
+            (let [e (fresh (mut c) "each")]
+              `(do (for [~e ~(source-code (mut c) (kid (mut c) id 1))]
+                     ~(test-pattern (mut c) (kid (mut c) id 0) e (step (mut c) (mut l) (kid (mut c) id 2) false `0)))
+                   ~k))
+          (= t "group") `(do ~(group (mut c) (mut l) id) ~k)
+          (= t "all")
+            (let [xs (fresh (mut c) "all")
+                  i (fresh (mut c) "index")
+                  n (fresh (mut c) "count")
+                  e (fresh (mut c) "each")
+                  v (fresh (mut c) "holds")
+                  pass (fresh (mut c) "pass")
+                  yes (block-code (mut c) (mut l) (kid (mut c) id 3))
+                  no (block-code (mut c) (mut l) (kid (mut c) id 4))]
+              ;; Each is asked in a block the one before it goes on to; the last goes to YES.
+              `(let [~xs ~(source-code (mut c) (kid (mut c) id 1)) ~n (len ~xs)]
+                 (when (= ~n 0) (lowering/go! ~s ~yes))
+                 (for [~i (range 0 ~n)]
+                   (let [~e (get ~xs ~i)]
+                     ~(test-pattern (mut c) (kid (mut c) id 0) e
+                        (value (mut c) (mut l) (kid (mut c) id 2) v
+                          `(let [~pass (if (= ~i (- ~n 1)) ~yes (lowering/block! ~s))]
+                             (lowering/go-by! ~v ~s ~pass ~no)
+                             (when (< ~i (- ~n 1)) (lowering/begin! ~s ~pass)))))))
+                 ~k))
+          (= t "target")
+            (let [back (kid (mut c) id 1)
+                  out (kid (mut c) id 2)
+                  b (named (mut c) (mut l) (kid (mut c) out 0))]
+              `(do (lowering/target! ~s ~(compile-expr (mut c) (kid (mut c) id 0))
+                                     ~(if (> (kid-count (mut c) back) 0) (block-code (mut c) (mut l) (kid (mut c) back 0)) (nothing))
+                                     ~(block-code (mut c) (mut l) out)
+                                     ~(if (.takes b) (value-sym (.name b)) (nothing)))
+                   ~k))
+          (= t "goto")
+            (let [place (kid (mut c) id 0)]
+              (giving (mut c) (mut l) place `(do (lowering/go! ~s ~(block-code (mut c) (mut l) place)) ~k)))
+          (= t "branch")
+            (let [yes (kid (mut c) id 1)
+                  no (kid (mut c) id 2)
+                  on (kid (mut c) id 0)
+                  by (fresh (mut c) "by")
+                  ends `(do (lowering/go-by! ~by ~s ~(block-code (mut c) (mut l) yes) ~(block-code (mut c) (mut l) no)) ~k)
+                  carried (giving (mut c) (mut l) yes (giving (mut c) (mut l) no ends))]
+              ;; A condition is read for where it goes, not for its value.
+              (if (is? (mut c) on "part")
+                  `(let [~by ~(part (mut c) on)] ~carried)
+                  (value (mut c) (mut l) on by carried)))
+          (= t "leave")
+            (let [target (compile-expr (mut c) (kid (mut c) id 0))
+                  given (kid (mut c) id 1)
+                  v (fresh (mut c) "given")]
+              (if (= (kid-count (mut c) given) 0)
+                  `(do (lowering/leave! ~s ~target) ~k)
+                  (let [from (kid (mut c) given 0)]
+                    (unless (is? (mut c) from "part") (fail (mut c) from "a target is left with a part of the tree"))
+                    `(let [~v ~(part (mut c) from)] (lowering/leave-with! ~s ~target ~v) ~k))))
+          (= t "again") `(do (lowering/again! ~s ~(compile-expr (mut c) (kid (mut c) id 0))) ~k)
+          (= t "dead") `(do (lowering/dead! ~s) ~k)
+          (= t "switch") (switching (mut c) (mut l) id k)
+          (= t "around")
+            (let [scope (fresh (mut c) "scope")
+                  inner (kid (mut c) id 1)
+                  v (fresh (mut c) "inside")]
+              (unless (is? (mut c) inner "whole") (fail (mut c) inner "a scope is around what gives its value"))
+              (value-raw (mut c) (mut l) (kid (mut c) id 0) scope
+                (let [x (kid (mut c) inner 0)]
+                  (unless (is? (mut c) x "part") (fail (mut c) x "a scope is around a part of the tree"))
+                  `(let [~v (lowering/close! ~s ~scope (lowering/whole ~(part (mut c) x) ~s ~(.wanted l)) (.ty ~(part (mut c) x)))]
+                     ~(if last (answer (mut c) (mut l) id v) k)))))
+          (= t "whole")
+            (let [v (fresh (mut c) "whole")
+                  x (kid (mut c) id 0)]
+              (if last
+                  (whole (mut c) (mut l) x v (answer (mut c) (mut l) id v))
+                  (fail (mut c) id "nothing uses this value: `do` it, for what it does")))
+          :else (fail (mut c) id "unknown step"))))
+
+;;; What opens a scope, whose answer is the scope and no value.
+(defn value-raw [(c (mut Cx)) (l (mut Lo)) (id i64) (name Code) (k Code)] (-> Code)
+  (unless (is? (mut c) id "op") (fail (mut c) id "a scope is opened by an operation"))
+  (operation (mut c) (mut l) id name true k))
+
+;;; The operation ID, done, its answer NAME for K, or, not KEPT, nobody's.
+(defn operation [(c (mut Cx)) (l (mut Lo)) (id i64) (name Code) (kept bool) (k Code)] (-> Code)
+  (let [operands (kids (mut c) (kid (mut c) id 1))
+        names (operand-names (mut c) operands)
+        call `(~(sym (qual-text (mut c) (kid (mut c) id 0))) ~(state (mut l)) ~@names
+                                                             ~@(listed (facts-of (mut c) (kid (mut c) id 2))))]
+    (operands-then (mut c) (mut l) operands names 0
+                   (if kept `(let [~name ~call] ~k) `(do ~call ~k)))))
+
+(defn answer [(c (mut Cx)) (l (mut Lo)) (id i64) (v Code)] (-> Code)
+  (if (.gives l)
+      `(return-from :rule ~v)
+      (fail (mut c) id "a rule here says where control goes: it gives no value")))
+
+(defn switching [(c (mut Cx)) (l (mut Lo)) (id i64) (k Code)] (-> Code)
+  (let [parts (kids (mut c) id)
+        n (len parts)
+        on (fresh (mut c) "on")
+        table (fresh (mut c) "table")
+        s (state (mut l))
+        (mut adds) (p/code-list-new)]
+    (for [i (range 1 (- n 1))]
+      (let [case (get parts i)
+            e (fresh (mut c) "each")]
+        (push! (mut adds)
+               `(for [~e ~(compile-expr (mut c) (kid (mut c) case 3))]
+                  ~(test-pattern (mut c) (kid (mut c) case 2) e
+                                 `(lowering/case! ~table ~(compile-expr (mut c) (kid (mut c) case 0))
+                                                  ~(block-code (mut c) (mut l) (kid (mut c) case 1))))))))
+    (value (mut c) (mut l) (get parts 0) on
+           `(let [~table (lowering/new-table)]
+              ~@(p/code-list-done adds)
+              (lowering/switch! ~s ~on ~table ~(block-code (mut c) (mut l) (get parts (- n 1))))
+              ~k))))
+
+;;; ---- blocks ------------------------------------------------------------------------
+
+;;; Steps IDS from I in turn. Where nothing is left K runs. LAST-OF: these end the rule, so
+;;; the last one's value is its own.
+(defn steps [(c (mut Cx)) (l (mut Lo)) (ids (ArrayList i64)) (i i64) (last-of bool) (k Code)] (-> Code)
+  (if (>= i (len ids))
+      k
+      (let [id (get ids i)
+            last (= (+ i 1) (len ids))
+            t (tag (mut c) id)]
+        (step (mut c) (mut l) id (and last (or last-of (goes? (mut c) id)))
+              (steps (mut c) (mut l) ids (+ i 1) last-of k)))))
+
+(defn part-kind? [(c (mut Cx)) (id i64) (t String)] (-> bool) (is? (mut c) id t))
+
+;;; What a rule's braces or an `each`'s hold, PARTS from FROM: the steps before its first
+;;; block, then its blocks in turn. ENDS: the last block's value is the rule's. What the
+;;; steps begin by naming, all the blocks see: they are made once those values are.
+(defn laid-out [(c (mut Cx)) (l (mut Lo)) (parts (ArrayList i64)) (from i64) (ends bool)] (-> Code)
+  (let [s (state (mut l))
+        depth (len (.blocks l))
+        a (meta/expansion-allocator)
+        (mut names) (ArrayList::new [i64] a)
+        (mut entry) (ArrayList::new [i64] a)
+        (mut stages) (ArrayList::new [i64] a)
+        (mut makes) (p/code-list-new)
+        (mut code) (p/code-list-new)
+        outer (.stop l)]
+    ;; The blocks, in the order they are written, then what they take.
+    (for [i (range from (len parts))]
+      (let [id (get parts i)]
+        (if (is? (mut c) id "stage")
+            (let [name (ident (mut c) (kid (mut c) id 0))
+                  family (kid (mut c) id 1)
+                  several (> (kid-count (mut c) family) 0)
+                  takes (> (kid-count (mut c) (kid (mut c) id 2)) 0)
+                  made (sym "made--blocks")]
+              (when (and several takes) (fail (mut c) id "one of several blocks takes no value"))
+              (push! (mut stages) id)
+              (push! (mut (.blocks l)) (Named :name name :code (block-sym name) :family several :takes takes))
+              (push! (mut makes) (block-sym name))
+              (push! (mut makes)
+                     (if several
+                         `(let [~made (lowering/no-blocks)]
+                            (for [_ ~(source-code (mut c) (kid (mut c) family 2))] (lowering/one-more! ~made (lowering/block! ~s)))
+                            ~made)
+                         `(lowering/block! ~s))))
+            (do (when (> (len stages) 0) (fail (mut c) id "a step after the blocks is of none of them"))
+                (if (and (is? (mut c) id "slet") (= (len entry) 0)) (push! (mut names) id) (push! (mut entry) id))
+                0))))
+    (for [id stages]
+      (let [takes (kid (mut c) id 2)]
+        (when (> (kid-count (mut c) takes) 0)
+          (let [typed (kid (mut c) takes 1)]
+            (push! (mut makes) (value-sym (ident (mut c) (kid (mut c) id 0))))
+            (push! (mut makes)
+                   (if (> (kid-count (mut c) typed) 0)
+                       `(lowering/carrier! ~s true ~(compile-expr (mut c) (kid (mut c) typed 0)))
+                       `(lowering/carrier! ~s ~(.wanted l) (.ty ~(sym (.node l))))))
+            0))))
+    ;; The steps before the first block, in the block control is in.
+    (let [here (label (mut c) "entry")]
+      (if (and ends (= (len stages) 0))
+          (push! (mut code) (steps (mut c) (mut l) entry 0 true `0))
+          (let [near (len (.blocks l))]
+            (following! (mut c) (mut l) stages 0)
+            (set! (.stop l) `(return-from ~here 0))
+            (push! (mut code) `(block ~here ~(steps (mut c) (mut l) entry 0 false `0) 0))
+            (push! (mut code) `(lowering/ended! ~s))
+            (set! (.len (.blocks l)) near)
+            0))
+      (for [i (range 0 (len stages))]
+        (push! (mut code) (stage (mut c) (mut l) stages i (and ends (= (+ i 1) (len stages))) outer)))
+      (set! (.stop l) outer))
+    (set! (.len (.blocks l)) depth)
+    (steps (mut c) (mut l) names 0 false `(let [~@(p/code-list-done makes)] ~@(p/code-list-done code) 0))))
+
+;;; The block that is `next` for what is laid out before STAGES from I: that stage's, or a
+;;; family's first, or, where it has none, the one after it. None: `next` stays the one
+;;; after what holds these.
+(defn next-block [(c (mut Cx)) (l (mut Lo)) (stages (ArrayList i64)) (i i64)] (-> (Option Code))
+  (if (>= i (len stages))
+      (block :found
+        (let [(mut j) (- (len (.blocks l)) 1)]
+          (while (>= j 0)
+            (when (= (.name (get (.blocks l) j)) "next") (return-from :found (Some (.code (get (.blocks l) j)))))
+            (set! j (- j 1)))
+          (None)))
+      (let [id (get stages i)
+            b (block-sym (ident (mut c) (kid (mut c) id 0)))]
+        (if (= (kid-count (mut c) (kid (mut c) id 1)) 0)
+            (Some b)
+            (match (next-block (mut c) (mut l) stages (+ i 1))
+              (Some [after] (Some `(if (> (len ~b) 0) (get ~b 0) ~after)))
+              (None [] (fail (mut c) id "no block is laid out after these")))))))
+
+(defn following! [(c (mut Cx)) (l (mut Lo)) (stages (ArrayList i64)) (i i64)] (-> void)
+  (match (next-block (mut c) (mut l) stages i)
+    (Some [b] (do (push! (mut (.blocks l)) (Named :name "next" :code b :family false :takes false)) (do)))
+    (None [] (do))))
+
+;;; Block I of STAGES. FINAL: its value is the rule's.
+(defn stage [(c (mut Cx)) (l (mut Lo)) (stages (ArrayList i64)) (i i64) (final bool) (outer Code)] (-> Code)
+  (let [s (state (mut l))
+        id (get stages i)
+        parts (kids (mut c) id)
+        name (ident (mut c) (get parts 0))
+        family (get parts 1)
+        several (> (kid-count (mut c) family) 0)
+        takes (get parts 2)
+        here (label (mut c) "stage")
+        depth (len (.blocks l))
+        k (fresh (mut c) "which")
+        e (fresh (mut c) "each")
+        (mut body) (ArrayList::new [i64] (meta/expansion-allocator))]
+    (when (and several final) (fail (mut c) id "a rule's last block is one block"))
+    (for [j (range 3 (len parts))] (push! (mut body) (get parts j)))
+    (following! (mut c) (mut l) stages (+ i 1))
+    (when several
+      (let [after (match (next-block (mut c) (mut l) stages (+ i 1)) (Some [x] x) (None [] (fail (mut c) id "no block is laid out after these")))
+            b (block-sym name)]
+        (push! (mut (.blocks l))
+               (Named :name "next" :code `(if (< (+ ~k 1) (len ~b)) (get ~b (+ ~k 1)) ~after) :family false :takes false))
+        0))
+    (set! (.stop l) (if final outer `(return-from ~here 0)))
+    (let [inside (steps (mut c) (mut l) body 0 final `0)]
+      (set! (.len (.blocks l)) depth)
+      (originate (mut c) id
+        (cond several
+                `(let [(mut ~k) 0]
+                   (for [~e ~(source-code (mut c) (kid (mut c) family 2))]
+                     (lowering/begin! ~s (get ~(block-sym name) ~k))
+                     (block ~here (let [~(ident-sym (mut c) (kid (mut c) family 1)) ~e] ~inside) 0)
+                     (lowering/ended! ~s)
+                     (set! ~k (+ ~k 1))))
+              (= (kid-count (mut c) takes) 0)
+                `(do (lowering/begin! ~s ~(block-sym name)) (block ~here ~inside 0) ~(if final `0 `(lowering/ended! ~s)))
+              :else
+                `(do (lowering/begin! ~s ~(block-sym name))
+                     (block ~here
+                       (let [~(ident-sym (mut c) (kid (mut c) takes 0)) (lowering/carried ~s ~(value-sym name))] ~inside)
+                       0)
+                     ~(if final `0 `(lowering/ended! ~s))))))))
+
+;;; each P in XS { ... }: its blocks laid out for each, `next` the one after them.
+(defn group [(c (mut Cx)) (l (mut Lo)) (id i64)] (-> Code)
+  (let [parts (kids (mut c) id)
+        e (fresh (mut c) "each")
+        s (state (mut l))
+        depth (len (.blocks l))
+        after (fresh (mut c) "after")
+        here (label (mut c) "group")
+        saved (.stop l)]
+    (push! (mut (.blocks l)) (Named :name "next" :code after :family false :takes false))
+    (set! (.stop l) `(return-from ~here 0))
+    (let [inside (laid-out (mut c) (mut l) parts 2 false)]
+      (set! (.len (.blocks l)) depth)
+      (set! (.stop l) saved)
+      `(for [~e ~(source-code (mut c) (get parts 1))]
+         ~(test-pattern (mut c) (get parts 0) e
+            `(let [~after (lowering/block! ~s)]
+               (block ~here ~inside 0)
+               (lowering/begin! ~s ~after)))))))
+
+;;; ---- rules -------------------------------------------------------------------------
+
+(defn rule-name [(c (mut Cx)) (l (mut Lo)) (id i64)] (-> Code)
+  (sym (p/code-str (.name l) "--" (token-text (mut c) (kid (mut c) id 0)))))
+
+(defn matching [(c (mut Cx)) (l (mut Lo)) (id i64) (k Code)] (-> Code)
+  (let [(mut out) (p/code-list-new)]
+    (for [pat (kids (mut c) (kid (mut c) id 1))]
+      (push! (mut out) (test-pattern (mut c) pat (sym "lowering-subject") k)))
+    `(do ~@(p/code-list-done out) 0)))
+
+(defn compile-rule [(c (mut Cx)) (l (mut Lo)) (id i64)] (-> Code)
+  (let [if-so (kid (mut c) id 2)
+        body (kid (mut c) id 3)
+        outcome (if (.gives l) (nothing) `0)]
+    (set! (.stop l) `(return-from :rule ~outcome))
+    (set! (.len (.blocks l)) 0)
+    (for [i (range 0 (len (.param-names l)))]
+      (when (block-param? (mut c) (mut l) i)
+        (push! (mut (.blocks l)) (Named :name (get (.param-names l) i) :code (block-sym (get (.param-names l) i)) :family false :takes false))
+        0))
+    (let [inside (laid-out (mut c) (mut l) (kids (mut c) body) 0 true)
+          ;; A rule that says where control goes answers 0 once it has.
+          done (if (.gives l) `(do ~inside (return-from :rule (lowering/gone! ~(state (mut l)))))
+                   `(do ~inside (lowering/ended! ~(state (mut l))) (return-from :rule (cast u32 0))))
+          held (if (= (kid-count (mut c) if-so) 0) done (premises (mut c) (kids (mut c) (kid (mut c) if-so 0)) 0 done))]
+      (originate (mut c) id
+        `(defn ~(rule-name (mut c) (mut l) id) [~@(formals (mut c) (mut l))] (-> u32)
+           (block :rule
+             (let [~(sym "lowering-subject") ~(compile-expr (mut c) (.by l))]
+               ~(matching (mut c) (mut l) id held)
+               (lowering/pass))))))))
+
+;;; Whether parameter I is a block the rules can go to, of type Block.
+(defn block-param? [(c (mut Cx)) (l (mut Lo)) (i i64)] (-> bool)
+  (let [t (get (.param-types l) i)]
+    (and (is? (mut c) t "tname") (= (qual-text (mut c) (kid (mut c) t 0)) "Block"))))
+
+(defn compile-lowering [(c (mut Cx)) (id i64)] (-> Code)
+  (let [parts (kids (mut c) id)
+        a (meta/expansion-allocator)
+        (mut names) (ArrayList::new [String] a)
+        (mut types) (ArrayList::new [i64] a)]
+    (for [prm (kids (mut c) (get parts 1))]
+      (push! (mut names) (ident (mut c) (kid (mut c) prm 0)))
+      (push! (mut types) (kid (mut c) prm 1)))
+    (when (= (len names) 0) (fail (mut c) id "a lowering's first parameter is the state it lowers into"))
+    (let [(mut wanted) `true
+          (mut out) (p/code-list-new)
+          (mut tries) (p/code-list-new)]
+      (for [n names] (when (= n "wanted") (set! wanted (sym n))))
+      (let [(mut l) (Lo :name (ident (mut c) (get parts 0)) :param-names names :param-types types :state (get names 0)
+                        :node (ident (mut c) (get parts 2)) :node-type (get parts 3) :by (get parts 4)
+                        :gives (is? (mut c) (get parts 5) "gives") :wanted wanted
+                        :blocks (ArrayList::new [Named] a) :stop `0)]
+        (for [i (range 6 (len parts))]
+          (let [r (get parts i)
+                made (fresh (mut c) "made")]
+            (push! (mut out) (compile-rule (mut c) (mut l) r))
+            (push! (mut tries)
+                   (originate (mut c) r
+                     (matching (mut c) (mut l) r
+                       (if (= (kid-count (mut c) (kid (mut c) r 2)) 0)
+                           `(return-from :lowering (~(rule-name (mut c) (mut l) r) ~@(actuals (mut c) (mut l))))
+                           `(let [~made (~(rule-name (mut c) (mut l) r) ~@(actuals (mut c) (mut l)))]
+                              (when (!= ~made (lowering/pass)) (return-from :lowering ~made)))))))))
+        `(do ~@(p/code-list-done out)
+             (defn ~(sym (.name l)) [~@(formals (mut c) (mut l))] (-> u32)
+               (block :lowering
+                 (let [~(sym "lowering-subject") ~(compile-expr (mut c) (.by l))]
+                   ~@(p/code-list-done tries)
+                   (panic "lowering {}: no rule matches this form" ~(.name l))))))))))
+
+(defn read-lower [(context Code)] (-> Code)
+  (let [input (reader/context context)
+        tree (reader/parse input (grammar/grammar (meta/expansion-allocator)))
+        (mut c) (new-cx input tree)
+        (mut forms) (p/code-list-new)]
+    (set! (.pure c) true)
+    (prelude-imports (mut forms))
+    (push! (mut forms) `(import "lower.rt" :as lowering))
+    (push! (mut forms) `(import "native.cir-ops" :as lowering-ops))
+    (for [item (kids (mut c) 0)]
+      (let [t (tag (mut c) item)]
+        (push! (mut forms)
+               (originate (mut c) item
+                 (cond (= t "use") (compile-use (mut c) item)
+                       (= t "lowering") (compile-lowering (mut c) item)
+                       :else (compile-type-item (mut c) item))))))
+    (place-forms (mut c) (p/code-list-done forms))))
