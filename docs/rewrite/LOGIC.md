@@ -43,8 +43,10 @@ Premises are a relation's: `x in xs`, `i in 0..n`, `Some(d) = f(x)`, `y = E`, a 
 - `x in [a, b]` tests each in turn and makes no list. A list made only to be gone through
   once is better a premise.
 
-## Where it goes
+## What it is for
 
-What `NAME.loom`'s questions come to is in `NAME-values.logic`, module
-`rewrite.NAME-values`, which `Coil.toml` lists under `[modules]`. Prefer the form that
-says the rule; a function carried over statement by statement is not worth moving.
+Rules: what is so of a program, a type, a command line. Code that says how to go about
+something is not made declarative by being written here function by function. If a module
+is a walk, a search with a memory, or the building of something, it wants a language whose
+engine owns the order and the keeping (`.dataflow`, `.judge`, `.lower`), and only what
+those rules ask about belongs in Logic.
