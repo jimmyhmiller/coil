@@ -77,5 +77,42 @@ if [ $# -eq 0 ]; then
     else echo "FAIL llvm/arguments: $(grep '^_arguments.seen prologue' "$work/llvm.rows")"; fail=$((fail+1)); fi
   fi
 fi
+# A Loom program's code is at the text it was written as: every place the line
+# table has in the file is the start of a word or a form, on no blank line and in
+# no comment, and each statement of a function has one (coil.langkit.reader:
+# finish).
+if [ $# -eq 0 ]; then
+  loom=$here/compiler-tests/loom-maps
+  if ! (cd "$loom" && COIL_STDLIB="$here/src/stdlib" CAP_MB=6144 "$cap" "$rewrite" build -g -o "$work/loom" --quiet) > "$work/loom.log" 2>&1; then
+    echo "FAIL loom places: $(head -1 "$work/loom.log")"; fail=$((fail+1))
+  else
+    rows "$work/loom" > "$work/loom.rows"
+    if python3 -I - "$work/loom.rows" "$loom/maps.loom" "$loom/lists.loom" <<'PY'
+import os, re, sys
+bad = []
+rows = open(sys.argv[1]).read().split('\n')
+for path in sys.argv[2:]:
+    name = os.path.basename(path)
+    text = open(path).read().split('\n')
+    places = set()
+    for row in rows:
+        m = re.search(r' (\S+) (\d+) (\d+)$', row)
+        if m and os.path.basename(m.group(1)) == name: places.add((int(m.group(2)), int(m.group(3))))
+    if not places: bad.append('%s: no places' % name)
+    for line, column in sorted(places):
+        written = text[line - 1] if 0 < line <= len(text) else ''
+        rest = written[column - 1:] if column > 0 else ''
+        if not rest or rest[0].isspace() or written.lstrip().startswith('//') or (column > 1 and rest[0].isalnum() and written[column - 2].isalnum()):
+            bad.append('%s:%d:%d is no text of its own' % (name, line, column))
+    lines = {line for line, _ in places}
+    for n, written in enumerate(text, 1):
+        if re.match(r'\s+(let|if|for|match|[a-z_:.]+\() ?.*[;}]$', written) and n not in lines:
+            bad.append('%s: nothing is at line %d: %s' % (name, n, written.strip()))
+for b in bad: print('    ' + b)
+sys.exit(1 if bad else 0)
+PY
+    then echo "ok   loom places"; pass=$((pass+1)); else echo "FAIL loom places"; fail=$((fail+1)); fi
+  fi
+fi
 echo "debuginfo: $pass passed, $fail failed"
 [ $fail -eq 0 ]

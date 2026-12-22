@@ -186,6 +186,29 @@ case "$rc|$out" in
   "1|"*"expected number"*"screen.defs:3:10"*) ok "a langkit grammar's mistake is said in the file it reads" ;;
   *) bad "a langkit grammar's mistake is said in the file it reads" "exit $rc: $out" ;;
 esac
+# What a reader's template writes, a literal too, is where the form around it is
+# placed: never at its own offset in the reader's file. The constant's value
+# becomes a sum of a text the template writes.
+cp -R $R/langkit_project "$WORK/own_literal"
+python3 - "$WORK/own_literal/src/defs.coil" <<'PY'
+import sys
+path = sys.argv[1]
+source = open(path).read()
+at = source.index('~(get (p/code-read')
+end = at + 1
+depth = 0
+while True:
+    depth += {'(': 1, ')': -1}.get(source[end], 0)
+    end += 1
+    if depth == 0: break
+open(path, 'w').write(source[:at] + '(p/iadd "text" ' + source[at:end] + ')' + source[end:])
+PY
+line=$(grep -n '^width' "$WORK/own_literal/src/screen.defs" | cut -d: -f1)
+out=$(cd "$WORK/own_literal" && "$COIL" check 2>&1); rc=$?
+case "$rc|$out" in
+  "1|"*"screen.defs:$line:1"*) ok "a reader's own literal is where the form it placed is" ;;
+  *) bad "a reader's own literal is where the form it placed is" "exit $rc, want $line:1: $out" ;;
+esac
 out=$(cd $R/langkit_project && "$COIL" lint 2>&1); rc=$?
 case "$rc|$out" in
   *warning*) bad "lint holds no author to the code a reader generated" "exit $rc: $out" ;;

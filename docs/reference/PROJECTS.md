@@ -580,10 +580,14 @@ Space = ([ \t\r\n] | "#" [^\n]*)*;
               (for [def (peg/children tree 0 alc)]
                 (let [parts (peg/children tree def alc)
                       name (peg/text tree (get parts 0) text)
-                      number (peg/text tree (get parts 1) text)]
+                      number (peg/text tree (get parts 1) text)
+                      span (.span (get (.nodes tree) def))]
+                  ;; At the text it is made from, where what is said of it points.
                   (p/code-list-push! (mut forms)
-                                     `(const ~(p/datum->syntax (.context input) name)
-                                             ~(get (p/code-read number `(reader-config)) 1)))))
+                                     (p/code-at `(const ~(p/datum->syntax (.context input) name)
+                                                        ~(get (p/code-read number `(reader-config)) 1))
+                                                (.lo span)
+                                                (.hi span)))))
               (readers/read-all input `(do ~@(p/code-list-done forms)))))))))
 ```
 
@@ -601,6 +605,13 @@ said where it stops, as the grammar's labels name what was expected:
   0 is the whole file), `peg/text TREE ID TEXT` is the text a node spans, and
   `(.tag (get (.nodes TREE) ID))` is its tag. `coil.langkit.reader` has helpers for
   located failures and decimal literals.
+- `(primitive/code-at FORM LO HI)` is FORM at bytes LO..HI of the file, and what
+  its template writes is there with it. A compiler of a larger language marks code
+  as it makes it, with `reader/originate INPUT TREE ID CODE`, from a capture, and
+  its last step, `reader/finish INPUT FORMS`, puts each part of the code at the
+  innermost mark around it: an error, a debugger and a profile then name the text
+  it came from. A form placed nowhere is where the form around it is, or else at
+  the start of the file.
 - What a reader generates is its own, not the author's: lint checks the code
   written in the program's files, and none that a reader made.
 
