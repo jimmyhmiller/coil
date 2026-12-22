@@ -1,7 +1,7 @@
 # Memory-safe Loom
 
-Status, 2026-12-22: stages 1 and 2 are built, most of 6 and 9, and of 8 what a
-one-shot compile needs (see "What is built").
+Status, 2026-12-22: stages 1 and 2 are built, most of 6 and 9, of 8 what a
+one-shot compile needs, and of 3 `Type` (see "What is built").
 The rest is proposed, and its syntax is a sketch.
 
 ## The promise
@@ -183,6 +183,42 @@ the front end cannot name any of it: that is a type error, not a dangling pointe
 
 A program of generated modules, WebAssembly, `build-unit`, `--emit-state`, `check` and a
 session keep their compiler, as before.
+
+**Values** (R2, R3; stage 3 for `Type` and `ConstValue`):
+
+```
+linked record StructDef { ... }
+value data Type { TInt(bits: i64, signed: bool), TStruct(def: link StructDef, args: Seq[Type]), ... }
+
+let args = List[Type]();
+args.push(TInt(64, true));
+TStruct(def, freeze(args))
+```
+
+- A `value data`'s fields are lasting (`rt.coil`: `Lasting`): numbers, `Text`, `Syntax`,
+  values, and a `Seq` or an `Option` of those. A list, a map, a record or a `Ptr` is not.
+  Each field is checked where it is written, by a bound Coil checks, and a `Ptr` by the
+  reader (Coil lets a pointer to a type meet the bounds the type meets).
+- `link T` is a field that refers to a record declared `linked` (`Linked`) and does not own
+  it: what a value says of a declaration. It is a pointer, copied out of a region as the
+  record is. Nothing but a value's field is a link.
+- R3: a data type's fields are only matched, so nothing assigns one. `Seq[T]` has no
+  push, no set-at and no storage to lend; `freeze(xs)` makes one of a list's elements
+  as they are then, in a body of its own, so what is done to the list after is the
+  list's.
+- `subst` gives back what it does not change, so two types may share a part.
+
+What is not a value yet: `StructDef`, `SumDef` and `TraitDef` are linked records that
+still change (they are resolved when first asked for); stage 4 makes them entities.
+`Func`'s and `Bound`'s lists of types are `Seq`s too; `Expr` is next.
+
+Cost (Linux x86-64, the native self-build, `emit-obj --backend native --meta-opt=3`,
+medians of three runs after one that warms): 303.09 G instructions against 300.11 G
+for ae0b1a4ae (+1.0%), peak 2.338 GB against 2.334. `freeze` copies, which is most of
+it. Freezing in place, with a mark on the list that stops what writes to it after,
+was +0.9% and +1.1% of memory (8 bytes more in every list); taking the list's
+elements and leaving it empty needs each list frozen once, where it is made, which
+about 40 places are not yet.
 
 **What `unsafe` is left for**: LLVM's C interface, the host's C functions, memory that
 compile-time code asks for, loaded code and its slots, handles a host holds
@@ -373,7 +409,7 @@ Each lands alone and leaves the compiler working.
 | **0. Prove it** | In a worktree: `bounds` as a fact of `Func` | the self-build's instructions are within 1% |
 | **1. Draw the line** (built) | `unsafe { }`, R1 and R14. Wrap what is there. A count per file that may only fall | the first program above is refused; no raw operation is outside `unsafe` |
 | **2. States** (built; R7 is not checked) | R5, and R6 and R7 as run-time errors | the four hand-written lists are gone |
-| **3. Values** | R2, R3, `Seq`: `Type`, then `Expr` | both are values |
+| **3. Values** (built for `Type`) | R2, R3, `Seq`: `Type`, then `Expr` | both are values |
 | **4. Entities** (built for what a draft had to undo) | R4 and facts: traits and impls, then structs and sums, then functions | refusing a draft only drops layers; the undo logs are gone |
 | **5. Giving back** | The Redex model whole, then the search over retired entities | it agrees with today's trial over the JIT suite, run side by side; then the old one goes |
 | **6. Owners** (R6 and R8 to R11 built; R7 is not) | R6 and R7 made static. Regions and owners replace frees | all three programs are refused (they are); no `.loom` file frees by hand but in `Ends` (left: loaded code, a lowered unit's CIR, what compile-time code asks for, threads, a session's image) |
