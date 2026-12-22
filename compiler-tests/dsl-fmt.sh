@@ -2,11 +2,19 @@
 # The compiler's sources in its own languages (src/ and dsls/: .loom, .logic,
 # .judge, .dataflow, .pretty, .prims, .lanes, .object, .dwarf) are laid out
 # as their .format files say: dsl-fmt --check names every file that is not.
-# With --write, lays them out.
+# With --write, lays them out. The formatter is $DSL_FMT, else built here from
+# these sources by $REWRITE: one built before kept to the rules of its day.
 # Usage: compiler-tests/dsl-fmt.sh [--write]
 here=$(cd "$(dirname "$0")/.." && pwd)
-fmt="${DSL_FMT:-$here/src/compiler/build/debug/dsl-fmt}"
 cap="$here/compiler-tests/capped.sh"
+fmt="${DSL_FMT:-}"
+if [ -z "$fmt" ]; then
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  fmt=$work/dsl-fmt
+  (cd "$here/src/compiler" && COIL_STDLIB="$here/src/stdlib" CAP_SECONDS=600 "$cap" "${REWRITE:-$here/src/compiler/build/debug/rewrite}" \
+    build dsls/dslfmt-entry.coil --release -o "$fmt" --quiet) || { echo "dsl-fmt: the formatter does not build"; exit 1; }
+fi
 mode=--check
 [ "$1" = --write ] && mode=--write
 files=()
