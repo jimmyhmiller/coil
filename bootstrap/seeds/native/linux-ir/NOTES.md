@@ -48,15 +48,14 @@ one: an IR written by LLVM 22 carries `nocreateundeforpoison` on intrinsic
 declarations, which LLVM 21 rejects as an "unterminated attribute group", and that is
 exactly how the Linux CI job's IR fallback broke after the seeds went stale.
 
-Current artifact: emitted at commit `96351f99e` (2026-12-14) by a compiler built
+Current artifact: emitted at commit `a457187f8` (2026-12-21) by a compiler built
 from that commit and linked against LLVM 21.1.8 (Homebrew `llvm@21` on macOS
 arm64); parsed by LLVM 21 `llvm-as` and compiled by LLVM 21 clang for
 x86_64-unknown-linux-gnu. It is the stage0 the Linux ELF seeds were refreshed from
 (`scripts/compiler/build-linux-ir-stage0.sh`, then `STAGE0=…
-scripts/compiler/refresh-seed.sh` on the x86_64 host): from c1632afa5 a reader is
-a value whose type implements coil.readers' Reader, named in `[readers]` by its
-definition (`".ext" = "MODULE/reader"`), which no earlier compiler reads, and the
-compiler's own languages name theirs that way once the seeds do.
+scripts/compiler/refresh-seed.sh` on the x86_64 host): from 2e218be29 the
+compiler's own languages place what they make with `primitive/code-at`, which the
+seeds before it do not implement.
 
 ## Rebuilding a stage0 from this IR
 
