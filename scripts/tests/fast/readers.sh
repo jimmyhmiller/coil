@@ -19,6 +19,8 @@
 #   * text a reader generates is located where its line directives say;
 #   * readers that do not reflect on their program release its compilation, one
 #     that does keeps it, and a precompiled reader may not reflect;
+#   * Loom, the compiler's own language, refuses a raw operation outside
+#     unsafe { }, and what would outlive its region;
 #   * a precompiled reader's artifact is reused, invalidated and checked
 #     (scripts/tests/provider-artifacts.py).
 #
@@ -782,6 +784,50 @@ mkdir -p "$WORK/lone/data"; cp $R/using_project/src/data/screen.defs "$WORK/lone
 sed 's/chosen\.defs/defs/' $R/using_project/src/defs.coil > "$WORK/lone/defs.coil"
 printf '(module lone)\n(import "data.screen.defs" :using defs/Defs :as screen)\n(defn main [] (-> i64) (println "{}" (+ screen/height 0)) 0)\n' > "$WORK/lone/lone.coil"
 expect "using: a program with no Coil.toml" 0 "24" "$COIL" run "$WORK/lone/lone.coil"
+
+# ---- what Loom refuses outside unsafe -------------------------------------------
+# tests/readers/loom/refused.txt: each case a program and what its refusal says,
+# all of it; the last is allowed, and runs.
+LOOM=$WORK/loom
+mkdir -p "$LOOM"
+cat > "$LOOM/Coil.toml" <<EOF
+[package]
+name = "refused"
+entry = "main.coil"
+source-roots = [".", "$PWD/src/compiler/dsls"]
+exclude = ["$PWD/src/compiler/dsls/*.syntax"]
+[readers]
+".loom" = "loom.reader/reader"
+".syntax" = "coil.langkit.syntax/reader"
+[modules]
+"refused.x" = "x.loom"
+"refused.c" = "c.loom"
+EOF
+echo 'extern fn calloc(count: i64, size: i64) -> Ptr[i8];' > "$LOOM/c.loom"
+printf '(module refused.main)\n(import "refused.x" :as x)\n(defn main [] (-> i64) (x/main))\n' > "$LOOM/main.coil"
+loom_run() { (cd "$LOOM" && "$@"); }
+loom_case() {
+  [ -n "$name" ] || return 0
+  if [ "${needle#exit }" != "$needle" ]; then expect "loom: $name" "${needle#exit }" "" loom_run "$COIL" run; return; fi
+  local out rc want
+  out=$(loom_run "$COIL" check 2>&1); rc=$?
+  [ "$rc" = 1 ] || { bad "loom: $name" "exit $rc, want 1: $out"; return; }
+  while [ -n "$needle" ]; do
+    want=${needle%% | *}
+    case "$out" in *"$want"*) ;; *) bad "loom: $name" "output lacks [$want]: $out"; return ;; esac
+    [ "$want" = "$needle" ] && break
+    needle=${needle#* | }
+  done
+  ok "loom: $name"
+}
+name=
+while IFS= read -r line; do
+  case "$line" in
+    "== "*) loom_case; name=${line#== }; needle=${name##* :: }; name=${name%% :: *}; : > "$LOOM/x.loom" ;;
+    *) printf '%s\n' "$line" >> "$LOOM/x.loom" ;;
+  esac
+done < tests/readers/loom/refused.txt
+loom_case
 
 # ---- a precompiled reader ---------------------------------------------------------
 if out=$(python3 scripts/tests/provider-artifacts.py "$COIL" 2>&1); then

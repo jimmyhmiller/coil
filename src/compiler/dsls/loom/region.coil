@@ -29,6 +29,7 @@
 (import "loom.traits" :use [Kept evacuator Laid layout Headed cell-evacuator fields-evacuator Refers refers!] :reexport)
 (import "coil.string" :as str)
 
+(extern loom.region.munmap :as "munmap" :cc (cc/NativeCc::C) [(ptr u8) i64] (-> i32))
 (extern loom.region.mmap :as "mmap" :cc (cc/NativeCc::C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
 (extern loom.region.madvise :as "madvise" :cc (cc/NativeCc::C) [(ptr u8) i64 i32] (-> i32))
 (extern loom.region.mprotect :as "mprotect" :cc (cc/NativeCc::C) [(ptr u8) i64 i32] (-> i32))
@@ -102,12 +103,49 @@
 (defn chunk-bytes [] (-> i64) 1048576)
 (defn chunk-count [] (-> i64) 65536)
 
+;;; ---- storage given back ----------------------------------------------------------
+;;; What a list or a table outgrew, in memory that is let go of only as a whole
+;;; and is there for long (a home; loom.rt: SyntaxStorage): given to the next that
+;;; asks for as much. Sizes are in classes, four to each doubling, each with a
+;;; chain of blocks through their first words.
+(defstruct Bins [(heads (array i64 256))])
+
+(defn bin-of [(bytes i64)] (-> i64)
+  (let [b (- (if (< bytes 16) 16 bytes) 1)
+        k (- 63 (primitive/clz b))]
+    (+ (* 4 k) (& (>> b (- k 2)) 3))))
+;;; The most that is asked for of BIN, which each block in it has.
+(defn bin-bytes [(bin i64)] (-> i64) (<< (+ 5 (& bin 3)) (- (/ bin 4) 2)))
+;;; A block of BIN given back, or 0.
+(defn bin-take! [(bins (ptr Bins)) (bin i64)] (-> i64)
+  (let [head (primitive/index (field bins heads) bin) at (load head)]
+    (when (!= at 0) (store! head (ld at)))
+    at))
+(defn bin-give! [(bins (ptr Bins)) (at i64) (bytes i64) (tag i64)] (-> void)
+  (when (>= bytes 16)
+    ;; A table doubles, and what it outgrew may be the only one of its size: the
+    ;; pages of a large one are the system's until it is taken again, but for the
+    ;; first, which has the chain. TAG is what they are mapped as.
+    (let [lo (& (+ at 8 16383) -16384) hi (& (+ at bytes) -16384)]
+      (when (>= (- hi lo) 65536) (blocks/return-pages! lo (- hi lo) tag)))
+    ;; the last bin all of whose askers it is enough for
+    (let [near (bin-of bytes)
+          head (primitive/index (field bins heads) (if (<= (bin-bytes near) bytes) near (- near 1)))]
+      (st! at (load head))
+      (store! head at)))
+  (do))
+
 (defstruct Region
   [(lock i64)
    (depth i64)
    ;; while above 0, values are made in the process, as outside any region
    ;; (suspend!): work whose values outlive every region, a module's loading
    (suspended i64)
+   ;; what is made in it, or in a region within it, to outlive every region is
+   ;; made in it, not in the process (home!)
+   (home bool)
+   ;; what was given back in a home, else null
+   (bins (ptr Bins))
    (parent (ptr Region))
    (chunks (ArrayList i64))
    (next i64)
@@ -178,6 +216,23 @@
     (if (or (= base 0) (or (< address base) (>= address (+ base (* (chunk-count) (chunk-bytes))))))
         (primitive/cast (ptr Region) 0)
         (primitive/cast (ptr Region) (ld (+ (.table (load s)) (* (>> (- address base) (chunk-shift)) 8)))))))
+
+;;; Whether ADDRESS is in the range regions are in, given back or not.
+(defn regions-address? [(address i64)] (-> bool)
+  (let [base (.base (load (space)))]
+    (and (!= base 0) (and (>= address base) (< address (+ base (* (chunk-count) (chunk-bytes))))))))
+
+;;; For a bit of each eight bytes regions may have (loom.rt: syntax-placed!): where
+;;; the first is, how much that takes, and pages of zeros for it.
+(defn regions-base [] (-> i64) (.base (load (space-ready))))
+(defn seen-bytes [] (-> i64) (/ (* (chunk-count) (chunk-bytes)) 64))
+(defn map-pages! [(bytes i64)] (-> i64)
+  (let [at (primitive/cast i64 (loom.region.mmap (primitive/cast (ptr u8) 0) bytes 3 (os/os-pick 0x4022 0x1002 0) (memory-tag (blocks/words-tag)) 0))]
+    (when (= at -1) (panic "regions: the system refused {} bytes" bytes))
+    at))
+(defn unmap-pages! [(at i64) (bytes i64)] (-> void)
+  (loom.region.munmap (primitive/cast (ptr u8) at) bytes)
+  (do))
 
 (defn depth-of [(address i64)] (-> i64)
   (let [r (region-of address)]
@@ -290,12 +345,40 @@
     (primitive/cast (ptr Region) (if (= k 0) 0 (getspecific (- k 1))))))
 
 ;;; The region for new values. A suspended region is still current for
-;;; tracking stores, but allocations go to the process beneath it.
+;;; tracking stores, but allocations go to the process beneath it, or to the
+;;; home it is in.
 (defn allocating-region [] (-> (ptr Region))
   (let [r (current)]
     (if (and (!= (primitive/cast i64 r) 0) (!= (.suspended (load r)) 0))
-        (primitive/cast (ptr Region) 0)
+        (home-of r)
         r)))
+
+;;; The region just begun is a home: a piece of work's, that keeps all it makes
+;;; to itself and hands on only what is copied out as it ends. What in it says it
+;;; makes values in the process (suspend!) makes them there.
+(defn home! [] (-> void)
+  (let [r (current)]
+    (when (= (primitive/cast i64 r) 0) (panic "regions: no region is open to be a home"))
+    (store! (field r home) true)
+    ;; Told to find what outlives its region (LOOM_REGION_DEBUG), nothing is used again.
+    (when (not (.debug (load (space))))
+      (let [bins (allocate-in r (primitive/sizeof Bins) 8)]
+        (loom.region.memset (primitive/cast (ptr u8) bins) (primitive/cast i32 0) (primitive/sizeof Bins))
+        (store! (field r bins) (primitive/cast (ptr Bins) bins)))))
+  (do))
+;;; The innermost home R is or is in, or null: the process.
+(defn home-of [(r (ptr Region))] (-> (ptr Region))
+  (let [(mut at) r]
+    (while (and (!= (primitive/cast i64 at) 0) (not (.home (load at)))) (set! at (.parent (load at))))
+    at))
+
+;;; Where a table's answer is kept (loom.rt: hold): in the home the thread is in,
+;;; whose tables are forgotten before it ends, else malloc's.
+(defn held-storage [(bytes i64)] (-> i64)
+  (let [h (home-of (current))]
+    (if (= (primitive/cast i64 h) 0)
+        (primitive/cast i64 (alloc/malloc bytes))
+        (allocate-in h bytes 8))))
 
 (defn making? [] (-> bool) (!= (primitive/cast i64 (allocating-region)) 0))
 
@@ -305,8 +388,8 @@
   (let [r (current)]
     (and (!= (primitive/cast i64 r) 0) (> (.suspended (load r)) 0))))
 
-;;; Values made in the process from now until resume!, whatever regions are
-;;; open: for work whose values outlive them all, made where they are kept
+;;; Values made in the process, or in the home the thread is in, from now
+;;; until resume!, whatever regions are open: for work whose values outlive them all, made where they are kept
 ;;; rather than copied out. The innermost region's address, or 0 outside any.
 (defn suspend! [] (-> i64)
   (let [r (current)]
@@ -356,18 +439,37 @@
           (store! (field r end) (+ start (* n (chunk-bytes))))
           start))))
 
+;;; Storage of BYTES in R for a list or a table, which gives it back when it has
+;;; outgrown it: in a home, what another gave back.
+(defn storage-in [(r (ptr Region)) (bytes i64) (align i64)] (-> i64)
+  (if (or (= (primitive/cast i64 (.bins (load r))) 0) (> align 8))
+      (allocate-in r bytes align)
+      (let [bin (bin-of bytes)]
+        (lock! (field r lock))
+        (let [again (bin-take! (.bins (load r)) bin)
+              out (if (= again 0) (allocate-in-locked r bytes align) again)]
+          (unlock! (field r lock))
+          out))))
+(defn storage-back! [(r (ptr Region)) (at i64) (bytes i64) (align i64)] (-> void)
+  (when (and (!= (primitive/cast i64 (.bins (load r))) 0) (<= align 8))
+    (lock! (field r lock))
+    (bin-give! (.bins (load r)) at bytes (blocks/regions-tag))
+    (unlock! (field r lock)))
+  (do))
+
 ;;; A region is an allocator: what is made in it goes with it.
 (impl alloc/Allocator Region
   (allocate [(self (ptr Region)) (request (ref AllocRequest))] (-> (Option (ptr i8)))
-    (Some (primitive/cast (ptr i8) (allocate-in self (load (field request bytes)) (load (field request align))))))
+    (Some (primitive/cast (ptr i8) (storage-in self (load (field request bytes)) (load (field request align))))))
   (resize [(self (ptr Region)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> bool)
     false)
   (remap [(self (ptr Region)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))]
          (-> (Option (ptr i8)))
     (let [n (load (field new bytes))
           o (load (field old bytes))
-          q (allocate-in self n (load (field new align)))]
+          q (storage-in self n (load (field new align)))]
       (loom.region.memcpy (primitive/cast (ptr u8) q) (primitive/cast (ptr u8) memory) (if (< o n) o n))
+      (storage-back! self (primitive/cast i64 memory) o (load (field old align)))
       (Some (primitive/cast (ptr i8) q))))
   ;; Its storage goes with it. One that has ended gave it back then, so what has it
   ;; given back now outlived its storage, whatever it read of it: an optimized list
@@ -375,6 +477,7 @@
   (deallocate [(self (ptr Region)) (memory (ptr i8)) (request (ref AllocRequest))] (-> i64)
     (when (and (.debug (load (space))) (!= (primitive/cast i64 (region-of (primitive/cast i64 memory))) (primitive/cast i64 self)))
       (panic "regions: {} bytes at {} are given back to a region that has ended, and went with it" (load (field request bytes)) (primitive/cast i64 memory)))
+    (storage-back! self (primitive/cast i64 memory) (load (field request bytes)) (load (field request align)))
     0))
 
 ;;; What allocates in R (for none, the process: the thread's arena when it
@@ -446,7 +549,7 @@
   (let [parent (current)
         depth (if (= (primitive/cast i64 parent) 0) 1 (+ (.depth (load parent)) 1))
         r (alloc/box! (malloc-allocator) Region
-                      (Region :lock 0 :depth depth :suspended 0 :parent parent
+                      (Region :lock 0 :depth depth :suspended 0 :home false :bins (primitive/cast (ptr Bins) 0) :parent parent
                               :chunks (ArrayList::new [i64] (malloc-allocator))
                               :next 0 :end 0
                               :entries (ArrayList::new [Entry] (malloc-allocator))
@@ -1510,22 +1613,26 @@
 ;;; expansions have been one within another. malloc, given each back, kept
 ;;; another every so often, its pages with it, and a session grew by them.
 ;;; One expansion may take hundreds, a transform of a large program or a module
-;;; compiled by its reader, and so does the next: what is kept is all of them, until
-;;; whoever runs expansions is done with them for now, and says so
-;;; (spare-chunks-idle!). Given back each time, the compiler took a fifth more
-;;; instructions to build itself.
-(defstruct Spare [(lock i64) (chunks (ArrayList i64)) (bytes i64) (used bool) (ready bool)])
+;;; compiled by its reader, and most take few: those kept with their pages are
+;;; KEPT-SPARE bytes of them, taken again first, until whoever runs expansions is done
+;;; with them for now, and says so (spare-chunks-idle!). The pages of the others, COLD,
+;;; go back to the system. With none kept, the compiler took a fifth more instructions
+;;; to build itself; with all of them, one expansion's half a gigabyte was held
+;;; for as long as the program was read.
+(const KEPT-SPARE i64 67108864)
+(defstruct Spare [(lock i64) (chunks (ArrayList i64)) (cold (ArrayList i64)) (bytes i64) (used bool) (ready bool)])
 (defn spare [] (-> (ptr Spare)) (primitive/alloc-static Spare))
 (defn spare-chunk-take! [(bytes i64)] (-> i64)
   (let [x (spare)]
     (lock! (field x lock))
     (when (not (.ready (load x)))
       (store! (field x chunks) (ArrayList::new [i64] (malloc-allocator)))
+      (store! (field x cold) (ArrayList::new [i64] (malloc-allocator)))
       (store! (field x bytes) bytes)
       (store! (field x ready) true))
     (when (!= bytes (.bytes (load x))) (panic "loom: a spare chunk of {} bytes was asked for, and they are of {}" bytes (.bytes (load x))))
     (store! (field x used) true)
-    (let [c (match (pop! (field x chunks)) (Some [c] c) (None [] 0))]
+    (let [c (match (pop! (field x chunks)) (Some [c] c) (None [] (match (pop! (field x cold)) (Some [c] c) (None [] 0))))]
       (unlock! (field x lock))
       (if (!= c 0)
           c
@@ -1534,7 +1641,9 @@
 (defn spare-chunk-give! [(at i64)] (-> void)
   (let [x (spare)]
     (lock! (field x lock))
-    (push! (field x chunks) at)
+    (if (< (* (+ (len (load (field x chunks))) 1) (.bytes (load x))) KEPT-SPARE)
+        (push! (field x chunks) at)
+        (do (blocks/return-pages! at (.bytes (load x)) (blocks/scratch-tag)) (push! (field x cold) at)))
     (unlock! (field x lock)))
   (do))
 ;;; No expansion is under way, nor is to be for a while: the compiler is left, or a
@@ -2661,6 +2770,22 @@
   (push! (field r entries) (Entry :slot slot :cell cell :index index :evacuate ev :depth depth))
   (do))
 
+;;; Memory of the process's from LO to HI given back (an arena's chunk) while regions
+;;; are open: what was stored in it holds nothing any more, and is not looked at as
+;;; they end.
+(defn forget-slots! [(lo i64) (hi i64)] (-> void)
+  (let [(mut r) (current)]
+    (while (!= (primitive/cast i64 r) 0)
+      (let [entries (field r entries) (mut kept) 0]
+        (for [i (range 0 (len (load entries)))]
+          (let [e (get (load entries) i) at (if (= (.cell e) 0) (.slot e) (.cell e))]
+            (when (or (< at lo) (>= at hi))
+              (when (!= kept i) (set! entries kept e))
+              (set! kept (+ kept 1)))))
+        (store! (field entries len) kept))
+      (set! r (.parent (load r)))))
+  (do))
+
 ;;; ---- ending ----------------------------------------------------------------------
 ;;; The current region ended: what its stores keep copied out, oldest
 ;;; holder first, then V, the region's value, into its parent; its chunks
@@ -2688,7 +2813,7 @@
     (store! (field r local-hi) (+ (primitive/cast i64 (primitive/cast (ptr T) (mut out))) (primitive/sizeof T)))
     (evacuate-slot [T] (mut out) (if (and (!= (primitive/cast i64 (.parent (load r))) 0)
                                           (> (.suspended (load (.parent (load r)))) 0))
-                                     0
+                                     (let [h (home-of (.parent (load r)))] (if (= (primitive/cast i64 h) 0) 0 (.depth (load h))))
                                      parent-depth))
     (store! (field r local-lo) 0)
     (store! (field r local-hi) 0)
@@ -2795,25 +2920,64 @@
                            ;; what its keys are, when it has what a session knows of
                            ;; them (loom.rt: facts): 1 nodes' numbers, 2 nodes, 3 marks
                            (facts i64)
-                           ;; An uncounted map of the process alone may keep its
-                           ;; integer keys in order until first asked (loom.rt: defer-index!).
-                           (pending (ptr (ArrayList K)))])
+                           ;; Of an uncounted map whose integer keys are close together, where
+                           ;; each one's value is, by the key itself, and KEYS has none
+                           ;; (loom.rt: number-keys!); null of any other.
+                           (numbered (ptr Numbered))])
 
+;;; Where the value of each number is: pages of PAGE-KEYS places, 32 bits each,
+;;; one more than the value's index, 0 for a number with none. A table of keys
+;;; takes 24 bytes a slot, and has up to twice as many as keys.
+(const PAGE-KEYS i64 256)
+(defstruct Numbered [(pages (ArrayList i64))])
+(defn number-of [K] [(k K)] (-> i64)
+  (let [(mut key) k] (load (primitive/cast (ptr i64) (primitive/cast (ptr K) (mut key))))))
+(defn key-numbered [K] [(n i64)] (-> K)
+  (let [(mut number) n] (load (primitive/cast (ptr K) (mut number)))))
+;;; K's place in T; null when its page has none.
+(defn number-place [(t (ptr Numbered)) (k i64)] (-> (ptr u32))
+  (let [at (primitive/ishr k 8) none (primitive/cast (ptr u32) 0)]
+    (if (or (< k 0) (>= at (len (load (field t pages)))))
+        none
+        (let [page (get (load (field t pages)) at)]
+          (if (= page 0) none (primitive/index (primitive/cast (ptr u32) page) (& k (- PAGE-KEYS 1))))))))
+;;; The index of K's value, or -1.
+(defn number-index [(t (ptr Numbered)) (k i64)] (-> i64)
+  (let [p (number-place t k)]
+    (if (= (primitive/cast i64 p) 0) -1 (- (primitive/cast i64 (load p)) 1))))
+;;; K's place in T, its page made if there was none.
+(defn number-place! [(t (ptr Numbered)) (k i64)] (-> (ptr u32))
+  (when (< k 0) (panic "loom: {} is no key of a map of numbers" k))
+  (let [at (primitive/ishr k 8) pages (field t pages)]
+    (while (<= (len (load pages)) at) (push! pages 0))
+    (when (= (get (load pages) at) 0)
+      (match (alloc/alloc [u32] (load (field pages alc)) PAGE-KEYS)
+        (Some [m] (do (for [i (range 0 PAGE-KEYS)] (set! m i (primitive/cast u32 0)))
+                      (set! pages at (primitive/cast i64 (data m))) 0))
+        (None [] (do (panic "loom: out of memory for a map's keys") 0))))
+    (number-place t k)))
+(defn numbered-free! [(t (ptr Numbered))] (-> void)
+  (for [page (load (field t pages))]
+    (when (!= page 0) (alloc/free (load (field (field t pages) alc)) (slice::new (primitive/cast (ptr u32) page) PAGE-KEYS)) 0))
+  (free! (field t pages))
+  (alloc/destroy (malloc-allocator) t)
+  (do))
+
+;;; B's keys as the table every other map has: for what goes through them, or
+;;; takes one out.
 (defn ensure-index! [(K Eq Hash) V] [(b (ptr (MapBody K V)))] (-> void)
-  (let [ids (.pending (load b))]
-    (when (!= (primitive/cast i64 ids) 0)
-      (index-keys! (field b keys) ids)
-      (store! (field b pending) (primitive/cast (ptr (ArrayList K)) 0))))
+  (let [t (.numbered (load b))]
+    (when (!= (primitive/cast i64 t) 0)
+      (index-numbers! (field b keys) t)
+      (store! (field b numbered) (primitive/cast (ptr Numbered) 0))))
   (do))
 
-;;; The first operation on the keys other than a put pays for the index.
-;;; Each key's last write wins. Values keep their slots, including those
-;;; a region has remembered. Only integer keys can be pending.
-(defn index-keys! :inline (Never) [(K Eq Hash)] [(keys (ptr (HashMap K i64))) (ids (ptr (ArrayList K)))] (-> void)
-  (for [i (range 0 (len (load ids)))] (set! keys (get (load ids) i) i))
-  (free! ids)
-  (alloc/destroy (malloc-allocator) ids)
-  (do))
+(defn index-numbers! :inline (Never) [(K Eq Hash)] [(keys (ptr (HashMap K i64))) (t (ptr Numbered))] (-> void)
+  (for [at (range 0 (len (load (field t pages))))]
+    (when (!= (get (load (field t pages)) at) 0)
+      (for [k (range (* at PAGE-KEYS) (* (+ at 1) PAGE-KEYS))]
+        (let [i (number-index t k)] (when (>= i 0) (set! keys (key-numbered [K] k) i))))))
+  (numbered-free! t))
 
 (defn list-body-bytes [] (-> i64) (primitive/sizeof (ListBody u8)))
 (defn map-body-bytes [] (-> i64) (primitive/sizeof (MapBody i64 u8)))
@@ -2907,6 +3071,7 @@
       (evacuate-map-body-to p target)))
 
 (defn evacuate-map-body-to [(p i64) (target i64)] (-> i64)
+  (ensure-index! (primitive/cast (ptr (MapBody i64 u8)) p))
   (let [q (copy-cell p (map-body-bytes) target)]
     (fresh-copy! (map-evacuator) q target)
     (if (.text-keys (load (primitive/cast (ptr (MapBody String u8)) q)))

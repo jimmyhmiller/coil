@@ -1,6 +1,8 @@
 # Memory-safe Loom
 
-Status: proposed, 2026-12-21. Nothing here is built. The syntax is a sketch.
+Status, 2026-12-22: stages 1 and 2 are built, most of 9, and of 8 what a one-shot
+compile needs (see "What is built").
+The rest is proposed, and its syntax is a sketch.
 
 ## The promise
 
@@ -19,7 +21,94 @@ a compile's peak depends on the program. Those stay measured (`memory_kept`,
 
 What has to be trusted: `dsls/loom`'s runtime, the checker, Coil, and each `unsafe`.
 
-## Today
+## What is built
+
+**Raw operations are written in `unsafe { }`.** The reader refuses a file that has one
+outside, and lists each by line. Raw are:
+
+- making a pointer, a record or a function from a number (`x as Ptr[T]`, `x as Func`);
+  `0 as Ptr[T]`, null, is not: following it faults;
+- calling C, or a function of a module that is C's or Coil's primitives;
+- giving storage back, reading or writing at an address, and the runtime's functions
+  that do (`compiler.coil`: `raw-runtime?`);
+- lending a list's storage (`items`, `lent`, `array_slice`), but as a call's argument.
+
+Following a `Ptr` is not raw; making one is. So R14 above is about where pointers come
+from: what a program does with one it was given can still be wrong if whoever made it
+was. A callee given `loom::items(xs)` and `xs` both can also grow `xs`: R11 is not
+built, and nothing refuses that.
+
+**R1**, by a trait bound (`loom.rt`: `Plain`).
+
+**`safe extern fn`**: a C function anything may call. It takes numbers and `CText` (a
+text, passed as a copy that ends in a zero and goes when the call returns) and gives a
+number or nothing. Any other C function is its own module's alone: no other can name it.
+
+**`state`**, with a rule for each field:
+
+| Rule | A draft has | Accepting |
+|---|---|---|
+| `shared` | the same value | keeps the draft's |
+| `copied` | a copy of the list or map | keeps the draft's |
+| `layered` | a layer over the map | settles the layer |
+| `fresh` | an empty one | empties it |
+| `given` | what `draft_NAME` is passed | keeps the draft's |
+
+`draft_NAME(s, ...)` and `accept_NAME(d)` are generated. R6 and R7 are not checked.
+`Compiler`, `Module`, `Sources` and `NativeInputs` are states.
+
+**The compiler's own code.** What a session holds is counted, so the frees written by
+hand did nothing there and are gone. Files are looked through in regions. A process-wide
+value is a typed root (`loom::root[T]`), not a word cast to a record. A thread is given a
+function and what that function takes, checked together (`host.loom`: `work_of`).
+
+**The front end is one region** (part of stage 8). A command that writes a program with
+the LLVM or the native backend makes its `Compiler` in a region, and all that loading,
+checking and lowering keep is there. What the region hands on is a `Linking`
+(`main.loom`): the lowered unit, and what writing and linking it need. The rest is given
+back before the backend begins. `Linking` is a type of its own, so what is written after
+the front end cannot name any of it: that is a type error, not a dangling pointer.
+
+- `loom::region_is_home!()`: what says it makes values in the process, as a module's
+  loading does, makes them in that region.
+- What a list or a table outgrows in a home is used again, and the pages of a large one
+  are the system's meanwhile (`region.coil`: `Bins`).
+- Every partition's LLVM text is printed before any is compiled, and the unit's functions
+  are given back between the two.
+- Compile-time code stays loaded to the end: it may have asked to be called then (`atexit`).
+
+**What a phase is done with goes before the next begins.** In the order of a build:
+
+- *Reading.* The scratch metaprograms build syntax in is kept between expansions, but
+  only 64 MB of it with its pages (`region.coil`: `KEPT-SPARE`). One expansion may take
+  half a gigabyte, which was held until the whole program was read.
+- *Checking.* What it notes of each node (type, scope, declaration, binding, role,
+  target) is found by the node's number, in pages of 32-bit places and not in a hash
+  table (`loom::number_keys!`; `region.coil`: `Numbered`). What a tabled relation
+  answered is kept in the region it was asked in (`rt.coil`: `hold`).
+- *Before lowering.* The whole tree of syntax is given back (`load.loom`:
+  `release_syntax`). What is lowered refers to syntax for where it is and nothing else,
+  so all that the `Compiler` reaches has each node replaced by a *place*: a node where
+  that one was, with nothing in it (`rt.coil`: `syntax-placed!`). Each type's evacuator
+  says which of its fields are syntax, so none can be forgotten. A place is read as a
+  list by nothing: its kind is a joined list that is not there, and following it faults.
+- *Lowered.* The unit is a second region's, which ends once the code is made, or, with
+  LLVM, once every module is printed.
+- *Native code.* A function's graph is let go of when no call will be given a copy of it,
+  and its CIR when it is compiled (the backend's `adapter/machine.coil`: `never-copied?`,
+  `spend!`). What is put in place of what is decided as before, so the code is the same.
+- *LLVM's.* No machine outliner, no names of locals, and what malloc has free is given to
+  the system between modules.
+
+A program of generated modules, WebAssembly, `build-unit`, `--emit-state`, `check` and a
+session keep their compiler, as before.
+
+**What `unsafe` is left for**: LLVM's C interface, the host's C functions, memory that
+compile-time code asks for, loaded code and its slots, handles a host holds
+(`jit-api.loom`), the native backend's own storage, and the arenas that throwaway syntax
+and LLVM's text are made in, since syntax and the backend's structures are in no region.
+
+## Before
 
 Each of these compiles, with no cast and no pointer in it, and reads memory that
 was given back (run 2026-12-21, coil 1f1ec0791):
@@ -214,15 +303,15 @@ Each lands alone and leaves the compiler working.
 | | Work | Done when |
 |---|---|---|
 | **0. Prove it** | In a worktree: (a) `bounds` as a fact of `Func`; (b) safe-coil's checker over `tails.loom` with the runtime trusted | (a) the self-build's instructions are within 1%; (b) no false errors, and its time and memory are known |
-| **1. Draw the line** | `unsafe { }`, R1 and R14. Wrap what is there. A count per file that may only fall | the first program above is refused; no raw operation is outside `unsafe` |
-| **2. States** | R5, and R6 and R7 as run-time errors | the four hand-written lists are gone |
+| **1. Draw the line** (built) | `unsafe { }`, R1 and R14. Wrap what is there. A count per file that may only fall | the first program above is refused; no raw operation is outside `unsafe` |
+| **2. States** (built; R6 and R7 are not checked) | R5, and R6 and R7 as run-time errors | the four hand-written lists are gone |
 | **3. Values** | R2, R3, `Seq`: `Type`, then `Expr` | both are values |
 | **4. Entities** | R4 and facts: traits and impls, then structs and sums, then functions | refusing a draft only drops layers; the undo logs are gone |
 | **5. Giving back** | The Redex model whole, then the search over retired entities | it agrees with today's trial over the JIT suite, run side by side; then the old one goes |
 | **6. Owners** | R8 to R11, safe-coil in FAST, R6 and R7 made static. Regions and owners replace frees and `heap_arena_*` | all three programs are refused; no `.loom` file calls `free_*`, `release_*` or `heap_arena_*` |
 | **7. Threads and memos** | R12, R13 | no `memo_reset!` guards an arena |
 | **8. Phases** | A fact may end with a phase: a checked body goes once lowered | the hand-written retiring of bodies is gone; a build's peak is no higher |
-| **9. Shrink `unsafe`** | Host calls behind typed wrappers, `meta.loom` first | `unsafe` is only in files that talk to the host, LLVM, the JIT or the native backend |
+| **9. Shrink `unsafe`** (mostly built) | Host calls behind typed wrappers, `meta.loom` first | `unsafe` is only in files that talk to the host, LLVM, the JIT or the native backend |
 
 1 needs nothing before it. 2, 3 and 6 don't need each other. 4 needs 2 and 3; 5 needs
 4; 8 needs 4.

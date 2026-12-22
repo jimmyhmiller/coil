@@ -514,7 +514,7 @@ other_compiler() {
   (cd "$coil_root/src/compiler" && find . \( -path ./build -o -path ./.coil \) -prune -o -type f -print | tar cf - -T -) | tar xf - -C "$prefix/lib/coil/compiler"
   python3 "$coil_root/scripts/compiler/native_backend.py" name-beside "$prefix/lib/coil/compiler/Coil.toml"
   model=$prefix/lib/coil/compiler/src/model.loom
-  sed -e 's/^  hoist_keys: List\[Text\],$/  SWAPPED/' -e 's/^  hoist_names: List\[Text\],$/  hoist_keys: List[Text],/' -e 's/^  SWAPPED$/  hoist_names: List[Text],/' \
+  sed -e 's/^  hoist_keys: fresh List\[Text\],$/  SWAPPED/' -e 's/^  hoist_names: fresh List\[Text\],$/  hoist_keys: fresh List[Text],/' -e 's/^  SWAPPED$/  hoist_names: fresh List[Text],/' \
     "$coil_root/src/compiler/src/model.loom" > "$model"
   cmp -s "$model" "$coil_root/src/compiler/src/model.loom" && { echo "FAIL other_compiler: model.loom has no fields to swap"; return; }
   cp "$here/compiler-tests/jit/other_compiler.coil" "$work/other_host/app.coil"

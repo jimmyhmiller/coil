@@ -125,3 +125,11 @@ differ. Not asked for, it costs one question when a session is made. Whether a
 *count* is right, and how counting gives back, is in
 [session-memory.md](session-memory.md): `LOOM_ARC_VERIFY`, `LOOM_ARC_TRIALS`, and
 `LOOM_REGION_DEBUG` for a use of what was given back.
+
+## A compile that is no session
+
+`LOOM_MEMORY=DIR REWRITE_PHASES=PHASE coil build ...` writes the heap at the end of that
+phase (`load`, `check`, `lower`, ...) into DIR, as PHASE, and stops the process there.
+`scripts/memory/heap.py`'s `Heap(DIR, PHASE)` reads it. Its forms' text is not written: a
+whole program has millions. What a region holds is not in it, only what malloc has, and
+what is on the stack alone reads as held by nothing.
