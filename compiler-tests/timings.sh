@@ -20,6 +20,8 @@ cd "$work" || exit 1
 "$cap" "$rewrite" build hello.coil -o hello --timings > out 2> err
 status=$?
 check "a build with --timings succeeds and says what it wrote" $([ $status = 0 ] && grep -Eq "^ +Built  hello  " err; echo $?)
+# The table comes after what the build says it wrote.
+sed -i.said '/^ *Built  hello  /d' err
 check "the table opens with a blank line, the title and the header" \
   $([ "$(sed -n 1p err)" = "" ] && sed -n 2p err | grep -Eq '^coil timings \(inclusive; wall [0-9]+\.[0-9]{2}ms; threaded spans can exceed wall\)$' \
     && [ "$(sed -n 3p err)" = "      ms     %  calls  phase" ]; echo $?)
@@ -38,7 +40,8 @@ check "a failing compile still prints its table after its mistake" \
   $([ $status = 1 ] && grep -q "unbound variable" err && grep -q '^      ms     %  calls  phase$' err && grep -q 'frontend.load$' err; echo $?)
 
 "$cap" "$rewrite" build hello.coil -o hello > out 2> err
-check "without --timings nothing is printed" $([ ! -s err ]; echo $?)
+check "without --timings no table is printed" \
+  $(grep -Eq "^ +Built  hello  " err && [ "$(wc -l < err)" -eq 1 ]; echo $?)
 
 cp hello.coil other.coil
 "$cap" "$rewrite" check hello.coil other.coil --timings > out 2> err
