@@ -11,12 +11,14 @@ rewrite="${REWRITE:-$here/src/compiler/build/debug/rewrite}"
 cap="$here/compiler-tests/capped.sh"
 tmp=$(mktemp -d)
 pass=0; fail=0
+# Whether two outputs agree, but for how long each build in them took.
+same() { cmp -s <(sed -E 's/  [0-9.]+s$//' "$1") <(sed -E 's/  [0-9.]+s$//' "$2"); }
 for dir in "$here"/compiler-tests/projects/*/; do
   name=$(basename "$dir")
   (cd "$dir" && coil run > "$tmp/ref.out" 2>&1); r=$?
   (cd "$dir" && "$cap" "$rewrite" run . > "$tmp/mine.out" 2>&1); m=$?
   if [ $r -ne $m ]; then echo "FAIL $name: exit $m, want $r"; head -5 "$tmp/mine.out"; fail=$((fail + 1)); continue; fi
-  if ! cmp -s "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $name: output differs"; fail=$((fail + 1)); continue; fi
+  if ! same "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $name: output differs"; fail=$((fail + 1)); continue; fi
   echo "ok   $name"; pass=$((pass + 1))
   if [ -f "$dir/provider" ]; then
     read -r preader < "$dir/provider"
@@ -29,7 +31,7 @@ for dir in "$here"/compiler-tests/projects/*/; do
     (cd "$dir" && coil build --meta-opt=2 --reader-artifact "$ra" -o "$tmp/ref-bin" > /dev/null 2>&1 && "$tmp/ref-bin" > "$tmp/ref.out" 2>&1); r=$?
     (cd "$dir" && "$cap" "$rewrite" build . --meta-opt=2 --reader-artifact "$ma" -o "$tmp/mine-bin" > "$tmp/mine.out" 2>&1 && "$tmp/mine-bin" > "$tmp/mine.out" 2>&1); m=$?
     if [ $r -ne $m ]; then echo "FAIL $name artifact: exit $m, want $r"; head -5 "$tmp/mine.out"; fail=$((fail + 1)); continue; fi
-    if ! cmp -s "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $name artifact: output differs"; fail=$((fail + 1)); continue; fi
+    if ! same "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $name artifact: output differs"; fail=$((fail + 1)); continue; fi
     echo "ok   $name artifact"; pass=$((pass + 1))
   fi
   if [ -f "$dir/emit-state" ]; then
@@ -38,14 +40,14 @@ for dir in "$here"/compiler-tests/projects/*/; do
     (cd "$dir" && coil build -o "$tmp/ref-state" --emit-state "$tmp/ref.state" > /dev/null 2>&1 && "$tmp/ref-state" > "$tmp/ref.out" 2>&1); r=$?
     (cd "$dir" && "$cap" "$rewrite" build . -o "$tmp/mine-state" --emit-state "$tmp/mine.state" > "$tmp/mine.out" 2>&1 && "$tmp/mine-state" > "$tmp/mine.out" 2>&1); m=$?
     if [ $r -ne $m ]; then echo "FAIL $name emit-state: exit $m, want $r"; head -5 "$tmp/mine.out"; fail=$((fail + 1)); continue; fi
-    if ! cmp -s "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $name emit-state: output differs"; fail=$((fail + 1)); continue; fi
+    if ! same "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $name emit-state: output differs"; fail=$((fail + 1)); continue; fi
     echo "ok   $name emit-state"; pass=$((pass + 1))
   fi
   [ -d "$dir/tests" ] || continue
   (cd "$dir" && coil test > "$tmp/ref.out" 2>&1); r=$?
   (cd "$dir" && "$cap" "$rewrite" test > "$tmp/mine.out" 2>&1); m=$?
   if [ $r -ne $m ]; then echo "FAIL $name test: exit $m, want $r"; head -5 "$tmp/mine.out"; fail=$((fail + 1)); continue; fi
-  if ! cmp -s "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $name test: output differs"; fail=$((fail + 1)); continue; fi
+  if ! same "$tmp/ref.out" "$tmp/mine.out"; then echo "FAIL $name test: output differs"; fail=$((fail + 1)); continue; fi
   echo "ok   $name test"; pass=$((pass + 1))
 done
 rm -rf "$tmp"
