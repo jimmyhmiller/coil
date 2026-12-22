@@ -16,13 +16,23 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 programs=${*:-$here/compiler-tests/debuginfo/*.coil}
 pass=0; fail=0
+# Where an executable's DWARF is, and what reads it: on Darwin a .dSYM beside
+# it, read by dwarfdump; elsewhere the executable itself, read by
+# llvm-dwarfdump.
+if [ "$(uname)" = Darwin ]; then
+  dwarfdump=dwarfdump; dwarf() { echo "$1.dSYM"; }
+else
+  dwarfdump=$(command -v llvm-dwarfdump || command -v dwarfdump) \
+    || { echo "debuginfo: neither llvm-dwarfdump nor dwarfdump is on PATH"; exit 1; }
+  dwarf() { echo "$1"; }
+fi
 # Each function's rows as text: "FUNCTION entry FILE LINE COL", "FUNCTION
 # prologue FILE LINE COL", then "FUNCTION place FILE LINE COL" for each
 # place, sorted.
 rows() {   # EXE
   local exe=$1
   nm -n "$exe" | awk '$2 ~ /^[tT]$/ {print $1, $3}' > "$work/syms"
-  dwarfdump --debug-line "$exe.dSYM" > "$work/lines"
+  "$dwarfdump" --debug-line "$(dwarf "$exe")" > "$work/lines"
   python3 -I - "$work/syms" "$work/lines" <<'PY'
 import re, sys, bisect
 syms = [(int(a, 16), n) for a, n in (l.split(None, 1) for l in open(sys.argv[1]) if l.strip())]
@@ -54,8 +64,8 @@ for p in $programs; do
     rm -rf "$work/ref" "$work/ref.dSYM" "$work/mine" "$work/mine.dSYM"
     if ! coil build "$p" $level -g -o "$work/ref" > "$work/ref.log" 2>&1; then echo "FAIL $stem $level: the reference does not build it"; fail=$((fail+1)); continue; fi
     if ! "$cap" "$rewrite" build "$p" $level -g -o "$work/mine" > "$work/mine.log" 2>&1; then echo "FAIL $stem $level: $(head -1 "$work/mine.log")"; fail=$((fail+1)); continue; fi
-    if [ ! -d "$work/mine.dSYM" ]; then echo "FAIL $stem $level: no .dSYM"; fail=$((fail+1)); continue; fi
-    if ! dwarfdump --verify "$work/mine.dSYM" > "$work/verify" 2>&1; then echo "FAIL $stem $level: dwarfdump --verify"; tail -5 "$work/verify"; fail=$((fail+1)); continue; fi
+    if [ "$(uname)" = Darwin ] && [ ! -d "$work/mine.dSYM" ]; then echo "FAIL $stem $level: no .dSYM"; fail=$((fail+1)); continue; fi
+    if ! "$dwarfdump" --verify "$(dwarf "$work/mine")" > "$work/verify" 2>&1; then echo "FAIL $stem $level: dwarfdump --verify"; tail -5 "$work/verify"; fail=$((fail+1)); continue; fi
     rows "$work/ref" > "$work/ref.rows"
     rows "$work/mine" > "$work/mine.rows"
     if cmp -s "$work/ref.rows" "$work/mine.rows"; then
@@ -73,8 +83,9 @@ if [ $# -eq 0 ]; then
     echo "FAIL llvm/arguments: $(head -1 "$work/llvm.log")"; fail=$((fail+1))
   else
     rows "$work/llvm" > "$work/llvm.rows"
-    if grep -q '^_arguments.seen prologue .*arguments.coil 5 3$' "$work/llvm.rows"; then echo "ok   llvm/arguments"; pass=$((pass+1))
-    else echo "FAIL llvm/arguments: $(grep '^_arguments.seen prologue' "$work/llvm.rows")"; fail=$((fail+1)); fi
+    # Darwin's symbols begin with an underscore, ELF's do not.
+    if grep -q '^_\{0,1\}arguments.seen prologue .*arguments.coil 5 3$' "$work/llvm.rows"; then echo "ok   llvm/arguments"; pass=$((pass+1))
+    else echo "FAIL llvm/arguments: $(grep '^_\{0,1\}arguments.seen prologue' "$work/llvm.rows")"; fail=$((fail+1)); fi
   fi
 fi
 # A Loom program's code is at the text it was written as: every place the line
