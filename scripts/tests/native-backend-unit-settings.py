@@ -78,7 +78,18 @@ assert 'c"DECLARATIVE_POLICY"' not in source, 'an environment policy needs a uni
 for path in (ROOT / 'src/compiler/src').rglob('*.loom'):
     if re.search(r'\bmodule_policy!\s*\(', path.read_text()):
         raise AssertionError(f'{path}: include the application policy in the unit key')
-keyed = [f for f in fields if f not in (UNKEYED | ASKED | CLIENT_ONLY)]
+# That no object is at address 0 is also only a client's to say (Stogir's C).
+# Coil never says it; if it starts to, the unit key must record it.
+CLIENT_ONLY |= {'nothing-at-zero'}
+assert 'c"DECLARATIVE_NOTHING_AT_ZERO"' not in source, 'an environment nothing-at-zero needs a unit key'
+for path in (ROOT / 'src/compiler/src').rglob('*.loom'):
+    if re.search(r'\bmodule_nothing_at_zero!\s*\(', path.read_text()):
+        raise AssertionError(f'{path}: include nothing-at-zero in the unit key')
+# The light plan is the optimization level's (native.logic: native_light?), as
+# the rest of the code is, and never the environment's.
+LEVELED = {'light'}
+assert 'c"DECLARATIVE_LIGHT"' not in source, 'an environment light plan needs a unit key'
+keyed = [f for f in fields if f not in (UNKEYED | ASKED | CLIENT_ONLY | LEVELED)]
 assert len(keyed) >= 7, fields
 VARIABLES = {f: 'DECLARATIVE_' + f.upper().replace('-', '_') for f in keyed}
 for variable in VARIABLES.values():
