@@ -48,7 +48,7 @@ bash scripts/compiler/stage-lib.sh "$RUN_DIR" || exit 1
 # A build of the compiler's package (src/compiler) by COMPILER, optimized, to OUT.
 build_with() {
   local compiler="$1" out="$2" stdlib="$PWD/src/stdlib"
-  (cd src/compiler && "$compiler" build . --release --stdlib "$stdlib" -o "$out" --quiet)
+  (cd src/compiler && COIL_STDLIB="$stdlib" "$compiler" build . --release -o "$out" --quiet)
 }
 
 echo "=== stage1: stage0 builds the compiler ==="

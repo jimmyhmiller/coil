@@ -68,9 +68,10 @@ def build_compiler(compiler: str, output: Path) -> None:
     """
     env = {k: v for k, v in os.environ.items() if k not in PROJECT_VARIABLES}
     # An installed stage zero normally reads its own library. The compiler
-    # package can already depend on fields added by this checkout.
-    execute(compiler, "build", "--release", "--stdlib", str(ROOT / "src" / "stdlib"),
-            "--quiet", env=env, cwd=PACKAGE)
+    # package can already depend on fields added by this checkout. Named in the
+    # environment, it reaches the processes that build the package's tools too.
+    env["COIL_STDLIB"] = str(ROOT / "src" / "stdlib")
+    execute(compiler, "build", "--release", "--quiet", env=env, cwd=PACKAGE)
     built = PACKAGE / "build" / "release" / "rewrite"
     output.parent.mkdir(parents=True, exist_ok=True)
     if built.resolve() != output.resolve():
