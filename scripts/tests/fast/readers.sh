@@ -787,7 +787,7 @@ expect "using: a program with no Coil.toml" 0 "24" "$COIL" run "$WORK/lone/lone.
 
 # ---- what Loom refuses outside unsafe -------------------------------------------
 # tests/readers/loom/refused.txt: each case a program and what its refusal says,
-# all of it; the last is allowed, and runs.
+# all of it; or, of one that is allowed, `exit N` or `says TEXT` as it is run.
 LOOM=$WORK/loom
 mkdir -p "$LOOM"
 cat > "$LOOM/Coil.toml" <<EOF
@@ -809,6 +809,7 @@ loom_run() { (cd "$LOOM" && "$@"); }
 loom_case() {
   [ -n "$name" ] || return 0
   if [ "${needle#exit }" != "$needle" ]; then expect "loom: $name" "${needle#exit }" "" loom_run "$COIL" run; return; fi
+  if [ "${needle#says }" != "$needle" ]; then expect "loom: $name" 0 "${needle#says }" loom_run "$COIL" run; return; fi
   local out rc want
   out=$(loom_run "$COIL" check 2>&1); rc=$?
   [ "$rc" = 1 ] || { bad "loom: $name" "exit $rc, want 1: $out"; return; }
