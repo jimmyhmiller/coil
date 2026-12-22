@@ -1,7 +1,7 @@
 # Memory-safe Loom
 
-Status, 2026-12-22: stages 1 and 2 are built, most of 9, and of 8 what a one-shot
-compile needs (see "What is built").
+Status, 2026-12-22: stages 1 and 2 are built, most of 6 and 9, and of 8 what a
+one-shot compile needs (see "What is built").
 The rest is proposed, and its syntax is a sketch.
 
 ## The promise
@@ -35,8 +35,7 @@ outside, and lists each by line. Raw are:
 
 Following a `Ptr` is not raw; making one is. So R14 above is about where pointers come
 from: what a program does with one it was given can still be wrong if whoever made it
-was. A callee given `loom::items(xs)` and `xs` both can also grow `xs`: R11 is not
-built, and nothing refuses that.
+was.
 
 **R1**, by a trait bound (`loom.rt`: `Plain`).
 
@@ -61,6 +60,60 @@ number or nothing. Any other C function is its own module's alone: no other can 
 hand did nothing there and are gone. Files are looked through in regions. A process-wide
 value is a typed root (`loom::root[T]`), not a word cast to a record. A thread is given a
 function and what that function takes, checked together (`host.loom`: `work_of`).
+
+**Owners and loans** (R8 to R11), in the reader and Coil's own ownership, in every build:
+
+```
+record Buf { n: i64 }
+impl loom::Ends for val Buf { fn end!(b: Ptr[val Buf]) { ... } }
+
+fn made(n: i64) -> own Buf { own Buf { n: n } }
+fn read(b: lent Buf) -> i64 { b.n }                 // lent to read
+fn more(b: mut Buf, by: i64) { b.n = b.n + by; }    // lent to change, to this call alone
+fn ended(b: own Buf) -> i64 { b.n }                 // given
+
+let own b = made(1);
+more(mut b, 2);
+read(b);
+ended(b);                                           // b is no more
+```
+
+An `own T` is a box (`rt.coil`: `Held`) that `Ends` when its owner's scope is left,
+whichever way: Coil moves it and drops it. So R8 is Coil's check. The rest is said by
+the reader (`compiler.coil`: owners), which needs no flow analysis because a loan is
+only ever a parameter:
+
+- `lent` and `mut` are no types: nothing stores or returns one.
+- What a call is lent `mut`, nothing else in the call names. An owner's storage and the
+  owner itself are not both given to one call.
+- What is read out of an owner is a number, but as an argument of a library's function.
+- An owner is a local, a parameter, a result, or an `Option`'s or a `Result`'s value; no
+  field or element, and no region's value. An owner's name has one meaning in a function.
+- `loom::at(b)` is where an owner's value is, for a library that changes it, and
+  `loom::value(b)` for one that reads it. Each is an argument and nothing else, and `at`
+  is not to be had of what is `lent`.
+
+A list's or a text's storage (`items`, `lent`, `array_slice`, `x as Slice[u8]`) is such an
+argument too. No argument after it calls anything, since that might grow the list.
+`Slice` is no type of a local, a parameter, a result or a field.
+
+Such an argument goes to a library's function alone. A constructor, a method or a function
+of Loom's might keep it or give it back, and takes the owner itself. The reader tells whose
+a function is by the module its name was imported from, and the manifest's file for that
+module (`compiler.coil`: `library?`). It does not know of a Loom module in another package.
+
+Owned in the compiler (`held.loom`): the native backend's images, plan states, arenas,
+assemblers, modules and compiled functions; an object's bytes; LLVM's context, module and
+target machine; and `loom::room`, storage for a C function to fill, read back by offset
+within its bounds. What a library does with a pointer it is given is not checked, nor what
+is read through one it gave.
+
+Coil had a hole here. A call lent a value and given the same value by a later argument
+compiled, and read what it had dropped. `moves.dataflow` refuses it.
+
+**A region has the syntax made in it** (`loom::region_has_syntax!()`), and what of it
+the region's value reaches is copied out with the value. No arena is opened or let go by
+hand.
 
 **The front end is one region** (part of stage 8). A command that writes a program with
 the LLVM or the native backend makes its `Compiler` in a region, and all that loading,
@@ -105,8 +158,7 @@ session keep their compiler, as before.
 
 **What `unsafe` is left for**: LLVM's C interface, the host's C functions, memory that
 compile-time code asks for, loaded code and its slots, handles a host holds
-(`jit-api.loom`), the native backend's own storage, and the arenas that throwaway syntax
-and LLVM's text are made in, since syntax and the backend's structures are in no region.
+(`jit-api.loom`), and the CIR a unit is lowered into.
 
 ## Before
 
@@ -231,27 +283,19 @@ what lets those 796 functions stay as they are.
 ### Owners and loans
 
 For what must go before its region does (a large table), or is not Loom's (a parse
-tree, an LLVM buffer, a mapping):
-
-```
-fn emit(m: Module) -> own Buffer { ... }
-fn write(b: Buffer) { ... }                // lent: read
-fn append(b: mut Buffer, t: Text) { ... }  // lent: this call alone has it
-fn finish(b: own Buffer) { ... }           // given
-```
+tree, an LLVM buffer, a mapping). Built: see "What is built" for how it is written.
 
 - **R8.** An owner is moved, not copied; is not used after it moved; and is given
   back when its owner ends. There is no `free`.
-- **R9.** A loan is a parameter, a local or a result. It is never stored, but in a
-  `view record`, which is held to the same rule.
+- **R9.** A loan is a parameter. It is never stored or returned.
 - **R10.** While a thing is lent it is not moved or given back, and while it is lent
-  `mut` no one else uses it. A loan ends at its last use.
-- **R11.** `items` and `lent` give a loan of the list. The list does not change while
-  it lives. The list must be an `own List`, or a `Seq`: a scratch `List` has other
-  names, so its storage is not lent, and it is read by index or `for`.
+  `mut` no one else uses it. A loan ends with the call.
+- **R11.** A list's storage is lent to a call, and the list does not change before the
+  call begins.
 
-These are safe-coil's rules. No lifetime is ever written: a result borrows from
-what the call was lent, or from the parameter it names.
+safe-coil lets a loan be a local or a result, and follows it. Here it is less, and no
+analysis is needed. R11 has a gap: a library's function may keep the storage, or be given
+the list by another name as well.
 
 ### Threads, memos, unsafe
 
@@ -278,23 +322,19 @@ so nothing else needs a search.
 
 | Rules | Checked by | When |
 |---|---|---|
-| R4, R5, R14 | Loom's reader | every build |
+| R4, R5, R9, R10, R11, R14 | Loom's reader | every build |
+| R8 | Coil's ownership, of what Loom generates | every build |
 | R1, R2, R3, R7, R12, R13 | trait bounds in the Coil that Loom generates (`Plain`, `Lasting`, `Writable`, `Sendable`), so Coil's checker | every build |
-| R6, R8 to R11 | safe-coil's checker, given the Loom modules, with the runtime as its trusted library | a FAST step |
+| R6 | not checked yet: a draft is to be an owner | |
 | giving back | a Redex model, then the runtime's own verifier | before stage 5; in the suites |
 
 Two things were tried on 2026-12-21:
 
 - **Trait bounds work.** A hand-written version refused a scratch record in lasting
   data, and a write to an entity, each with a located error.
-- **safe-coil's checker runs on what Loom generates.** It took 11 s for a small
-  program with the whole runtime, and reported 5,194 errors, nearly all raw pointers
-  in the runtime. It reported none of the three programs above, because the runtime's
-  signatures don't say what is lent. So the runtime has to be its trusted library,
-  with `items` and the like giving views.
-
-safe-coil stays out of the build itself: it is compiled by Coil, and the compiler
-must build from a seed without it. It is pinned by commit, as the native backend is.
+- **safe-coil's checker was not used.** It ran on what Loom generates, and reported
+  5,194 errors, nearly all raw pointers in the runtime, and none of the three programs
+  above. Loom has its own rules, made after safe-coil's.
 
 ## Stages
 
@@ -302,13 +342,13 @@ Each lands alone and leaves the compiler working.
 
 | | Work | Done when |
 |---|---|---|
-| **0. Prove it** | In a worktree: (a) `bounds` as a fact of `Func`; (b) safe-coil's checker over `tails.loom` with the runtime trusted | (a) the self-build's instructions are within 1%; (b) no false errors, and its time and memory are known |
+| **0. Prove it** | In a worktree: `bounds` as a fact of `Func` | the self-build's instructions are within 1% |
 | **1. Draw the line** (built) | `unsafe { }`, R1 and R14. Wrap what is there. A count per file that may only fall | the first program above is refused; no raw operation is outside `unsafe` |
 | **2. States** (built; R6 and R7 are not checked) | R5, and R6 and R7 as run-time errors | the four hand-written lists are gone |
 | **3. Values** | R2, R3, `Seq`: `Type`, then `Expr` | both are values |
 | **4. Entities** | R4 and facts: traits and impls, then structs and sums, then functions | refusing a draft only drops layers; the undo logs are gone |
 | **5. Giving back** | The Redex model whole, then the search over retired entities | it agrees with today's trial over the JIT suite, run side by side; then the old one goes |
-| **6. Owners** | R8 to R11, safe-coil in FAST, R6 and R7 made static. Regions and owners replace frees and `heap_arena_*` | all three programs are refused; no `.loom` file calls `free_*`, `release_*` or `heap_arena_*` |
+| **6. Owners** (R8 to R11 built; R6 and R7 are not) | R6 and R7 made static. Regions and owners replace frees | all three programs are refused (they are); no `.loom` file frees by hand but in `Ends` (left: loaded code, a lowered unit's CIR, what compile-time code asks for, threads, a session's image) |
 | **7. Threads and memos** | R12, R13 | no `memo_reset!` guards an arena |
 | **8. Phases** | A fact may end with a phase: a checked body goes once lowered | the hand-written retiring of bodies is gone; a build's peak is no higher |
 | **9. Shrink `unsafe`** (mostly built) | Host calls behind typed wrappers, `meta.loom` first | `unsafe` is only in files that talk to the host, LLVM, the JIT or the native backend |
@@ -316,16 +356,14 @@ Each lands alone and leaves the compiler working.
 1 needs nothing before it. 2, 3 and 6 don't need each other. 4 needs 2 and 3; 5 needs
 4; 8 needs 4.
 
-**If stage 0 fails.** Without (a), a function's hot facts stay fields that are set
-once, and the draft copies an entity it has to change. Without (b), R8 to R11 become a
-checker of Loom's own, written with safe-coil's model as its test.
+**If stage 0 fails**, a function's hot facts stay fields that are set once, and the draft
+copies an entity it has to change.
 
 ## How each stage is tested
 
-- **Refusals.** One file of programs that must be refused, with their errors, as
-  `tests/diag` does. The three above are the first.
-- **Teeth.** Each rule is switched off in turn, and a program in that file must then
-  get through, as safe-coil's `tests/teeth.py` does.
+- **Refusals.** One file of programs that must be refused, each with what its own rule
+  says (`tests/readers/loom/refused.txt`), and one that is accepted and says when each of
+  its owners ends.
 - **The same compiler.** `pipeline-differential.py` at `0 differ`.
 - **Memory.** `compiler-tests/ownership`, and the JIT suite with `LOOM_ARC_VERIFY=1`
   and with `LOOM_REGION_DEBUG=1`.

@@ -111,6 +111,10 @@ suspends them, so what lasts as long as the compiler is made in the process.
 The Loom compiler writes each record and data type's evacuator, and every
 store into an older value is remembered (`loom/write!`, list and map stores).
 
+What must go before its region does, or is a library's, has one owner:
+`own T`, lent to a call as `lent T` or `mut T`, and ended with its owner's scope
+([LOOM_MEMORY.md](../design/LOOM_MEMORY.md): owners and loans).
+
 `LOOM_REGION_DEBUG=1` leaves a region's memory unreadable once it is given
 back, so a value it left behind faults where it is read. Run the suites with
 it after a change to the regions or to where they are placed.
