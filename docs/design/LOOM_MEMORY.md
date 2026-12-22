@@ -50,10 +50,25 @@ number or nothing. Any other C function is its own module's alone: no other can 
 | `shared` | the same value | keeps the draft's |
 | `copied` | a copy of the list or map | keeps the draft's |
 | `layered` | a layer over the map | settles the layer |
-| `fresh` | an empty one | empties it |
+| `fresh` | an empty one | keeps the draft's |
 | `given` | what `draft_NAME` is passed | keeps the draft's |
 
-`draft_NAME(s, ...)` and `accept_NAME(d)` are generated. R6 and R7 are not checked.
+`draft_NAME(s, ...)` and `accept_NAME(d)` are generated.
+
+A draft of the compiler's state ends once: `accepted`, `dropped`, or `kept` as a state
+of its own (`load.loom`: `end_draft`). Two things see to it (R6):
+
+- What a call takes from its session to publish or accept is an `own Draft`
+  (`session.loom`). `accept` takes it, and one let go of in any other way is dropped, on
+  every way out.
+- `Compiler.ended` says how a draft ended. To end one twice, to check against one that
+  was dropped or is still being checked, or to finish a check with its draft in neither
+  state, stops the compiler and says which.
+
+The second is a run-time check because a draft outlives what an owner may: it is copied
+out of the region it is made in, waits in the session between two of the host's calls,
+and is given up by another thread when the one checking it is stopped. R7 is not checked:
+an accepted state is still written, for what is known of code that is gone.
 `Compiler`, `Module`, `Sources` and `NativeInputs` are states.
 
 **The compiler's own code.** What a session holds is counted, so the frees written by
@@ -325,7 +340,7 @@ so nothing else needs a search.
 | R4, R5, R9, R10, R11, R14 | Loom's reader | every build |
 | R8 | Coil's ownership, of what Loom generates | every build |
 | R1, R2, R3, R7, R12, R13 | trait bounds in the Coil that Loom generates (`Plain`, `Lasting`, `Writable`, `Sendable`), so Coil's checker | every build |
-| R6 | not checked yet: a draft is to be an owner | |
+| R6 | Coil's ownership, for what a call publishes (`own Draft`); `end_draft` and `served` for the rest | every build; when it runs |
 | giving back | a Redex model, then the runtime's own verifier | before stage 5; in the suites |
 
 Two things were tried on 2026-12-21:
@@ -344,11 +359,11 @@ Each lands alone and leaves the compiler working.
 |---|---|---|
 | **0. Prove it** | In a worktree: `bounds` as a fact of `Func` | the self-build's instructions are within 1% |
 | **1. Draw the line** (built) | `unsafe { }`, R1 and R14. Wrap what is there. A count per file that may only fall | the first program above is refused; no raw operation is outside `unsafe` |
-| **2. States** (built; R6 and R7 are not checked) | R5, and R6 and R7 as run-time errors | the four hand-written lists are gone |
+| **2. States** (built; R7 is not checked) | R5, and R6 and R7 as run-time errors | the four hand-written lists are gone |
 | **3. Values** | R2, R3, `Seq`: `Type`, then `Expr` | both are values |
 | **4. Entities** | R4 and facts: traits and impls, then structs and sums, then functions | refusing a draft only drops layers; the undo logs are gone |
 | **5. Giving back** | The Redex model whole, then the search over retired entities | it agrees with today's trial over the JIT suite, run side by side; then the old one goes |
-| **6. Owners** (R8 to R11 built; R6 and R7 are not) | R6 and R7 made static. Regions and owners replace frees | all three programs are refused (they are); no `.loom` file frees by hand but in `Ends` (left: loaded code, a lowered unit's CIR, what compile-time code asks for, threads, a session's image) |
+| **6. Owners** (R6 and R8 to R11 built; R7 is not) | R6 and R7 made static. Regions and owners replace frees | all three programs are refused (they are); no `.loom` file frees by hand but in `Ends` (left: loaded code, a lowered unit's CIR, what compile-time code asks for, threads, a session's image) |
 | **7. Threads and memos** | R12, R13 | no `memo_reset!` guards an arena |
 | **8. Phases** | A fact may end with a phase: a checked body goes once lowered | the hand-written retiring of bodies is gone; a build's peak is no higher |
 | **9. Shrink `unsafe`** (mostly built) | Host calls behind typed wrappers, `meta.loom` first | `unsafe` is only in files that talk to the host, LLVM, the JIT or the native backend |
