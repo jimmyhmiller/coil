@@ -2471,7 +2471,9 @@ and collection written bare, and `coil.lint.metaprograms` the `checker` and
   `:probe [(NAME :bits "struct S" "field")]` gives `NAME_byte`, `NAME_bit` and
   `NAME_width`. A record with a field Coil has no type for, such as a `long double`, has
   its C size and no fields: a pointer to one can be passed, and a function that takes or
-  gives one by value is left out, or refused if `:use` names it.
+  gives one by value is left out, or refused if `:use` names it. So is one that takes or
+  gives a record C passes by something its fields don't show, such as a bitfield of no
+  bits in a union on x86-64; the message says what.
 - `(declare f [(x T)] (-> R))` declares a Coil function compiled in another unit,
   as prebuilt units use. `(declare g T)` declares a `def` of type `T` another unit
   holds the storage of; reading `g` reads that unit's value.
