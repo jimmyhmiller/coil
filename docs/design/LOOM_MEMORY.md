@@ -393,7 +393,7 @@ copies an entity it has to change.
   says (`tests/readers/loom/refused.txt`), and one that is accepted and says when each of
   its owners ends.
 - **The same compiler.** `pipeline-differential.py` at `0 differ`.
-- **Memory.** `compiler-tests/ownership`, and the JIT suite with `LOOM_ARC_VERIFY=1`
+- **Memory.** COMPREHENSIVE's `jit/*` and `memory/*` steps with `LOOM_ARC_VERIFY=1`
   and with `LOOM_REGION_DEBUG=1`.
 - **Cost.** Instructions and peak memory of the self-build, before and after.
 

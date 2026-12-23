@@ -151,9 +151,6 @@ program laid a struct out anew. They go with it now (`loose_dropped`).
 
 ## How it is checked
 
-- **`compiler-tests/ownership`** has no compiler over it. `cells` is of counts,
-  `rings` of trials: each step makes a ring in some way, and says what is given
-  back and what is not.
 - **`LOOM_ARC_VERIFY=1`** compares every count with what refers to each cell and
   block each time nothing is in the compiler. `LOOM_ARC_VERIFY=N` does it each
   Nth time, for a program with a state's image. It looks for missed rings by a
@@ -167,18 +164,6 @@ program laid a struct out anew. They go with it now (`loose_dropped`).
   how many trials there have been, through how many things.
 - **`LOOM_ARC_WATCH=ID`** and **`LOOM_ARC_TRACE`** say where a cell was made, and
   what is given back twice.
-
-In the JIT suite:
-
-- **`memory_kept`** measures what each kind of edit leaves in live's program,
-  against live's budgets.
-- **`edits_kept`** does the same for a program of live's shape that needs no
-  checkout of live.
-- **`edits_flat`** says that an edit's cost follows the edit. As many dropped
-  declarations are held after the 50th of the same edit as after the 10th, and
-  its trial goes through at most twice as much in a program ten times the size.
-- **`monomorphs_listed`** and **`instances_listed`** are of the report of
-  instances.
 
 The numbers an evacuator is asked its questions by are given in one place
 (`region.coil: asked-each-by-a-number`). Given by hand, three of them were taken

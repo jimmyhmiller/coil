@@ -49,8 +49,8 @@ before; the native backend is a repository of its own (below).
   (Coil.toml's `[readers]` and `[modules]`): no generator, no generated
   checkout, no Python in the build.
 - Check a change through the built compiler on real Coil input, accepted and
-  refused, against the reference (the compiler before the merge, installed),
-  with source locations: `compiler-tests/*.sh` are the suites that compare.
+  refused, with source locations: `tests/corpus` and `tests/diag` are where
+  such cases go.
 
 ## Live code: the JIT produces code, nothing else
 

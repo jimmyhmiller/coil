@@ -115,8 +115,8 @@ fi
 # once the program is: until then a stub the native backend compiles is (lower.loom:
 # lower_absent_export). On Linux cc is gcc, on macOS clang.
 echo "=== CALLBACKS: C code that calls the program's exports, linked with compile-time code ==="
-cc -fPIC -c compiler-tests/callbacks/calls.c -o "$RUN_DIR/calls.o" || exit 1
-cp compiler-tests/callbacks/callbacks.coil compiler-tests/callbacks/called.coil "$RUN_DIR/" || exit 1
+cc -fPIC -c tests/bootstrap/callbacks/calls.c -o "$RUN_DIR/calls.o" || exit 1
+cp tests/bootstrap/callbacks/callbacks.coil tests/bootstrap/callbacks/called.coil "$RUN_DIR/" || exit 1
 (cd "$RUN_DIR" && "$S2" build callbacks.coil --link-flag "$RUN_DIR/calls.o" -o callbacks) \
   || { echo "  FAIL: callbacks.coil did not build"; exit 1; }
 "$RUN_DIR/callbacks"; status=$?
