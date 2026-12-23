@@ -27,7 +27,8 @@
 #      dlsym, in a shared library and in an executable linked -rdynamic.
 #  10. a stack is walked past Coil's frames (.eh_frame): by C's unwinder from
 #      each depth of a recursion, in a panic's trace, and by a C++ exception
-#      thrown and caught by C++ on either side, with --gc-sections too.
+#      thrown and caught by C++ on either side, with --gc-sections too; among
+#      them frames that align the stack and frames that grow as they run.
 #
 # Usage: scripts/compiler/oracle/x64/gate-elf.sh <coil-binary>
 set -uo pipefail
@@ -231,12 +232,29 @@ done
 cat > "$WORK/walked.coil" <<'EOF'
 (module walked)
 (import "coil.cc" :as cc)
+(import "coil.layout" :as layout)
 (import "coil.primitive" :as primitive)
 (extern look :cc (cc/NativeCc::C) [i64] (-> i64))
+;; A stack that is aligned to more than a call leaves it, one that grows as the
+;; function runs, and both.
+(defstruct Wide :layout (layout/Layout::Explicit) :size 128 :align 64 [(a i64 :at 0)])
+(defn aligned [(a i64)] (-> i64)
+  (let [w (cast (ptr i64) (primitive/alloc-stack Wide))]
+    (set! w a)
+    (+ (look a) (- (load w) a))))
+(defn growing [(a i64)] (-> i64)
+  (let [(mut t) 0]
+    (for [i (range 1 5)]
+      (let [r (cast (ptr i64) (primitive/alloc-stack-bytes (cast u64 (* i 24))))]
+        (set! r i)
+        (set! t (+ t (+ (look a) (- (load r) i))))))
+    t))
 (defn work [(a i64) (b i64)] (-> i64)
-  (let [room (primitive/alloc-stack (array i64 40))]
-    (set! (primitive/index (cast (ptr i64) room) (% a 40)) b)
-    (+ (look a) (load (primitive/index (cast (ptr i64) room) (% a 40))))))
+  (let [w (cast (ptr i64) (primitive/alloc-stack Wide))
+        room (cast (ptr i64) (primitive/alloc-stack-bytes (cast u64 (* 40 (+ 1 (% a 7))))))]
+    (set! w a)
+    (set! room b)
+    (+ (+ (aligned a) (growing a)) (+ (look a) (+ (load room) (- (load w) a))))))
 (defn deeper [(n i64) (x i64)] (-> i64)
   (if (= n 0) (work x 1) (+ (deeper (- n 1) (* x 3)) x)))
 (export-c [deeper :as "walked_deeper"])
@@ -245,7 +263,7 @@ cat > "$WORK/walked.cc" <<'EOF'
 #include <cstdio>
 #include <unwind.h>
 extern "C" long walked_deeper(long n, long x);
-static bool throws; static int frames; static bool ended;
+static int calls, throws; static int frames; static bool ended;
 struct Thrown { long x; };
 extern "C" int main();
 static _Unwind_Reason_Code step(_Unwind_Context *c, void *) {
@@ -254,7 +272,7 @@ static _Unwind_Reason_Code step(_Unwind_Context *c, void *) {
   return _URC_NO_REASON;
 }
 extern "C" long look(long x) {
-  if (throws) throw Thrown{x};
+  if (++calls == throws) throw Thrown{x};
   frames = 0; ended = false;
   _Unwind_Backtrace(step, nullptr);
   return ended ? 0 : 1000000;
@@ -262,14 +280,17 @@ extern "C" long look(long x) {
 int main() {
   long kept = 11, last = 0;
   for (long n = 1; n < 6; n++) {
-    throws = false;
+    calls = throws = 0;
     if (walked_deeper(n, 1) >= 1000000) { printf("the walk ends before main\n"); return 1; }
     if (last && frames != last + 1) { printf("%d frames, and %ld a call before\n", frames, last); return 2; }
     last = frames;
-    throws = true;
-    try { walked_deeper(n, 1); return 3; } catch (Thrown &t) { if (t.x < 3) return 4; kept += n; }
+    // From each place that calls C: aligned, growing (four times) and work.
+    for (int from = 1; from <= 6; from++) {
+      calls = 0; throws = from;
+      try { walked_deeper(n, 1); return 3; } catch (Thrown &t) { if (t.x < 3) return 4; kept += n; }
+    }
   }
-  return kept == 26 ? 42 : 5;
+  return kept == 101 ? 42 : 5;
 }
 EOF
 cat > "$WORK/panics.coil" <<'EOF'
