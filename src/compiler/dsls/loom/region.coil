@@ -160,14 +160,23 @@
    (next i64)
    (end i64)
    (entries (ArrayList Entry))
+   ;; of the entries whose holder is no region's memory, by where it is (entry-at):
+   ;; the newest at each place; and how many entries are forgotten (forget-slots!)
+   (placed (HashMap i64 i64))
+   (forgotten i64)
    ;; while the region's value is copied out of it, where that value is: a
    ;; local, no slot that holds what it refers to (counts)
    (local-lo i64)
    (local-hi i64)])
 
 ;;; A store into something older: the slot (a field's address, or a list's
-;;; element by its cell and index), and what copies the slot's value.
-(defstruct Entry [(slot i64) (cell i64) (index i64) (evacuate i64) (depth i64)])
+;;; element by its cell and index), and what copies the slot's value. BEFORE is the
+;;; entry before it at the same place, or -1 (Region.placed). One that is forgotten
+;;; has the depth -1, which no holder has.
+(defstruct Entry [(slot i64) (cell i64) (index i64) (evacuate i64) (depth i64) (before i64)])
+
+;;; The memory that holds what E remembers: its field, or its list's body.
+(defn entry-at [(e Entry)] (-> i64) (if (= (.cell e) 0) (.slot e) (.cell e)))
 
 (defstruct Space
   [(lock i64)
@@ -653,6 +662,7 @@
                               :chunks (ArrayList::new [i64] (malloc-allocator))
                               :next 0 :end 0
                               :entries (ArrayList::new [Entry] (malloc-allocator))
+                              :placed (HashMap::new [i64 i64] (malloc-allocator)) :forgotten 0
                               :local-lo 0 :local-hi 0))]
     (set-current! r)
     depth))
@@ -1943,7 +1953,7 @@
     (let [v (verifying)]
       (lock! (field v lock))
       (verify-ready!)
-      (push! (field v roots) (Entry :slot slot :cell 0 :index 0 :evacuate ev :depth 0))
+      (push! (field v roots) (Entry :slot slot :cell 0 :index 0 :evacuate ev :depth 0 :before -1))
       (unlock! (field v lock))))
   (do))
 
@@ -2889,23 +2899,114 @@
 
 (defn remember! [(r (ptr Region)) (slot i64) (cell i64) (index i64) (ev i64) (depth i64)] (-> void)
   (store! (field (space) entries) (+ (.entries (load (space))) 1))
-  (push! (field r entries) (Entry :slot slot :cell cell :index index :evacuate ev :depth depth))
+  (let [e (Entry :slot slot :cell cell :index index :evacuate ev :depth depth :before -1)]
+    (add-entry! r e)
+    (note-place! e 1))
   (do))
 
-;;; Memory of the process's from LO to HI given back (an arena's chunk) while regions
-;;; are open: what was stored in it holds nothing any more, and is not looked at as
-;;; they end.
+;;; For LOOM_REGION_DEBUG: how many entries of any thread's regions there are at each
+;;; place that is no region's. A thread that gives memory back tells its own regions
+;;; alone (forget-slots!); this is how it is seen that another's still remembers it.
+(defstruct Places [(lock i64) (ready bool) (counts (HashMap i64 i64))])
+(defn places [] (-> (ptr Places)) (primitive/alloc-static Places))
+(defn note-place! [(e Entry) (n i64)] (-> void)
+  (when (and (.debug (load (space))) (not (regions-address? (entry-at e))))
+    (let [p (places) at (entry-at e)]
+      (lock! (field p lock))
+      (when (not (.ready (load p)))
+        (store! (field p counts) (HashMap::new [i64 i64] (malloc-allocator)))
+        (store! (field p ready) true))
+      (let [now (+ n (match (get (load (field p counts)) at) (Some [was] was) (None [] 0)))]
+        (if (= now 0) (do (remove! (field p counts) at) (do)) (do (set! (field p counts) at now) (do)))
+        (unlock! (field p lock))
+        (when (< now 0) (panic "loom: {} is forgotten more often than it was remembered" at)))))
+  (do))
+(defn check-places [(lo i64) (hi i64)] (-> void)
+  (let [p (places) (mut found) 0]
+    (lock! (field p lock))
+    (when (.ready (load p))
+      (if (<= (/ (- hi lo) 8) (len (load (field p counts))))
+          (let [(mut at) lo]
+            (while (< at hi)
+              (when (contains? (load (field p counts)) at) (set! found at))
+              (set! at (+ at 8))))
+          (for-entries [at n (field p counts)] (when (and (>= (load at) lo) (< (load at) hi)) (set! found (load at))))))
+    (unlock! (field p lock))
+    (when (!= found 0)
+      (panic "loom: a region of another thread still remembers {}, in memory from {} to {} that is given back" found lo hi)))
+  (do))
+
+;;; E, the newest of R's entries: found by its place when that is not a region's.
+(defn add-entry! [(r (ptr Region)) (e Entry)] (-> void)
+  (let [(mut e) e at (entry-at e) i (len (load (field r entries)))]
+    (when (not (regions-address? at))
+      (set! (.before e) (match (get (load (field r placed)) at) (Some [was] was) (None [] -1)))
+      (set! (field r placed) at i))
+    (push! (field r entries) e))
+  (do))
+
+;;; Memory of the process's from LO to HI given back while regions are open: what was
+;;; stored in it holds nothing any more, and is not looked at as they end. Whatever
+;;; frees memory a value of a region's may have been stored in says so here; what it
+;;; costs is a look at each word of that memory, or at each entry when they are fewer.
 (defn forget-slots! [(lo i64) (hi i64)] (-> void)
   (let [(mut r) (current)]
     (while (!= (primitive/cast i64 r) 0)
-      (let [entries (field r entries) (mut kept) 0]
-        (for [i (range 0 (len (load entries)))]
-          (let [e (get (load entries) i) at (if (= (.cell e) 0) (.slot e) (.cell e))]
-            (when (or (< at lo) (>= at hi))
-              (when (!= kept i) (set! entries kept e))
-              (set! kept (+ kept 1)))))
-        (store! (field entries len) kept))
+      (when (> (len (load (field r placed))) 0)
+        (if (<= (/ (- hi lo) 8) (len (load (field r entries))))
+            (let [(mut at) lo]
+              (while (< at hi)
+                (forget-place! r at)
+                (set! at (+ at 8))))
+            (for [i (range 0 (len (load (field r entries))))]
+              (let [at (entry-at (get (load (field r entries)) i))]
+                (when (and (>= at lo) (< at hi)) (forget-place! r at)))))
+        (when (and (> (.forgotten (load r)) 64) (> (* 2 (.forgotten (load r))) (len (load (field r entries)))))
+          (drop-forgotten! r)))
+      (when (.debug (load (space))) (check-forgotten r lo hi))
       (set! r (.parent (load r)))))
+  ;; (space), not (space-ready): with no region begun yet nothing is remembered
+  (when (.debug (load (space))) (check-places lo hi))
+  (do))
+
+;;; For LOOM_REGION_DEBUG: every entry of R is looked at, and none that is not
+;;; forgotten is at a place from LO to HI.
+(defn check-forgotten [(r (ptr Region)) (lo i64) (hi i64)] (-> void)
+  (for [i (range 0 (len (load (field r entries))))]
+    (let [e (get (load (field r entries)) i) at (entry-at e)]
+      (when (and (>= (.depth e) 0) (and (>= at lo) (< at hi)))
+        (panic "loom: the region at depth {} still remembers {}, in memory from {} to {} that is given back" (.depth (load r)) at lo hi))))
+  (do))
+
+;;; R's entries at the place AT forgotten.
+(defn forget-place! [(r (ptr Region)) (at i64)] (-> void)
+  (match (get (load (field r placed)) at)
+    (Some [newest]
+      (let [(mut i) newest]
+        (while (>= i 0)
+          (let [(mut e) (get (load (field r entries)) i) before (.before e)]
+            (when (!= (entry-at e) at)
+              (panic "loom: the region at depth {} has an entry for {} among those for {}" (.depth (load r)) (entry-at e) at))
+            (set! (.depth e) -1)
+            (set! (field r entries) i e)
+            (note-place! e -1)
+            (store! (field r forgotten) (+ (.forgotten (load r)) 1))
+            (set! i before)))
+        (remove! (field r placed) at)
+        (do)))
+    (None [] (do))))
+
+;;; R's entries without the forgotten ones, in the same order.
+(defn drop-forgotten! [(r (ptr Region))] (-> void)
+  (let [(mut was) (load (field r entries))]
+    (HashMap::free! (field r placed))
+    (store! (field r placed) (HashMap::new [i64 i64] (malloc-allocator)))
+    (store! (field r entries) (ArrayList::new [Entry] (malloc-allocator)))
+    (store! (field r forgotten) 0)
+    (for [i (range 0 (len was))]
+      (let [(mut e) (get was i)]
+        (when (>= (.depth e) 0) (set! (.before e) -1) (add-entry! r e))))
+    (ArrayList::free! (mut was)))
   (do))
 
 ;;; ---- ending ----------------------------------------------------------------------
@@ -3012,9 +3113,13 @@
                     (remove-first! (field s held))
                     (give-chunk! s oldest))))
             (give-chunk! s c)))))
+  (when (.debug (load (space)))
+    (for [i (range 0 (len (load (field r entries))))]
+      (let [e (get (load (field r entries)) i)] (when (>= (.depth e) 0) (note-place! e -1)))))
   (ArrayList::free! (field r chunks))
   (ArrayList::free! (field r entries))
   (HashMap::free! (field r moved))
+  (HashMap::free! (field r placed))
   (alloc/destroy [Region] (malloc-allocator) r)
   (do))
 
