@@ -14,6 +14,8 @@
 #   units/      modules built ahead of time with build-unit (one registers a
 #               checker and a transform, and defines a reader; one re-exports
 #               another's names), and their consumers.
+#   transformed/ a transform that rewrites an imported module, and a checker that
+#               asks what its functions look up.
 #
 # The fixture is copied to a scratch directory first; the tree is never written.
 # The compiler is $COIL (default: `coil` on PATH). Exit status 0 only if every
@@ -733,6 +735,20 @@ printf '(module object.mid)\n(import "object.reader" :as r)\n(defn eight [] (-> 
 printf '(module object.main)\n(import "native-backend.cir.ops" :as ops)\n(import "object.mid" :as mid)\n(defn main [] (-> i64) (println "{}" (mid/eight)) 0)\n' > "$TN/src/main.coil"
 run "$TN" "$COIL" run
 expect 0 "8" "a program's module is its own though the toolchain has one of its name"
+
+# What a checker is told a function looks up is of the program a transform left,
+# whether or not the build keeps its state.
+echo "== transformed: the dependencies of a module a transform gave back"
+TR="$W/transformed"
+run "$TR" "$COIL" build src/main.coil -o main
+expect 0 "(function sample.lib.b body)" "a checker is told what a transformed function calls"
+told=$(printf '%s\n' "$OUT" | grep "sample.lib.b body")
+run "$TR" "$COIL" build src/main.coil -o main-state --emit-state main.state
+if [ "$RC" = 0 ] && [ -n "$told" ] && [ "$(printf '%s\n' "$OUT" | grep "sample.lib.b body")" = "$told" ]; then
+  ok "a build that keeps its state tells it the same"
+else bad "a build that keeps its state tells it the same" "without the state: $told; with it, exit $RC: $OUT"; fi
+run "$TR" ./main-state
+expect 0 "runtime 42" "the program is the one the checker was told of"
 
 [ "$FAIL" = 0 ] && echo "projects: PASS" || echo "projects: FAIL"
 exit "$FAIL"
