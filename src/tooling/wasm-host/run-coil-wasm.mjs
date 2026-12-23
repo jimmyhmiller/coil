@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import { execSync } from 'node:child_process';
 import { formatC, fusedMultiplyAdd, vaReader, wasmOpenFlags } from '../../../web/hostlib.js';
 import { cLibrary } from '../../../web/libc.js';
+import { guestErrno } from './errno.mjs';
 
 const [wasmPath, ...coilArgs] = process.argv.slice(2);
 if (!wasmPath) { console.error('usage: run-coil-wasm.mjs <wasm> <coil-args...>'); process.exit(2); }
@@ -89,11 +90,10 @@ function hostErrno() {
   if (errnoPtr === 0n) errnoPtr = malloc(4n);
   return errnoPtr;
 }
-// Report a failed fs call the way libc does: store errno and return -1. The
-// numbers are the POSIX values shared by Linux and Darwin.
-const ERRNO = { EPERM: 1, ENOENT: 2, ESRCH: 3, EACCES: 13, EEXIST: 17, ENOTDIR: 20, EISDIR: 21, ENOTEMPTY: 39 };
+// Report a failed fs call the way libc does: store errno, in the guest's
+// numbering, and return -1.
 function hostFail(e) {
-  dv().setInt32(Number(hostErrno()), (e && ERRNO[e.code]) || 5, true);   // EIO otherwise
+  dv().setInt32(Number(hostErrno()), guestErrno(e), true);
   return -1;
 }
 function realloc(ptr, size) {
