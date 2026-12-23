@@ -65,12 +65,13 @@ defaults](PROJECTS.md#build-keys) and [toolchain builds](BOOTSTRAP.md).
 - `-O2` and `-O3` (the same): the whole module at once, as a graph, with
   inlining, copy forwarding across functions, and the whole optimizer.
 - `native.logic` says which: `native_compile`, `native_light?` and `native_level`.
-- With DWARF (the debug profile, or `-g`): functions are compiled one at a time.
-  Below `-O2` every local a debugger follows has a location, in a register or a
+- With DWARF (the debug profile, or `-g`): from `-O2` the code is what it is without,
+  and [says of itself](DEBUGINFO_DWARF.md#the-native-backend-optimized-code) where it is
+  from and where variables are. Below `-O2` functions are compiled one at a time, and
+  every local a debugger follows has a location, in a register or a
   frame slot, as it changes, and the `frame` section (`.debug_frame`) says how
   to find each caller and the registers it saved, so a local kept in a register
-  is found in every caller's frame too. From `-O2`, a value that lives only in
-  registers has none. A call in tail position is still a tail call at every
+  is found in every caller's frame too. A call in tail position is still a tail call at every
   level, so a debugger does not show its caller's frame.
 
 ## Files
@@ -268,6 +269,8 @@ Behavioral: runtime equality with the LLVM backend, not equality of code.
   frame tests at `-O1` and `-O3`; `scripts/tests/native-backend-unit-settings.py`,
   `native-backend-threads.py` and `stogir-x86-sweep.py` cover settings, threads and a
   sweep against LLVM.
+- `scripts/tests/native-backend-debug-code.py COIL`: the code of the runtime corpus at
+  `-O2` and `-O3` is the same with `-g` as with `--no-debug`, for both machines.
 - `scripts/tests/native-backend.py COIL` (CI, on both hosts): the backend's own `tools/check.py`, from its checkout: every rewrite rule and fact against
   the nodes' meanings, the toy calculator, an object linked in memory and by the
   system linker, calls with several results and every way of passing an
