@@ -160,6 +160,13 @@ such paths. Tests run in fresh worker instances. An unknown import is
 reported by module and name. For custom imports, instantiate the binary
 with your own host as in the page example.
 
+The Node host translates system error names to the guest's Darwin errno
+numbers on every platform. For example, `EAGAIN` is 35, `ENOTEMPTY` is
+66 and `EOVERFLOW` is 84. Both `__error` and `__errno_location` return the
+same zero-initialized cell in the instance. `strerror` returns a borrowed,
+NUL-terminated string that remains valid until the next call. Copy it to
+keep the message. Unknown numbers produce `Unknown error N`.
+
 ## Objects and linking
 
 The direct emitter can write an object without any LLVM tools. When a build
@@ -202,6 +209,11 @@ records, vectors or 128-bit values from JavaScript.
 | `long long` | i64 | i64 |
 | `float`, `double` | f32, f64 | f32, f64 |
 
+Both the internal Coil signature and its C entry use the target width
+for data and function pointers, including nullable results. LLVM IR
+keeps these as pointers. A null result is allowed unless the declaration
+promises a nonnull pointer.
+
 A function taking or returning a fixed-width `i8`, `u8`, `i16` or `u16`
 uses a physical `i32`. At a JavaScript boundary, Coil reads the low bits
 of that value and sends sign-extended or zero-extended results according
@@ -209,6 +221,17 @@ to the declared type. A C boolean result uses bit zero. Return `0` or
 `1` for that result from a host function. A required tail call transfers
 the return ABI directly to the callee, so hosts must also extend narrow
 results according to their signature.
+
+The declarations in `coil.libc` use `isize` for pointer-width counts.
+Match any declaration that binds the same C symbol. A 64-bit count
+in the middle of a wasm32 argument list changes the function type.
+Use `long long` for a fixed 64-bit C integer.
+
+Both backends implement casts between 128-bit integers and `f32` or `f64`
+in the module. Float to integer discards the fractional part, saturates
+at the signed or unsigned 128-bit limits and maps NaN to zero. A cast to
+a narrower integer of 65–127 bits then keeps the low bits. Integer to
+float rounds to the nearest representable value with ties to even.
 
 A C variadic function receives one additional pointer after its fixed
 parameters. It points to a buffer of naturally aligned arguments with C
@@ -228,6 +251,24 @@ uses Darwin numbering at the Wasm interface, independent of the host OS.
 | `clock_gettime` | 0 for wall time, 6 for monotonic time |
 | `readdir` | Type at byte 20, name at byte 21 |
 
+The [shared C functions](../../web/libc.js) implement C-locale numeric
+conversion. `strtof` and `strtod` accept decimal and hexadecimal input,
+infinities and NaNs. They round directly to the destination precision.
+The `strtol` family supports bases 2–36 and base zero, including the C23
+binary prefix. End pointers refer to the first unconsumed byte. The
+host also provides `qsort` and `bsearch` with guest comparators. Pass a C
+function pointer and export `__indirect_function_table` for the callbacks.
+
+### Exceptions through a guest
+
+A return restores the linear stack pointer. Throwing a JavaScript
+exception through guest frames or trapping skips those return paths in
+both backends. The engine unwinds its own call stack, but guest frames
+can remain allocated and earlier stores remain visible. Prefer a normal
+error result for recoverable failures. If a call aborts, discard the
+instance unless the application explicitly knows how to recover its
+state. Restoring only `__stack_pointer` does not undo other changes.
+
 ## Features and memory
 
 `--wasm-stack-size=N` reserves N MiB for the linear stack, 16 by default.
@@ -240,7 +281,10 @@ on both Wasm widths. Those features also appear on functions in the
 saved IR. The LLVM module gets Stogir's weak memory and wide integer
 routines so generated calls can link without a target libc. Eligible
 tail calls with matching signatures can thus run in constant stack
-space even at `-O0`. Both emitters can lower a recursive call that
+space even at `-O0`. This includes indirect calls returning a pointer,
+a reference, a callback, a float or a 32-bit or 64-bit integer. An indirect
+call returning a `bool` or a narrower integer extends it afterwards, and is
+not a tail call. Both emitters can lower a recursive call that
 forwards read-only, private by-value parameters to a loop. Updates to
 multiple arguments are simultaneous. A call requiring new copies
 keeps them live until the callee returns. For engines without tail
