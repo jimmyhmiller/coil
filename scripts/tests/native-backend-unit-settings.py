@@ -118,7 +118,8 @@ with tempfile.TemporaryDirectory(prefix='native-backend-unit-settings-') as temp
 
     seen = {default}
     for field, variable in VARIABLES.items():
-        value = '7'
+        # What code is for is one of three (0 fast, 1 small, 2 smallest); the rest take any number.
+        value = '1' if field == 'size' else '7'
         build(library, unit, **{variable: value})
         assert build(library, unit, **{variable: value}), f'{variable}={value} was rebuilt twice'
         changed = settings_line(unit)
@@ -140,10 +141,11 @@ with tempfile.TemporaryDirectory(prefix='native-backend-unit-settings-') as temp
         assert digest(rebuilt) == digest(fresh), f'{settings} changed the unit object'
         shutil.rmtree(rebuilt)
 
-    bad = subprocess.run([str(COMPILER), 'build-unit', str(library), '--backend', 'native', '-O3',
-                          '-o', str(unit)], cwd=temporary, env=dict(BASE, DECLARATIVE_SMALL='many'),
-                         capture_output=True, text=True, timeout=300)
-    assert bad.returncode != 0 and 'DECLARATIVE_SMALL' in bad.stdout + bad.stderr, bad.stdout + bad.stderr
+    for variable, value in [('DECLARATIVE_SMALL', 'many'), ('DECLARATIVE_SIZE', '7')]:
+        bad = subprocess.run([str(COMPILER), 'build-unit', str(library), '--backend', 'native', '-O3',
+                              '-o', str(unit)], cwd=temporary, env=dict(BASE, **{variable: value}),
+                             capture_output=True, text=True, timeout=300)
+        assert bad.returncode != 0 and variable in bad.stdout + bad.stderr, bad.stdout + bad.stderr
 
     other = temporary / 'other'
     build(library, other, backend='llvm', DECLARATIVE_SMALL='0')
