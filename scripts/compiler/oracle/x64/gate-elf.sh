@@ -25,6 +25,9 @@
 #   9. --gc-sections keeps what is reached only from where a function's own code
 #      does not show it: a constructor (.init_array), a pointer in data, and
 #      dlsym, in a shared library and in an executable linked -rdynamic.
+#  10. a stack is walked past Coil's frames (.eh_frame): by C's unwinder from
+#      each depth of a recursion, in a panic's trace, and by a C++ exception
+#      thrown and caught by C++ on either side, with --gc-sections too.
 #
 # Usage: scripts/compiler/oracle/x64/gate-elf.sh <coil-binary>
 set -uo pipefail
@@ -222,6 +225,76 @@ for how in "-O0 -g" "-O0 --no-debug" "-O1 --no-debug" "-O2 -g" "-O2 --no-debug";
   cc "$WORK/reached_main.c" -ldl -o "$WORK/loads" && "$WORK/loads" "$WORK/reached.so"; rc=$?
   [ "$rc" = 42 ] && echo "  ok   — $how: a shared library keeps its exports and what they, a constructor and data reach" \
                  || { echo "  FAIL — $how: a shared library lost what is reached from outside it (exit $rc, want 42)"; fail=$((fail+1)); }
+done
+
+# ---- 10. the stack is walked past Coil's frames ----
+cat > "$WORK/walked.coil" <<'EOF'
+(module walked)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(extern look :cc (cc/NativeCc::C) [i64] (-> i64))
+(defn work [(a i64) (b i64)] (-> i64)
+  (let [room (primitive/alloc-stack (array i64 40))]
+    (set! (primitive/index (cast (ptr i64) room) (% a 40)) b)
+    (+ (look a) (load (primitive/index (cast (ptr i64) room) (% a 40))))))
+(defn deeper [(n i64) (x i64)] (-> i64)
+  (if (= n 0) (work x 1) (+ (deeper (- n 1) (* x 3)) x)))
+(export-c [deeper :as "walked_deeper"])
+EOF
+cat > "$WORK/walked.cc" <<'EOF'
+#include <cstdio>
+#include <unwind.h>
+extern "C" long walked_deeper(long n, long x);
+static bool throws; static int frames; static bool ended;
+struct Thrown { long x; };
+extern "C" int main();
+static _Unwind_Reason_Code step(_Unwind_Context *c, void *) {
+  frames++;
+  if (_Unwind_GetRegionStart(c) == (_Unwind_Ptr)&main) ended = true;
+  return _URC_NO_REASON;
+}
+extern "C" long look(long x) {
+  if (throws) throw Thrown{x};
+  frames = 0; ended = false;
+  _Unwind_Backtrace(step, nullptr);
+  return ended ? 0 : 1000000;
+}
+int main() {
+  long kept = 11, last = 0;
+  for (long n = 1; n < 6; n++) {
+    throws = false;
+    if (walked_deeper(n, 1) >= 1000000) { printf("the walk ends before main\n"); return 1; }
+    if (last && frames != last + 1) { printf("%d frames, and %ld a call before\n", frames, last); return 2; }
+    last = frames;
+    throws = true;
+    try { walked_deeper(n, 1); return 3; } catch (Thrown &t) { if (t.x < 3) return 4; kept += n; }
+  }
+  return kept == 26 ? 42 : 5;
+}
+EOF
+cat > "$WORK/panics.coil" <<'EOF'
+(module panics)
+(defn deep [(n i64) (x i64)] (-> i64) (if (= n 0) (panic "at the end of {}" x) (+ x (deep (- n 1) (* x 3)))))
+(defn main [] (-> i64) (deep 5 1))
+EOF
+for how in "-O0 -g" "-O0 --no-debug" "-O1 --no-debug" "-O2 -g" "-O2 --no-debug"; do
+  rm -f "$WORK/walked.o" "$WORK/walked" "$WORK/panics"
+  # shellcheck disable=SC2086
+  if ! made=$("$BIN" emit-obj "$WORK/walked.coil" --backend native $how -o "$WORK/walked.o" 2>&1); then
+    echo "  FAIL — $how: walked.coil does not compile:"; echo "$made" | head -4; fail=$((fail+1)); continue
+  fi
+  for link in "" "-Wl,--gc-sections"; do
+    # shellcheck disable=SC2086
+    c++ "$WORK/walked.cc" "$WORK/walked.o" $link -o "$WORK/walked" 2>&1 | head -3
+    said=$("$WORK/walked" 2>&1); rc=$?
+    [ "$rc" = 42 ] && echo "  ok   — $how $link: a stack is walked, and an exception passes, through Coil's frames" \
+                   || { echo "  FAIL — $how $link: a stack is not walked through Coil's frames (exit $rc, want 42): $(echo "$said" | tail -1)"; fail=$((fail+1)); }
+  done
+  # shellcheck disable=SC2086
+  "$BIN" build "$WORK/panics.coil" --backend native $how -o "$WORK/panics" >/dev/null 2>&1
+  frames=$("$WORK/panics" 2>&1 | grep -c "^$WORK/panics(")
+  [ "$frames" -ge 7 ] && echo "  ok   — $how: a panic's trace has every call" \
+                      || { echo "  FAIL — $how: a panic's trace has $frames of the program's frames, want 7 or more"; fail=$((fail+1)); }
 done
 
 echo
