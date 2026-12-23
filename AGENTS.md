@@ -134,10 +134,11 @@ Use this format:
   is the release: it builds the fixpoint and installs. **Do not run it while
   diagnosing or iterating.**
 - **Tests.** `python3 scripts/dev.py test` runs all of them against the candidate, in
-  twelve configurations, in about 15 seconds (a name, `test wasm`, runs the ones it is
+  fifteen configurations, in under a minute (a name, `test wasm`, runs the ones it is
   part of). They are Coil programs in `tests/`, run with `coil test`;
   [docs/reference/COMPILER_TESTS.md](docs/reference/COMPILER_TESTS.md) says what each
-  suite is for and where a new case goes. The suite was designed from first principles
+  suite is for and where a new case goes. `test --slow` runs what takes minutes or needs
+  other tools: the native backend's own tests, the C ABI fuzzer, QEMU, memory growth. The suite was designed from first principles
   on 2026-12-22 after every earlier test was deleted: do not bring an old one back from
   git history.
 - **Adding a test.** Not one per fixed bug: extend the test of the area. A test shares

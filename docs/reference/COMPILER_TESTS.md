@@ -7,7 +7,9 @@ cd tests && coil test --suite language --filter closures
 ```
 
 Everything takes about 13 seconds, or 40 the first time after a change to the compiler
-or to what `coil.jit` is built from, which `docs` then builds. The wasm64 run needs Node 24. A failing run prints what its failing tests said.
+or to what `coil.jit` is built from, which `docs` then builds. The wasm64
+run needs Node 24, and the test of debug information lldb on a Mac and gdb on Linux. A
+failing run prints what its failing tests said.
 A run that says nothing new for ten minutes is ended, and fails naming the tests that had
 not (`--stuck SECONDS`). The first Ctrl-C ends every run, and exits with 130.
 
@@ -21,7 +23,7 @@ place:
 | `language` | Does a program mean what the language says? | One test of dense assertions for each idea. Every way of compiling must give the same answers, so it runs on the native backend, on LLVM, each unoptimized and optimized, on wasm32 and wasm64, under AddressSanitizer, under `coil.safety`, and with its macros interpreted. Besides the ideas there are functions generated from random plans, each checked against an interpreter of its plan, and whole programs with published answers |
 | `library` | Does the standard library do what it says? | Mostly properties: a collection against a simple model of it, a format there and back; and each encoding at the sizes where it changes shape |
 | `compiler/refused` | Is a wrong program refused, for the right reason, at the right place? | Annotated programs, below |
-| `compiler` (the rest) | Do the commands, projects, workspaces, packages compiled ahead, C interop, the REPL and `coil test` work? | The compiler under test, run as a person runs it. `c_abi_test` passes structs of random shapes between C and Coil, and `region_test` has threads share the compiler's own allocator |
+| `compiler` (the rest) | Do the commands, projects, workspaces, packages compiled ahead, languages of a project's own, whole-program metaprograms, C interop, a debugger, the REPL and `coil test` work? | The compiler under test, run as a person runs it. `c_abi_test` passes structs of random shapes between C and Coil, and `region_test` has threads share the compiler's own allocator |
 | `docs` | Is what the documentation shows true? | A test for each example in `docs/reference`, compared with the output it shows, one for each file of `src/examples`, held to what its first lines say it prints and returns, and one for each package of `examples` |
 
 Meaning is tested by running programs, never by comparing the compiler's dumps, object
