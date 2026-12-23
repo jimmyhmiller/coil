@@ -82,8 +82,10 @@ expect 0 "Built  build/debug/pfapp" "a bare build builds the package and its art
 [ -x "$APP/build/tools/tool" ] && [ -f "$APP/build/runtime.o" ] \
   && ok "the executable and object artifacts are written where the manifest says" \
   || bad "artifact outputs" "$(ls -R "$APP/build" 2>&1)"
-[ -f "$APP/.coil/units/$UNIT_BACKEND/engine/unit.o" ] \
-  && ok "a prebuilt dependency is compiled once into .coil/units/<backend>" \
+# The program is built at -O0 and the object artifact at -O3.
+levels=$(for u in "$APP/.coil/units/$UNIT_BACKEND"/engine/*/; do [ -f "$u/unit.o" ] && grep '^-O' "$u/unit.key"; done | sort | tr '\n' ' ')
+[ "$levels" = "-O0 -O3 " ] \
+  && ok "a prebuilt dependency is compiled once for each level into .coil/units/<backend>" \
   || bad "prebuilt dependency unit" "$(ls -R "$APP/.coil/units" 2>&1)"
 checkouts=$(find "$APP/.coil/deps" -mindepth 1 -maxdepth 1 -type d -name "*-$SHA")
 [ "$(printf '%s\n' "$checkouts" | grep -c .)" = 1 ] \
@@ -531,14 +533,14 @@ case "$RC:$OUT" in
   42:*) ok "a prebuilt core provider supplies its ambient name" ;;
   *) bad "a prebuilt core provider supplies its ambient name" "exit $RC: $OUT" ;;
 esac
-[ -f "$W/hermetic-unit/.coil/units/$UNIT_BACKEND/platform/interface.coil" ] \
+[ -f "$W/hermetic-unit/.coil/units/$UNIT_BACKEND"/platform/*/interface.coil ] \
   && ok "the core provider was linked as a unit" \
   || bad "the core provider was linked as a unit" "$(ls -R "$W/hermetic-unit/.coil" 2>&1 | head -20)"
 
 echo "== a prebuilt dependency that changed"
 # Its unit is built again when anything it was made from changed: a file a
 # reader read, one a reader says it read, one of include-str, a source of what
-# the dependency itself depends on, a manifest, or the -O level.
+# the dependency itself depends on, a C header, a manifest, or the -O level.
 P="$W/prebuilt-changes"
 mkdir -p "$P/app/src" "$P/made/src" "$P/under/src"
 printf '[package]\nname = "under"\nsource-roots = ["src"]\n' > "$P/under/Coil.toml"
@@ -587,16 +589,16 @@ cat > "$P/made/src/made.coil" <<'EOF'
 EOF
 printf '[package]\nname = "app"\nentry = "src/main.coil"\n\n[dependencies]\nmade = { path = "../made", prebuilt = true }\n' > "$P/app/Coil.toml"
 printf '(module app.main)\n(import "made" :as made)\n(defn main [] (-> i64) (println "answer {}" (made/answer)) 0)\n' > "$P/app/src/main.coil"
-UNIT="$P/app/.coil/units/$UNIT_BACKEND/made"
+UNITS="$P/app/.coil/units/$UNIT_BACKEND/made" # one folder for each unit kept
 answers() { # answers WANT NAME: the app, run now, says WANT
   run "$P/app" "$COIL" run
   expect 0 "answer $1" "$2"
 }
 answers 3111 "a prebuilt dependency with a reader and a dependency of its own"
-touch -t 202001010000 "$UNIT/unit.o"
+touch -t 202001010000 "$UNITS"/*/unit.o
 answers 3111 "the same again"
-[ -z "$(find "$UNIT/unit.o" -newer "$P/app/Coil.toml")" ] && ok "a unit whose files did not change is kept, however old it is" \
-  || bad "a unit whose files did not change is kept, however old it is" "$(ls -l "$UNIT")"
+[ -z "$(find "$UNITS"/*/unit.o -newer "$P/app/Coil.toml")" ] && ok "a unit whose files did not change is kept, however old it is" \
+  || bad "a unit whose files did not change is kept, however old it is" "$(ls -lR "$UNITS")"
 printf '20\n' > "$P/made/src/a.sum"
 answers 3121 "a file its reader reads changed"
 printf '200\n' > "$P/made/src/more.txt"
@@ -611,10 +613,14 @@ replace "$P/made/Coil.toml" '"../under"' '"../under-too"'
 answers 4223 "its manifest names another dependency"
 run "$P/app" "$COIL" build -O2
 expect 0 "Built" "the app at another -O level"
-grep -q '^-O2$' "$UNIT/unit.key" && ok "its unit is built again at that level" || bad "its unit is built again at that level" "$(cat "$UNIT/unit.key")"
+levels() { cat "$UNITS"/*/unit.key | grep '^-O' | sort | tr '\n' ' '; }
+[ "$(levels)" = "-O0 -O2 " ] && ok "a unit is kept for each level, and none of what changed" || bad "a unit is kept for each level, and none of what changed" "$(levels)"
 run "$P/app" "$COIL" build --align-functions=32 --align-loops=32
 expect 0 "Built" "the app with its code aligned"
-grep -q '^align functions 32 loops 32$' "$UNIT/unit.key" && ok "its unit is aligned the same way" || bad "its unit is aligned the same way" "$(cat "$UNIT/unit.key")"
+case "$(cat "$UNITS"/*/unit.key)" in
+  *'align functions 32 loops 32'*) ok "its unit is aligned the same way" ;;
+  *) bad "its unit is aligned the same way" "$(cat "$UNITS"/*/unit.key)" ;;
+esac
 # What compile-time code opens itself is known only when it is declared.
 printf 'abc' > "$P/made/src/data.txt"
 cat > "$P/made/src/made.coil" <<EOF
@@ -632,6 +638,137 @@ answers 8 "that file changed, and depends-on names it"
 mv "$P/made/src/data.txt" "$P/data.txt"
 run "$P/made" "$COIL" check
 expect 1 "depends-on: cannot read" "a file a reader says it read that is not there is an error"
+# The headers clang read for a cimport, one that another includes among them,
+# in a folder whose name make's rules spell with escapes.
+mkdir -p "$P/made/src/c \$#"
+printf '#include "in ner.h"\ntypedef struct S { long a; } S;\n' > "$P/made/src/c \$#/outer.h"
+printf '#define KAY 5\n' > "$P/made/src/c \$#/in ner.h"
+cat > "$P/made/src/made.coil" <<'EOF'
+(module made)
+(cimport "src/c $#/outer.h" :use [KAY S])
+(import "coil.primitive" :as primitive)
+(export answer)
+(defn answer [] (-> i64) (+ (primitive/cast i64 KAY) (* 10 (primitive/sizeof S))))
+EOF
+answers 85 "a dependency that binds a C header"
+printf '#define KAY 6\n' > "$P/made/src/c \$#/in ner.h"
+answers 86 "a header its header includes changed"
+printf '#include "in ner.h"\ntypedef struct S { long a; long b; } S;\n' > "$P/made/src/c \$#/outer.h"
+answers 166 "a struct of its header grew"
+cat > "$P/made/src/made.coil" <<'EOF'
+(module made)
+(cimport "src/c $#/outer.h" :probe [(TWICE "KAY * 2")] :probe-only)
+(import "coil.primitive" :as primitive)
+(export answer)
+(defn answer [] (-> i64) (primitive/cast i64 TWICE))
+EOF
+answers 12 "a dependency that only probes a C header"
+printf '#define KAY 7\n' > "$P/made/src/c \$#/in ner.h"
+answers 14 "a value it probes changed"
+# A prebuilt dependency of a prebuilt dependency.
+replace "$P/made/Coil.toml" 'under-too" }' 'under", prebuilt = true }'
+UNDER='(module under)\n(export unders K)\n(const K %s)\n(defn unders [] (-> i64) %s)\n'
+printf "$UNDER" 10 2 > "$P/under/src/under.coil"
+printf '(module made)\n(import "under" :as under)\n(export answer)\n(defn answer [] (-> i64) (+ under/K (under/unders)))\n' > "$P/made/src/made.coil"
+answers 12 "a prebuilt dependency calls a function of its own prebuilt dependency"
+printf "$UNDER" 10 3 > "$P/under/src/under.coil"
+answers 13 "a function's body changed there"
+printf "$UNDER" 20 3 > "$P/under/src/under.coil"
+answers 23 "a constant changed there"
+# What the program and its unit both depend on is there once: its variables,
+# a def's and a function's own, are one each, however each depends on it.
+cp -R "$P/under" "$P/shared"
+printf '[package]\nname = "shared"\nentry = "src/shared.coil"\nsource-roots = ["src"]\n' > "$P/shared/Coil.toml"
+rm "$P/shared/src/under.coil"
+cat > "$P/shared/src/shared.coil" <<'EOF'
+(module shared)
+(import "coil.var" :use [var-static])
+(import "coil.primitive" :as primitive)
+(export count bump tick)
+(def count (var-static i64 0))
+(defn bump [] (-> i64) (do (set count (+ 1 (get count))) (get count)))
+(defn tick [] (-> i64) (let [n (primitive/alloc-static i64 0)] (store! n (+ 1 (load n))) (load n)))
+EOF
+mkdir -p "$P/uses/src" "$P/both/src"
+printf '[package]\nname = "uses"\nentry = "src/uses.coil"\nsource-roots = ["src"]\n\n[dependencies]\nshared = { path = "../shared", prebuilt = true }\n' > "$P/uses/Coil.toml"
+printf '(module uses)\n(import "shared" :as shared)\n(export twice)\n(defn twice [] (-> i64) (do (shared/bump) (shared/tick) (shared/tick) (shared/bump)))\n' > "$P/uses/src/uses.coil"
+cat > "$P/both/src/main.coil" <<'EOF'
+(module both.main)
+(import "uses" :as uses)
+(import "shared" :as shared)
+(defn main [] (-> i64) (println "shared {} {} {} {}" (uses/twice) (shared/bump) (shared/tick) (get shared/count)) 0)
+EOF
+for backend in native llvm; do
+  [ "$backend" = native ] && [ "$UNIT_BACKEND" != native ] && continue
+  for how in "" ", prebuilt = true"; do
+    printf '[package]\nname = "both"\nentry = "src/main.coil"\n\n[dependencies]\nuses = { path = "../uses", prebuilt = true }\nshared = { path = "../shared"%s }\n' "$how" > "$P/both/Coil.toml"
+    for level in 0 2; do
+      run "$P/both" "$COIL" run --backend "$backend" "-O$level"
+      expect 0 "shared 2 3 3 3" "a variable the program and its unit share is one ($backend, -O$level$how)"
+    done
+  done
+done
+# So it is three deep, and for two units that share a third the program does not name.
+mkdir -p "$P/above/src" "$P/beside/src" "$P/deep/src"
+printf '[package]\nname = "above"\nentry = "src/above.coil"\nsource-roots = ["src"]\n\n[dependencies]\nuses = { path = "../uses", prebuilt = true }\n' > "$P/above/Coil.toml"
+printf '(module above)\n(import "uses" :as uses)\n(export again)\n(defn again [] (-> i64) (uses/twice))\n' > "$P/above/src/above.coil"
+printf '[package]\nname = "beside"\nentry = "src/beside.coil"\nsource-roots = ["src"]\n\n[dependencies]\nshared = { path = "../shared", prebuilt = true }\n' > "$P/beside/Coil.toml"
+printf '(module beside)\n(import "shared" :as shared)\n(export once)\n(defn once [] (-> i64) (+ (* 100 (shared/tick)) (shared/bump)))\n' > "$P/beside/src/beside.coil"
+printf '[package]\nname = "deep"\nentry = "src/main.coil"\n\n[dependencies]\nabove = { path = "../above", prebuilt = true }\nbeside = { path = "../beside", prebuilt = true }\n' > "$P/deep/Coil.toml"
+printf '(module deep.main)\n(import "above" :as above)\n(import "beside" :as beside)\n(defn main [] (-> i64) (println "deep {} {} {}" (above/again) (beside/once) (above/again)) 0)\n' > "$P/deep/src/main.coil"
+for backend in native llvm; do
+  [ "$backend" = native ] && [ "$UNIT_BACKEND" != native ] && continue
+  run "$P/deep" "$COIL" run --backend "$backend"
+  expect 0 "deep 2 303 5" "units three deep, and two that share a third ($backend)"
+done
+# A new file is no part of the unit, unless it declares a module that is.
+kept=$(ls "$UNITS")
+printf '(module made.other)\n(defn other [] (-> i64) 1)\n' > "$P/made/src/other.coil"
+answers 23 "a new file of the dependency that nothing imports"
+[ "$(ls "$UNITS")" = "$kept" ] && ok "its unit is kept" || bad "its unit is kept" "$kept, now $(ls "$UNITS")"
+printf '(module under)\n(export unders K)\n(const K 1)\n(defn unders [] (-> i64) 1)\n' > "$P/made/src/other.coil"
+run "$P/app" "$COIL" run
+expect 1 "namespace 'under' is declared by multiple source files" "a new file declares a module the dependency has"
+printf '(module made.other)\n' > "$P/made/src/other.coil"
+answers 23 "that file declares another"
+# A build killed while it writes the unit leaves none, and no build uses part
+# of one: cc, which links the unit's library last of all, kills the build.
+mkdir "$P/killing"
+printf '#!/bin/sh\nkill -9 0\n' > "$P/killing/cc"
+chmod +x "$P/killing/cc"
+says() { printf '(module made)\n(export answer)\n(defn answer [] (-> i64) %s)\n' "$1" > "$P/made/src/made.coil"; }
+replace "$P/app/src/main.coil" '(made/answer)' '(+ (made/answer) (comptime (made/answer)))'
+killed() { # killed WHERE COMMAND...: run there in a process group of its own, which cc kills
+  local dir=$1; shift
+  run "$dir" env PATH="$P/killing:$PATH" python3 -c 'import subprocess, sys
+print(subprocess.run(sys.argv[1:], start_new_session=True).returncode)' "$@"
+  expect 0 "-9" "a build killed as it links the unit's library"
+}
+says 1; answers 2 "a unit that compile-time code calls too"
+says 2; killed "$P/app" "$COIL" run
+answers 4 "the build after a killed one"
+says 3; killed "$P/app" "$COIL" run
+says 2; answers 4 "the source put back after a killed build"
+says 4; answers 8 "a build that finishes"
+[ -z "$(find "$UNITS" -name '.*')" ] && ok "what a killed build left is removed" || bad "what a killed build left is removed" "$(ls -aR "$UNITS")"
+says 1; run "$P/made" "$COIL" build-unit src/made.coil -o "$P/by-hand"
+expect 0 "Built" "build-unit into a new folder"
+says 2; killed "$P/made" "$COIL" build-unit src/made.coil -o "$P/by-hand"
+run "$P/made" "$COIL" build-unit src/made.coil -o "$P/by-hand"
+expect 0 "Built" "build-unit again after a killed one"
+printf '(module user)\n(import "made" :as made)\n(defn main [] (-> i64) (println "answer {}" (+ (made/answer) (comptime (made/answer)))) 0)\n' > "$P/user.coil"
+run "$P" "$COIL" run user.coil --unit "$P/by-hand"
+expect 0 "answer 4" "the unit is the later source's, its library too"
+[ "$(ls -A "$P/by-hand" | grep -c '^\.')" = 0 ] && ok "build-unit leaves only the unit" || bad "build-unit leaves only the unit" "$(ls -A "$P/by-hand")"
+# Builds at once, each at a level of its own, the unit in none of them yet.
+for round in 1 2 3; do
+  says "$round"; pids=""; wrong=""
+  for level in 0 1 2; do
+    ( cd "$P/app" && "$COIL" build "-O$level" -o "$P/at-$level" > "$P/at-$level.log" 2>&1 && [ "$("$P/at-$level")" = "answer $((2 * round))" ] ) & pids="$pids $!"
+  done
+  for pid in $pids; do wait "$pid" || wrong="$wrong $pid"; done
+  [ -z "$wrong" ] && ok "three builds at once, round $round" || bad "three builds at once, round $round" "$(cat "$P"/at-?.log)"
+done
 cp "$W/hermetic/src/main.coil" "$W/hermetic-main.coil"
 cat > "$W/hermetic/src/main.coil" <<'EOF'
 (module pfhermetic.main)
