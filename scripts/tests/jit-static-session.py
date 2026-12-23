@@ -69,7 +69,7 @@ GROUPS: dict[str, list[str]] = {
     # Run with the project below as the working directory.
     "project": ["repl_import_var", "project_context", "project_free", "defalias_imports"],
     # Run in a project whose reader shares statics with the program.
-    "reader-project": ["reader_statics", "session_outlived"],
+    "reader-project": ["reader_statics", "session_outlived", "session_released"],
     # Run in a directory whose Coil.toml has an unknown key.
     "broken-project": ["project_manifest_error"],
     # Run with the scratch directory as the namespace root, for its source providers.
@@ -258,6 +258,11 @@ def make_reader_project(work: Path) -> Path:
 
 (defn at-end :cc (cc/NativeCc::C) [] (-> void) (if (= (load (shared/tally)) 77) (do) (_exit 9)))
 (defn end-later [] (-> i64) (atexit (primitive/fnptr-of at-end)) 7)
+(extern __cxa_atexit :cc (cc/NativeCc::C) [(fnptr (cc/NativeCc::C) [(ptr i8)] void) (ptr i8) (ptr i8)] (-> i32))
+(defn at-end-of :cc (cc/NativeCc::C) [(nothing (ptr i8))] (-> void) (at-end))
+(defn end-later-as-c++ [] (-> i64)
+  (__cxa_atexit (primitive/fnptr-of at-end-of) (primitive/cast (ptr i8) 0) (primitive/cast (ptr i8) 0))
+  7)
 (defn add :cc (cc/NativeCc::C) [(nothing (ptr i8))] (-> (ptr i8))
   (do (while (>= (load (shared/tally)) 0)
         (store! (shared/tally) (+ (load (shared/tally)) 1))
@@ -280,6 +285,21 @@ def make_reader_project(work: Path) -> Path:
 (const reader (Late))
 ''')
     (project / "src/d.late").write_text("")
+    # What a session that ends gives back though compile-time code read it, printed, and
+    # looked for a file (tests/jit/session_released.coil).
+    (project / "src/large.coil").write_text('''(module tallies.large)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.fs" :as fs)
+(import "coil.primitive" :as primitive)
+(defn table [] (-> (ptr (array i64 500000))) (primitive/alloc-static (array i64 500000)))
+(defn at [(i i64)] (-> (ptr i64)) (primitive/index (primitive/cast (ptr i64) (table)) i))
+(defn fill [(n i64)] (-> i64) (for [i (range 0 500000)] (store! (at i) n)) 0)
+(defn say [] (-> i64)
+  (println "the table has {}" (load (at 3)))
+  (match (fs/exists? (malloc-allocator) "no-such-file.tal")
+    (Ok [there] (if there 0 (load (at 3))))
+    (Err [_] 0)))
+''')
     return project
 
 
