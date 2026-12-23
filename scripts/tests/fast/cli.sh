@@ -1801,6 +1801,47 @@ EOF
   expect_rc 37 "an llvm-ir operand of a named struct type is that struct" \
     "$COIL" run --backend llvm "$T/named-ir.coil"
 
+  # A vector in llvm-ir text is loaded as it is then, whatever is stored there
+  # before it is used, and moves its lanes' bytes alone: sixteen, or the twelve
+  # no single access holds. A volatile one the same.
+  cat > "$T/vector-memory.coil" <<'EOF'
+(module vector.memory)
+(import "coil.primitive" :as p)
+(defn swap-pairs! :inline (Never) [(a (ptr i64)) (b (ptr i64))] (-> i64)
+  (p/llvm-ir i64 [a b] "%x = load <2 x i64>, ptr $0, align 8
+%y = load <2 x i64>, ptr $1, align 8
+store <2 x i64> %y, ptr $0, align 8
+store <2 x i64> %x, ptr $1, align 8
+ret i64 0"))
+(defn copy-three! :inline (Never) [(to (ptr i32)) (from (ptr i32))] (-> i64)
+  (p/llvm-ir i64 [to from] "%v = load <3 x i32>, ptr $1, align 4
+store <3 x i32> %v, ptr $0, align 4
+ret i64 0"))
+(defn main [] (-> i64)
+  (let [a (p/cast (ptr i64) (p/alloc-stack-bytes (: 16 u64)))
+        b (p/cast (ptr i64) (p/alloc-stack-bytes (: 16 u64)))
+        three (p/cast (ptr i32) (p/alloc-stack-bytes (: 16 u64)))
+        copied (p/cast (ptr i32) (p/alloc-stack-bytes (: 16 u64)))]
+    (for [i (range 0 2)]
+      (store! (index a i) (+ 1 i))
+      (store! (index b i) (+ 11 i)))
+    (swap-pairs! a b)
+    (for [i (range 0 4)]
+      (store! (index three i) (: 7 i32))
+      (store! (index copied i) (: 1 i32)))
+    (copy-three! copied three)
+    (println "{} {} {} {} | {} {} {} {}" (load (index a 0)) (load (index a 1)) (load (index b 0)) (load (index b 1))
+             (load (index copied 0)) (load (index copied 1)) (load (index copied 2)) (load (index copied 3)))
+    0))
+EOF
+  sed -e 's/= load </= load volatile </' -e 's/^store </store volatile </' "$T/vector-memory.coil" > "$T/vector-volatile.coil"
+  for how in "" "--release" "--backend llvm"; do
+    for kind in memory volatile; do
+      # shellcheck disable=SC2086
+      expect_rc_out 0 '11 12 1 2 | 7 7 7 1' "llvm-ir vector loads and stores: $kind ${how:-debug}" "$COIL" run $how "$T/vector-$kind.coil"
+    done
+  done
+
   # A literal wider than i64 keeps its value in a type wider than 128 bits: a
   # positive one is not sign-extended from bit 127, and a negative one below
   # -2^127 is not the 128-bit pattern of its magnitude.
