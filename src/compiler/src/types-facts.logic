@@ -15,7 +15,7 @@ use rewrite.strings as strings;
 use rewrite.naming (versioned_name);
 use rewrite.diagnostics as diagnostics;
 use rewrite.calls as calls;
-use rewrite.check (check, module_fx);
+use rewrite.check (Fx, check, module_fx);
 use rewrite.expansion as expansion;
 use rewrite.names as name_rules;
 use rewrite.host (ends_with?);
@@ -31,7 +31,7 @@ use rewrite.conventions (defcc_convention, pinned_convention, lowering_construct
 use rewrite.sizes (round_up, size_of, align_of, array_count, vector_lanes, vector_size, sum_niche, tag_bytes,
   payload_offsets, payload_offsets_from, payload_bytes, sum_words, laid_out_as, part_laid_out, descending, zeros,
   fields_before);
-use rewrite.types (provisional_word, unify);
+use rewrite.types (provisional_word, unify, Layout, resolved_in, nominal_type, resolve_type, binder_type);
 use rewrite.check-decls (module_variant_hint);
 use rewrite.check-program (expected_variant);
 
@@ -192,3 +192,584 @@ relation pack_named?(t: Type) -> bool otherwise false {
 // The types a pack at K takes of TS, the AFTER fixed ones after it left.
 fn packed_middle(ts: List[Type], k: i64, after: i64) -> Type =
   TPack(List[Type][ts[i] for i in k..(len(ts) - after)]);
+
+// ---- reading written types --------------------------------------------------
+//
+// type-reading.judge reads a type form by its shape; these are the parts of
+// that reading which decide rather than record. FX carries the compiler to
+// the judgments; M is the module the type is written in, TPARAMS the generic
+// parameters in scope.
+
+// A type's argument, which may be a value: an array's length, or a value
+// parameter's argument. A name a const has stands for the const's value.
+fn argument_type(fx: Fx, m: Module, tparams: List[Text], s: Syntax) -> Result[Type] {
+  yield resolved_in(fx, m, tparams, s)
+    when (not loom::syntax_symbol?(s)) or contains_text(tparams, loom::syntax_name(s)) or loom::some?(scalar_named(loom::syntax_name(s)));
+  match try lookup(fx.c, m, loom::syntax_name(s), s) {
+    Some(DConst(cform, module)) => constant_type(fx.c, cform, module),
+    _ => resolved_in(fx, m, tparams, s),
+  }
+}
+
+// The value of the constant CFORM of MODULE, as a type argument.
+fn constant_type(c: Compiler, cform: Syntax, module: Text) -> Result[Type] {
+  let v = try engine::constant_value(c, cform, module);
+  Ok(TConst(v))
+}
+
+// The types ARGS write, as type arguments, in order.
+fn argument_types(fx: Fx, m: Module, tparams: List[Text], args: List[Syntax]) -> Result[List[Type]] =
+  argument_types_from(fx, m, tparams, args, 0, List[Type]());
+
+fn argument_types_from(fx: Fx, m: Module, tparams: List[Text], args: List[Syntax], k: i64, done: List[Type]) -> Result[List[Type]] {
+  yield Ok(done) when k >= len(args);
+  let t = try argument_type(fx, m, tparams, args[k]);
+  argument_types_from(fx, m, tparams, args, k + 1, List[Type][done..., t])
+}
+
+// A name for an array's length, COUNT: an integer constant, or a value
+// parameter. Read as written, a name that is neither stands for itself
+// (written_type).
+fn array_length_checked(c: Compiler, m: Module, tparams: List[Text], size_form: Syntax) -> Result[bool] {
+  yield Ok(true) when (not loom::syntax_symbol?(size_form)) or contains_text(tparams, loom::syntax_name(size_form));
+  let name = loom::syntax_name(size_form);
+  match try lookup(c, m, name, size_form) {
+    Some(DConst(cform, module)) => match try engine::constant_value(c, cform, module) {
+      CInt(_) => Ok(true),
+      CBool(_) => reject "array length '{name}' is a bool constant\nnote: a length is an integer" at size_form,
+      CKeyword(_) => reject "array length '{name}' is a keyword constant\nnote: a length is an integer" at size_form,
+    },
+    _ => if c.written_types == 0 { reject "array length '{name}' names neither an integer constant nor an integer value parameter" at size_form } else { Ok(true) },
+  }
+}
+
+// An array of ELEM whose length is N, written COUNT. A length named as
+// written stands for itself.
+fn sized_array(c: Compiler, elem: Type, n: Type, size_form: Syntax) -> Result[Type] =
+  match n {
+    TConst(CInt(_)) => Ok(TArray(elem, n)),
+    TParam(_) => Ok(TArray(elem, n)),
+    TUnknown(_, _) => if c.written_types > 0 { Ok(TArray(elem, n)) } else { reject "array length must be a non-negative integer, an integer constant or an integer value parameter" at size_form },
+    _ => reject "array length must be a non-negative integer, an integer constant or an integer value parameter" at size_form,
+  };
+
+// A vector's width: a positive integer written, or a value parameter. A
+// name is a value parameter or nothing; another form ((const 16), what a
+// macro gives) is the value it writes.
+fn vector_count(fx: Fx, m: Module, tparams: List[Text], size_form: Syntax) -> Result[Type] {
+  yield positive_lanes(loom::syntax_int(size_form), size_form) when loom::syntax_int?(size_form);
+  yield Ok(TParam(loom::syntax_name(size_form))) when loom::syntax_symbol?(size_form), contains_text(tparams, loom::syntax_name(size_form));
+  reject "vec width must be a positive integer or an integer value parameter" at size_form when not loom::syntax_list?(size_form);
+  match try argument_type(fx, m, tparams, size_form) {
+    TConst(CInt(k)) => positive_lanes(k, size_form),
+    TParam(n) => Ok(TParam(n)),
+    _ => reject "vec width must be a positive integer or an integer value parameter" at size_form,
+  }
+}
+
+fn positive_lanes(k: i64, size_form: Syntax) -> Result[Type] =
+  if k < 1 { reject "vec type: expected a positive lane count or generic width parameter" at size_form } else { Ok(TConst(CInt(k))) };
+
+// The parameters of a (fnptr CC [PARAM...] RESULT), PARAMS, as types, the
+// `...` that makes it variadic left out.
+fn fnptr_parameters(fx: Fx, m: Module, tparams: List[Text], params: List[Syntax]) -> Result[List[Type]] =
+  argument_types_written(fx, m, tparams, List[Syntax][p for p in params, (not loom::syntax_symbol_is?(p, "..."))], 0, List[Type]());
+
+fn argument_types_written(fx: Fx, m: Module, tparams: List[Text], ps: List[Syntax], k: i64, done: List[Type]) -> Result[List[Type]] {
+  yield Ok(done) when k >= len(ps);
+  let t = try resolved_in(fx, m, tparams, ps[k]);
+  argument_types_written(fx, m, tparams, ps, k + 1, List[Type][done..., t])
+}
+
+fn fnptr_variadic?(params: List[Syntax]) -> bool = exists { p in params, loom::syntax_symbol_is?(p, "...") };
+
+// The convention of a (fnptr ...), CONV, which may not pin values to
+// registers: a defcc convention pins values to registers only a direct call
+// puts them in.
+fn fnptr_convention(c: Compiler, m: Module, cc: Syntax) -> Result[Text] {
+  let conv = try match convention_name(c, m, cc) { Ok(x) => Ok(x), Err(d) => Err(said_unless_alone(d, "fnptr type: ")) };
+  reject "a function pointer follows a native convention such as (C)\nnote: a defcc convention pins values to registers only a direct call puts them in" at cc
+    when Some(_) = pinned_convention(c, conv);
+  Ok(conv)
+}
+
+// HEAD applied to ARGS, the type form S, with no macro of that name: a type
+// with that name applied to them, or the mistake of one there is none of.
+fn applied_type(fx: Fx, m: Module, tparams: List[Text], s: Syntax, head: Syntax, args: List[Syntax]) -> Result[Type] {
+  let applied = loom::syntax_name(head);
+  let named = loom::some?(try trait_object_named(fx.c, m, applied, head)) or loom::some?(try lookup_type(fx.c, m, applied, head));
+  if named { generic_type_applied(fx, m, tparams, s, head, args) } else { unknown_applied(fx, m, tparams, head, args) }
+}
+
+// (Name) applies a type to no arguments, which only a generic one takes.
+fn generic_type_applied(fx: Fx, m: Module, tparams: List[Text], s: Syntax, head: Syntax, args: List[Syntax]) -> Result[Type] {
+  let name = loom::syntax_name(head);
+  let t = try nominal_type(fx, m, tparams, head, name, args);
+  reject "'{name}' is not generic\nhelp: write {name}, not ({name})" at s when len(args) == 0, not generic_type?(t);
+  Ok(t)
+}
+
+// A name applied to arguments that names no type is no generic one
+// (check.coil: "unknown generic type"); read as written, it stands for
+// itself (written_type). Its arguments are types there are first
+// (check.coil: validate-app, validate-generic-args).
+fn unknown_applied(fx: Fx, m: Module, tparams: List[Text], head: Syntax, args: List[Syntax]) -> Result[Type] {
+  let name = loom::syntax_name(head);
+  yield nominal_type(fx, m, tparams, head, name, args) when fx.c.written_types > 0;
+  let unpublished = try qualified_unpublished(fx.c, m, name, head);
+  let read = try argument_types(fx, m, tparams, args);
+  reject "unknown generic type '{name}'" at head
+}
+
+// The type NAME, applied to ARGS, that M sees no declaration of. Read as
+// written, it stands for itself (written_type).
+fn unknown_type(c: Compiler, m: Module, place: Syntax, name: Text, args: List[Type]) -> Result[Type] {
+  yield Ok(TUnknown(name, args)) when c.written_types > 0;
+  let unpublished = try qualified_unpublished(c, m, name, place);
+  // Said by its module's name where an alias qualifies it.
+  let said_as = match qualified_target(c, m, name, place) {
+    Some(target) => match name_parts(name) { Aliased(_, rest) => "{target.name}.{rest}", _ => name },
+    None => name,
+  };
+  let traitlike = try lookup_trait(c, m, name, place);
+  reject diagnostics::trait_as_type(said_as) at place when Some(DTrait(_)) = traitlike;
+  // A name another language gives a type Coil spells otherwise is told
+  // Coil's (diagnostics.logic: foreign_type_hint).
+  let hint = import_hint_unplaced(c, name);
+  let instead = if hint == "" { diagnostics::foreign_type_hint(name) } else { hint };
+  reject "unknown type '{said_as}'" at place when instead == "";
+  reject "unknown type '{said_as}'\nhelp: {instead}" at place
+}
+
+// The trait whose trait object the type name NAME is, in M.
+fn trait_object_named(c: Compiler, m: Module, name: Text, place: Syntax) -> Result[Option[TraitDef]] =
+  match name_rules::trait_object_trait(name) {
+    Some(named) => match try lookup_trait(c, m, named, place) {
+      Some(DTrait(def)) => Ok(Some(def)),
+      _ => Ok(None),
+    },
+    None => Ok(None),
+  };
+
+// What a calling convention value names: (cc/C) is "C". A convention as a
+// function's :cc names it: C, Fast, ... for a value of coil.cc.NativeCc, or
+// MODULE.NAME for a defcc.
+fn convention_name(c: Compiler, m: Module, s: Syntax) -> Result[Text] {
+  yield symbol_convention(c, m, s) when loom::syntax_symbol?(s);
+  yield native_convention(c, m, s, head) when #($head) = s, loom::syntax_symbol?(head);
+  fail "declarations.logic: convention_misread reads no convention {loom::syntax_text(s)}"
+}
+
+// A NativeCc constructor named through its module is its convention, cc/C
+// or coil.cc.C, as the reference qualifies a convention's name
+// (resolve.coil: resolve-cc-ref); a bare name is a defcc's.
+fn symbol_convention(c: Compiler, m: Module, s: Syntax) -> Result[Text] {
+  let name = loom::syntax_name(s);
+  let unknown = "unknown convention '{name}'{diagnostics::unknown_convention_hint(name)}";
+  match try lookup(c, m, name, s) {
+    Some(DConvention(conv)) => Ok("{conv.module}.{conv.name}"),
+    Some(DVariant(v)) => if native_cc_named?(v, name) { Ok(v.name) } else { reject unknown at loom::null_syntax() },
+    _ => reject unknown at loom::null_syntax(),
+  }
+}
+
+// A variant of coil.cc's NativeCc: the place expects one, so (C) is
+// NativeCc's C, and (cc/NativeCc::C) names it by its sum; written
+// (cc/NativeCc/C), as before `::`, it is refused with what to write.
+fn native_convention(c: Compiler, m: Module, s: Syntax, head: Syntax) -> Result[Text] {
+  let slashed = try slash_variant(c, m, loom::syntax_name(head), head);
+  let chosen = match name_rules::family_sum(c, "coil.cc.NativeCc") { Some(native) => expected_variant(c, m, native, head), None => Ok(None) };
+  match chosen {
+    Ok(Some(v)) => Ok(v.name),
+    _ => native_convention_mistake(c, m, s, head),
+  }
+}
+
+// Said of no place, as the reference's resolve says it (resolve.coil:
+// resolve-cc-ref); what wrote the convention may place it (placed_at).
+fn native_convention_mistake(c: Compiler, m: Module, s: Syntax, head: Syntax) -> Result[Text] {
+  let moved = module_variant_hint(c, m, loom::syntax_name(head), head);
+  reject "{loom::syntax_text(s)} is not a coil.cc.NativeCc constructor\nhelp: {moved}" at loom::null_syntax() when moved != "";
+  reject "{loom::syntax_text(s)} is not a coil.cc.NativeCc constructor\nnote: a convention is (C), (Fast), (Cold), (Tail), (SwiftTail) or (PreserveNone), or the name of a defcc" at loom::null_syntax()
+}
+
+// ---- generic parameters ----
+
+// Each parameter's kind: a (const NAME Type) is a constant of that type; a
+// bounded one, (T Trait...), names traits there are.
+fn generic_params(c: Compiler, m: Module, s: Syntax) -> Result[List[GenericParam]] =
+  generic_params_from(c, m, loom::syntax_items_from(s, 0), 0, List[GenericParam]());
+
+fn generic_params_from(c: Compiler, m: Module, ps: List[Syntax], k: i64, done: List[GenericParam]) -> Result[List[GenericParam]] {
+  yield Ok(done) when k >= len(ps);
+  let g = try generic_param(c, m, ps[k]);
+  generic_params_from(c, m, ps, k + 1, List[GenericParam][done..., g])
+}
+
+fn generic_param(c: Compiler, m: Module, p: Syntax) -> Result[GenericParam] {
+  yield const_param(c, m, name, ty) when #(const $name $ty) = p;
+  yield bounded_param(c, m, name, bounds) when #($name $bounds...) = p;
+  let n = try symbol_name(p);
+  Ok(TypeParam(n, List[Syntax]()))
+}
+
+fn const_param(c: Compiler, m: Module, name: Syntax, ty: Syntax) -> Result[GenericParam] {
+  let n = try symbol_name(name);
+  let t = try binder_type(c, m, List[Text](), ty);
+  Ok(ConstParam(n, t))
+}
+
+fn bounded_param(c: Compiler, m: Module, name: Syntax, bounds: List[Syntax]) -> Result[GenericParam] {
+  let named = try bound_traits(c, m, bounds, 0);
+  let n = try symbol_name(name);
+  Ok(TypeParam(n, bounds))
+}
+
+fn bound_traits(c: Compiler, m: Module, bounds: List[Syntax], k: i64) -> Result[bool] {
+  yield Ok(true) when k >= len(bounds);
+  let named = try bound_trait(c, m, bounds[k]);
+  bound_traits(c, m, bounds, k + 1)
+}
+
+// The trait a bound B, Trait or (Trait Args...), names in M.
+fn bound_trait(c: Compiler, m: Module, b: Syntax) -> Result[TraitDef] {
+  let head = bound_trait_head(b);
+  let name = try symbol_name(head);
+  match try lookup_trait(c, m, name, head) {
+    Some(DTrait(def)) => Ok(def),
+    _ => reject "unknown trait '{name}' in bound{help_line(import_hint(c, m, name))}" at head,
+  }
+}
+
+fn help_line(hint: Text) -> Text = if hint == "" { "" } else { "\nhelp: {hint}" };
+
+// The names of the generic parameters S lists. A bounded parameter, (T
+// Trait...), is checked where it is instantiated.
+fn tparam_names(s: Syntax) -> Result[List[Text]] = tparam_names_from(loom::syntax_items_from(s, 0), 0, List[Text]());
+
+fn tparam_names_from(ps: List[Syntax], k: i64, done: List[Text]) -> Result[List[Text]] {
+  yield Ok(done) when k >= len(ps);
+  let n = try tparam_name(ps[k]);
+  tparam_names_from(ps, k + 1, List[Text][done..., n])
+}
+
+fn tparam_name(p: Syntax) -> Result[Text] {
+  yield symbol_name(name) when #(const $name $ty) = p;
+  yield symbol_name(name) when #($name $bounds...) = p;
+  symbol_name(p)
+}
+
+// Each type argument implements what its parameter's bounds ask; a bound
+// (Trait Args...) asks that what the impl makes the trait's other parameters
+// be those.
+fn check_type_bounds(c: Compiler, module: Text, name: Text, params: List[GenericParam], args: List[Type], place: Syntax) -> Result[bool] {
+  let filed = try dispatch::ensure_impls(c);
+  bounds_held_from(c, module, name, params, args, place, generic_names(params), 0)
+}
+
+fn bounds_held_from(c: Compiler, module: Text, name: Text, params: List[GenericParam], args: List[Type], place: Syntax,
+                    names: List[Text], i: i64) -> Result[bool] {
+  yield Ok(true) when i >= len(params) or i >= len(args);
+  reject wrong at place when Some(wrong) = generics::bound_mistake(c, module, "{module}.{name}", params[i], args[i]);
+  let specs = match params[i] { TypeParam(_, bounds) => List[Syntax][b for b in bounds, loom::syntax_list?(b), loom::syntax_count(b) > 1], ConstParam(_, _) => List[Syntax]() };
+  let held = try specs_held(c, module, names, args, args[i], place, specs, 0);
+  bounds_held_from(c, module, name, params, args, place, names, i + 1)
+}
+
+fn specs_held(c: Compiler, module: Text, names: List[Text], args: List[Type], arg: Type, place: Syntax, specs: List[Syntax], k: i64) -> Result[bool] {
+  yield Ok(true) when k >= len(specs);
+  let held = try spec_held(c, module, names, args, arg, place, specs[k]);
+  specs_held(c, module, names, args, arg, place, specs, k + 1)
+}
+
+fn spec_held(c: Compiler, module: Text, names: List[Text], args: List[Type], arg: Type, place: Syntax, spec: Syntax) -> Result[bool] =
+  match traits::trait_named(c, module, loom::syntax_nth(spec, 0)) {
+    Some(DTrait(tr)) => trait_spec_held(c, module, names, args, arg, place, spec, tr),
+    _ => Ok(true),
+  };
+
+fn trait_spec_held(c: Compiler, module: Text, names: List[Text], args: List[Type], arg: Type, place: Syntax, spec: Syntax, tr: TraitDef) -> Result[bool] {
+  let owner = try require_module(c, module, spec);
+  let wanted = try spec_arguments(c, owner, names, args, spec, 1, List[Type]());
+  let none: Option[Func] = None;
+  match try dispatch::associated_mistake(c, none, tr, wanted, arg) {
+    Some(wrong) => reject wrong at place,
+    None => Ok(true),
+  }
+}
+
+fn spec_arguments(c: Compiler, owner: Module, names: List[Text], args: List[Type], spec: Syntax, k: i64, done: List[Type]) -> Result[List[Type]] {
+  yield Ok(done) when k >= loom::syntax_count(spec);
+  let t = try resolve_type(c, owner, names, loom::syntax_nth(spec, k));
+  spec_arguments(c, owner, names, args, spec, k + 1, List[Type][done..., subst(t, names, args)])
+}
+
+// A struct's or sum's generic type applied to RESOLVED, T, checked where it
+// is written, PLACE: as many arguments as it has parameters, an instance
+// there can be, and each argument what its bounds ask.
+fn instance_checked(c: Compiler, module: Text, name: Text, tparams: List[Text], params: List[GenericParam],
+                    resolved: List[Type], t: Type, place: Syntax) -> Result[bool] {
+  let counted = try check_type_arguments(module, name, tparams, params, resolved, place);
+  reject wrong at place when Some(wrong) = generics::instance_mistake(t);
+  check_type_bounds(c, module, name, params, resolved, place)
+}
+
+// ---- declarations ----
+
+// The header of a defstruct, ITEMS what follows its name: what is an
+// option, the type parameters and the fields (declarations.logic:
+// struct_header).
+fn struct_header_of(def: StructDef, items: List[Syntax]) -> Result[declarations::StructHeader] {
+  yield Ok(h) when Some(h) = declarations::struct_header(items);
+  match declarations::struct_header_mistake(def.name, items) {
+    Some(message) => reject message at def.form,
+    None => fail "declarations.logic reads no header of defstruct {def.name}",
+  }
+}
+
+// The :layout a struct's options write, if one does: the last.
+fn written_layout(items: List[Syntax], options: List[i64]) -> Option[Syntax] =
+  fold (l: Option[Syntax] = None) for k in options, loom::syntax_keyword_name(items[k]) == "layout" next (Some(items[k + 1])) gives l;
+
+fn integer_option(s: Syntax, what: Text) -> Result[i64] {
+  reject ":{what} is an integer" at s when not loom::syntax_int?(s);
+  Ok(loom::syntax_int(s))
+}
+
+// A struct's :backing: an integer type's width.
+fn backing_bits(t: Type, value: Syntax) -> Result[i64] =
+  match t { TInt(bits, _) => Ok(bits), _ => reject ":backing is an integer type" at value };
+
+// A bitfield's width, given as N, iN or uN: 1 to 64 bits.
+fn bitfield_width(t: Type, w: Syntax) -> Result[i64] {
+  let width = match t { TInt(bits, _) => bits, _ => 0 - 1 };
+  reject "a bitfield's width is N, iN or uN" at w when width < 0;
+  reject "a bitfield is 1 to 64 bits wide" at w when width < 1 or width > 64;
+  Ok(width)
+}
+
+// The type of a field, said WHO's, of a declaration DECL: one a field can
+// have, and one that is not only a result's.
+fn declared_type_checked(decl: Syntax, who: Text, ty: Type) -> Result[bool] =
+  match generics::field_type_mistake(ty) {
+    Some(wrong) => Err(declaration_located(decl, "{who}{wrong}")),
+    None => match diagnostics::return_only_mistake(ty) {
+      Some(wrong) => Err(declaration_located(decl, "{who}{wrong}")),
+      None => Ok(true),
+    },
+  };
+
+// No field DEF has before is named as FIELD is.
+fn field_unique(def: StructDef, field: Field) -> Result[bool] =
+  if exists { other in def.fields, other.name == field.name } {
+    Err(declaration_located(def.form, "struct '{def.module}.{def.name}': duplicate field '{field.name}'"))
+  } else { Ok(true) };
+
+// FIELD with the options F writes from its Ith part on: (:at N) its offset,
+// (:default VALUE) its default.
+fn field_options(f: Syntax, field: Field, i: i64) -> Result[Field] {
+  yield Ok(field) when i >= loom::syntax_count(f);
+  let option = loom::syntax_nth(f, i);
+  reject "a field option takes a value" at option when i + 1 >= loom::syntax_count(f);
+  let value = loom::syntax_nth(f, i + 1);
+  let given = try field_with(field, option, value);
+  field_options(f, given, i + 2)
+}
+
+fn field_with(field: Field, option: Syntax, value: Syntax) -> Result[Field] {
+  yield field_at(field, value) when loom::syntax_keyword_is?(option, "at");
+  yield Ok(Field { name: field.name, ty: field.ty, at: field.at, offset: field.offset, width: field.width, default: Some(value) })
+    when loom::syntax_keyword_is?(option, "default");
+  reject "unknown field option {loom::syntax_text(option)}" at option
+}
+
+fn field_at(field: Field, value: Syntax) -> Result[Field] {
+  let offset = try integer_option(value, "at");
+  Ok(Field { name: field.name, ty: field.ty, at: field.at, offset: offset, width: field.width, default: field.default })
+}
+
+// The mistake of a struct DEF's layout, said of the :layout WRITTEN, by the
+// struct's full name, as the program is set up (check.coil: setup-layouts);
+// with none, as the struct is read (parser.coil: finalize-layout).
+fn layout_checked(def: StructDef, written: Option[Syntax]) -> Result[bool] =
+  match layout::mistake(def) {
+    Some(message) => match written {
+      Some(value) => reject "defstruct '{def.module}.{def.name}': {message}" at value,
+      None => reject "defstruct '{def.name}': {message}" at def.form,
+    },
+    None => Ok(true),
+  };
+
+// The fields of TRAIT's vtable DEF (traits.logic: vtable_entry): its
+// methods' entries, each a C function of its method's parameters with the
+// receiver erased; each method's signature is settled first.
+fn vtable_fields(c: Compiler, owner: TraitDef, k: i64, done: List[Field]) -> Result[List[Field]] {
+  yield Ok(done) when k >= len(owner.methods);
+  let tm = owner.methods[k];
+  let signed = try dispatch::ensure_method_signature(c, tm);
+  let params = List[Type][vtable_parameter(owner, tm, j) for j in 0..len(tm.params)];
+  let entry = match traits::vtable_entry(tm, params) { Some(f) => f, None => fail "traits.logic gives no vtable entry of {owner.name}::{tm.name}" };
+  vtable_fields(c, owner, k + 1, List[Field][done..., entry])
+}
+
+fn vtable_parameter(owner: TraitDef, tm: TraitMethod, k: i64) -> Type =
+  match traits::vtable_param(tm, k) { Some(t) => t, None => fail "traits.logic gives no vtable parameter {k} of {owner.name}::{tm.name}" };
+
+// The fields of the struct DEF a deftrait OWNER declares: a vtable's
+// entries, or its trait object's fields (traits.logic: object_fields).
+fn trait_object_fields(c: Compiler, def: StructDef, owner: TraitDef) -> Result[List[Field]] =
+  if name_rules::vtable_struct?(def.name) { vtable_fields(c, owner, 0, List[Field]()) } else { Ok(traits::object_fields(owner)) };
+
+// ---- annotations, conventions, layouts ----
+
+// An annotation KEY on a type: one of the compiler's applies to other
+// declarations (diagnostics.logic); any other is one a defannotation made.
+// A mistake is said at its value, VALUE, as the reference points one at an
+// annotation (check.coil: annotation-located).
+fn type_annotation(c: Compiler, key: Text, value: Syntax) -> Result[bool] {
+  reject "annotation ':{key}' applies to {owner}, not types" at value when Some(owner) = diagnostics::compiler_annotation(key);
+  reject "unknown annotation ':{key}'" at value when not c.annotations.has?(key);
+  Ok(true)
+}
+
+// An annotation's value, written on a definition: checked as the type its
+// (defannotation :key Type) declares, in the definition's module, so what it
+// calls is compiled with the definition. The type is the one it names where
+// the defannotation is written: a module that uses the annotation need not
+// import it.
+fn check_annotation(c: Compiler, m: Module, key: Text, value: Syntax) -> Result[bool] {
+  let declared = match c.annotations.find(key) { Some(d) => d, None => fail "no annotation :{key}" };
+  let home = loom::syntax_name(loom::syntax_nth(declared, 0));
+  let owner = match c.modules.find(home) { Some(h) => h, None => fail "annotation :{key}'s module {home} is not loaded" };
+  let t = try resolve_type(c, owner, List[Text](), loom::syntax_nth(declared, 1));
+  check_annotation_as(c, m, key, t, value)
+}
+
+// The value of annotation :KEY, an expression of type T in module M. A
+// value of another type is said as such, whatever checking it against the
+// declared type would say.
+fn check_annotation_as(c: Compiler, m: Module, key: Text, t: Type, value: Syntax) -> Result[bool] {
+  let checked = match check(module_fx(c, m, value), value, Some(t)) { Ok(x) => Ok(x), Err(_) => check(module_fx(c, m, value), value, None) };
+  let v = try checked;
+  reject "annotation ':{key}' value has type {type_text(v.ty)} but expected {type_text(t)}" at value
+    when not same_type(v.ty, t), not is_never(v.ty), not strings::same_bits?(v.ty, t);
+  Ok(true)
+}
+
+// A defcc's :lower: a constructor of coil.cc.Lowering, as written
+// (declarations.logic: lowering_takes). The value is read as an expression
+// as the defcc is read (parser.coil: parse-defcc): what does not read is
+// that reading's mistake (diagnostics.logic: stage 2), said before it is set
+// up. The place expects a coil.cc.Lowering: (Shim) is Lowering's.
+fn convention_lowering(c: Compiler, m: Module, conv: Convention) -> Result[bool] {
+  let value = conv.lower;
+  let full = "{conv.module}.{conv.name}";
+  let checking = check(module_fx(c, m, value), value, expected_family(c, "coil.cc.Lowering"));
+  yield Err(d) when Err(d) = checking, diagnostics::stage(d.msg) == 2;
+  let literal = try lowering_literal(c, m, value, full);
+  let checked = try match checking { Ok(e) => Ok(e), Err(d) => Err(said_unless_alone(d, "in '{full}': ")) };
+  reject declarations::lowering_type_mistake(full, type_text(checked.ty)) at value when not declarations::lowering_type?(checked.ty);
+  match checked.kind {
+    EVariant(_, _) => Ok(true),
+    _ => reject declarations::lowering_takes(full) at value,
+  }
+}
+
+// A :lower VALUE read as written, before any code runs, of a program that
+// has Lowering; else what staging the macro that reads it says.
+fn lowering_literal(c: Compiler, m: Module, value: Syntax, full: Text) -> Result[bool] {
+  yield Ok(true) when lowering_known?(c), calls::declaration_literal?(c, m, value, "coil.cc.Lowering");
+  match try lowering_staged_macro(c, m, value) {
+    Some(staged) => match declarations::lowering_staging_failure(staged, full) {
+      Some(failure) => reject failure at value,
+      None => fail "declarations.logic: lowering_staging_failure says nothing of {staged}",
+    },
+    None => reject declarations::lowering_takes(full) at value,
+  }
+}
+
+// The macro the reference stages to read the :lower VALUE of a convention of
+// M (declarations.logic: lowering_staged): what its head names, a macro or
+// a function a macro's expansion wrote.
+fn lowering_staged_macro(c: Compiler, m: Module, value: Syntax) -> Result[Option[Text]] =
+  match declarations::lowering_head(value) {
+    Some(head) => match try lookup(c, m, loom::syntax_name(head), head) {
+      Some(DFunc(f)) => staged_by(c, f),
+      _ => Ok(None),
+    },
+    None => Ok(None),
+  };
+
+fn staged_by(c: Compiler, f: Func) -> Result[Option[Text]] {
+  let called = if try engine::macro?(c, f) { "{f.module}.{f.name}" } else { "" };
+  Ok(declarations::lowering_staged(called, written_call_macro(c, f.form)))
+}
+
+// The layout a struct's :layout chooses: NAME, a variant of
+// coil.layout.Layout, and for (Align N) BYTES, N.
+record LayoutChosen { name: Text, bytes: i64 }
+
+// A struct's :layout: a value of coil.layout.Layout, as written; an
+// alignment a power-of-two literal. The spelling before Layout was a value
+// (calls.logic: old_layout_spelling?). A value read as written, before any
+// code runs, of a program that has Layout (calls.logic:
+// declaration_literal?); a mistake checking it is the struct's.
+fn layout_chosen(c: Compiler, m: Module, def: StructDef, value: Syntax) -> Result[LayoutChosen] {
+  let full = "{def.module}.{def.name}";
+  let takes = "defstruct '{full}': :layout takes a coil.layout.Layout, such as (Packed) or (Align 16), the alignment a power-of-two literal";
+  reject ":layout {loom::syntax_text(value)} is now a coil.layout.Layout value, such as :layout (Packed) or :layout (Align 16)" at value
+    when calls::old_layout_spelling?(value);
+  let loaded = try layout_loaded(c, value);
+  let slashed = try layout_slash_checked(c, m, value);
+  reject takes at value when (not calls::declaration_literal?(c, m, value, "coil.layout.Layout")) or (not layout_known?(c));
+  // The place expects a coil.layout.Layout: (Packed) is Layout's.
+  let checked = try match check(module_fx(c, m, value), value, expected_family(c, "coil.layout.Layout")) {
+    Ok(e) => Ok(e),
+    Err(d) => Err(said_unless_alone(d, "in '{full}': ")),
+  };
+  reject "in '{full}': defstruct '{full}' :layout value has type {type_text(checked.ty)} but expected coil.layout.Layout" at value
+    when not layout_sum?(checked.ty);
+  match checked.kind {
+    EVariant(tag, fields) => layout_variant(def, checked.ty, tag, fields, takes, value),
+    _ => reject takes at value,
+  }
+}
+
+// A build for another machine loads what a module imports when a name of it
+// is wanted (load.loom: index_imports), and Layout is there once the
+// value's name has been: the place expects a coil.layout.Layout, which is
+// loaded for it when the module has not imported it.
+fn layout_loaded(c: Compiler, value: Syntax) -> Result[bool] {
+  yield Ok(true) when layout_known?(c) or (not c.paths.has?("coil.layout"));
+  let loaded = try require_module(c, "coil.layout", value);
+  Ok(true)
+}
+
+// (l/Layout/Packed), as a variant was written before `::`: what to write.
+fn layout_slash_checked(c: Compiler, m: Module, value: Syntax) -> Result[bool] =
+  if loom::syntax_list?(value) and loom::syntax_count(value) > 0 and loom::syntax_symbol?(loom::syntax_nth(value, 0)) {
+    slash_variant(c, m, loom::syntax_name(loom::syntax_nth(value, 0)), loom::syntax_nth(value, 0))
+  } else { Ok(true) };
+
+// The variant TAG of Layout, with FIELDS: its name, and an (Align N)'s N.
+fn layout_variant(def: StructDef, ty: Type, tag: i64, fields: List[FieldInit], takes: Text, value: Syntax) -> Result[LayoutChosen] {
+  let name = match ty { TSum(laid, _) => laid.variants[tag].name, _ => fail "a Layout value's type is a sum" };
+  yield Ok(LayoutChosen { name: name, bytes: def.layout_bytes }) when name != "Align";
+  match fields[0].value.kind {
+    EInt(n) => if power_of_two?(n) { Ok(LayoutChosen { name: name, bytes: n }) } else { reject takes at value },
+    _ => reject takes at value,
+  }
+}
+
+// ---- where parts are (layout.logic) ----
+
+// Where a part of a value of T starts (layout.logic: part_offset).
+fn part_offset(t: Type, variant: i64, part: i64) -> i64 =
+  match layout::part_offset(t, variant, part) { Some(o) => o, None => fail "part {part} (variant {variant}) of {type_text(t)} has no place" };
+
+fn path_offset(t: Type, path: List[Step]) -> i64 =
+  match layout::path_offset(t, path, 0) { Some(o) => o, None => fail "a pattern's place in {type_text(t)} is none" };
+
+// Where a struct's fields are, and its size and alignment: layout.logic.
+fn struct_layout(d: StructDef, args: List[Type]) -> Layout =
+  match layout::struct_layout(d, args) { Some(l) => l, None => fail "no layout rule applies to {d.name}" };
