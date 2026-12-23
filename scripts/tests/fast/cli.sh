@@ -1922,6 +1922,53 @@ EOF
     bad "a native object imports each undefined symbol once" "emit-obj --backend native failed"
   fi
 
+  # A generic's static and thread-local are one in a process: a program and a library it
+  # loads each define them, weakly, and the system's loader has both use one. So code
+  # finds a weak symbol through the linker's table, in each of the ways the native
+  # backend compiles a function (straight from CIR, in a module, alone for a debugger).
+  cat > "$T/sharing.coil" <<'EOF'
+(module sharing)
+(import "coil.primitive" :as p)
+(defn cell [T] [] (-> (ptr i64)) (p/alloc-static i64 40))
+(defn own [T] [] (-> (ptr i64)) (p/alloc-thread-local i64 7))
+(defn cell-here [] (-> (ptr i64)) (cell [u8]))
+(defn own-here [] (-> (ptr i64)) (own [u8]))
+(defn count-here [] (-> i64) (store! (cell [u8]) (+ (load (cell [u8])) 1)) (load (cell [u8])))
+EOF
+  printf '%s\n' '(export-c [cell-here :as "host_cell"] [own-here :as "host_own"] [count-here :as "host_count"])' \
+    | cat "$T/sharing.coil" - > "$T/sharing-host.coil"
+  printf '%s\n' '(export-c [cell-here :as "plug_cell"] [own-here :as "plug_own"] [count-here :as "plug_count"])' \
+    | cat "$T/sharing.coil" - > "$T/sharing-plug.coil"
+  cat > "$T/sharing.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int64_t *host_cell(void), *host_own(void), host_count(void);
+int main(int n, char **args) {
+  void *plug = dlopen(args[1], RTLD_NOW);
+  if (!plug) { puts(dlerror()); return 1; }
+  int64_t *(*cell)(void) = (int64_t *(*)(void))dlsym(plug, "plug_cell");
+  int64_t *(*own)(void) = (int64_t *(*)(void))dlsym(plug, "plug_own");
+  int64_t (*count)(void) = (int64_t (*)(void))dlsym(plug, "plug_count");
+  if (cell() != host_cell()) { puts("two statics"); return 1; }
+  if (own() != host_own() || *own() != 7) { puts("two thread-locals"); return 1; }
+  if (host_count() != 41 || count() != 42 || host_count() != 43) { puts("a count of its own"); return 1; }
+  return 0;
+}
+EOF
+  local how said
+  for backend in native llvm; do
+    for how in "-O0" "-O0 --no-debug" "-O2 -g" "-O2 --no-debug"; do
+      # shellcheck disable=SC2086
+      said=$("$COIL" emit-obj "$T/sharing-host.coil" --backend "$backend" $how -o "$T/sharing-host.o" 2>&1 \
+        && "$COIL" build --quiet "$T/sharing-plug.coil" --shared --backend "$backend" $how -o "$T/sharing-plug.so" 2>&1 \
+        && cc -rdynamic "$T/sharing.c" "$T/sharing-host.o" -o "$T/sharing" -ldl 2>&1 \
+        && "$T/sharing" "$T/sharing-plug.so" 2>&1)
+      if [ $? = 0 ]; then ok "a program and a library it loads share a generic's statics ($backend $how)"
+      else bad "a program and a library it loads share a generic's statics ($backend $how)" "$said"; fi
+    done
+  done
+
   # Each function the native backend writes starts at a multiple of 16 bytes, in the
   # program the system linker makes too (its section of code says so).
   printf '%s\n' '(module aligned)' '(defn one :inline (Never) [(x i64)] (-> i64) (+ x 1))' \
