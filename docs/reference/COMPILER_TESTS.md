@@ -16,11 +16,11 @@ place:
 
 | Suite | The question | How |
 |---|---|---|
-| `language` | Does a program mean what the language says? | One test of dense assertions for each idea. Every way of compiling must give the same answers, so it runs on the native backend, on LLVM, each unoptimized and optimized, on wasm32 and wasm64, and under AddressSanitizer |
+| `language` | Does a program mean what the language says? | One test of dense assertions for each idea. Every way of compiling must give the same answers, so it runs on the native backend, on LLVM, each unoptimized and optimized, on wasm32 and wasm64, under AddressSanitizer, under `coil.safety`, and with its macros interpreted. Besides the ideas there are functions generated from random plans, each checked against an interpreter of its plan, and whole programs with published answers |
 | `library` | Does the standard library do what it says? | Mostly properties: a collection against a simple model of it, a format there and back; and each encoding at the sizes where it changes shape |
 | `compiler/refused` | Is a wrong program refused, for the right reason, at the right place? | Annotated programs, below |
-| `compiler` (the rest) | Do the commands, projects, C interop, the REPL and `coil test` work? | The compiler under test, run as a person runs it |
-| `docs` | Is what the documentation shows true? | A test for each example in `docs/reference`, compared with the output it shows, and one for each file of `src/examples` |
+| `compiler` (the rest) | Do the commands, projects, workspaces, packages compiled ahead, C interop, the REPL and `coil test` work? | The compiler under test, run as a person runs it. `c_abi_test` passes structs of random shapes between C and Coil, and `region_test` has threads share the compiler's own allocator |
+| `docs` | Is what the documentation shows true? | A test for each example in `docs/reference`, compared with the output it shows, one for each file of `src/examples`, held to what its first lines say it prints and returns, and one for each package of `examples` |
 
 Meaning is tested by running programs, never by comparing the compiler's dumps, object
 code or whole diagnostics with recorded ones: those change with every improvement, and
@@ -60,6 +60,10 @@ file is found from its text, `(line-of source "(panic")`, never written as a num
 
 **C interop.** `tests/compiler/project/app` calls C and is called by it, passing a struct
 of each shape the C ABIs treat differently, on both backends.
+
+**An example.** Its first lines say how to run it and what comes of it, and the test reads
+them: `coil run src/examples/x.coil   => A / B` for lines it prints, in that order and the
+last at the end; after `; echo $?` the last is its status.
 
 **Something in the library.** Say what is true of every input, as a property, and add the
 values at the edges by hand: a random `i64` is almost never 65,535. To learn whether a
