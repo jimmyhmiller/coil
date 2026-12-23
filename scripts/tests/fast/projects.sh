@@ -498,6 +498,78 @@ expect 0 "" "the consumer of a unit that registers metaprograms links it"
 run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" run program.dialect --unit "$W/dialect-unit" --use pfunit.dialect/reader
 expect 7 "" "a unit's reader reads a file"
 
+# A unit is of the build of the compiler that made it: its first key line. One another
+# build made (here this one's, with another build's name in its key) is refused before
+# anything of it is loaded, naming both; so is one that does not say.
+OTHER_ID=$(printf '0%.0s' $(seq 64))
+other_build() { # other_build KEY: KEY as another build of the compiler writes it
+  { echo "build-id:coil-rewrite $OTHER_ID"; tail -n +2 "$1"; } > "$1.new" && mv "$1.new" "$1"
+}
+MINE=$(sed -n '1s/.* //p' "$W/mathlib-unit/unit.key" | cut -c1-12)
+cp -R "$W/mathlib-unit" "$W/foreign-unit" && other_build "$W/foreign-unit/unit.key"
+for command in "build -o $W/foreign" check run "build-unit -o $W/over-foreign"; do
+  # shellcheck disable=SC2086
+  set -- $command
+  verb=$1; shift
+  run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" "$verb" consumer.coil "$@" --unit "$W/foreign-unit"
+  expect 1 "was made by coil 000000000000, not by this compiler, coil $MINE" "$verb refuses a unit another build of the compiler made, and names both"
+done
+[ -e "$W/foreign" ] && bad "a refused unit makes no program" "$W/foreign is there" || ok "a refused unit makes no program"
+rm "$W/foreign-unit/unit.key"
+run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" check consumer.coil --unit "$W/foreign-unit"
+expect 1 "does not say which compiler made it" "a unit with no key is refused"
+run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build-unit mathlib.coil -o "$W/foreign-unit"
+run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" run consumer.coil --unit "$W/foreign-unit"
+expect 0 "" "a refused unit built again by this compiler is used"
+
+echo "== a session with another build of the compiler"
+# A program's session has its library from the coil it finds as it runs, which may be
+# another build than the one that built the program. Code it compiles that imports coil.jit
+# would have that build's compiler share this one's records: it is refused, naming both.
+# Other code is compiled as before. The other build is this one under another name: its
+# binary, and links to its library, with the units' keys saying the other built them.
+REAL=$(python3 -c 'import os, shutil, sys; print(os.path.realpath(shutil.which(sys.argv[1])))' "$COIL")
+LIB="$(dirname "$(dirname "$REAL")")/lib/coil"
+if [ -d "$LIB/units/$UNIT_BACKEND/jit-llvm" ]; then
+  FOREIGN="$W/foreign-coil"
+  mkdir -p "$FOREIGN/bin" "$FOREIGN/lib/coil/units/$UNIT_BACKEND/jit-llvm"
+  cp "$REAL" "$FOREIGN/bin/coil"
+  echo "$OTHER_ID" > "$FOREIGN/bin/coil.toolchain"
+  for part in "$LIB"/*; do [ "$(basename "$part")" = units ] || ln -s "$part" "$FOREIGN/lib/coil/"; done
+  for unit in "$LIB/units/$UNIT_BACKEND/jit-llvm"/*; do
+    into="$FOREIGN/lib/coil/units/$UNIT_BACKEND/jit-llvm/$(basename "$unit")"
+    mkdir "$into" && ln -s "$unit"/* "$into/" && rm "$into/unit.key" && cp "$unit/unit.key" "$into/" && other_build "$into/unit.key"
+  done
+  mkdir -p "$W/hosted"
+  cat > "$W/hosted/main.coil" <<'EOF'
+(module hosted)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.jit" :as jit)
+(defn submit [(source String) (entry String)] (-> i64)
+  (let [(mut session) (jit/jit-session-new (malloc-allocator))
+        status (jit/jit-compile-with-entry! (mut session) source entry)]
+    (jit/jit-session-free! (mut session))
+    status))
+(defn main [] (-> i64)
+  (println "plain {}" (submit "(module inner) (defn six [] (-> i64) 6) (const n (comptime (six)))" "(- n 6)"))
+  (println "nested {}" (submit "(module inner) (import \"coil.jit\" :as jit) (defn has [] (-> i64) (if (jit/jit-supported?) 1 2)) (const n (comptime (has)))" "(- n 1)"))
+  0)
+EOF
+  run "$W/hosted" "$COIL" build main.coil --jit=llvm -o main
+  expect 0 "Built" "a program that hosts a JIT session builds"
+  run "$W/hosted" env PATH="$(dirname "$REAL"):$PATH" ./main
+  expect 0 "nested 0" "what it compiles may import coil.jit, with the coil that built it"
+  run "$W/hosted" env PATH="$FOREIGN/bin:$PATH" ./main
+  expect 0 "from coil 000000000000 at " "with another coil that is refused, naming the coil it found"
+  expect 0 "the program was built with coil $MINE" "and the one that built the program"
+  expect 0 "nested 1" "and the submission fails"
+  expect 0 "plain 0" "code that does not import coil.jit compiles with either"
+  run "$W/hosted" "$FOREIGN/bin/coil" build main.coil --unit "$LIB/units/$UNIT_BACKEND/jit-llvm/coil.compiler.jit_api" -o other
+  expect 1 "was made by coil $MINE, not by this compiler, coil 000000000000" "a coil.jit unit of another build is refused"
+else
+  echo "  (skip: a session with another build of the compiler: $REAL has no installed coil.jit units)"
+fi
+
 echo "== a flat package"
 # No src/ or tests/: the package directory is the source root, so project-wide
 # commands reach a module beside the entry, not only the entry itself.

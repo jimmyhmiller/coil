@@ -141,6 +141,12 @@ prebuilt unit, so building against it is quick after the first time per
 backend. `jit-session-new` finds the matching toolchain through `coil` on
 `PATH`; `jit-session-new-with-toolchain` takes an explicit compiler command.
 
+A program has the compiler of the `coil` that built it, and its sessions read the
+library of the `coil` they find. When those are two builds of the compiler, code a
+session compiles may not import `coil.jit` itself: the submission is refused with an
+error that names both. Build the program again with the `coil` there, or run it with
+the one that built it.
+
 ### Choosing the implementation: `--jit=llvm|native`
 
 `coil.jit` has two implementations of the same interface, chosen per build:
