@@ -85,9 +85,8 @@
 (defn st! [(a i64) (v i64)] (-> void) (store! (primitive/cast (ptr i64) a) v))
 
 ;;; ---- locks ------------------------------------------------------------------------
-;;; A region is its thread's, but another thread may make a value in it (a
-;;; worker growing a list the region's thread made): its allocation, and the
-;;; range's chunks, are taken under a lock.
+;;; The range's chunks are taken under a lock, and so is what is made in a region
+;;; other threads may make values in (shared, below).
 (defn lock! [(cell (ptr i64))] (-> void)
   (let [(mut spins) 0]
     (while (!= (atomic/cas cell 0 1) 0)
@@ -137,6 +136,10 @@
 
 (defstruct Region
   [(lock i64)
+   ;; how many times it was said that other threads may make values in it, and
+   ;; not yet that they are done (share!); and, for LOOM_REGION_DEBUG, whose it is
+   (shared i64)
+   (thread i64)
    (depth i64)
    ;; while above 0, values are made in the process, as outside any region
    ;; (suspend!): work whose values outlive every region, a module's loading
@@ -178,9 +181,10 @@
    (given i64)
    (given-count i64)
    (free (ArrayList i64))
-   ;; One plus the index of the most recently returned chunk whose pages
-   ;; are still in use, or zero. Like FREE, protected by LOCK.
+   ;; How many given chunks still have their pages (GIVEN is 1); and the others
+   ;; (2), as FREE has those: a hint, the most recent last. Protected by LOCK.
    (warm i64)
+   (cold (ArrayList i64))
    (debug bool)
    ;; debug: the chunks given back, unreadable, until 20000 more are
    (held (ArrayList i64))
@@ -209,6 +213,7 @@
         (store! (field s given) given)
         (store! (field s free) (ArrayList::new [i64] (malloc-allocator)))
         (store! (field s held) (ArrayList::new [i64] (malloc-allocator)))
+        (store! (field s cold) (ArrayList::new [i64] (malloc-allocator)))
         (let [d (primitive/cast i64 (loom.region.getenv c"LOOM_REGION_DEBUG"))]
           (store! (field s debug) (!= d 0)))
         (store! (field s stats) (!= (primitive/cast i64 (loom.region.getenv c"LOOM_REGION_STATS")) 0))))
@@ -249,33 +254,51 @@
 ;;; or in a run of contiguous chunks a large value needs: a session that
 ;;; makes such values over and over takes the same chunks each time, where
 ;;; the range's top grew by each and what was given back stayed resident.
+;;;
+;;; WARM-CHUNKS of those given back keep their pages, and are taken first: a region
+;;; ends and the next begins thousands of times a second. With one kept, those of
+;;; several chunks had their pages taken from them and given again each time.
+(const WARM-CHUNKS i64 8)
+(defn chunk-state [(s (ptr Space)) (c i64)] (-> i64) (ld (+ (.given (load s)) (* c 8))))
 (defn given? [(s (ptr Space)) (c i64)] (-> bool) (!= (ld (+ (.given (load s)) (* c 8))) 0))
 
+;;; C given back: with its pages, if few have theirs, else they are the system's.
 (defn give-chunk! [(s (ptr Space)) (c i64)] (-> void)
-  (st! (+ (.given (load s)) (* c 8)) 1)
   (store! (field s given-count) (+ (.given-count (load s)) 1))
-  (push! (field s free) c)
-  ;; Runs taken leave chunks in FREE that are no longer given: once they
-  ;; are most of it, FREE is made again from GIVEN.
-  (when (> (len (load (field s free))) (+ (* 2 (.given-count (load s))) 1024))
+  (if (< (.warm (load s)) WARM-CHUNKS)
+      (do (st! (+ (.given (load s)) (* c 8)) 1)
+          (store! (field s warm) (+ (.warm (load s)) 1))
+          (push! (field s free) c))
+      (do (loom.region.madvise (primitive/cast (ptr u8) (+ (.base (load s)) (* c (chunk-bytes)))) (chunk-bytes) (os/os-pick 4 7 0))
+          (st! (+ (.given (load s)) (* c 8)) 2)
+          (push! (field s cold) c)))
+  ;; Runs taken leave chunks in FREE and COLD that are no longer given: once they
+  ;; are most of them, both are made again from GIVEN.
+  (when (> (+ (len (load (field s free))) (len (load (field s cold)))) (+ (* 2 (.given-count (load s))) 1024))
     (ArrayList::clear! (field s free))
+    (ArrayList::clear! (field s cold))
     (for [i (range 0 (.top (load s)))]
-      (when (given? s i) (push! (field s free) i) 0))
+      (cond (= (chunk-state s i) 1) (push! (field s free) i)
+            (= (chunk-state s i) 2) (push! (field s cold) i)))
     0)
   (do))
 
 (defn untake-given! [(s (ptr Space)) (c i64)] (-> void)
-  (when (= (.warm (load s)) (+ c 1)) (store! (field s warm) 0))
+  (when (= (chunk-state s c) 1) (store! (field s warm) (- (.warm (load s)) 1)))
   (st! (+ (.given (load s)) (* c 8)) 0)
   (store! (field s given-count) (- (.given-count (load s)) 1))
   (do))
 
-;;; The chunk given back most recently that still is, taken; -1 for none.
+;;; The chunk given back most recently that still is, one with its pages if there is
+;;; any, taken; -1 for none.
 (defn take-given-chunk! [(s (ptr Space))] (-> i64)
+  (let [c (take-given-of! s (field s free) 1)]
+    (if (>= c 0) c (take-given-of! s (field s cold) 2))))
+(defn take-given-of! [(s (ptr Space)) (from (ptr (ArrayList i64))) (state i64)] (-> i64)
   (let [(mut found) -1]
-    (while (and (< found 0) (> (len (load (field s free))) 0))
-      (match (pop! (field s free))
-        (Some [c] (if (given? s c) (do (untake-given! s c) (set! found c) 0) 0))
+    (while (and (< found 0) (> (len (load from)) 0))
+      (match (pop! from)
+        (Some [c] (if (= (chunk-state s c) state) (do (untake-given! s c) (set! found c) 0) 0))
         (None [] 0)))
     found))
 
@@ -446,10 +469,45 @@
         (primitive/cast i64 (alloc/malloc bytes))
         (allocate-in r bytes align))))
 
+;;; A region is its thread's, and only that thread makes values in it but while
+;;; others it started are at work: one may grow a list that was made in it. So a
+;;; thread that starts others says so first, of every region it is in, and says when
+;;; they have ended (host.loom: spread). In between, what is made in those regions is
+;;; made under their locks; at any other time none is needed, and none is taken: an
+;;; atomic exchange for each value made was an eighth of a build's time. SHARED is
+;;; written while no other thread is at work in the region, by the one it is of.
+(defn share! [] (-> i64)
+  (let [(mut r) (current)]
+    (while (!= (primitive/cast i64 r) 0)
+      (store! (field r shared) (+ (load (field r shared)) 1))
+      (set! r (load (field r parent)))))
+  (primitive/cast i64 (current)))
+;;; The threads that share! was said for, which gave TOKEN, have ended.
+(defn unshare! [(token i64)] (-> void)
+  (when (!= (primitive/cast i64 (current)) token)
+    (panic "regions: other threads' work ended in another region than it began in"))
+  (let [(mut r) (current)]
+    (while (!= (primitive/cast i64 r) 0)
+      (store! (field r shared) (- (load (field r shared)) 1))
+      (set! r (load (field r parent)))))
+  (do))
+
+;;; R is to be written, and has been.
+(defn enter! [(r (ptr Region))] (-> void)
+  (cond (!= (load (field r shared)) 0) (lock! (field r lock))
+        (!= (load (field r thread)) 0) (own-thread! r))
+  (do))
+(defn leave! [(r (ptr Region))] (-> void)
+  (when (!= (load (field r shared)) 0) (unlock! (field r lock)))
+  (do))
+(defn own-thread! :inline (Never) [(r (ptr Region))] (-> void)
+  (when (!= (load (field r thread)) (thread/current-id))
+    (panic "regions: a thread makes a value in another's region, which was not shared with it (share!)")))
+
 (defn allocate-in [(r (ptr Region)) (bytes i64) (align i64)] (-> i64)
-  (lock! (field r lock))
+  (enter! r)
   (let [out (allocate-in-locked r bytes align)]
-    (unlock! (field r lock))
+    (leave! r)
     out))
 
 (defn allocate-in-locked [(r (ptr Region)) (bytes i64) (align i64)] (-> i64)
@@ -469,16 +527,32 @@
   (if (or (= (primitive/cast i64 (.bins (load r))) 0) (> align 8))
       (allocate-in r bytes align)
       (let [bin (bin-of bytes)]
-        (lock! (field r lock))
+        (enter! r)
         (let [again (bin-take! (.bins (load r)) bin)
               out (if (= again 0) (allocate-in-locked r bytes align) again)]
-          (unlock! (field r lock))
+          (leave! r)
           out))))
+;;; Whether what is at AT, storage of OLD bytes in R, is made NEW bytes where it is.
+;;; The last thing made in a region ends where the next begins, and what is put
+;;; together (a text, a list) mostly is that as it grows and as it is finished. What
+;;; shrinks anywhere else stays when a copy would take no less room: in a home, the
+;;; rest is given back when it is of another class.
+(defn storage-resized! [(r (ptr Region)) (at i64) (old i64) (new i64)] (-> bool)
+  (enter! r)
+  (let [last (= (+ at old) (load (field r next)))
+        out (cond (and last (and (<= (+ at new) (load (field r end)))
+                                 ;; told to find what outlives its storage, none is used again
+                                 (or (>= new old) (not (.debug (load (space)))))))
+                    (do (store! (field r next) (+ at new)) true)
+                  (> new old) false
+                  :else (or (= (primitive/cast i64 (load (field r bins))) 0) (= (bin-of new) (bin-of old))))]
+    (leave! r)
+    out))
 (defn storage-back! [(r (ptr Region)) (at i64) (bytes i64) (align i64)] (-> void)
   (when (and (!= (primitive/cast i64 (.bins (load r))) 0) (<= align 8))
-    (lock! (field r lock))
+    (enter! r)
     (bin-give! (.bins (load r)) at bytes (blocks/regions-tag))
-    (unlock! (field r lock)))
+    (leave! r))
   (do))
 
 ;;; A region is an allocator: what is made in it goes with it.
@@ -490,11 +564,13 @@
   (remap [(self (ptr Region)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))]
          (-> (Option (ptr i8)))
     (let [n (load (field new bytes))
-          o (load (field old bytes))
-          q (storage-in self n (load (field new align)))]
-      (loom.region.memcpy (primitive/cast (ptr u8) q) (primitive/cast (ptr u8) memory) (if (< o n) o n))
-      (storage-back! self (primitive/cast i64 memory) o (load (field old align)))
-      (Some (primitive/cast (ptr i8) q))))
+          o (load (field old bytes))]
+      (if (storage-resized! self (primitive/cast i64 memory) o n)
+          (Some memory)
+          (let [q (storage-in self n (load (field new align)))]
+            (loom.region.memcpy (primitive/cast (ptr u8) q) (primitive/cast (ptr u8) memory) (if (< o n) o n))
+            (storage-back! self (primitive/cast i64 memory) o (load (field old align)))
+            (Some (primitive/cast (ptr i8) q))))))
   ;; Its storage goes with it. One that has ended gave it back then, so what has it
   ;; given back now outlived its storage, whatever it read of it: an optimized list
   ;; reads none of its elements as they go (LOOM_REGION_DEBUG).
@@ -573,7 +649,7 @@
   (let [parent (current)
         depth (if (= (primitive/cast i64 parent) 0) 1 (+ (.depth (load parent)) 1))
         r (alloc/box! (malloc-allocator) Region
-                      (Region :lock 0 :depth depth :suspended 0 :home false :syntax false :answers 0 :moved (HashMap::new [i64 i64] (malloc-allocator)) :bins (primitive/cast (ptr Bins) 0) :parent parent
+                      (Region :lock 0 :shared 0 :thread (if (.debug (load (space))) (thread/current-id) 0) :depth depth :suspended 0 :home false :syntax false :answers 0 :moved (HashMap::new [i64 i64] (malloc-allocator)) :bins (primitive/cast (ptr Bins) 0) :parent parent
                               :chunks (ArrayList::new [i64] (malloc-allocator))
                               :next 0 :end 0
                               :entries (ArrayList::new [Entry] (malloc-allocator))
@@ -1615,8 +1691,7 @@
   (do))
 
 ;;; The compiler is left: the pages of the chunks given back go back to the
-;;; system, those side by side at once, including the last chunk kept
-;;; warm by release-locked!.
+;;; system, those side by side at once.
 (defn return-chunks! [] (-> void)
   (let [s (space-ready) base (.base (load s)) (mut from) -1]
     (lock! (field s lock))
@@ -1624,6 +1699,7 @@
     (for [i (range 0 (+ (.top (load s)) 1))]
       (if (and (< i (.top (load s))) (= (ld (+ (.given (load s)) (* i 8))) 1))
           (do (st! (+ (.given (load s)) (* i 8)) 2)
+              (push! (field s cold) i)
               (when (< from 0) (set! from i)))
           (when (>= from 0)
             (blocks/return-pages! (+ base (* from (chunk-bytes))) (* (- i from) (chunk-bytes)) (blocks/regions-tag))
@@ -2935,15 +3011,7 @@
                     (loom.region.madvise oat (chunk-bytes) (os/os-pick 4 7 0))
                     (remove-first! (field s held))
                     (give-chunk! s oldest))))
-            ;; Most regions take one chunk and the next takes that very
-            ;; chunk. Offer the previous one's pages only if it is still
-            ;; free when another comes back. Taking a run clears WARM too.
-            (let [previous (- (.warm (load s)) 1)]
-              (when (>= previous 0)
-                (loom.region.madvise (primitive/cast (ptr u8) (+ base (* previous (chunk-bytes))))
-                                     (chunk-bytes) (os/os-pick 4 7 0)))
-              (store! (field s warm) (+ c 1))
-              (give-chunk! s c))))))
+            (give-chunk! s c)))))
   (ArrayList::free! (field r chunks))
   (ArrayList::free! (field r entries))
   (HashMap::free! (field r moved))

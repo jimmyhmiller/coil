@@ -78,7 +78,18 @@ assert 'c"DECLARATIVE_POLICY"' not in source, 'an environment policy needs a uni
 for path in (ROOT / 'src/compiler/src').rglob('*.loom'):
     if re.search(r'\bmodule_policy!\s*\(', path.read_text()):
         raise AssertionError(f'{path}: include the application policy in the unit key')
-keyed = [f for f in fields if f not in (UNKEYED | ASKED | CLIENT_ONLY)]
+# That no object is at address 0 is also only a client's to say (Stogir's C).
+# Coil never says it; if it starts to, the unit key must record it.
+CLIENT_ONLY |= {'nothing-at-zero'}
+assert 'c"DECLARATIVE_NOTHING_AT_ZERO"' not in source, 'an environment nothing-at-zero needs a unit key'
+for path in (ROOT / 'src/compiler/src').rglob('*.loom'):
+    if re.search(r'\bmodule_nothing_at_zero!\s*\(', path.read_text()):
+        raise AssertionError(f'{path}: include nothing-at-zero in the unit key')
+# The light plan is the optimization level's (native.logic: native_light?), as
+# the rest of the code is, and never the environment's.
+LEVELED = {'light'}
+assert 'c"DECLARATIVE_LIGHT"' not in source, 'an environment light plan needs a unit key'
+keyed = [f for f in fields if f not in (UNKEYED | ASKED | CLIENT_ONLY | LEVELED)]
 assert len(keyed) >= 7, fields
 VARIABLES = {f: 'DECLARATIVE_' + f.upper().replace('-', '_') for f in keyed}
 for variable in VARIABLES.values():
@@ -107,7 +118,8 @@ with tempfile.TemporaryDirectory(prefix='native-backend-unit-settings-') as temp
 
     seen = {default}
     for field, variable in VARIABLES.items():
-        value = '7'
+        # What code is for is one of three (0 fast, 1 small, 2 smallest); the rest take any number.
+        value = '1' if field == 'size' else '7'
         build(library, unit, **{variable: value})
         assert build(library, unit, **{variable: value}), f'{variable}={value} was rebuilt twice'
         changed = settings_line(unit)
@@ -129,10 +141,11 @@ with tempfile.TemporaryDirectory(prefix='native-backend-unit-settings-') as temp
         assert digest(rebuilt) == digest(fresh), f'{settings} changed the unit object'
         shutil.rmtree(rebuilt)
 
-    bad = subprocess.run([str(COMPILER), 'build-unit', str(library), '--backend', 'native', '-O3',
-                          '-o', str(unit)], cwd=temporary, env=dict(BASE, DECLARATIVE_SMALL='many'),
-                         capture_output=True, text=True, timeout=300)
-    assert bad.returncode != 0 and 'DECLARATIVE_SMALL' in bad.stdout + bad.stderr, bad.stdout + bad.stderr
+    for variable, value in [('DECLARATIVE_SMALL', 'many'), ('DECLARATIVE_SIZE', '7')]:
+        bad = subprocess.run([str(COMPILER), 'build-unit', str(library), '--backend', 'native', '-O3',
+                              '-o', str(unit)], cwd=temporary, env=dict(BASE, **{variable: value}),
+                             capture_output=True, text=True, timeout=300)
+        assert bad.returncode != 0 and variable in bad.stdout + bad.stderr, bad.stdout + bad.stderr
 
     other = temporary / 'other'
     build(library, other, backend='llvm', DECLARATIVE_SMALL='0')

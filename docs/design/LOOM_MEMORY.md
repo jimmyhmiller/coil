@@ -69,6 +69,19 @@ The second is a run-time check because a draft outlives what an owner may: it is
 out of the region it is made in, waits in the session between two of the host's calls,
 and is given up by another thread when the one checking it is stopped. R7 is not checked:
 an accepted state is still written, for what is known of code that is gone.
+
+**Dropping a draft undoes nothing** (the part of stage 4 a session needs). A draft shares
+its traits, impls and functions with the state it is of. What it changes about them is in
+tables of its own, layers over the state's, which go with it: `implementers` (each trait's
+impls), `superseded` (the traits declared again), `instances_of` (each generic's
+instances) and `bounds_again` (a generic's bounds, read again). They are by the number of
+the trait or generic (`declared_id`), as an address changes when a region copies out what
+is there. An impl not read yet is copied into the draft that may read it. So the logs of
+what a draft changed, and what put it back, are gone.
+
+A shared function's body is still checked in place, since what the check finds is as true
+of the state. A check that is stopped in the middle still has to be put back
+(`check.loom`: `unfinished_again`).
 `Compiler`, `Module`, `Sources` and `NativeInputs` are states.
 
 **The compiler's own code.** What a session holds is counted, so the frees written by
@@ -170,6 +183,14 @@ the front end cannot name any of it: that is a type error, not a dangling pointe
 
 A program of generated modules, WebAssembly, `build-unit`, `--emit-state`, `check` and a
 session keep their compiler, as before.
+
+**A region is one thread's**, and what it makes there it makes without a lock. Threads
+it starts may grow a list it made, so it says so first: `loom::regions_share!()`, of every
+region it is in, and `loom::regions_unshare!` of what that gave once they have ended
+(`host.loom`: `spread`). Only in between are those regions locked. A thread that makes
+something in another's region that was not shared is told so under `LOOM_REGION_DEBUG`.
+What was made last in a region grows and shrinks where it is, and eight of the chunks
+regions gave back keep their pages (`region.coil`: `WARM-CHUNKS`).
 
 **What `unsafe` is left for**: LLVM's C interface, the host's C functions, memory that
 compile-time code asks for, loaded code and its slots, handles a host holds
@@ -361,7 +382,7 @@ Each lands alone and leaves the compiler working.
 | **1. Draw the line** (built) | `unsafe { }`, R1 and R14. Wrap what is there. A count per file that may only fall | the first program above is refused; no raw operation is outside `unsafe` |
 | **2. States** (built; R7 is not checked) | R5, and R6 and R7 as run-time errors | the four hand-written lists are gone |
 | **3. Values** | R2, R3, `Seq`: `Type`, then `Expr` | both are values |
-| **4. Entities** | R4 and facts: traits and impls, then structs and sums, then functions | refusing a draft only drops layers; the undo logs are gone |
+| **4. Entities** (built for what a draft had to undo) | R4 and facts: traits and impls, then structs and sums, then functions | refusing a draft only drops layers; the undo logs are gone |
 | **5. Giving back** | The Redex model whole, then the search over retired entities | it agrees with today's trial over the JIT suite, run side by side; then the old one goes |
 | **6. Owners** (R6 and R8 to R11 built; R7 is not) | R6 and R7 made static. Regions and owners replace frees | all three programs are refused (they are); no `.loom` file frees by hand but in `Ends` (left: loaded code, a lowered unit's CIR, what compile-time code asks for, threads, a session's image) |
 | **7. Threads and memos** | R12, R13 | no `memo_reset!` guards an arena |
@@ -380,7 +401,7 @@ copies an entity it has to change.
   says (`tests/readers/loom/refused.txt`), and one that is accepted and says when each of
   its owners ends.
 - **The same compiler.** `pipeline-differential.py` at `0 differ`.
-- **Memory.** `compiler-tests/ownership`, and the JIT suite with `LOOM_ARC_VERIFY=1`
+- **Memory.** COMPREHENSIVE's `jit/*` and `memory/*` steps with `LOOM_ARC_VERIFY=1`
   and with `LOOM_REGION_DEBUG=1`.
 - **Cost.** Instructions and peak memory of the self-build, before and after.
 

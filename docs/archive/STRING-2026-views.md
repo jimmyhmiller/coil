@@ -528,7 +528,7 @@ done by hand:
 - The starting tree must compile: an unrelated error stops the fixer before
   its first round.
 
-`compiler-tests/string-fix.sh` runs the fixer on each case in
+`compiler-tests/string-fix.sh` (since deleted) ran the fixer on each case in
 `compiler-tests/string-fix/` (`CASE.coil` is fixed to `CASE.fixed`; with `STRICT=`
 a strict compiler, the result must also check there).
 

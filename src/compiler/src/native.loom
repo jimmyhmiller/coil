@@ -3,14 +3,15 @@
 // is written as a Mach-O object, or linked into this process by the engine.
 use rewrite.lower *;
 use native-backend.rt.image as image;
-use native-backend.a64-direct.unit as dst;
-use native-backend.a64-direct.plans as dplans;
+use native-backend.targets.a64.direct.direct.unit as dst;
+use native-backend.targets.a64.direct.plans.pipeline as dplans;
 use native-backend.a64.target as isa;
 use rewrite.macho as macho;
 use native-backend.output-target as codegen;
 use object.rt as objects;
 use native.cir as cir;
 use native.asm as asm;
+use native.buf as buf;
 use rewrite.held as held;
 use coil.thread as thread;
 use rewrite.host *;
@@ -18,10 +19,12 @@ use native-backend.machine-a64 as machine;
 use rewrite.machine as machine_rules;
 use native-backend.rt.clock as clock;
 use native-backend.rt.scratch as scratch;
-use native-backend.a64-direct.regs as dregs;
+use native-backend.targets.a64.direct.regs.pass as dregs;
+use native-backend.targets.a64.direct.walk.pass as dwalk;
 use native-backend.view as view;
 use native-backend.cir.ops as ops;
 use rewrite.debuginfo as debuginfo;
+use rewrite.native-rules as native_rules;
 use rewrite.diag (Sources);
 use rewrite.style as style;
 
@@ -82,14 +85,15 @@ record QuickWork { u: Unit, near: bool, shared: bool, timed: bool, copy: i64, fi
 // function, and a unit's were all held until its image was made): the
 // plan's refusal, the code and its relocations, and for a debugger the
 // rows (where the code came from), how far below the frame register each
-// local's object is, and where each followed value is.
+// local's object is (or the register it is kept in), where each followed value
+// is, and how its frame is built (FRAME: debuginfo.loom's DebugFunction).
 record Quick { refusal: i64, code: List[u8], at: List[i64], symbols: List[i64], ops: List[i64],
-               row_at: List[i64], row_from: List[i64], offsets: List[i64], places: debuginfo::Places }
+               row_at: List[i64], row_from: List[i64], offsets: List[i64], places: debuginfo::Places, frame: List[u8] }
 
 fn no_quick(refusal: i64) -> Quick {
   Quick { refusal: refusal, code: List[u8](), at: List[i64](), symbols: List[i64](), ops: List[i64](),
           row_at: List[i64](), row_from: List[i64](), offsets: List[i64](),
-          places: debuginfo::Places { follow: List[i64](), at: List[i64](), what: List[i64]() } }
+          places: debuginfo::Places { follow: List[i64](), at: List[i64](), what: List[i64]() }, frame: List[u8]() }
 }
 
 // The function K's code put in IM at ALIGN, as its compilation made it (Q),
@@ -115,7 +119,7 @@ fn quick_debug(lowered: Lowered, address: i64, q: Quick) -> debuginfo::DebugFunc
     mark_value.push(from - 1);
   }
   debuginfo::DebugFunction { lowered: lowered, address: address, size: len(q.code), row_at: q.row_at, row_place: row_place,
-                             mark_value: mark_value, mark_at: q.row_at, offsets: q.offsets, places: q.places }
+                             mark_value: mark_value, mark_at: q.row_at, offsets: q.offsets, places: q.places, frame: q.frame }
 }
 
 fn quick_work(u: Unit, im: mut image::Image, near: bool, shared: bool) -> QuickWork {
@@ -192,7 +196,10 @@ fn quick_compile(work: QuickWork, k: i64) -> i64 {
   }
   // For a debugger: where in the source each piece of code comes from, and
   // where the values it follows are (by CIR number + 1).
+  // And how the frame is built: a caller's locals can be in registers that
+  // the functions called since have saved.
   cx.rows = u.debug;
+  cx.unwind_tables = u.debug;
   if u.debug and len(lowered.follow) > 0 { cx.track = loom::take_array(followed(lowered)); }
   let started = if work.timed { clock::now() } else { 0 };
   dplans::quick(loom::at(cx));
@@ -209,9 +216,13 @@ fn kept_quick(cx: mut dst::State, lowered: Lowered, debug: bool) -> Quick {
   for i in 0..len(cx.reloc_at) { q.at.push(cx.reloc_at[i]); q.symbols.push(cx.reloc_symbol[i]); q.ops.push(cx.reloc_op[i]); }
   if not debug { return q; }
   for i in 0..len(cx.row_at) { q.row_at.push(cx.row_at[i]); q.row_from.push(cx.row_from[i]); }
-  // How far below the frame register each local's frame object is; 0 for
-  // one nothing reads, or one in none (a followed value).
-  for v in lowered.vars { q.offsets.push(if v.slot < 0 { 0 } else { 0 - dregs::object_distance(loom::at(cx), (v.slot + 1) as i32) }); }
+  // Where each local is in all of the function, as the backend says it: how far
+  // from the frame register its frame object is, or 1 << 56 | the register it is
+  // kept in; 0 for one nothing reads, or one in none (a followed value).
+  for v in lowered.vars { q.offsets.push(if v.slot < 0 { 0 } else { dwalk::object_place(loom::at(cx), (v.slot + 1) as i32) }); }
+  let own told = own `buf/Buf::new`();
+  machine::frame_told!(loom::at(told), cx.unwind);
+  for b in held::bytes_in(told) { q.frame.push(b); }
   // Where each followed value is from each place in the code it moves to
   // on: the row it holds from, as an offset in the code (one past the last
   // row, the end of the code).
@@ -245,17 +256,12 @@ const quick_stack: i64 = 268435456;
 // The object, and for a build to be looked at as it runs, its debugging
 // information (debuginfo.loom).
 fn native_object(u: Unit, level: i64) -> Result[own loom::Bytes] {
-  // Below -O2 the backend compiles each function by the quick direct plan,
-  // which takes no module, and which is what keeps a debugger's rows.
-  // From -O2 the backend's module compiles the program whole, inlining as it
-  // goes, which keeps no rows: with debugging information each function is
-  // compiled on its own at the level instead (debug_image), as the
-  // reference's codegen_native compiles whole only from -O2 without it
-  // (declarative-whole).
   let debug = List[debuginfo::DebugFunction]();
-  let own im = if level >= 2 and not u.debug { try module_image(u, level) }
-    else if level >= 2 { try debug_image(u, level, debug) }
-    else { try native_image(u, true, debug) };
+  let own im = match native_rules::native_compile(level, u.debug) {
+    "module" => try module_image(u, level),
+    "alone" => try debug_image(u, level, debug),
+    _ => try native_image(u, true, debug),
+  };
   let sections = if u.debug { debuginfo::debug_sections(u.sources, u, debug, len(im.code), u.debug_name, u.debug_dir, "macho") } else { objects::sections_new() };
   // How each symbol is bound, where the unit says (units.logic: binding).
   for id in 0..len(u.names) {
@@ -329,6 +335,7 @@ fn module_image(u: Unit, level: i64) -> Result[own image::Image] {
   let own module = own machine::module_create();
   let loops = machine_rules::native_loop_alignment(level, u.align_loops);
   machine::module_align_loops!(loom::at(module), loops);
+  if native_rules::native_light?(level) { machine::module_light!(loom::at(module)); }
   for lowered in u.funcs {
     if compiled_here.has?(lowered.symbol) {
       machine::module_add!(loom::at(module), lowered.body, lowered.symbol as u32, lowered.inline == "Never",
@@ -364,7 +371,7 @@ fn module_image(u: Unit, level: i64) -> Result[own image::Image] {
     for k in cursor..upto { wave.push(order[k] as u32); }
     let timed = timing?() and not u.compile_time;
     let started = if timed { clock::now() } else { 0 };
-    machine::compile_wave!(loom::at(module), loom::at(ta), level as i32, compile_threads(), loom::items(wave));
+    machine::compile_wave!(loom::at(module), loom::at(ta), native_rules::native_level(level) as i32, compile_threads(), loom::items(wave));
     if timed { timing("native", started); }
     while cursor < upto {
       let symbol = order[cursor];
@@ -399,13 +406,14 @@ fn no_relocations() -> Relocations { Relocations { at: List[i64](), symbols: Lis
 // The relocations of a function the backend compiled, as the image has them: ROUTINES
 // has the image's symbols for the backend's runtime routines met so far.
 fn add_relocation(r: Relocations, im: mut image::Image, routines: Map[i64, i64], at: i64, named: i64, kind: i64) {
+  if named >= 1 << 32 { fail "the optimizing backend named a symbol and a distance from it, which the image does not carry"; }
   r.at.push(at);
   r.symbols.push(if named >= machine::RUNTIME { routine_symbol(mut im, routines, named - machine::RUNTIME, machine::routine_name(named - machine::RUNTIME)) } else { named });
   r.ops.push(reloc_op(kind));
 }
 
 // What a debugger is told of LOWERED, compiled as C and at ADDRESS.
-fn compiled_debug_of(lowered: Lowered, address: i64, c: lent machine::Compiled) -> debuginfo::DebugFunction {
+fn compiled_debug_of(lowered: Lowered, address: i64, c: Ptr[val machine::Compiled]) -> debuginfo::DebugFunction {
   let rows = List[i64]();
   for i in 0..len(c.rows) { rows.push(c.rows[i] as i64); }
   let marks = List[i64]();
@@ -422,11 +430,46 @@ fn unit_asm(u: Unit) -> own asm::Asm {
   for lowered in u.funcs { defined.put(lowered.symbol, true); }
   for d in u.data { defined.put(d.symbol, true); }
   let own ta = own `asm/Asm::new`();
+  // The image takes the symbol of each relocation as it is (add_relocation).
+  ta.whole_symbols = true;
   for s in 0..len(u.names) {
     if defined.has?(s) { asm::sym_add_def!(loom::at(ta), u.names[s], asm::SEC_TEXT, 0, 0, 1 as u8); }
     else { asm::sym_add_undef!(loom::at(ta), u.names[s], 1 as u8); }
   }
   ta
+}
+
+// U's functions compiled each on its own, a wave of them at a time: a wave's are
+// compiled on several threads, and then placed in the unit's order and given back.
+// So the image is the same for any number of threads, and no more is held than a
+// wave's code. WAVE is their places among U's functions, and MADE what each
+// one's compilation makes.
+record Alone { u: Unit, level: i64, settings: Ptr[val machine::Settings], ta: Ptr[val asm::Asm],
+               wave: List[i64], made: List[Ptr[val machine::Compiled]] }
+
+// The wave's function K, compiled on any thread: what it writes is its own.
+fn compile_alone(work: Alone, k: i64) -> i64 {
+  let lowered = work.u.funcs[work.wave[k]];
+  machine::compile_to!(0 as Ptr[val machine::Module], `load`(work.settings), lowered.body, work.ta, lowered.symbol as u32, work.level as i32, -1, true, work.made[k]);
+  0
+}
+
+// Which of U's functions the backend compiles, by their places.
+fn compiled_alone(u: Unit) -> List[i64] {
+  let out = List[i64]();
+  for k in 0..len(u.funcs) { if quick_compiled?(u.funcs[k]) { out.push(k); } }
+  out
+}
+
+const alone_wave: i64 = 1024;
+fn alone_wave_end(from: i64, count: i64) -> i64 { if from + alone_wave < count { from + alone_wave } else { count } }
+
+// How many threads compile a wave of COUNT functions: a function takes about as long
+// from -O2 as a thread takes to start.
+fn alone_threads(count: i64) -> i64 {
+  let most = count / 4;
+  let n = compile_threads();
+  if most < 1 { 1 } else if most < n { most } else { n }
 }
 
 // With debugging information from -O2: each function the backend compiles
@@ -441,19 +484,37 @@ fn debug_image(u: Unit, level: i64, debug: List[debuginfo::DebugFunction]) -> Re
   let settings = machine::settings_aligning_loops(machine::settings_read(), loops);
   let own im = unit_image(u);
   let routines = Map[i64, i64]();
-  for lowered in u.funcs {
-    if not quick_compiled?(lowered) { continue; }
-    let own c = own machine::compiled_none();
-    machine::compile_to!(0 as Ptr[val machine::Module], settings, lowered.body, loom::at(ta), lowered.symbol as u32, level as i32, -1, true, loom::at(c));
-    let r = no_relocations();
-    for i in 0..len(c.reloc_at) {
-      add_relocation(r, mut im, routines, c.reloc_at[i], c.reloc_symbol[i], c.reloc_kind[i]);
+  let work = Alone { u: u, level: level, settings: unsafe { loom::raw(settings) }, wave: List[i64](), made: List[Ptr[val machine::Compiled]](),
+                     // TA is only read as functions are compiled, and is there until this returns.
+                     ta: unsafe { loom::same_bits[Ptr[val asm::Asm], Ptr[val asm::Asm]](loom::at(ta)) } };
+  let alone = compiled_alone(u);
+  var placed = 0;
+  while placed < len(alone) {
+    work.wave.truncate(0);
+    work.made.truncate(0);
+    for k in placed..alone_wave_end(placed, len(alone)) {
+      work.wave.push(alone[k]);
+      work.made.push(unsafe { loom::raw(machine::compiled_none()) });
     }
-    let align = function_align(u, loops);
-    image::add_function!(loom::at(im), lowered.symbol, loom::array_slice(c.code), loom::items(r.at), loom::items(r.symbols), loom::items(r.ops), align);
-    let address = im.defined[lowered.symbol];
-    debug.push(compiled_debug_of(lowered, address, c));
+    spread(len(work.wave), alone_threads(len(work.wave)), compile_alone, work, quick_stack, "the native backend");
+    for k in 0..len(work.wave) {
+      let lowered = u.funcs[work.wave[k]];
+      let c = work.made[k];
+      let r = no_relocations();
+      for i in 0..len(c.reloc_at) {
+        add_relocation(r, mut im, routines, c.reloc_at[i], c.reloc_symbol[i], c.reloc_kind[i]);
+      }
+      let align = function_align(u, loops);
+      image::add_function!(loom::at(im), lowered.symbol, loom::array_slice(c.code), loom::items(r.at), loom::items(r.symbols), loom::items(r.ops), align);
+      let address = im.defined[lowered.symbol];
+      debug.push(compiled_debug_of(lowered, address, c));
+      // Made above, and nothing has it but MADE, which the next wave empties.
+      unsafe { machine::compiled_free!(c); loom::unbox!(c); }
+    }
+    placed += len(work.wave);
   }
+  // No thread is at work any more, and WORK is all that had them.
+  unsafe { loom::unbox!(work.settings); }
   place_written(mut im, u);
   Ok(im)
 }
@@ -484,7 +545,7 @@ fn compiled_debug(lowered: Lowered, address: i64, size: i64, rows: List[i64], ma
   }
   debuginfo::DebugFunction { lowered: lowered, address: address, size: size, row_at: row_at, row_place: row_place,
                              mark_value: mark_value, mark_at: mark_at, offsets: offsets,
-                             places: debuginfo::Places { follow: List[i64](), at: List[i64](), what: List[i64]() } }
+                             places: debuginfo::Places { follow: List[i64](), at: List[i64](), what: List[i64]() }, frame: List[u8]() }
 }
 
 // Each alloca of LOWERED's body by its value, to its place among them: the
@@ -581,14 +642,14 @@ fn unit_image(u: Unit) -> own image::Image {
   let variable = List[i64]();
   for name in u.names { names.push(name); defined.push(-1); in_data.push(false); in_thread.push(false); variable.push(-1); }
   own image::Image { code: loom::take_array(List[u8]()), code_align: 1, data: loom::take_array(List[u8]()), data_align: 8,
-                               names: loom::take_array(names), defined: loom::take_array(defined),
-                               in_data: loom::take_array(in_data), pointer_at: loom::take_array(List[i64]()),
-                               pointer_symbol: loom::take_array(List[i64]()), reloc_at: loom::take_array(List[i64]()),
-                               reloc_symbol: loom::take_array(List[i64]()), reloc_op: loom::take_array(List[i64]()),
-                               thread_data: loom::take_array(List[u8]()), thread_align: 8, in_thread: loom::take_array(in_thread),
-                               threads: loom::take_array(List[i64]()), thread_init: loom::take_array(List[i64]()),
-                               variable: loom::take_array(variable), thread_pointer_at: loom::take_array(List[i64]()),
-                               thread_pointer_symbol: loom::take_array(List[i64]()) }
+                     names: loom::take_array(names), defined: loom::take_array(defined),
+                     in_data: loom::take_array(in_data), pointer_at: loom::take_array(List[i64]()),
+                     pointer_symbol: loom::take_array(List[i64]()), reloc_at: loom::take_array(List[i64]()),
+                     reloc_symbol: loom::take_array(List[i64]()), reloc_op: loom::take_array(List[i64]()),
+                     thread_data: loom::take_array(List[u8]()), thread_align: 8, in_thread: loom::take_array(in_thread),
+                     threads: loom::take_array(List[i64]()), thread_init: loom::take_array(List[i64]()),
+                     variable: loom::take_array(variable), thread_pointer_at: loom::take_array(List[i64]()),
+                     thread_pointer_symbol: loom::take_array(List[i64]()) }
 }
 
 // The image's symbol for the backend's runtime routine numbered ROUTINE,

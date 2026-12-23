@@ -281,7 +281,7 @@ A program that imports `coil.jit` gets this compiler compiled into it. `load.loo
   - Publishing lowers the code the session has not published yet.
     - `engine.loom: load_published` loads it natively. `load_published_llvm` builds it with LLVM in process into a library (linked by clang) for an Llvm session.
     - Then the entry runs on the caller's thread. A result of 0 accepts the submission, and its code becomes a generation.
-  - A discarded copy gives back what it changed in shared records (`load.loom: discard_copy`).
+  - A discarded copy undoes nothing: what it changed about the declarations it shares is in tables of its own (LOOM_MEMORY.md, "Dropping a draft undoes nothing").
   - Every candidate starts a new impl generation, so process-wide logic tables never answer with a discarded copy's types. The count is the process's (session.loom: `generations_word`), not each session's: two sessions that numbered alike declared the library's types alike and found each other's impls (a second session in a process refused `(len sb)` of a StrBuf).
   - A session's copies number their locals from one count (load.loom: `LocalIds`): an instance a discarded copy made of a shared generic kept its locals' numbers, and a leaf-inlined body binds its parameters by number among its caller's.
   - Its code takes the session's atexit before the runtime's routines (engine.loom: `process_address`): a rejected candidate's debug allocator (coil.safety) registered its report with the C library's, and the process crashed at exit in code let go.

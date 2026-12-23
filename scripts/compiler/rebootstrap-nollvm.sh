@@ -111,6 +111,22 @@ else
   echo "  emission only. Run FAST with wasm-tools and Node for runtime validation."
 fi
 
+# C code linked with compile-time code calls what the program exports, which is there
+# once the program is: until then a stub the native backend compiles is (lower.loom:
+# lower_absent_export). On Linux cc is gcc, on macOS clang.
+echo "=== CALLBACKS: C code that calls the program's exports, linked with compile-time code ==="
+cc -fPIC -c tests/bootstrap/callbacks/calls.c -o "$RUN_DIR/calls.o" || exit 1
+cp tests/bootstrap/callbacks/callbacks.coil tests/bootstrap/callbacks/called.coil "$RUN_DIR/" || exit 1
+(cd "$RUN_DIR" && "$S2" build callbacks.coil --link-flag "$RUN_DIR/calls.o" -o callbacks) \
+  || { echo "  FAIL: callbacks.coil did not build"; exit 1; }
+"$RUN_DIR/callbacks"; status=$?
+[ "$status" = 33 ] || { echo "  FAIL: callbacks exited $status, not 33"; exit 1; }
+called=$(cd "$RUN_DIR" && "$S2" build called.coil --link-flag "$RUN_DIR/calls.o" -o called 2>&1)
+case "$called" in
+  *"C code called coil_said, a function this program exports, while the program is being compiled"*) echo "  ok" ;;
+  *) echo "  FAIL: an export called at compile time was not refused:"; printf '%s\n' "$called"; exit 1 ;;
+esac
+
 echo "=== REFUSAL: a build through LLVM says the compiler links none ==="
 printf '(defn main [] (-> i64) 0)\n' > "$RUN_DIR/llvm.coil"
 refusal=$("$S2" build "$RUN_DIR/llvm.coil" --backend llvm -o "$RUN_DIR/llvm" 2>&1)
