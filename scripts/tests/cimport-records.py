@@ -65,7 +65,7 @@ class Record:
 
 # Records whose class turns on something their named fields do not show: always tried. What
 # they are, the members checked, and where cimport must refuse to pass them: with sysv (gcc
-# on x86-64), mac (clang on x86-64 macOS) or wasm.
+# on x86-64), mac (clang on x86-64 macOS), wasm, or aapcs (arm64, but Apple's).
 FIXED = [
     # Floats with padding at some depth are no homogeneous aggregate, and with an unnamed bitfield neither.
     ("struct { struct { float x; } __attribute__((aligned(8))) a; float b; }", ["a.x", "b"], ""),
@@ -100,6 +100,14 @@ FIXED = [
     ("struct __attribute__((packed)) { short f; union { long long b : 29; }; }", ["f", "b"], "sysv mac"),
     ("struct __attribute__((packed)) { short f; struct { union { int b : 20; } u; } in; }", ["f", "in.u.b"], "sysv wasm"),
     ("struct { struct __attribute__((packed)) { union { int b : 9; }; signed char c; } two[2]; }", ["two[0].b", "two[1].c"], "sysv"),
+    # AAPCS64 starts a record at an even register for what is in it, not for what it says itself.
+    ("struct { float x __attribute__((aligned(16))); }", ["x"], "aapcs"),
+    ("struct { long long x __attribute__((aligned(16))); long long y; }", ["x", "y"], "aapcs"),
+    ("struct __attribute__((aligned(16))) { long long x; long long y; }", ["x", "y"], ""),
+    ("struct { struct { long long x; } __attribute__((aligned(16))) in; }", ["in.x"], ""),
+    ("struct __attribute__((packed)) { struct { long long x; } __attribute__((aligned(16))) in; }", ["in.x"], ""),
+    ("struct { struct { double x; } __attribute__((aligned(16))) a; }", ["a.x"], ""),
+    ("struct __attribute__((packed, aligned(16))) { struct { long long x; } __attribute__((aligned(16))) in; }", ["in.x"], "aapcs"),
 ]
 
 
@@ -134,7 +142,7 @@ class Maker:
         leaves = []
         for path in paths:
             last = re.split(r"\.", path)[-1].split("[")[0]
-            found = re.findall(rf"(\w+)(?: \w+ : \d+,)* {last}(?:\[\d\])?( : \d+)?[;,]", text)
+            found = re.findall(rf"(\w+)(?: \w+ : \d+,)* {last}(?:\[\d\])?( : \d+)?(?: __attribute__\(\(aligned\(16\)\)\))?[;,]", text)
             real = found[-1][0] in ("float", "double")
             leaves.append(Leaf(path, self.real() if real else str(self.rng.randrange(0, 4)), real, bool(found[-1][1])))
         self.add(text, leaves)
@@ -288,6 +296,8 @@ def passing(target: str) -> str:
     machine = target or f"{platform.machine()}-{'apple' if sys.platform == 'darwin' else sys.platform}"
     if machine.startswith("wasm"):
         return "wasm"
+    if machine.startswith("aarch64") and "apple" not in machine:
+        return "aapcs"
     if not machine.startswith("x86_64") or "windows" in machine:
         return "other"
     return "mac" if "apple" in machine else "sysv"
