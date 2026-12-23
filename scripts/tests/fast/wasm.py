@@ -380,6 +380,37 @@ def standalone(coil: str, work: Path) -> None:
     print("ok   wasm32/64 standalone host, math, allocation, file I/O, symbol lookup, C library and callbacks")
 
 
+def orphans(coil: str, work: Path) -> None:
+    """A process may end without waiting for its children: they still do their work."""
+    source = work / "orphans.coil"
+    source.write_text("""(module orphans)
+(import "coil.cc" :as cc)
+(extern posix_spawnp :cc (cc/NativeCc::C) [(ptr i32) (ptr i8) (ptr i8) (ptr i8) (ptr (ptr i8)) (ptr (ptr i8))] (-> i32))
+(extern puts :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+(extern nanosleep :cc (cc/NativeCc::C) [(ptr i64) (ptr i8)] (-> i32))
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [(mut pause) (: [0 200000000] (array i64 2)) (mut pid) (: 0 i32)
+        (mut args) (zeroed (array (ptr i8) 4)) (mut env) (zeroed (array (ptr i8) 1))]
+    (when (> argc 1) (nanosleep (cast (ptr i64) (mut pause)) (cast (ptr i8) 0)))
+    (when (< argc 3)
+      (for [i (range 0 3)] (set! args i (if (<= (cast i32 i) argc) (load argv) (cast (ptr i8) 0))))
+      (set! args (+ (cast i64 argc) 1) (cast (ptr i8) 0))
+      (when (!= 0 (posix_spawnp (mut pid) (load argv) (cast (ptr i8) 0) (cast (ptr i8) 0)
+                                (cast (ptr (ptr i8)) (mut args)) (cast (ptr (ptr i8)) (mut env))))
+        (puts c"not spawned")))
+    (puts (match argc (1 c"parent ends") (2 c"child ends") (_ c"grandchild ends")))
+    3))
+""")
+    host = ROOT / "src/tooling/wasm-host/run-standalone.mjs"
+    for width in (32, 64):
+        module = work / f"orphans{width}.wasm"
+        run([coil, "build", source, "--target", f"wasm{width}-unknown-unknown", "-o", module], "build orphans.coil")
+        ran = run(["node", host, module], f"orphans on wasm{width}", expect_ok=False)
+        if ran.returncode != 3 or ran.stdout != "parent ends\nchild ends\ngrandchild ends\n":
+            raise Failed(f"orphans on wasm{width}: exit {ran.returncode}, {ran.stdout!r}{ran.stderr[-2000:]}")
+    print("ok   wasm32/64 children nobody waits for, and theirs, still run to their end")
+
+
 def json_client(coil: str, work: Path) -> None:
     """Exercise the real parser, allocator, argv, files and formatted output."""
     source = ROOT / "src/benchmarks/json_tape.coil"
@@ -721,7 +752,7 @@ def main() -> int:
         print(f"FAIL wasm needs {' and '.join(missing)} on PATH (brew install node wasm-tools)")
         return 1
     checks = [wasm32_program] if args.quick else [
-        wasm32_program, comparisons, target_models, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone, driver,
+        wasm32_program, comparisons, target_models, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone, orphans, driver,
         json_client, recursion, irregular, units, externref_misuse,
     ]
     failures = 0

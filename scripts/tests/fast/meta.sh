@@ -197,6 +197,10 @@ expect "transform: macros in macro bodies; one transform adds a definition besid
   42 '' "$COIL" run $M/transforms_test.coil
 expect "hygiene: a name with a dot in it is as hygienic as any other" \
   42 '' "$COIL" run $M/dotted_names.coil
+expect "hygiene: types two expansions declare under one name are two types" \
+  42 '' "$COIL" run $M/own_types.coil
+expect "and each trait is its impls' after a transform, one of an expansion and one of two with a method of one name" \
+  0 'after-a-transform ... ok' "$COIL" test $M/own_types.coil
 expect "after a transform that runs once: a function named as a value, types per expansion" \
   42 '' "$COIL" run $M/settled.coil
 # A checked or mono dump runs the program's `--use` metaprograms, as a build does: the
@@ -312,6 +316,19 @@ own_n=${own//[^0-9]/}; off_n=${off//[^0-9]/}
 if [ -n "$own_n" ] && [ -n "$off_n" ] && [ "$own_n" -lt "$off_n" ]; then
   ok "a transform of the program's own modules runs on the library state"
 else bad "a transform of the program's own modules runs on the library state" "$own (without the state: $off)"; fi
+
+# What a checker asks after a transform changed one definition of a module: a type
+# given back as it was is still defined by its form. And a function's name is one
+# identifier whoever's dependencies give it, a macro's marked caller's included.
+expect "a type a transform left alone keeps its form" 0 "form (defstruct Ticket [(n i64)])" "$COIL" run $M/transformed_facts.coil
+expect "a marked caller's dependency is the identifier its declaration has" 0 "marked same, main same" \
+  "$COIL" run $M/transformed_facts.coil
+
+# A top-level form that is no declaration and no macro's call is for a transform
+# before expansion to read; one it leaves there is said.
+expect "a transform before expansion reads top-level forms of its own" 7 "" "$COIL" run $M/dialect_forms_ok.coil
+expect "a top-level form no transform reads is an error" 1 "top-level macro 'exit-with' is not in scope here" \
+  "$COIL" run $M/dialect_forms_left.coil
 
 # A library function the state resolved and no compile had checked is checked by
 # the compile that first reaches it, as it would be without the state: here by a

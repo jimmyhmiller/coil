@@ -72,7 +72,7 @@ seed_source_stamp() {
 }
 
 echo "=== verifying before touching the seed ==="
-COIL_SKIP_INSTALL=1 "./$rebootstrap" "$NEWSEED" \
+"./$rebootstrap" "$NEWSEED" \
   || { echo "VERIFY FAILED — seed NOT updated"; exit 1; }
 cp "$NEWSEED" "$seed"
 chmod +x "$seed"

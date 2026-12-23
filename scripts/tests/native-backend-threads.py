@@ -280,6 +280,9 @@ with tempfile.TemporaryDirectory(prefix='native-backend-threads-') as temporary:
             return [e['name'] for e in events if e['e'] == 'function'], len(events)
         serial = traced({'COIL_NATIVE_SERIAL': '1'})
         assert len(set(serial[0])) >= FUNCTIONS, f'{target}: {len(serial[0])} functions traced'
+        # Names are read as they are written: one whose memory is gone is other bytes.
+        unreadable = [name for name in serial[0] if not name or not name.isascii() or not name.isprintable()]
+        assert not unreadable, f'{target}: functions traced without a name: {unreadable[:5]}'
         assert traced({}) == serial, f'{target}: the trace differs from one made on one thread'
         shown = told({'COIL_NATIVE_SERIAL': '1'}, 'DECLARATIVE_SHOW', 'parallel.emission.f3')
         assert 'parallel.emission.f3 as compiled' in shown, f'{target}: nothing is shown: {shown[-500:]}'
