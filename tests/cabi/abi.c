@@ -132,6 +132,14 @@ int64_t c_packed_check(int64_t (*sum)(int64_t, Loose, Crooked), Loose (*make)(in
   return 0;
 }
 
+/* A struct whose second half Coil keeps in a hidden field. */
+typedef struct { double shown; int64_t kept; } Keeping;
+int64_t keeping_c(Keeping k, int64_t n) { return (int64_t)(k.shown * 2) * 100 + k.kept * 10 + n; }
+Keeping call_keeping(Keeping (*f)(Keeping, int64_t), int64_t n) {
+  Keeping k = {n, n + 1};
+  return f(k, 2);
+}
+
 /* A C function returning an aggregate built from a Coil callback's result. */
 Pair c_pair_from(Pair (*make)(int64_t), int64_t n) {
   Pair p = make(n);
