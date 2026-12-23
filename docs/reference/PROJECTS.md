@@ -530,6 +530,16 @@ With that, an import of `src/data/people.json`, the module
   reading it once for each: while `(meta/read-context-build (.context input))`
   is the same, it is one compile and the files are the same. Not under
   another number, and never when it is 0.
+- In a JIT session (`coil repl`, `coil.jit`) a reader stays loaded from one
+  accepted submission to the next, and so do its statics. One that a refused
+  submission loaded is loaded again. A static, `def` or thread-local that the
+  reader and the program both have, one of a module both import, is one: what
+  either stores in a static the other finds. (A thread-local is still each
+  thread's own, and a reader runs on a thread of the compiler's.) Where the
+  reader had it first, it becomes the program's when a submission that uses it
+  is accepted, and begins again there as it is declared: what the reader had
+  stored in it is lost, once. A reader keeps what it must not lose in statics
+  of a module the program does not use.
 - Different suffixes can use different readers, and one program may import
   several guest languages. A compilation compiles its readers once, together,
   so readers that share modules share that work, and each reader's helpers
