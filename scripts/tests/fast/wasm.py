@@ -17,16 +17,18 @@
 - the externref misuse files: every way of putting a host reference in linear
   memory is a located checker error, never a compiler abort.
 
+`--programs` runs the portable corpus, stdlib and SIMD suites on both backends.
 `--quick` runs only the wasm32 program. node and wasm-tools are required: a
 missing tool fails the step rather than letting it pass having run nothing.
 
-Usage: wasm.py [--quick] [--compiler COIL]
+Usage: wasm.py [--quick | --programs [--all-levels]] [--compiler COIL]
 """
 from __future__ import annotations
 
 import argparse
 import os
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -339,18 +341,69 @@ def wide_casts(coil: str, work: Path) -> None:
     print("ok   i128/u128 and f32/f64 casts, saturation and rounding, no runtime imports")
 
 
-def programs(coil: str, work: Path) -> None:
-    """Run whole self-checking programs, including libc called through Coil."""
-    for target in ("wasm32", "wasm64"):
+def programs(coil: str, work: Path, extended: bool = False, levels=(2,)) -> None:
+    """Exercise both CLI commands. Each stdlib file spawns actual test workers."""
+    sources = ["corpus/memory", "corpus/numerics", "corpus/ffi_abi",
+               "stdlib/serde_test", "stdlib/traits_test"]
+    if extended:
+        # The remaining corpus entry embeds native machine instructions.
+        # panic, system and threads need OS facilities outside the guest ABI.
+        sources += [f"corpus/{name}" for name in ("comptime", "control_collections", "ownership",
+                                                  "sums_match", "types_traits")]
+        sources += [f"stdlib/{name}_test" for name in ("arena_tables", "hashmap", "parsers", "persist",
+                                                       "scratch", "string", "text")]
+    for width in (32, 64):
         for backend in ("wasm", "llvm"):
-            flags = ["--target", target, "--backend", backend, "-O2", "--print-backend"]
-            for src in ("corpus/memory", "corpus/numerics", "corpus/ffi_abi", "stdlib/serde_test"):
-                action = "test" if src.endswith("_test") else "run"
-                name = f"{src} {target} {backend}"
-                out = run([coil, action, ROOT / f"tests/{src}.coil", *flags], name)
-                if f"backend {backend} target " not in out.stdout + out.stderr:
-                    raise Failed(f"{name} failed to report backend")
-    print("ok   wasm32/64 real memory, numeric, FFI and serialization programs")
+            for level in levels:
+                label = f"wasm{width} {backend} O{level}"
+                flags = ["--target", f"wasm{width}", "--backend", backend, f"-O{level}", "--print-backend"]
+                for src in sources:
+                    action = "test" if src.endswith("_test") else "run"
+                    extra = ["--jobs", "3"] if action == "test" else []
+                    if src == "corpus/control_collections":
+                        extra = ["--", "alpha", "beta", "gamma"]
+                    name = f"{src} {label}"
+                    out = run([coil, action, ROOT / f"tests/{src}.coil", *flags, *extra], name)
+                    output = out.stdout + out.stderr
+                    if f"backend {backend} target " not in output:
+                        raise Failed(f"{name} failed to report backend")
+                    if action == "run":
+                        reference = ROOT / "tests/corpus/reference" / (Path(src).name + ".stdout")
+                        if out.stdout != reference.read_text():
+                            raise Failed(f"{name} differed from {reference}:\n{out.stdout[-1500:]}")
+                    if action == "test" and not re.search(r"test result: ok\. [1-9]\d* passed", output):
+                        raise Failed(f"{name} did not execute any tests:\n{output[-1000:]}")
+                if extended:
+                    simd_programs(coil, work, width, backend, flags, label)
+                print(f"ok   {label} {len(sources)} real programs and suites", flush=True)
+
+
+def simd_programs(coil: str, work: Path, width: int, backend: str, flags: list[str], label: str) -> None:
+    if str(ROOT / "scripts/tests") not in sys.path:
+        sys.path.insert(0, str(ROOT / "scripts/tests"))
+    from simd import ALL_SHAPES, differential_source
+    # Wasm has an inaccessible boundary at the end of memory. Put the
+    # test in a fresh page above any live data and give it the address of
+    # the first inaccessible byte. One inactive lane access must trap.
+    wat, side = work / "boundary.wat", work / "boundary.wasm"
+    wat.write_text(f"""(module (import "env" "memory" (memory i{width} 0))
+      (func (export "wasm_guard_end") (result i{width})
+        (if (i{width}.eq (memory.grow (i{width}.const 1)) (i{width}.const -1)) (then unreachable))
+        (i{width}.shl (memory.size) (i{width}.const 16))))""")
+    run(["wasm-tools", "parse", wat, "-o", side], "build guard peer")
+    run(["wasm-tools", "validate", side], "validate guard peer")
+    host = ROOT / "src/tooling/wasm-host/run-standalone.mjs"
+    diff = work / "differential.coil"
+    diff.write_text(differential_source(ALL_SHAPES))
+    for src in (ROOT / "tests/simd/semantics.coil", diff):
+        name, out = f"{src.name} {label}", work / f"{src.stem}.wasm"
+        build = run([coil, "build", src, *flags, "-o", out], name)
+        if f"backend {backend} target " not in build.stdout + build.stderr:
+            raise Failed(f"{name} failed to report backend")
+        run(["wasm-tools", "validate", out], name)
+        args = [] if src == diff else ["--c-lib", side]
+        run(["node", host, *args, out], name)
+    print(f"ok   {label} SIMD semantics, guarded memory and {len(ALL_SHAPES)} shapes", flush=True)
 
 
 def find_clang() -> Path:
@@ -778,9 +831,14 @@ def externref_misuse(coil: str, work: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--quick", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--quick", action="store_true")
+    mode.add_argument("--programs", action="store_true", help="run broad program and SIMD checks")
+    parser.add_argument("--all-levels", action="store_true", help="check --programs at O0 through O3")
     parser.add_argument("--compiler", default=os.environ.get("COIL") or shutil.which("coil") or "coil")
     args = parser.parse_args()
+    if args.all_levels and not args.programs:
+        parser.error("--all-levels requires --programs")
     missing = [tool for tool in ("node", "wasm-tools") if not shutil.which(tool)]
     if missing:
         print(f"FAIL wasm needs {' and '.join(missing)} on PATH (brew install node wasm-tools)")
@@ -789,6 +847,9 @@ def main() -> int:
         wasm32_program, comparisons, target_models, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone, orphans, driver,
         json_client, recursion, irregular, wide_casts, programs, units, externref_misuse,
     ]
+    if args.programs:
+        levels = range(4) if args.all_levels else (2,)
+        checks = [lambda coil, work: programs(coil, work, extended=True, levels=levels)]
     failures = 0
     with tempfile.TemporaryDirectory(prefix="coil-wasm-", dir=os.environ.get("COIL_TEST_SCRATCH")) as raw:
         for check in checks:

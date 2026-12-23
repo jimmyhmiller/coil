@@ -169,6 +169,7 @@ build/bin/coil --dest DIR/bin/coil`).
 |---|---|---|---|
 | FAST | above | ✓ | its `cli/check` |
 | `scripts/tests/c-abi-shapes.py` | C calls with random structs: wasm32 and wasm64 on the Mac, AArch64 under QEMU on Linux | ✓ | ✓ |
+| `scripts/tests/fast/wasm.py --programs` | whole programs as wasm32 and wasm64, from both backends at O2: eight corpus programs with their exact output, nine stdlib suites, SIMD in full and against the end of memory | ✓ | |
 | `scripts/tests/simd.py full` | SIMD in full | ✓ | ✓ |
 | `scripts/tests/installed-toolchain.sh` * | the prefix layout and PATH resolution, every stdlib namespace from the install, coil.jit in a user program, the REPL | ✓ | |
 | `scripts/tests/install-pairing.py` | a compiler is installed only with its own library | ✓ | |
@@ -201,8 +202,8 @@ python3 scripts/tests/wasm-emitter.py --compiler build/bin/coil --measure
 ```
 
 The first command checks the C ABI with independent callers at both widths.
-It also runs the memory, numeric, FFI and serialization programs with each
-backend. The wide conversion tests compare signed and unsigned casts to
+It also runs the memory, numeric, FFI, serialization and trait programs
+with each backend. The wide conversion tests compare signed and unsigned casts to
 BigInt arithmetic, including single-precision rounding at halfway values.
 They reject unexpected runtime imports.
 
@@ -213,6 +214,19 @@ records on each backend at O0 and O2, including process startup. Omit
 Stogir's own `tools/check.py --outputs` additionally compares arbitrary CIR
 against the interpreter, including mutated memory. Its `OUTPUTS.md` lists
 the required tools and the cross-target checks.
+
+For the complete portable program matrix run
+
+```sh
+python3 scripts/tests/fast/wasm.py --compiler build/bin/coil --programs --all-levels
+```
+
+This exercises 19 programs or suites at both widths, on each backend,
+at O0 through O3 (304 invocations). The SIMD suites compare 40 generated
+shapes and run masked operations against the end of linear memory.
+Reading or writing an inactive lane would trap. Without `--all-levels`
+this runs the O2 subset that CI runs. Machine code, OS process
+control and native threads have separate host tests.
 
 To compare generated programs, run the full arithmetic, calling convention,
 memory, recursion, regex and JSON benchmarks from the repository root.
