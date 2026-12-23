@@ -8,6 +8,7 @@
 #   * a project maps file suffixes to three readers, and imports across guest
 #     files named by their place, by [modules] and by a coil-module: line;
 #   * two readers for one input is an error, not last-wins;
+#   * a reader with inline assembly has its library made by LLVM;
 #   * a reader named by what is no reader is said so;
 #   * an error raised inside a reader names the file and the reader, and a
 #     reader that does not compile is located in the reader;
@@ -138,6 +139,13 @@ half="$rc $(compiled "$out")"
 out=$(cd "$WORK/two" && COIL_TRACE=1 "$COIL" run --reader-artifact "$one" --reader-artifact "$other" 2>&1); rc=$?
 [ "$half|$rc $(compiled "$out")" = "7 1|7 0" ] && ok "project: several precompiled readers in one build" \
   || bad "project: several precompiled readers in one build" "with one: $half, want 7 1; with both, want 7 0: $rc $out"
+
+# LLVM makes the library of a reader with inline assembly, in a build LLVM
+# compiles; any other build refuses it.
+expect "a reader with inline assembly, by LLVM" 42 "" \
+  "$COIL" run $R/raw.answer --use rd.assembly/reader --backend llvm
+expect "a reader with inline assembly, without LLVM" 1 "is assembled by LLVM" \
+  "$COIL" run $R/raw.answer --use rd.assembly/reader --backend native
 
 expect "two readers for one input is an error" 1 \
   "--use names two readers, rd.raw/reader and rd.brainfuck/reader" \

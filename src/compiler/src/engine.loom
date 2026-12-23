@@ -43,6 +43,8 @@ use native-backend.x64.target as isa_x64;
 use rewrite.native-x64 as native_x64;
 use rewrite.native-rules as native_rules;
 use rewrite.timings as timings;
+use rewrite.cir-digest as digest;
+use native-backend.cir as backend_machine;
 use coil.os as os;
 use coil.primitive as primitive;
 use rewrite.style as style;
@@ -53,9 +55,6 @@ comptime if primitive::code_sym(primitive::jit_implementation()) == "llvm" {
 } else {
   use rewrite.no-llvm-jit as llvm_jit;
 }
-// Whether LLVM is linked: a library of compile-time code is compiled by it,
-// or else by the native backend (native_library).
-const LLVM_LINKED: bool = comptime(primitive::code_sym(primitive::jit_implementation()) == "llvm");
 
 // A function whose parameters and result are all Code is a macro.
 fn macro?(c: Compiler, f: Func) -> Result[bool] {
@@ -1208,6 +1207,33 @@ fn compile_time_route(reading: bool, undefined: bool) -> Text {
 // The level compile-time code in a library is compiled at.
 fn library_level(c: Compiler) -> i64 { engine_rules::library_level(c.meta_level, c.opt_level) }
 
+// FUNCS lowered as compile-time code a library holds, for the native backend, or
+// for LLVM where only it can compile them: a reader's inline assembly, which is let
+// through in a build LLVM compiles (check.loom).
+fn library_unit(c: Compiler, funcs: List[Func]) -> Unit {
+  let u = library_unit_for(c, funcs, false);
+  if not u.needs_llvm { return u; }
+  release_unit(u);
+  library_unit_for(c, funcs, true)
+}
+
+// Its calls of the compiler's host operations go through slots, its syntax through
+// others.
+fn library_unit_for(c: Compiler, funcs: List[Func], llvm: bool) -> Unit {
+  let u = new_unit();
+  u.compile_time = true;
+  u.host_slots = true;
+  u.vector_ir = llvm;
+  // LLVM inlines, and so does the backend's whole-module compile.
+  u.leaf_inlining = false;
+  note_entry_pollers(c, u, funcs);
+  enter_host(c);
+  for f in funcs { lower_function(u, c, f); }
+  lower_entries(u, c);
+  leave_host(c);
+  u
+}
+
 // What ROOTS reach, compiled whole (none of it bound to code already in
 // this process) into a shared library at C's library level, opened, its
 // host operations and syntax filled in and its own meta runtime started:
@@ -1219,16 +1245,7 @@ fn open_library(c: Compiler, roots: List[Func], wanted: List[Func], held_as: Tex
   let install = artifacts::runtime_install(c);
   match install { Some(f) => all.push(f), None => {} }
   let funcs = try compile_time_reachable(c, all);
-  let u = new_unit();
-  u.compile_time = true;
-  u.host_slots = true;
-  u.leaf_inlining = false;
-  u.vector_ir = true;
-  note_entry_pollers(c, u, funcs);
-  enter_host(c);
-  for f in funcs { lower_function(u, c, f); }
-  lower_entries(u, c);
-  leave_host(c);
+  let u = library_unit(c, funcs);
   // A static or def the JIT session published: what compile-time code
   // reads is the session's (load_into), which a library opened by name
   // cannot be given.
@@ -1252,6 +1269,7 @@ fn open_library(c: Compiler, roots: List[Func], wanted: List[Func], held_as: Tex
   let flags = loom::text_builder();
   for f in c.meta_link_flags { flags.add_text(" {shell_quote(f)}"); }
   for symbol in absent_exports(c, u) { lower_absent_export(u, c, symbol); }
+  export_roots(u);
   let built = try library_built(u, level, flags.finish_text());
   let handle = try open_private(built.path);
   // What this code itself calls is there: only C code linked with it may name
@@ -1310,13 +1328,17 @@ fn absent_exports(c: Compiler, u: Unit) -> List[Text] {
   out
 }
 
+// What a library is opened for is there whoever calls it: the backend's
+// whole-module compile keeps only what its roots reach.
+fn export_roots(u: Unit) {
+  for l in u.funcs { if not bound_local?(u, l.symbol) { u.roots.push(l.symbol as i64); } }
+}
+
 // A library made: its file, and whether the cache keeps it.
 record Built { path: Text, kept: bool }
 
 // U's library made (built_library) in a region of its own, let go once the
-// library is: its LLVM IR, text the size of the code, and all that printing
-// it made are not looked at again, as the reference lets a metaprogram
-// unit's arena go once its engine is built.
+// library is: what compiling it made is not looked at again.
 fn library_built(u: Unit, level: i64, flags: Text) -> Result[Built] {
   region { built_library(u, level, flags) }
 }
@@ -1325,24 +1347,19 @@ fn library_built(u: Unit, level: i64, flags: Text) -> Result[Built] {
 // cache under what it is, or made in a file of its own when nothing is
 // cached (engine.logic: cache_on?).
 fn built_library(u: Unit, level: i64, flags: Text) -> Result[Built] {
-  if not LLVM_LINKED { return native_library(u, level, flags); }
-  let code = try llvm_jit::unit_ir(u);
-  // REWRITE_DUMP_LIBRARY=DIR keeps each library's code there, by its key.
-  match env("REWRITE_DUMP_LIBRARY") {
-    Some(dir) => { write_file(join_path(dir, "{text_hash(engine_rules::cache_identity(level, flags, code))}.ll"), code); }
-    None => {}
-  }
   let suffix = targets::shared_library_suffix(built_os());
   let setting = match env("COIL_META_CACHE") { Some(v) => v, None => "" };
   let home = match env("HOME") { Some(h) => h, None => "" };
-  if engine_rules::cache_on?(setting) and home != "" {
+  // The digest is of what the native backend reads.
+  if engine_rules::cache_on?(setting) and home != "" and not u.vector_ir {
     let dir = engine_rules::cache_directory(home);
-    let path = join_path(dir, "{text_hash(engine_rules::cache_identity(level, flags, code))}{suffix}");
+    let settings = backend_machine::settings_key(loom::heap());
+    let path = join_path(dir, "{text_hash(engine_rules::cache_identity(artifacts::compiler_identity(), settings, level, flags, unit_digest(u)))}{suffix}");
     if path_exists?(path) { return Ok(Built { path: path, kept: true }); }
     make_directories(dir);
     // Made beside its place, so putting it there is a rename.
     let staging = "{path}.{process_tag()}.staging";
-    try link_library(code, level, flags, staging);
+    try link_library(u, level, flags, staging);
     if rename_file(staging, path) { return Ok(Built { path: path, kept: true }); }
     remove_file(staging);
     // Another compiler put it there first.
@@ -1350,26 +1367,56 @@ fn built_library(u: Unit, level: i64, flags: Text) -> Result[Built] {
     reject engine_rules::library_mistake("write", path) at loom::null_syntax();
   }
   let path = scratch_library("metaprogram{suffix}", loom::zeroed_words(1));
-  try link_library(code, level, flags, path);
+  try link_library(u, level, flags, path);
   Ok(Built { path: path, kept: false })
 }
 
-// The library of U without LLVM (this compiler built --jit=native): its
-// object made by the native backend at LEVEL, linked with FLAGS. Made in a
-// file of its own: the cache keeps a library by its LLVM IR, which there is
-// none of here.
-fn native_library(u: Unit, level: i64, flags: Text) -> Result[Built] {
-  // What the library is opened for is there whoever calls it: the
-  // backend's whole-module compile keeps only what its roots reach.
-  for l in u.funcs { if not bound_local?(u, l.symbol) { u.roots.push(l.symbol as i64); } }
-  let path = scratch_library("metaprogram{targets::shared_library_suffix(built_os())}", loom::zeroed_words(1));
-  let object = "{path}.o";
-  let own bytes = try native_x64::machine_object(u, level, true);
-  if not write_bytes_file(object, bytes) { reject engine_rules::library_mistake("write", object) at loom::null_syntax(); }
-  let linked = run_command("cc {targets::shared_library_flags(built_os())} -o {shell_quote(path)} {shell_quote(object)}{flags}");
-  remove_file(object);
-  if linked != 0 { remove_file(path); reject engine_rules::library_mistake("link", "") at loom::null_syntax(); }
-  Ok(Built { path: path, kept: false })
+// What the backend makes a library's object of: all of U it reads (native.loom:
+// module_image, place_written), by a digest. Two of one digest are one library.
+fn unit_digest(u: Unit) -> Text {
+  let own d = own `digest/digest-new`();
+  digest::text!(loom::at(d), "{u.arch} {u.os} {u.triple}" as Slice[u8]);
+  digest::word!(loom::at(d), u.align_functions);
+  digest::word!(loom::at(d), u.align_loops);
+  digest::word!(loom::at(d), len(u.names));
+  for id in 0..len(u.names) {
+    digest::text!(loom::at(d), u.names[id] as Slice[u8]);
+    let outside = if id < len(u.external) and u.external[id] { 1 } else { 0 };
+    digest::word!(loom::at(d), outside + 2 * (match u.binding.find(id) { Some(b) => b, None => 0 }));
+  }
+  digest::word!(loom::at(d), len(u.roots));
+  for r in u.roots { digest::word!(loom::at(d), r); }
+  digest::word!(loom::at(d), len(u.aliases));
+  for a in u.aliases { digest::word!(loom::at(d), a.symbol); digest::word!(loom::at(d), a.target); }
+  digest::word!(loom::at(d), len(u.funcs));
+  for l in u.funcs {
+    digest::word!(loom::at(d), l.symbol);
+    digest::word!(loom::at(d), l.thread_local);
+    digest::word!(loom::at(d), if l.returns { 1 } else { 0 });
+    digest::text!(loom::at(d), l.inline as Slice[u8]);
+    digest::text!(loom::at(d), l.section as Slice[u8]);
+    digest::text!(loom::at(d), l.machine as Slice[u8]);
+    match l.trampoline {
+      Some(t) => {
+        digest::word!(loom::at(d), 1 + len(t.params));
+        digest::word!(loom::at(d), t.impl);
+        digest::word!(loom::at(d), t.ret);
+        for p in t.params { digest::word!(loom::at(d), p); }
+      }
+      None => digest::word!(loom::at(d), 0),
+    }
+    digest::function!(loom::at(d), l.body);
+  }
+  digest::word!(loom::at(d), len(u.data));
+  for x in u.data {
+    digest::word!(loom::at(d), x.symbol);
+    digest::word!(loom::at(d), x.align);
+    digest::word!(loom::at(d), (if x.writable { 1 } else { 0 }) + (if x.exported { 2 } else { 0 }) + (if x.thread_local { 4 } else { 0 }));
+    digest::text!(loom::at(d), x.bytes as Slice[u8]);
+    digest::word!(loom::at(d), len(x.pointers));
+    for i in 0..len(x.pointers) { digest::word!(loom::at(d), x.pointers[i]); digest::word!(loom::at(d), x.pointees[i]); }
+  }
+  "{digest::first(loom::at(d))} {digest::second(loom::at(d))}"
 }
 
 // A file of this process's own in the temporary directory, told from any
@@ -1380,15 +1427,15 @@ fn scratch_library(name: Text, owner: i64) -> Text {
   join_path(dir, "coil-metaprog-{process_tag()}-{owner}-{name}")
 }
 
-// CODE, LLVM IR, compiled at LEVEL into an object and linked as a shared
-// library at PATH with FLAGS, its undefined names the process's.
-fn link_library(code: Text, level: i64, flags: Text, path: Text) -> Result[bool] {
+// U compiled at LEVEL into an object, by the backend it was lowered for, and linked
+// as a shared library at PATH with FLAGS, its undefined names the process's.
+fn link_library(u: Unit, level: i64, flags: Text, path: Text) -> Result[bool] {
   let object = "{path}.o";
-  let compiled = match llvm_jit::ir_object(code, level, object) {
-    Ok(wrote) => if wrote { "" } else { ": cannot write {object}" },
-    Err(d) => ": {d.msg}",
+  let written = if u.vector_ir { try llvm_jit::unit_object(u, level, object) } else {
+    let own bytes = try native_x64::machine_object(u, level, true);
+    write_bytes_file(object, bytes)
   };
-  if compiled != "" { remove_file(object); reject engine_rules::library_mistake("compile", compiled) at loom::null_syntax(); }
+  if not written { remove_file(object); reject engine_rules::library_mistake("write", object) at loom::null_syntax(); }
   let linked = run_command("cc {targets::shared_library_flags(built_os())} -o {shell_quote(path)} {shell_quote(object)}{flags}");
   remove_file(object);
   if linked != 0 { remove_file(path); reject engine_rules::library_mistake("link", "") at loom::null_syntax(); }
