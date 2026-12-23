@@ -317,6 +317,19 @@ for how in "-O0 -g" "-O0 --no-debug" "-O1 --no-debug" "-O2 -g" "-O2 --no-debug";
   [ "$frames" -ge 7 ] && echo "  ok   — $how: a panic's trace has every call" \
                       || { echo "  FAIL — $how: a panic's trace has $frames of the program's frames, want 7 or more"; fail=$((fail+1)); }
 done
+# --no-unwind-tables leaves them out; a debugger still has its own.
+for how in "native -O0 -g" "native -O0 --no-debug" "native -O2 -g" "native -O2 --no-debug" "llvm -O2 -g" "llvm -O2 --no-debug"; do
+  for tables in "" "--no-unwind-tables"; do
+    rm -f "$WORK/walked.o"
+    # shellcheck disable=SC2086
+    "$BIN" emit-obj "$WORK/walked.coil" --backend $how $tables -o "$WORK/walked.o" 2>&1 | head -4
+    want=""; [ -z "$tables" ] && want=".eh_frame"
+    [ -n "$tables" ] && [ "${how% -g}" != "$how" ] && want=".debug_frame"
+    has=$(readelf -SW "$WORK/walked.o" 2>&1 | grep -oE " \.(eh_frame|debug_frame) " | sort -u | tr -d ' \n')
+    [ -f "$WORK/walked.o" ] && [ "$has" = "$want" ] && echo "  ok   — $how $tables: how frames are built is in ${want:-no section}" \
+      || { echo "  FAIL — $how $tables: how frames are built is in '${has:-no section}', want '${want:-no section}'"; fail=$((fail+1)); }
+  done
+done
 
 echo
 [ "$fail" = 0 ] && { echo "x64 gate-elf: PASS"; exit 0; } || { echo "x64 gate-elf: $fail check(s) FAILED"; exit 1; }
