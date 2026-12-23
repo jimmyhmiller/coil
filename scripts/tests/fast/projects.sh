@@ -219,6 +219,43 @@ expect 0 "jit llvm" "a profile's jit is over [build]'s"
 run "$MJ" "$COIL" run --jit=llvm
 expect 0 "jit llvm" "--jit is over the manifest's"
 
+echo "== a constant that compiles in a JIT session"
+# Compile-time code that uses coil.jit loads a second compiler into the first one's
+# process. Each has what it keeps by type to itself, though a generic's static is one in a
+# process: with the other's, the second put its values in the first's memory. The two take
+# turns here, both with values of the same types: the session compiles code that has
+# compile-time code of its own, and the program goes on after it, to another session.
+CJ="$W/comptime-jit"
+mkdir -p "$CJ"
+cat > "$CJ/main.coil" <<'EOF'
+(module comptime-jit)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.jit" :as jit)
+(defn submit [(session (mut jit/JitSession)) (source String) (entry String)] (-> i64)
+  (if (= (jit/jit-compile-with-entry! (mut session) source entry) 0) 1 0))
+(defn compiled [(times i64)] (-> i64)
+  (let [(mut session) (jit/jit-session-new (malloc-allocator)) (mut done) 0]
+    (set! done (+ done (submit (mut session) "(module inner) (defstruct Pair [A B] [(a A) (b B)]) (defn same [T] [(x T)] (-> T) x) (defn pick [(o (Option i64))] (-> i64) (match o (Some [v] v) (None [] 0))) (const n (comptime (pick (Some (same 42)))))" "(if (= n 42) 0 1)")))
+    (for [_ (range 0 times)]
+      (set! done (+ done (submit (mut session) "" "(if (= (.b (Pair :a true :b n)) 42) 0 1)"))))
+    (jit/jit-session-free! (mut session))
+    done))
+(defstruct Pair [A B] [(a A) (b B)])
+(const before (comptime (compiled 3)))
+(const after (comptime (.b (Pair :a true :b (+ before (compiled 2))))))
+(defn compiled-now [] (-> Code) (let [n (compiled 1)] `(+ ~n 0)))
+(defn main [] (-> i64) (println "{} {} {}" before after (compiled-now)) 0)
+EOF
+# Only with the LLVM JIT, whose units are installed with the compiler: --jit=native would
+# build one here, the whole compiler in 5 GB.
+for how in "--jit=llvm" "--jit=llvm --backend llvm"; do
+  # shellcheck disable=SC2086
+  run "$CJ" "$COIL" build main.coil $how -o main
+  expect 0 "Built" "a constant and a macro compile in a JIT session ($how)"
+  run "$CJ" ./main
+  expect 0 "4 7 2" "and have what the session made ($how)"
+done
+
 echo "== run passes program arguments through"
 # A project `run` hands the program exactly the argv after `--`: no second shell
 # to split `two words` or run what `;` and `$(…)` name. The plain package runs in
