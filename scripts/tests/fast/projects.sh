@@ -515,6 +515,104 @@ esac
 [ -f "$W/hermetic-unit/.coil/units/$UNIT_BACKEND/platform/interface.coil" ] \
   && ok "the core provider was linked as a unit" \
   || bad "the core provider was linked as a unit" "$(ls -R "$W/hermetic-unit/.coil" 2>&1 | head -20)"
+
+echo "== a prebuilt dependency that changed"
+# Its unit is built again when anything it was made from changed: a file a
+# reader read, one a reader says it read, one of include-str, a source of what
+# the dependency itself depends on, a manifest, or the -O level.
+P="$W/prebuilt-changes"
+mkdir -p "$P/app/src" "$P/made/src" "$P/under/src"
+printf '[package]\nname = "under"\nsource-roots = ["src"]\n' > "$P/under/Coil.toml"
+printf '(module under)\n(export unders)\n(defn unders [] (-> i64) 1)\n' > "$P/under/src/under.coil"
+cat > "$P/made/Coil.toml" <<'EOF'
+[package]
+name = "made"
+entry = "src/made.coil"
+source-roots = ["src"]
+
+[readers]
+".sum" = "made.sums/reader"
+
+[dependencies]
+under = { path = "../under" }
+EOF
+# A .sum file is a number; what is read of it adds that of more.txt beside it.
+cat > "$P/made/src/sums.coil" <<'EOF'
+(module made.sums)
+(import "coil.readers" :as readers :use [Input Read])
+(import "coil.meta" :as meta)
+(import "coil.fs" :as fs)
+(import "coil.primitive" :as primitive)
+(import "coil.string" :as str)
+(defn number [(t String)] (-> i64) (match (parse-int (trim t)) (Some [n] n) (None [] -1000)))
+(defstruct Sum [])
+(impl readers/Reader Sum
+  (read [(self Sum) (input Input)] (-> Read)
+    (let [a (meta/expansion-allocator) path (.path input)
+          beside (str/format a "{}more.txt" (sub path 0 (- (len path) (len "a.sum"))))
+          more (match (fs/read-file a beside) (Ok [b] (cast String b)) (Err [_] ""))
+          name (primitive/datum->syntax (.context input) "total")
+          n (+ (number (.text input)) (number more))]
+      (readers/read-all input `(do (depends-on "more.txt") (defn ~name [] (-> i64) ~n))))))
+(const reader (Sum))
+EOF
+printf '10\n' > "$P/made/src/a.sum"
+printf '100\n' > "$P/made/src/more.txt"
+printf 'abc' > "$P/made/src/note.txt"
+cat > "$P/made/src/made.coil" <<'EOF'
+(module made)
+(import "made.a.sum" :as a)
+(import "under" :as under)
+(export answer)
+(defn answer [] (-> i64) (+ (a/total) (under/unders) (* 1000 (len (include-str "note.txt")))))
+EOF
+printf '[package]\nname = "app"\nentry = "src/main.coil"\n\n[dependencies]\nmade = { path = "../made", prebuilt = true }\n' > "$P/app/Coil.toml"
+printf '(module app.main)\n(import "made" :as made)\n(defn main [] (-> i64) (println "answer {}" (made/answer)) 0)\n' > "$P/app/src/main.coil"
+UNIT="$P/app/.coil/units/$UNIT_BACKEND/made"
+answers() { # answers WANT NAME: the app, run now, says WANT
+  run "$P/app" "$COIL" run
+  expect 0 "answer $1" "$2"
+}
+answers 3111 "a prebuilt dependency with a reader and a dependency of its own"
+touch -t 202001010000 "$UNIT/unit.o"
+answers 3111 "the same again"
+[ -z "$(find "$UNIT/unit.o" -newer "$P/app/Coil.toml")" ] && ok "a unit whose files did not change is kept, however old it is" \
+  || bad "a unit whose files did not change is kept, however old it is" "$(ls -l "$UNIT")"
+printf '20\n' > "$P/made/src/a.sum"
+answers 3121 "a file its reader reads changed"
+printf '200\n' > "$P/made/src/more.txt"
+answers 3221 "a file its reader says it read changed (depends-on)"
+printf 'abcd' > "$P/made/src/note.txt"
+answers 4221 "a file it includes changed (include-str)"
+printf '(module under)\n(export unders)\n(defn unders [] (-> i64) 2)\n' > "$P/under/src/under.coil"
+answers 4222 "a source of its own dependency changed"
+cp -R "$P/under" "$P/under-too"
+printf '(module under)\n(export unders)\n(defn unders [] (-> i64) 3)\n' > "$P/under-too/src/under.coil"
+replace "$P/made/Coil.toml" '"../under"' '"../under-too"'
+answers 4223 "its manifest names another dependency"
+run "$P/app" "$COIL" build -O2
+expect 0 "Built" "the app at another -O level"
+grep -q '^-O2$' "$UNIT/unit.key" && ok "its unit is built again at that level" || bad "its unit is built again at that level" "$(cat "$UNIT/unit.key")"
+run "$P/app" "$COIL" build --align-functions=32 --align-loops=32
+expect 0 "Built" "the app with its code aligned"
+grep -q '^align functions 32 loops 32$' "$UNIT/unit.key" && ok "its unit is aligned the same way" || bad "its unit is aligned the same way" "$(cat "$UNIT/unit.key")"
+# What compile-time code opens itself is known only when it is declared.
+printf 'abc' > "$P/made/src/data.txt"
+cat > "$P/made/src/made.coil" <<EOF
+(module made)
+(import "coil.fs" :as fs)
+(import "coil.alloc" :use [malloc-allocator])
+(depends-on "data.txt")
+(export answer)
+(defn size [] (-> i64) (match (fs/read-file (malloc-allocator) "$P/made/src/data.txt") (Ok [b] (len b)) (Err [_] -1)))
+(defn answer [] (-> i64) (comptime (size)))
+EOF
+answers 3 "a file that compile-time code reads"
+printf 'abcdefgh' > "$P/made/src/data.txt"
+answers 8 "that file changed, and depends-on names it"
+mv "$P/made/src/data.txt" "$P/data.txt"
+run "$P/made" "$COIL" check
+expect 1 "depends-on: cannot read" "a file a reader says it read that is not there is an error"
 cp "$W/hermetic/src/main.coil" "$W/hermetic-main.coil"
 cat > "$W/hermetic/src/main.coil" <<'EOF'
 (module pfhermetic.main)
