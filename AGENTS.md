@@ -4,9 +4,10 @@
 
 Run simple checks locally while iterating. Avoid repeated pushes just to run
 those checks in CI. Once you're confident in the change and expect most
-checks to pass, push and let CI run its jobs. Neither FAST nor COMPREHENSIVE
-is a required local step before a push or merge. Use the relevant local
-checks when investigating a failure or testing something CI doesn't cover.
+checks to pass, push to main and let CI run its jobs. CI runs every check there
+is; none of them is a step you owe before a push, and work is not unfinished
+because one has not run locally. Watch the CI run of what you pushed, and fix
+what it finds.
 
 Whenever a problem is solved, or work reaches a stopping point with changes in
 this repository, install the resulting Coil toolchain globally, commit the
@@ -133,10 +134,8 @@ Use this format:
 - `coil doc file.coil --documented` — markdown for that module's `;;;`-documented definitions
   (a `;;` block directly above a definition is its doc; a single `;` is not).
 - The compiler is **self-hosted** (written in Coil, in `src/compiler/`). Its tests
-  are two tiers, FAST (several steps at a time) and COMPREHENSIVE (serial);
-  `docs/reference/COMPILER_TESTS.md` describes every step. They report each
-  step's time and largest process, and never fail on either: read the report to
-  see where the tiers stand.
+  are FAST, for iterating, and separate checks that CI runs after a push;
+  `docs/reference/COMPILER_TESTS.md` describes them all.
   - **During iteration**, build a candidate after compiler edits with
     `python3 scripts/dev.py build candidate`. Run one relevant step with
     `python3 scripts/dev.py test fast --compiler build/bin/coil-candidate --only NAME`
@@ -144,21 +143,21 @@ Use this format:
   - **FAST** runs in CI. To run it locally, use
     `python3 scripts/dev.py test fast --compiler <candidate>`. It warns after
     5 minutes or when a process exceeds 1.5 GB. It never builds the compiler.
-  - **COMPREHENSIVE** provides broader coverage when needed. Run it with
-    `python3 scripts/dev.py test comprehensive`. It runs `build full` once,
-    installs into a private prefix and runs FAST plus every check that needs a whole-compiler build or an
-    installed toolchain (JIT, generated units, all namespaces, the wasm self-host,
-    memory caps, breadth lanes), about 25 minutes. Its x64 step runs on
-    `computer.jimmyhmiller.com` over ssh; when that host is unreachable the step
-    fails and says so, and `--no-x64` leaves it out.
+  - **Never run CI's other checks as a routine**: not before a push, not to finish
+    a task, not on another machine instead. They are the steps of
+    `.github/workflows/ci.yml`, the only list of them: JIT, installed toolchain,
+    LLVM-free build, fuzzing, bare metal, the backend's own tests, memory. When CI
+    fails in one, run that step's command by itself to find the cause. Do not make
+    a script or a tier that runs them together.
   - **The release**: `python3 scripts/dev.py build full` builds the fixpoint and
-    installs. **Do not run it, or COMPREHENSIVE, while diagnosing or iterating.**
+    installs. **Do not run it while diagnosing or iterating.**
 - **Adding a test.** Do not add a test per fixed bug. Extend the end-to-end
   program that covers the area: a section of a `tests/corpus` program (rebless
   with `python3 scripts/oracle.py corpus bless --only NAME`), a case in a
   `tests/diag` file (`python3 scripts/oracle.py diag bless …`, then read the
   golden), a check in `scripts/tests/fast/cli.sh`, a deftest in a `tests/stdlib`
-  suite. A step that builds the compiler belongs in COMPREHENSIVE.
+  suite. A check that builds the compiler, or needs an installed one, is a script
+  of its own and a step of `.github/workflows/ci.yml`.
 - **Never pin a line number of a file on disk in an expectation.** Reformatting
   or editing that file must not break the test. Name the source text and derive
   the line from it, as the `safety-traps` table in `cli.sh` and the `tests/diag`
@@ -268,9 +267,9 @@ Use this format:
   compiler compiles; nothing is generated. Its tests are its `tests/`, which its
   `tools/check.py` runs (`scripts/tests/native-backend.py` runs that). See
   `docs/reference/NATIVE_BACKEND.md`.
-- `tests/` — what the two test tiers run: `corpus` (the runtime programs), `diag`
+- `tests/` — what FAST and CI's checks run: `corpus` (the runtime programs), `diag`
   (diagnostic goldens), `cli`, `projects`, `stdlib`, `meta`, `readers`, `cabi`,
-  `wasm`, `simd`, `jit`, `http`, `comprehensive`, plus `prop` and `fuzz` (property
+  `wasm`, `simd`, `jit`, `http`, `compile-errors`, `regex`, plus `prop` and `fuzz` (property
   and fuzz targets) and `bootstrap` (the portable bootstrap's runtime). The
   scripts are `scripts/tests/`; `docs/reference/COMPILER_TESTS.md` maps them.
 

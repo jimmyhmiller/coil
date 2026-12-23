@@ -460,7 +460,12 @@ can't have it. A C function that does not return can be declared the same way,
 - A C function pointer that takes a struct or sum by value, `(fnptr (cc/NativeCc::C) [Point]
   i64)`, passes it by value as C does. A Coil function takes it by reference, so
   `fnptr-of` or `(fn …)` reaches it through a by-value entry, also when inference
-  supplies the pointer type.
+  supplies the pointer type. The two are different addresses, and the type written
+  says which one you get: `(: (fnptr-of f) TYPE)`, `(cast TYPE (fnptr-of f))`, or a
+  parameter or field of that type. Where no pointer type is wanted, as in
+  `(cast (ptr i8) (fnptr-of f))`, it is the address Coil calls, which takes the
+  struct by reference, `(fnptr (cc/NativeCc::C) [(ref Point)] i64)`; only for a
+  function that an `export-c` names is it the by-value one.
 
 ### Compile-time value parameters
 
@@ -2430,10 +2435,23 @@ and collection written bare, and `coil.lint.metaprograms` the `checker` and
   its type, `(fnptr (cc/NativeCc::PreserveNone) [i64] i64)`; C calls one only through
   `export-c`, and neither `main` nor a function with `...` can be one.
 - Structs and floats cross the C ABI by value in both directions.
+  A C struct of bitfields is a `(layout/Layout::Bits)` struct, also as a field of a
+  packed one. Bitfields written directly in a packed C struct are not a struct of
+  their own: declare the bytes they fill as an `(array u8 N)`, and C finds them where
+  it looks. On x86-64 Linux, gcc and clang pass some packed structs of at most 16
+  bytes differently, those holding a struct off its alignment whose own data is all
+  aligned, or is bitfields; Coil does as gcc there, so a C library built with clang
+  gets them wrong from Coil, as it does from gcc. On macOS Coil does as clang.
 - `(cast (ptr T) (mut x))` gives C a raw pointer to a local.
-- A Coil function passed to C as a callback is `(fnptr-of f)`. If the callback takes
-  a struct by value, also list the function in `(export-c f)`.
-- `(export-c [f :as "name"])` makes a Coil function callable from C.
+- A Coil function passed to C as a callback is `(fnptr-of f)`, or its address,
+  `(cast (ptr i8) (fnptr-of f))`. If the callback takes a struct by value and C is
+  given a plain address, write the pointer's type, or C calls the wrong entry and the
+  function reads the struct's contents as an address:
+  `(cast (ptr i8) (cast (fnptr (cc/NativeCc::C) [Point] i64) (fnptr-of f)))`. A
+  parameter of that `fnptr` type, or an `(export-c f)`, does the same. `coil lint` warns
+  where such an address is given straight to an `extern`.
+- `(export-c [f :as "name"])` makes a Coil function callable from C. `(export-c draw-line)`
+  names the symbol after the function, its hyphens as underscores: `draw_line`.
   It defines that C symbol for the whole program, so every `extern` of the same
   symbol, the standard library's included, binds to your function instead of
   libc's, as when C objects are linked and one defines what another declares. The
@@ -2547,7 +2565,7 @@ true
 | Integer arithmetic, any width | `iadd isub imul idiv irem`, unsigned `udiv urem`, `iand ior ixor ishl ishr` |
 | Comparison | `icmp-eq`… (integers only); `fcmp-eq`… for floats |
 | Bits | `clz ctz popcount bswap rotl rotr mulhi` |
-| Overflow | `iadd-overflow? isub-overflow? imul-overflow?`; `coil.integer` has `overflowing-add` and friends |
+| Overflow | `iadd-overflow? isub-overflow? imul-overflow?`; `iadd-wrapping isub-wrapping imul-wrapping`, which `--sanitize=undefined` lets wrap; `coil.integer` has `overflowing-add` and friends |
 | Places | `load`, `store!`, `field`, `index` (pointer arithmetic) |
 | Uninitialized storage | `alloc-stack` (frame lifetime), `alloc-stack-bytes`, `alloc-static` (a global cell, with an optional initializer, `:as "symbol"`, or sparse `:elements`) |
 | Storage for each thread | `alloc-thread-local` (a cell for each thread, with an optional constant initializer or sparse `:elements`; see below) |

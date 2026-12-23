@@ -90,8 +90,8 @@ subprocess, request serialization, or temporary-source orchestration.
 optimization, sanitizer, debug checks, DWARF, setup modules, link flags, engine
 policy, and namespace/manifest configuration before the reader runs. Generated
 owners consume it directly. The earlier command scope retains unset option
-policies until argv/manifest normalization; in particular, an unset `--meta-opt`
-continues to follow `-O`.
+policies until argv/manifest normalization; an unset `--meta-opt` is 2, whatever
+`-O` is.
 Source-reader providers selected through `--use` or `[readers]` belong to input
 decoding: the facade/raw sources use them, but already-decoded generated Coil
 owners do not activate or implicitly import them. Ordinary semantic `--use`

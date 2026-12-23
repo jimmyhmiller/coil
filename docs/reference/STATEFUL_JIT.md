@@ -691,6 +691,20 @@ build.) What the text holds:
   host module must import the modules it hands over so it can name them. A call
   goes through a pointer, so it is not inlined, and a function that takes or returns
   a record works.
+  A function under a calling convention of its own is one under it in the session too,
+  and between the two the call is C's: the address is of a function the program has for
+  that, since LLVM and the native backend may each have compiled one side. So a call
+  from one side to the other in tail position is no jump. One under a convention the
+  program describes with a `defcc` is an ordinary function in the session: its registers
+  are the program's matter. A function that takes any number of arguments (`...`) is
+  refused.
+- On x86-64, a function or `Var` whose type has a pointer to a function under
+  `(cc/NativeCc::Tail)` or `(cc/NativeCc::SwiftTail)`, in a field of a struct or a sum
+  too, is refused by name: LLVM's functions under those conventions return differently
+  from the native backend's there, so a call by the pointer from the other side would
+  crash. Hand over one that takes a pointer under C's convention. Only what
+  `embed-environment` hands over is looked at: a program that passes such a pointer
+  another way (`jit-symbol-address`, a cast, memory) has to keep to one backend.
 - A `def` of type `Var` in the list becomes a `Var` over the program's own cell, so
   `(get counter)` and `(set counter v)` in the session reach the program's storage.
   A plain `def` is not a place and cannot change, so a copy of it is the same value.

@@ -107,6 +107,39 @@ int64_t invoke_callbacks(int64_t (*s4_callback)(S4), int64_t (*s8_callback)(S8),
   return s4_callback(s4) + s8_callback(s8) + target_callback(target) + s32_callback(s32);
 }
 
+/* The same, of functions Coil gives as addresses with no type. */
+int64_t invoke_addresses(void *s4, void *s8, void *target, void *s32) {
+  return invoke_callbacks((int64_t (*)(S4))s4, (int64_t (*)(S8))s8,
+                          (int64_t (*)(Target))target, (int64_t (*)(S32))s32);
+}
+
+/* Packed structs with a field out of place: memory, however small. Coil and C
+   each give the other one, by symbol and by pointer. */
+typedef struct __attribute__((packed)) { uint8_t a; double b; } Loose;
+typedef struct __attribute__((packed)) { uint8_t a; int32_t b; } Crooked;
+int64_t loose_c(int64_t n, Loose l, Crooked c) { return n * 1000 + l.a * 100 + (int64_t)l.b * 10 + c.a + c.b; }
+Loose make_loose_c(int64_t n) { Loose l = {(uint8_t)n, n + 0.5}; return l; }
+extern int64_t loose_coil(int64_t, Loose, Crooked);
+extern Loose make_loose_coil(int64_t);
+int64_t c_packed_check(int64_t (*sum)(int64_t, Loose, Crooked), Loose (*make)(int64_t)) {
+  Loose l = {2, 3.0};
+  Crooked c = {4, 5};
+  if (loose_coil(1, l, c) != 1239) return 1;
+  if (sum(1, l, c) != 1239) return 2;
+  Loose a = make_loose_coil(6), b = make(7);
+  if (a.a != 6 || a.b != 6.5) return 3;
+  if (b.a != 7 || b.b != 7.5) return 4;
+  return 0;
+}
+
+/* A struct whose second half Coil keeps in a hidden field. */
+typedef struct { double shown; int64_t kept; } Keeping;
+int64_t keeping_c(Keeping k, int64_t n) { return (int64_t)(k.shown * 2) * 100 + k.kept * 10 + n; }
+Keeping call_keeping(Keeping (*f)(Keeping, int64_t), int64_t n) {
+  Keeping k = {n, n + 1};
+  return f(k, 2);
+}
+
 /* A C function returning an aggregate built from a Coil callback's result. */
 Pair c_pair_from(Pair (*make)(int64_t), int64_t n) {
   Pair p = make(n);

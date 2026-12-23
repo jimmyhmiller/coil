@@ -440,8 +440,7 @@ in arbitrary runtime structs.
 
 Update guide, formatter, source tools, migration notes, manifest and snapshots.
 Run FAST (`dev.py test fast --compiler <candidate>`) against the candidate without
-rebuilding between tests. Run COMPREHENSIVE's JIT and generated slice (`dev.py test
-comprehensive --compiler <installed> --only jit --only generated`) because
+rebuilding between tests. Run `scripts/tests/jit-static-session.py` and `generated-modules.py` because
 declaration generation, Code transport and lifetime behavior are affected. Finally
 run `python3 scripts/dev.py build full` once, install the verified toolchain
 globally, commit, and push as required by the repository guide.

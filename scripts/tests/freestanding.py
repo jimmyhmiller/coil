@@ -5,7 +5,7 @@ Each program in src/examples/freestanding is compiled for a bare-metal target,
 linked with ld.lld --gc-sections against its own boot stub and linker script, and
 must leave ZERO undefined symbols: no libc, no runtime, nothing the image does not
 supply itself. The aarch64 and riscv32 images then boot under QEMU and must print
-what they promise. The ESP32-C3 firmware is linked and checked but not run (it
+what they promise. An x86-64 program that panics is linked and checked. The ESP32-C3 firmware is linked and checked but not run (it
 needs Espressif's QEMU fork).
 
     freestanding.py [--compiler COIL]
@@ -88,6 +88,7 @@ def aarch64(coil: str, tools: dict[str, str], work: Path) -> int:
         "uart": "PL011 via typed registers",
         "arena": "stdlib arena on bare metal: 42",
         "fail": "fatal: out of memory at box!",
+        "panic": "fatal: too many: {} at ",
         "build_time": "baked at build time",
     }
     failures = 0
@@ -105,6 +106,28 @@ def aarch64(coil: str, tools: dict[str, str], work: Path) -> int:
             failures += 1
             print(f"FAIL {error}")
     return failures
+
+
+def x86_64(coil: str, tools: dict[str, str], work: Path) -> int:
+    """Linked, not run: the programs' UART is AArch64's `virt` machine's."""
+    label = "x86_64/panic"
+    try:
+        # The handler there powers off with AArch64's instructions; one that returns traps.
+        source, obj, elf = work / "x86-panic.coil", work / "x86-panic.o", work / "x86-panic.elf"
+        source.write_text('''(module bare.panic)
+(import "coil.cc" :as cc)
+(export-c [start :as "coil_start"])
+(defn start :cc (cc/NativeCc::C) [(n i64)] (-> i64)
+  (if (> n 3) (panic "too many: {}" n) (* n 2)))
+''')
+        run([coil, "emit-obj", str(source), "-o", str(obj), "--target", "x86_64-unknown-none"],
+            f"{label}: emit-obj")
+        link_clean(tools, ["-e", "coil_start", str(obj)], elf, label)
+        print(f"ok   {label} (linked)")
+        return 0
+    except (Failed, subprocess.TimeoutExpired) as error:
+        print(f"FAIL {error}")
+        return 1
 
 
 def riscv32(coil: str, tools: dict[str, str], work: Path) -> int:
@@ -155,7 +178,7 @@ def main() -> int:
     coil = str(Path(args.compiler).resolve()) if os.sep in args.compiler else args.compiler
     with tempfile.TemporaryDirectory(prefix="coil-freestanding-", dir=os.environ.get("COIL_TEST_SCRATCH")) as raw:
         work = Path(raw)
-        failures = aarch64(coil, tools, work) + riscv32(coil, tools, work) + esp32c3(coil, tools, work)
+        failures = aarch64(coil, tools, work) + x86_64(coil, tools, work) + riscv32(coil, tools, work) + esp32c3(coil, tools, work)
     print(f"freestanding: {'FAILED' if failures else 'PASS'}")
     return 1 if failures else 0
 

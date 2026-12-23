@@ -22,6 +22,10 @@ and C argument classification. Use `--print-backend` to see the decision.
 The frontend uses the same architecture and OS fields as Stogir before
 lowering arguments and choosing record offsets. A Win32, MinGW or Cygwin
 OS selects the Windows ABI. The vendor alone does not select Mach-O.
+An ELF object has each function, datum and thread-local variable in a
+section of its own (`.text.NAME`, `.data..NAME`, `.tdata.NAME`), so a
+link with `--gc-sections` drops what nothing reaches, as `-dead_strip`
+does by a Mach-O object's symbols.
 For native Apple arm64, a versioned macOS or Darwin target sets the
 minimum OS in the object and in a direct link, with a floor of macOS 11.
 The x86-64 and AArch64 targets require 64-bit pointers in Coil. This
@@ -236,8 +240,7 @@ Behavioral: runtime equality with the LLVM backend, not equality of code.
 - `scripts/tests/c-abi.py` links native and LLVM objects together and against C;
   `scripts/compiler/oracle/x64/gate-cabi.sh` checks the System V eightbyte rules
   against **gcc**, `gate-elf.sh` the ELF objects the native backend writes.
-  COMPREHENSIVE's x64 step (`scripts/tests/x64-host.py`) runs all three on the
-  x86-64 Linux host.
+  CI's `linux` job runs all three.
 - `python3 scripts/dev.py build full` reaches its stage2 == stage3 fixpoint
   through the native backend, on macOS arm64 and on x86-64 Linux.
 - FAST's `cli/debuginfo` step sets a breakpoint by line in a debug build and reads
@@ -245,8 +248,7 @@ Behavioral: runtime equality with the LLVM backend, not equality of code.
   frame tests at `-O1` and `-O3`; `scripts/tests/native-backend-unit-settings.py`,
   `native-backend-threads.py` and `stogir-x86-sweep.py` cover settings, threads and a
   sweep against LLVM.
-- `scripts/tests/native-backend.py COIL` (COMPREHENSIVE, and on the x86-64 host in
-  `x64/host`): the backend's own `tools/check.py`, from its checkout: every rewrite rule and fact against
+- `scripts/tests/native-backend.py COIL` (CI, on both hosts): the backend's own `tools/check.py`, from its checkout: every rewrite rule and fact against
   the nodes' meanings, the toy calculator, an object linked in memory and by the
   system linker, calls with several results and every way of passing an
   argument, CIR's interpreter (made from `cir.ops`), and 2000 random programs

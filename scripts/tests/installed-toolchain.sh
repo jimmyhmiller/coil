@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# COMPREHENSIVE: the installed toolchain, as a user meets it.
+# The installed toolchain, as a user meets it.
 #
 #   installed-toolchain.sh layout     the prefix layout, PATH resolution, a lonely compiler
 #   installed-toolchain.sh allns      the library is whole, and every stdlib namespace compiles from an install
@@ -7,8 +7,8 @@
 #   installed-toolchain.sh repl       `coil repl`: state, redefinition, transactions, errors
 #
 # $COIL must be the compiler of an installed prefix (<prefix>/bin/coil beside
-# <prefix>/lib/coil), with the coil.jit unit warmed by `dev.py install`; the
-# comprehensive harness installs one and passes it. Nothing here installs again.
+# <prefix>/lib/coil), with the coil.jit unit warmed by `dev.py install`; CI
+# installs one and passes it. Nothing here installs again.
 set -uo pipefail
 . "$(dirname "$0")/../compiler/clear-project-config.sh"
 cd "$(dirname "$0")/../.."
@@ -205,6 +205,16 @@ EOF
     expect_rc 0 "a --jit=native coil.jit refuses the Llvm backend as unsupported" \
       bash -c 'cd "$1" && "$2" run native-refuses-llvm.coil --jit=native' _ "$T/sdk" "$COIL"
   fi
+  # A program built with an option its units are built with links a unit of its own, and
+  # leaves the others' in place.
+  local tuned before after
+  before=$(cksum < "$units/llvm/jit-llvm/coil.compiler.jit_api/unit.o")
+  tuned=$(cd "$T/sdk" && "$COIL" build main.coil -o app-tuned --backend llvm --align-loops 32 --no-unwind-tables 2>&1) \
+    || bad "a coil.jit application builds with --align-loops and --no-unwind-tables" "$(tail -20 <<< "$tuned")"
+  after=$(cksum < "$units/llvm/jit-llvm/coil.compiler.jit_api/unit.o")
+  [ -f "$units/llvm/jit-llvm-loops-32-no-unwind-tables/coil.compiler.jit_api/unit.o" ] && [ "$before" = "$after" ] \
+    && ok "a coil.jit application with options of its own links a unit built with them" \
+    || bad "a coil.jit application with options of its own links a unit built with them" "$tuned $(ls "$units/llvm" 2>&1)"
   # A build that imports coil.jit loads the warmed unit, a second copy of the
   # compiler that exports its own metaprogram callbacks. An interpreted macro must
   # still call back into the compiler expanding it.

@@ -23,6 +23,7 @@ from project_config import PROJECT_VARIABLES, clear as clear_project_config  # n
 clear_project_config()
 sys.path.insert(0, str(ROOT / "scripts" / "tests"))
 import cleanup_on_signal  # noqa: E402
+import interrupt  # noqa: E402
 
 
 def execute(*command: str, env: dict[str, str] | None = None, cwd: Path = ROOT) -> None:
@@ -126,12 +127,15 @@ def build(args: argparse.Namespace) -> None:
     command = ["scripts/compiler/rebootstrap.sh"]
     if args.output:
         command.append(args.output)
-    env = None
-    if args.no_install:
-        env = os.environ.copy()
-        env["COIL_SKIP_INSTALL"] = "1"
-    execute(*command, env=env)
-    build_tools(Path(args.output) if args.output else ROOT / "build" / "bin" / "coil")
+    execute(*command)
+    built = Path(args.output) if args.output else ROOT / "build" / "bin" / "coil"
+    build_tools(built)
+    # After its tools are built: an install takes the ones beside the compiler,
+    # which until then are an earlier build's.
+    if args.no_install or os.environ.get("COIL_SKIP_INSTALL", "0") == "1":
+        print("user-level install skipped")
+        return
+    execute(sys.executable, "scripts/dev.py", "install", "--source", str(built))
 
 
 def verify_toolchain_pair(binary: Path) -> str:
@@ -290,7 +294,7 @@ def install(args: argparse.Namespace) -> None:
     destination = install_destination(args.dest)
     if args.build:
         built = ROOT / "build" / "bin" / "coil"
-        build(argparse.Namespace(variant=args.variant, output=str(built), no_install=False))
+        build(argparse.Namespace(variant=args.variant, output=str(built), no_install=True))
         source = built
     else:
         source = Path(args.source).expanduser()
@@ -511,21 +515,23 @@ def verified_test_compiler(raw: str) -> str:
 
 
 def test(args: argparse.Namespace) -> None:
-    """See docs/reference/COMPILER_TESTS.md for local checks and CI coverage.
+    """FAST against an existing compiler, with --quick and --only for iteration.
 
-    fast           tests an existing compiler, with --quick and --only for iteration
-    comprehensive  builds once and installs privately by default
+    The other checks are scripts of their own, which CI runs (.github/workflows/ci.yml).
     """
-    script = {"fast": "scripts/tests/fast.py", "comprehensive": "scripts/tests/comprehensive.py"}[args.suite]
     forwarded = list(args.forwarded)
     if args.compiler is not None:
         forwarded = ["--compiler", args.compiler, *forwarded]
-    elif args.suite == "fast" and "--compiler" not in forwarded:
+    elif "--compiler" not in forwarded:
         forwarded = ["--compiler", "build/bin/coil", *forwarded]
     # Tests own their fixture projects; a caller's exported namespace roots,
     # manifest or prelude must not replace those fixtures' configuration.
     env = {key: value for key, value in os.environ.items() if key not in PROJECT_VARIABLES}
-    execute(sys.executable, script, *forwarded, env=env)
+    command = [sys.executable, "scripts/tests/fast.py", *forwarded]
+    print("+", shlex.join(command), flush=True)
+    status = interrupt.run_forwarding(command, cwd=ROOT, env=env)
+    if status:
+        raise SystemExit(status)
 
 
 def llvm_flags(mode: str) -> list[str]:
@@ -673,13 +679,12 @@ def parser() -> argparse.ArgumentParser:
     command.set_defaults(func=install)
 
     command = commands.add_parser(
-        "test", help="run fast or comprehensive tests, optionally filtered by --only NAME",
-        description="Run a test tier. Options after the tier go to its harness: "
-                    "--quick, --only NAME, --list, --verbose, --no-x64.")
-    command.add_argument("suite", choices=("fast", "comprehensive"))
+        "test", help="run the fast suite, optionally filtered by --only NAME",
+        description="Run the fast suite. Options after `fast` go to its harness: "
+                    "--quick, --only NAME, --list, --verbose, --jobs N.")
+    command.add_argument("suite", choices=("fast",))
     command.add_argument("--compiler", default=None,
-                         help="the compiler to test (fast: default build/bin/coil; "
-                              "comprehensive: default builds and installs one privately)")
+                         help="the compiler to test (default build/bin/coil)")
     command.add_argument("forwarded", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     command.set_defaults(func=test)
 

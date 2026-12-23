@@ -9,8 +9,8 @@ group's fixtures as modules and calls their `main`s in turn, so the suite pays
 for eight links of the coil.jit unit rather than sixty. A host prints `== NAME`
 to stderr before each fixture, so a crash names the fixture it happened in.
 
-The unit comes from COIL_TEST_JIT_UNIT (the comprehensive tier passes the
-installed toolchain's warmed one); without it this builds one, which compiles
+The unit comes from COIL_TEST_JIT_UNIT (CI passes the installed
+toolchain's warmed one); without it this builds one, which compiles
 the whole compiler.
 
 `--jit=native` builds the unit and every host with coil.jit's native-only
@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import os
 import shlex
-import subprocess
 import sys
 import tempfile
 import time
@@ -32,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "jit"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cleanup_on_signal  # noqa: E402
+import limits  # noqa: E402
 cleanup_on_signal.install()
 
 ARGS = [arg for arg in sys.argv[1:] if not arg.startswith("--jit=")]
@@ -61,7 +61,7 @@ GROUPS: dict[str, list[str]] = {
                     "repl_impl_replace", "const_across_submissions", "repl_const_eval", "compile_cancel",
                     "const_generic_trait_method", "generic_replacement", "defalias_rebind",
                     "before_expand_const_replacement", "before_expand_sum_replacement",
-                    "entry_compile_time_code"],
+                    "entry_compile_time_code", "variant_names", "export_apart"],
     "environment": ["deep_source", "env_values", "dependency_facts", "host_environment", "meta_pipeline",
                     "meta_accepted_impl",
                     "meta_generator_later", "frontend_policy", "llvm_backend",
@@ -81,9 +81,8 @@ TAKES_ARGV = {"static_no_replay"}
 SESSION_ROOTS = {"sessions": str(FIXTURES)}
 
 
-def run(*args, env=None, cwd=ROOT, timeout=240):
-    result = subprocess.run(list(map(str, args)), cwd=cwd, text=True,
-                            capture_output=True, timeout=timeout, env=env or TOOLCHAIN_ENV)
+def run(*args, env=None, cwd=ROOT, cpu=900):
+    result = limits.run(args, cwd=cwd, cpu=cpu, env=env or TOOLCHAIN_ENV)
     assert result.returncode == 0, (args, result.returncode, result.stdout[-4000:], result.stderr[-4000:])
     return result
 
@@ -114,16 +113,14 @@ def host_source(group: str, fixtures: list[str]) -> str:
 
 
 def terminal_repl_checks(project: Path) -> None:
-    terminal = subprocess.run([str(COMPILER), "repl"], cwd=project, text=True,
-        input=":load project-dependency.values\n(answer)\n:quit\n",
-        capture_output=True, timeout=120, env=TOOLCHAIN_ENV)
+    terminal = limits.run([COMPILER, "repl"], cwd=project,
+        input=":load project-dependency.values\n(answer)\n:quit\n", cpu=300, env=TOOLCHAIN_ENV)
     assert terminal.returncode == 0, (terminal.returncode, terminal.stdout, terminal.stderr)
     assert "42" in terminal.stdout, (terminal.stdout, terminal.stderr)
     print("PASS: terminal REPL uses the current project manifest", flush=True)
     if sys.platform == "darwin":
-        app = subprocess.run([str(COMPILER), "repl", "--app", "project-host.app"],
-            cwd=project, text=True, input=":run\n", capture_output=True,
-            timeout=120, env=TOOLCHAIN_ENV)
+        app = limits.run([COMPILER, "repl", "--app", "project-host.app"],
+            cwd=project, input=":run\n", cpu=300, env=TOOLCHAIN_ENV)
         assert app.returncode == 0, (app.returncode, app.stdout, app.stderr)
         assert "Type :run" in app.stdout, (app.stdout, app.stderr)
         print("PASS: project app REPL compiles and launches in one JIT session", flush=True)
@@ -167,8 +164,7 @@ def make_broken_project(work: Path) -> Path:
 
 
 def broken_manifest_checks(project: Path) -> None:
-    terminal = subprocess.run([str(COMPILER), "repl"], cwd=project, text=True, input=":quit\n",
-        capture_output=True, timeout=120, env=TOOLCHAIN_ENV)
+    terminal = limits.run([COMPILER, "repl"], cwd=project, input=":quit\n", cpu=300, env=TOOLCHAIN_ENV)
     assert terminal.returncode == 1, (terminal.returncode, terminal.stdout, terminal.stderr)
     assert "error: Coil.toml:3: unknown key 'entrypoint'" in terminal.stderr, (terminal.stdout, terminal.stderr)
     print("PASS: the terminal REPL reports a malformed manifest and exits 1", flush=True)
@@ -232,7 +228,7 @@ def main() -> None:
             shipped = COMPILER.parent.parent / "lib/coil/compiler"
             sdk = shipped if (shipped / "src/jit-api.loom").exists() else ROOT / "src/compiler"
             run(COMPILER, "build-unit", "src/jit-api.loom", "-o", unit.resolve(),
-                "--backend", "llvm", f"--jit={JIT}", "-O3", "--quiet", cwd=sdk, timeout=1200)
+                "--backend", "llvm", f"--jit={JIT}", "-O3", "--quiet", cwd=sdk, cpu=1800)
         # The unit depends on the compiler and library files it read, each recorded
         # by its library-relative name so a copied or moved toolchain keeps the unit.
         sources = (unit / "unit.sources").read_text()
@@ -283,8 +279,7 @@ def main() -> None:
                 args = [providers / "dependency.coil"]
             if group == "meta-main":
                 env["COIL_META_MAIN"] = "1"
-            result = subprocess.run([str(binary), *map(str, args)], cwd=cwd, env=env, text=True,
-                                    capture_output=True, timeout=600)
+            result = limits.run([binary, *args], cwd=cwd, env=env, cpu=1200)
             print(result.stdout, end="", flush=True)
             ran = time.monotonic() - begin - built
             if result.returncode != 0:

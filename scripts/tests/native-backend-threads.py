@@ -3,8 +3,10 @@
 threads: functions lowered on workers ("parallel lowering"), copies forwarded
 in phases on workers, functions compiled in waves on DECLARATIVE_THREADS
 threads. A program that cannot be lowered fails with the same first failure
-however many threads there are."""
+however many threads there are. A trace (DECLARATIVE_TRACE) or a function shown
+(DECLARATIVE_SHOW) is whole, with debugging information too."""
 from pathlib import Path
+import json
 import os
 import subprocess
 import sys
@@ -141,14 +143,15 @@ def events_program():
 
 
 def failing_program():
-    """Many functions that lower, and three whose inline IR the native
-    backends do not lower. Lowering stops at the first of them in lowering
-    order, whichever thread meets one first."""
+    """Many functions that lower, and three that store a value of a struct as
+    it is written, which passes the checker and no backend lowers. Lowering
+    stops at the first of them in lowering order, whichever thread meets one first."""
     lines = ['(module parallel.failure)', '(import "coil.primitive" :as primitive)']
+    lines += [f'(defstruct Pair{i} [(a i64) (b i64)])' for i in (41, 97, 133)]
     for i in range(160):
         if i in (41, 97, 133):
-            body = (f'(primitive/llvm-ir i64 [x] "%r = bogusop{i} $t0 $0, 1\n'
-                    f'ret $ret %r")')
+            body = (f'(let [(mut pair) (Pair{i} :a x :b x)]\n'
+                    f'    (primitive/volatile-store! (mut pair) (Pair{i} :a x :b {i})) x)')
         elif i < 2:
             body = f'(+ x {i})'
         else:
@@ -160,20 +163,21 @@ def failing_program():
 
 def failing_static_program():
     """A function (k90, lowered after k37) that names static storage an earlier
-    one already defined
-    and then meets inline IR that cannot be lowered. Lowered serially it stops
-    at the duplicate definition, which it reaches first; a worker cannot see
-    the duplicate (the module is not its to read) and stops at the inline IR,
-    so the backend thread must still report the duplicate."""
-    lines = ['(module parallel.failure-static)', '(import "coil.primitive" :as primitive)']
+    one already defined, which begins otherwise, and then stores a value of a
+    struct as it is written, which cannot be lowered. Lowered serially it stops
+    at the second definition, which it reaches first; a worker cannot see the
+    first (the module is not its to read) and stops at the store, so the
+    backend thread must still report the two."""
+    lines = ['(module parallel.failure-static)', '(import "coil.primitive" :as primitive)',
+             '(defstruct Pair [(a i64) (b i64)])']
     for i in range(120):
         if i == 37:
             body = ('(let [cell (primitive/alloc-static i64 :as "parallel_failure_cell")]\n'
                     f'    (+ (load cell) (k{i - 1} x)))')
         elif i == 90:
-            body = ('(let [cell (primitive/alloc-static i64 :as "parallel_failure_cell")]\n'
-                    '    (+ (load cell)\n'
-                    '       (primitive/llvm-ir i64 [x] "%r = bogusop $t0 $0, 1\nret $ret %r")))')
+            body = ('(let [cell (primitive/alloc-static i64 5 :as "parallel_failure_cell")\n'
+                    '        (mut pair) (Pair :a (load cell) :b x)]\n'
+                    '    (primitive/volatile-store! (mut pair) (Pair :a x :b 90)) x)')
         elif i < 2:
             body = f'(+ x {i})'
         else:
@@ -183,9 +187,33 @@ def failing_static_program():
     return '\n'.join(lines) + '\n'
 
 
-def emit(source, output, settings, expect=0):
+def failing_named_program():
+    """Functions that name one C symbol's storage: k37 and k60 alike, which is
+    the same storage, and k90 with another initial value, which is refused.
+    Whichever thread lowers k90, the refusal needs what k37 laid out."""
+    lines = ['(module parallel.failure-named)', '(import "coil.primitive" :as primitive)']
+    for i in range(120):
+        if i in (37, 60, 90):
+            value = 9 if i == 90 else 5
+            body = (f'(let [cell (primitive/alloc-static i64 {value} :as "parallel_named_cell")]\n'
+                    f'    (+ (load cell) (k{i - 1} x)))')
+        elif i < 2:
+            body = f'(+ x {i})'
+        else:
+            body = f'(+ (k{i - 1} x) (k{i - 2} {i}))'
+        lines.append(f'(defn k{i} [(x i64)] (-> i64)\n  {body})')
+    lines.append('(defn main [] (-> i64) (k119 1))')
+    return '\n'.join(lines) + '\n'
+
+
+# The program compiled whole, and each function alone, for a debugger.
+WHOLE = ('-O3', '--no-debug')
+ALONE = [('-O2', '-g'), ('-O3', '-g')]
+
+
+def emit(source, output, settings, expect=0, how=WHOLE):
     result = subprocess.run([str(COMPILER), 'emit-obj', str(source), '--backend', 'native',
-                             '-O3', '--no-debug', '-o', str(output)],
+                             *how, '-o', str(output)],
                             cwd=ROOT, env=dict(BASE, **settings),
                             capture_output=True, text=True, timeout=600)
     if expect == 0:
@@ -206,7 +234,9 @@ with tempfile.TemporaryDirectory(prefix='native-backend-threads-') as temporary:
     for source in [generated, closing, events, ROOT / 'tests/cli/stogir-live-emission.coil',
                    ROOT / 'tests/backend/stogir-shim-calls.coil']:
         serial = directory / 'serial.o'
-        emit(source, serial, {'COIL_NATIVE_SERIAL': '1', 'DECLARATIVE_THREADS': '1'})
+        # The shims are machine code for AArch64: built for it on every host.
+        how = ('-O3', '--no-debug') + (('--target', 'aarch64-apple-darwin') if source.name == 'stogir-shim-calls.coil' else ())
+        emit(source, serial, {'COIL_NATIVE_SERIAL': '1', 'DECLARATIVE_THREADS': '1'}, how=how)
         expected = serial.read_bytes()
         assert expected, 'empty object'
         settings = [{'DECLARATIVE_THREADS': str(n)} for n in (1, 2, 3, 8, 16)]
@@ -216,25 +246,68 @@ with tempfile.TemporaryDirectory(prefix='native-backend-threads-') as temporary:
             # Repetitions give scheduling a chance to differ.
             for attempt in range(1 if setting.get('DECLARATIVE_THREADS') == '1' else 4):
                 output = directory / 'threads.o'
-                emit(source, output, setting)
+                emit(source, output, setting, how=how)
                 assert output.read_bytes() == expected, \
                     f'{source.name}: object differs under {setting} (attempt {attempt})'
+    # With debugging information too.
+    for how in [('-O2', '-g'), ('-O3', '-g', '--target', 'x86_64-unknown-linux-gnu')]:
+        emit(generated, serial, {'COIL_NATIVE_SERIAL': '1'}, how=how)
+        for attempt in range(4):
+            emit(generated, directory / 'threads.o', {}, how=how)
+            assert (directory / 'threads.o').read_bytes() == serial.read_bytes(), f'{how}: object differs (attempt {attempt})'
+    for source in [closing, events]:
+        for how in ALONE:
+            emit(source, serial, {'COIL_NATIVE_SERIAL': '1'}, how=how)
+            for setting in [{'DECLARATIVE_THREADS': '2'}, {'DECLARATIVE_THREADS': '8'}, {}]:
+                for attempt in range(2):
+                    emit(source, directory / 'threads.o', setting, how=how)
+                    assert (directory / 'threads.o').read_bytes() == serial.read_bytes(), \
+                        f'{source.name}: object differs under {how} {setting} (attempt {attempt})'
+    # There is one tracer, and what is shown is written as it is made: both keep to one
+    # thread, whether functions are compiled as a module or each on its own.
+    command = [str(COMPILER), 'emit-obj', str(generated), '--backend', 'native', '-O2', '-g']
+    for target in ['aarch64-apple-darwin', 'x86_64-unknown-linux-gnu']:
+        def told(threads, name, value):
+            result = subprocess.run(command + ['--target', target, '-o', str(directory / 'told.o')], cwd=ROOT,
+                                    env=dict(BASE, **threads, **{name: value}), capture_output=True, text=True, timeout=600)
+            assert result.returncode == 0, f'{target} {name}: {result.returncode}: {result.stdout[-2000:]}{result.stderr[-2000:]}'
+            return result.stdout
+        def traced(threads):
+            path = directory / 'trace.json'
+            path.unlink(missing_ok=True)
+            told(threads, 'DECLARATIVE_TRACE', str(path))
+            events = [json.loads(line) for line in path.read_text().splitlines()]
+            return [e['name'] for e in events if e['e'] == 'function'], len(events)
+        serial = traced({'COIL_NATIVE_SERIAL': '1'})
+        assert len(set(serial[0])) >= FUNCTIONS, f'{target}: {len(serial[0])} functions traced'
+        # Names are read as they are written: one whose memory is gone is other bytes.
+        unreadable = [name for name in serial[0] if not name or not name.isascii() or not name.isprintable()]
+        assert not unreadable, f'{target}: functions traced without a name: {unreadable[:5]}'
+        assert traced({}) == serial, f'{target}: the trace differs from one made on one thread'
+        shown = told({'COIL_NATIVE_SERIAL': '1'}, 'DECLARATIVE_SHOW', 'parallel.emission.f3')
+        assert 'parallel.emission.f3 as compiled' in shown, f'{target}: nothing is shown: {shown[-500:]}'
+        assert told({}, 'DECLARATIVE_SHOW', 'parallel.emission.f3') == shown, f'{target}: what is shown differs'
     # A function that cannot be lowered: the failure reported is the first in
     # lowering order, on every path and in every run.
-    for name, text, marker in [('failing', failing_program(), 'bogusop'),
+    for name, text, marker in [('failing', failing_program(), 'volatile-store! of parallel.failure.Pair'),
                                ('failing-static', failing_static_program(),
-                                'duplicate static storage symbol')]:
+                                'two statics are named parallel_failure_cell, laid out differently'),
+                               ('failing-named', failing_named_program(),
+                                'two statics are named parallel_named_cell')]:
         failing = directory / f'{name}.coil'
         failing.write_text(text)
-        expected_failure = emit(failing, directory / 'failing.o', {'COIL_NATIVE_SERIAL': '1'},
-                                expect=1)
-        assert marker in expected_failure, expected_failure
-        for setting in [{'DECLARATIVE_THREADS': str(n)} for n in (2, 3, 8, 16)] + [{}]:
-            for attempt in range(6):
-                message = emit(failing, directory / 'failing.o', setting, expect=1)
-                assert message == expected_failure, \
-                    (f'{name}: failure differs under {setting} (attempt {attempt}):\n'
-                     f'{message}\nserial:\n{expected_failure}')
+        # What failed, without the stack of the thread that says so.
+        def failure(setting, how):
+            return emit(failing, directory / 'failing.o', setting, expect=1, how=how).split('stack trace:')[0]
+        for how in [WHOLE, *ALONE]:
+            expected_failure = failure({'COIL_NATIVE_SERIAL': '1'}, how)
+            assert marker in expected_failure, expected_failure
+            for setting in [{'DECLARATIVE_THREADS': str(n)} for n in (2, 3, 8, 16)] + [{}]:
+                for attempt in range(6 if how is WHOLE else 2):
+                    message = failure(setting, how)
+                    assert message == expected_failure, \
+                        (f'{name}: failure differs under {how} {setting} (attempt {attempt}):\n'
+                         f'{message}\nserial:\n{expected_failure}')
     for invalid in ['many', '']:
         message = emit(generated, directory / 'invalid.o', {'DECLARATIVE_THREADS': invalid}, expect=1)
         assert 'DECLARATIVE_THREADS' in message, message
