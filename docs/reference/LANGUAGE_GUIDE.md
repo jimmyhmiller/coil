@@ -460,11 +460,12 @@ can't have it. A C function that does not return can be declared the same way,
 - A C function pointer that takes a struct or sum by value, `(fnptr (cc/NativeCc::C) [Point]
   i64)`, passes it by value as C does. A Coil function takes it by reference, so
   `fnptr-of` or `(fn …)` reaches it through a by-value entry, also when inference
-  supplies the pointer type. Where no pointer type is wanted, `(fnptr-of f)` has
-  the types `f` declares, structs by value, so its address cast to a `(ptr i8)`
-  is one C can call. A `(fnptr (cc/NativeCc::C) [(ref Point)] i64)` that passes the
-  struct by reference is had where that type is written: `(: (fnptr-of f) TYPE)`,
-  `(cast TYPE (fnptr-of f))`, or a parameter or field of it.
+  supplies the pointer type. The two are different addresses, and the type written
+  says which one you get: `(: (fnptr-of f) TYPE)`, `(cast TYPE (fnptr-of f))`, or a
+  parameter or field of that type. Where no pointer type is wanted, as in
+  `(cast (ptr i8) (fnptr-of f))`, it is the address Coil calls, which takes the
+  struct by reference, `(fnptr (cc/NativeCc::C) [(ref Point)] i64)`; only for a
+  function that an `export-c` names is it the by-value one.
 
 ### Compile-time value parameters
 
@@ -2436,8 +2437,11 @@ and collection written bare, and `coil.lint.metaprograms` the `checker` and
 - Structs and floats cross the C ABI by value in both directions.
 - `(cast (ptr T) (mut x))` gives C a raw pointer to a local.
 - A Coil function passed to C as a callback is `(fnptr-of f)`, or its address,
-  `(cast (ptr i8) (fnptr-of f))`; one that takes a struct by value is called as C
-  calls such a function.
+  `(cast (ptr i8) (fnptr-of f))`. If the callback takes a struct by value and C is
+  given a plain address, write the pointer's type, or C calls the wrong entry and the
+  function reads the struct's contents as an address:
+  `(cast (ptr i8) (cast (fnptr (cc/NativeCc::C) [Point] i64) (fnptr-of f)))`. A
+  parameter of that `fnptr` type, or an `(export-c f)`, does the same.
 - `(export-c [f :as "name"])` makes a Coil function callable from C.
   It defines that C symbol for the whole program, so every `extern` of the same
   symbol, the standard library's included, binds to your function instead of
