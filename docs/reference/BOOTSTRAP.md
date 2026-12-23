@@ -54,9 +54,10 @@ stage 1, stage 1 builds stage 2, and the objects stage 1 and stage 2 make of the
 compiler with the native backend must be the same bytes. The compiler links libLLVM
 for its LLVM backend (`src/compiler/Coil.toml`'s `[native-dependencies]`, through
 `llvm-link.sh`; `COIL_LLVM_LINK=static` links LLVM's archives, as a release does).
-After the fixpoint the same artifact is installed at `build/bin/coil` and as the
-user-level `coil` (an existing user-owned `coil` on `PATH`, else `~/.local/bin/coil`);
-`COIL_SKIP_INSTALL=1` leaves the user-level one alone.
+After the fixpoint the same artifact is put at `build/bin/coil`. `build full` then
+builds the `coil-NAME` tools with it and installs them all as the user-level `coil`
+(an existing user-owned `coil` on `PATH`, else `~/.local/bin/coil`);
+`--no-install` or `COIL_SKIP_INSTALL=1` leaves the user-level one alone.
 
 ## LLVM-free: only a C compiler
 
