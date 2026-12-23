@@ -47,6 +47,7 @@ def compress(path: Path) -> None:
     if shutil.which("brotli"):
         subprocess.run(["brotli", "-f", "-q", "11", "-o", str(path) + ".br", str(path)], check=True)
     else:
+        path.with_suffix(path.suffix + ".br").unlink(missing_ok=True)
         print(f"  note: brotli not on PATH; skipping {path.name}.br", file=sys.stderr)
 
 
@@ -72,6 +73,8 @@ def main() -> int:
                     help="the wasm64-hosted compiler to ship (the current compiler does not "
                          "build for wasm; one from before the rewrite is in git history at "
                          "bootstrap/seeds/wasm/coilc.wasm)")
+    ap.add_argument("--source-root", type=Path, default=ROOT,
+                    help="tree containing src/stdlib and src/compiler/prelude.coil for this compiler")
     ap.add_argument("--out", default=str(WEB / "dist"))
     args = ap.parse_args()
 
@@ -80,34 +83,35 @@ def main() -> int:
         print(f"error: no such compiler: {wasm}", file=sys.stderr)
         return 1
 
-    out = Path(args.out).resolve()
-    shutil.rmtree(out, ignore_errors=True)
-    out.mkdir(parents=True)
-
     files: dict[str, bytes] = {}
-    stdlib = ROOT / "src/stdlib"
+    stdlib = args.source_root / "src/stdlib"
+    prelude = args.source_root / "src/compiler/prelude.coil"
+    if not prelude.is_file():
+        print(f"error: missing {prelude}", file=sys.stderr)
+        return 1
     for source in sorted(stdlib.rglob("*.coil")):
         files[f"{VFS_LIB}/stdlib/{source.relative_to(stdlib).as_posix()}"] = source.read_bytes()
-    files[f"{VFS_LIB}/prelude.coil"] = (ROOT / "src/compiler/prelude.coil").read_bytes()
+    files[f"{VFS_LIB}/prelude.coil"] = prelude.read_bytes()
     if not files:
         print("error: no stdlib sources found", file=sys.stderr)
         return 1
 
+    out = Path(args.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
     (out / "coilc.wasm").write_bytes(wasm.read_bytes())
     (out / "coil-fs.bin").write_bytes(pack(files))
-    for name in ("index.html", "coil-worker.js", "vfs.js", "hostlib.js"):
+    static = ("index.html", "coil-worker.js", "vfs.js", "hostlib.js", "libc.js")
+    for name in static:
         shutil.copy2(WEB / name, out / name)
 
-    for name in ("coilc.wasm", "coil-fs.bin", "coil-worker.js", "vfs.js", "hostlib.js", "index.html"):
-        compress(out / name)
-
+    files_to_serve = ("coilc.wasm", "coil-fs.bin", *static)
     print(f"staged {len(files)} Coil sources into {out}")
-    for name in ("coilc.wasm", "coil-fs.bin", "index.html", "coil-worker.js", "vfs.js", "hostlib.js"):
+    for name in files_to_serve:
+        compress(out / name)
         report(out / name)
 
-    total_br = sum((out / n).with_suffix(Path(n).suffix + ".br").stat().st_size
-                   for n in ("coilc.wasm", "coil-fs.bin", "index.html", "coil-worker.js", "vfs.js", "hostlib.js")
-                   if (out / n).with_suffix(Path(n).suffix + ".br").exists())
+    total_br = sum((out / f"{name}.br").stat().st_size for name in files_to_serve
+                   if (out / f"{name}.br").exists())
     if total_br:
         print(f"  total over the wire (brotli): {human(total_br)}")
     return 0

@@ -1,96 +1,81 @@
-# web — the Coil compiler, running in a browser tab
+# Coil in a browser
 
-This directory serves a wasm64 build of the compiler to a page and gives it enough of
-a POSIX environment to do its job. The compiler from before the rewrite built to a
-single static module (`main_wasm.coil`, comptime through an in-process bytecode
-interpreter). The current compiler does not build for wasm: it runs compile-time code
-as native machine code and has no interpreter for it yet. So `build.py` takes the
-module with `--wasm`; the last one, from before the rewrite, is in git history at
-`bootstrap/seeds/wasm/coilc.wasm` (commit 2bf6a1165). Source goes in,
-diagnostics and a runnable wasm module come out; nothing reaches a server.
+## Current compiler
 
-```
-python3 web/build.py --wasm coilc.wasm   # stage web/dist/ (also writes .br/.gz)
-python3 web/serve.py          # http://127.0.0.1:8000/
-node web/selftest.mjs         # gate: the host logic, under Node
-node web/browsertest.mjs      # gate: the real thing, in headless Chrome
+The [WebAssembly guide](../docs/reference/WASM.md) shows how to build a
+module with Coil and call it from JavaScript. Run that same example in
+headless Chromium from the repository root. Set `CHROME` to the executable
+path if it differs from the default macOS location.
+
+```sh
+node web/browsertest.mjs --compiler build/bin/coil-nollvm
+node web/browsertest.mjs --compiler build/bin/coil --with-llvm
 ```
 
-## What it costs
+The test uses a temporary directory and a loopback server. It compiles the
+guide source at O0–O3, checks which backend ran and loads each module in
+its own page with `instantiateStreaming`. The module receives a real DOM
+document through `externref`, changes its title and exports an addition
+function. The checks cover wasm32 and wasm64. `--with-llvm` adds a second
+pass through LLVM for each target and level.
 
-`build.py` prints this; for the last seed:
+## Archived playground
 
-| | raw | gzip | brotli |
-|---|---|---|---|
-| `coilc.wasm` | 3.21 MiB | 986 KiB | **628 KiB** |
-| `coil-fs.bin` (84 Coil sources) | 1.51 MiB | 305 KiB | **235 KiB** |
-| page + host JS | 35 KiB | 12 KiB | **11 KiB** |
-| | | | **874 KiB** |
+The playground runs a **compiler** as a wasm64 guest. This is the compiler
+from before the rewrite, with a bytecode interpreter for compile-time code
+and the historical `codegen_wasm.coil` emitter. The current compiler runs
+compile-time code natively. Use the instructions above to test current
+Stogir output.
 
-For comparison, roc-lang.org's in-browser compiler is 6.9 MB raw / 2.32 MB brotli.
+Package the archived module and its matching prelude and library together.
+These commands read them from the same Git revision without changing the
+checked-out source.
 
-Serve the precompressed files — that is what `serve.py` does and what any static host
-should be configured to do. Compressing 3.4 MB per request is the difference between a
-fast first load and a slow one.
-
-## How it fits together
-
-`coil-worker.js` is a browser port of `src/tooling/wasm-host/run-coil-wasm.mjs`: the
-same `env.*` imports and the same reclaiming allocator (a plain bump allocator
-leaks catastrophically — the interpreter mallocs a 1 MiB frame per `vm-exec` and frees
-it on return). Node's `fs` becomes `vfs.js`; node's streams become captured output.
-
-The module is **compiled once and instantiated per run**. `main` ends by calling
-`exit()`, having dirtied the module's static data and heap, so a reused instance would
-compile the next program against the last one's debris.
-
-`vfs.js` mirrors an installed toolchain exactly, because that is what stdlib discovery
-walks (`scripts/dev.py::install_library`):
-
+```sh
+seed=2bf6a116582bad626e340d5b1e06f29bac5624e0
+work=$(mktemp -d)
+git show "$seed:bootstrap/seeds/wasm/coilc.wasm" > "$work/coilc.wasm"
+git archive "$seed" src/stdlib src/compiler/prelude.coil | tar -xf - -C "$work"
+python3 web/build.py --wasm "$work/coilc.wasm" --source-root "$work" --out "$work/dist"
+node web/selftest.mjs "$work/dist"
+node web/browsertest.mjs --dir "$work/dist"
+python3 web/serve.py --dir "$work/dist"
 ```
-/coil/bin/coil            argv[0] — never read, only realpath'd
+
+Open `http://127.0.0.1:8000/`. Compilation happens inside the worker.
+`build.py` reports sizes and writes precompressed gzip files and, when
+the `brotli` command is available, Brotli files. The server chooses an
+encoding supported by the browser and sets the Wasm MIME type.
+
+## Worker and runtime
+
+The worker compiles the guest once and instantiates it for each request.
+A fresh instance starts with clean static data and a new heap. The
+allocator reuses guest allocations, including the interpreter's large
+frames. `vfs.js` supplies the installed layout the archive expects.
+
+```text
+/coil/bin/coil
 /coil/lib/coil/prelude.coil
 /coil/lib/coil/stdlib/*.coil
-/work/main.coil           the user's source; emitted files land here too
+/work/main.coil
 ```
 
-Two things about that filesystem are load-bearing and easy to get wrong:
+The guest sees a single-threaded Darwin arm64 environment for its native
+ABI queries, including the five 256-byte fields returned by `uname`.
+This is a virtual machine description independent of the browser's CPU.
+The compile target of the page is wasm64. The host tracks the lifecycle
+of each mutex and rejects recursive locking. Process creation, waiting on
+another thread, native linking and native execution are unsupported.
 
-- **`open(dir, O_RDONLY)` must succeed.** `loader.coil`'s `path-readable?` probes for
-  `lib/coil/stdlib` by opening it, so a file-only VFS makes the compiler report that
-  it cannot find its own standard library.
-- **`access(2)` must answer for directories too**, for the same walk.
+The worker shares formatting and fused multiply-add in `hostlib.js` with
+the Node hosts in `src/tooling/wasm-host`. Their `libc.js` functions read
+C strings as bytes. Numeric parsing returns the address of the first
+unparsed byte, as the Coil reader expects.
 
-## Wall 1
+## Playground controls
 
-The loader enumerates source files itself (`opendir`/`readdir`, which the worker
-serves from the VFS), so nothing on the playground's path runs a command:
-`system`, `posix_spawnp` and `waitpid`, like `mmap`, `mprotect`, `dlopen`, `dlsym`
-and `pthread_create`, are loud traps. `check` and `interp` never reach them.
-`COIL_NAMESPACE_ROOTS` is pinned to `/work`, so the index covers the user's file and
-nothing else.
-
-The libc pieces that must match C exactly, `printf`'s formatting and a fused `fma`,
-are `hostlib.js`, shared with the Node hosts in `src/tooling/wasm-host`.
-
-## The two ways to run a program
-
-- **Run** → `coil interp`. The compiler's own bytecode VM executes the mono'd program.
-  Target-independent and handles the whole language; this is the general path.
-- **Compile to wasm** → `coil build --backend wasm`. The LLVM-free native wasm backend
-  emits a final module with no imports, which the page instantiates and calls. Faster
-  and gives the user a downloadable artifact, but `codegen_wasm.coil` still has 14
-  unimplemented cases — floats, C string literals, trait objects, bit-structs,
-  `static-ref` — so it only covers a subset today.
-
-## Limits
-
-- **memory64.** The compiler and its output are wasm64, which needs Chrome 133+ or
-  Firefox 134+. **Safari has no memory64 support at all**, so it cannot run this. The
-  page detects that and says so instead of failing obscurely. A wasm32 build is the fix;
-  it needs a handful of `ssize_t`/`size_t` declarations that are currently hardcoded
-  as `i64`, and a wasm32 variant of the host (pointers become Numbers, not BigInts).
-- **No native linking.** `coil build` to a native executable calls out to `cc`; that
-  is not something a tab can do, and `system` refuses it loudly.
-- The whole stdlib ships eagerly. A hello-world only reads about 17 of the 84 files,
-  but `read(2)` is synchronous from wasm's side, so they cannot be fetched on demand.
+**Run** uses the archived compiler's `interp` command. **Compile to wasm**
+uses its historical emitter and runs a self-contained module in the page.
+The archived emitter has limitations including floats and trait objects.
+The playground requires a browser with memory64 support.
