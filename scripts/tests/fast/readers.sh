@@ -872,9 +872,10 @@ fi
 # ---- a lowering whose rules give a typed value -------------------------------------
 # tests/readers/lowering/named.lowering: rules that give Text, not a CIR value, tried in
 # order, one whose premises fail passing to the next; it lowers into no state of lower.rt's.
+# A void lowering's rules give nothing: the first that applies does what it does.
 if out=$(cd $R/lowering && "$COIL" build -o "$WORK/lowering-typed" --quiet 2>&1); then
   out=$("$WORK/lowering-typed" 2>&1); rc=$?
-  [ "$rc|$out" = "0|zero|minus 3 times 5|7|2 times 5" ] && ok "lowering: a typed lowering's rules give their values" \
+  [ "$rc|$out" = "0|zero|minus 3 times 5|7|2 times 5|nothing;2 times 5;negated;3;" ] && ok "lowering: a typed lowering's rules give their values, a void one's do what they do" \
     || bad "lowering: a typed lowering's rules give their values" "exit $rc: $out"
 else
   bad "lowering: a typed lowering builds" "$out"
