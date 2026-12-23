@@ -209,6 +209,11 @@ records, vectors or 128-bit values from JavaScript.
 | `long long` | i64 | i64 |
 | `float`, `double` | f32, f64 | f32, f64 |
 
+Both the internal Coil signature and its C entry use the target width
+for data and function pointers, including nullable results. LLVM IR
+keeps these as pointers. A null result is allowed unless the declaration
+promises a nonnull pointer.
+
 A function taking or returning a fixed-width `i8`, `u8`, `i16` or `u16`
 uses a physical `i32`. At a JavaScript boundary, Coil reads the low bits
 of that value and sends sign-extended or zero-extended results according
@@ -266,7 +271,10 @@ on both Wasm widths. Those features also appear on functions in the
 saved IR. The LLVM module gets Stogir's weak memory and wide integer
 routines so generated calls can link without a target libc. Eligible
 tail calls with matching signatures can thus run in constant stack
-space even at `-O0`. Both emitters can lower a recursive call that
+space even at `-O0`. This includes indirect calls returning a pointer,
+a reference, a callback, a float or a 32-bit or 64-bit integer. An indirect
+call returning a `bool` or a narrower integer extends it afterwards, and is
+not a tail call. Both emitters can lower a recursive call that
 forwards read-only, private by-value parameters to a loop. Updates to
 multiple arguments are simultaneous. A call requiring new copies
 keeps them live until the callee returns. For engines without tail

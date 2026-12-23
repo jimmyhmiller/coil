@@ -555,6 +555,19 @@ def recursion(coil: str, work: Path) -> None:
     print("ok   O0 pointer and O0/O2 slice tail recursion, direct without tail calls and LLVM, both widths")
 
 
+def tail_results(coil: str, work: Path) -> None:
+    # Indirect calls use the C entry. Converting a result
+    # after one turns a tail call into normal recursion.
+    for width in (32, 64):
+        for backend in ("wasm", "llvm"):
+            for level in (0, 2):
+                out = work / f"tail-results-{width}-{backend}-O{level}.wasm"
+                run([coil, "build", WASM / "tail-results.coil", "--target", f"wasm{width}",
+                     "--backend", backend, f"-O{level}", "-o", out], f"compile {out.name}")
+                check_export(out, "main", 0)
+    print("ok   200,000 indirect tail calls returning a pointer, a reference, a callback and an i32")
+
+
 def c_abi(coil: str, work: Path) -> None:
     """An independent C caller and callee. A mismatched signature in a linked
     module can become a trapping linker thunk, so exercise both directions."""
@@ -562,6 +575,13 @@ def c_abi(coil: str, work: Path) -> None:
     for width in (32, 64):
         target = f"wasm{width}-unknown-unknown"
         obj = work / f"caller-{width}.o"
+        ll = work / f"addresses-{width}.ll"
+        run([coil, "build", WASM / "abi.coil", "--target", target, "--backend", "llvm",
+             "-O0", "--no-debug", "--emit", "llvm-ir", "-o", ll], f"read address types for {target}")
+        ir = ll.read_text()
+        for name in ("step", "step-fn", "twice"):
+            if f'define internal ptr @"wasm.abi.{name}"(' not in ir:
+                raise Failed(f"{target} lost pointer result for wasm.abi.{name}")
         run([clang, f"--target={target}", "-O2", "-ffreestanding", "-fno-builtin",
              "-c", WASM / "abi.c", "-o", obj], f"compile C caller for {target}")
         for backend in ("wasm", "llvm"):
@@ -845,7 +865,7 @@ def main() -> int:
         return 1
     checks = [wasm32_program] if args.quick else [
         wasm32_program, comparisons, target_models, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone, orphans, driver,
-        json_client, recursion, irregular, wide_casts, programs, units, externref_misuse,
+        json_client, recursion, tail_results, irregular, wide_casts, programs, units, externref_misuse,
     ]
     if args.programs:
         levels = range(4) if args.all_levels else (2,)
