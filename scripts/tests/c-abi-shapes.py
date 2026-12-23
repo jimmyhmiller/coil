@@ -492,7 +492,8 @@ def program(rng: random.Random, cases: list[tuple[list[str], str]], wide: bool, 
             way = "through a pointer"
         call = f"THROUGH({spelled(result)} (*)({params}), {'exported%d' % n if way == 'by its symbol' else 'f'})({', '.join(in_c(t, vs) for t, vs in args)})"
         takes = f"{spelled(result)} (*f)({params})"
-        address = f"(cast (ptr i8) (fnptr-of taken{n}))"
+        typed = f"(cast {pointer} (fnptr-of taken{n}))"
+        address = f"(cast (ptr i8) {typed})"
         if way == "by its symbol":
             c.append(f"{spelled(result)} exported{n}({params});")
             exports.append(f'[taken{n} :as "exported{n}"]')
@@ -504,12 +505,12 @@ def program(rng: random.Random, cases: list[tuple[list[str], str]], wide: bool, 
             if way == "by an address":
                 given_to_c = address
             elif way == "by an address a local held":
-                given_to_c = f"(let [f (fnptr-of taken{n})] (cast (ptr i8) (cast i64 (cast (ptr i8) f))))"
+                given_to_c = f"(let [f {typed}] (cast (ptr i8) (cast i64 (cast (ptr i8) f))))"
             elif way == "by an address a static held":
                 coil.append(f"(def held{n} (p/alloc-static (ptr i8) {address}))")
                 given_to_c = f"(p/load held{n})"
             elif way == "by an address a function gave":
-                coil.append(f"(defn address{n} [] (-> (ptr i8)) (let [f (fnptr-of taken{n})] (cast (ptr i8) f)))")
+                coil.append(f"(defn address{n} [] (-> (ptr i8)) (let [f {typed}] (cast (ptr i8) f)))")
                 given_to_c = f"(address{n})"
             else:
                 names = " ".join(f"a{i}" for i in range(len(types)))
