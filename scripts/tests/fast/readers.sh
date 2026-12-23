@@ -863,6 +863,10 @@ sed -e 's/"main.coil"/"shared_region.coil"/' -e '/^"refused\./d' "$LOOM/Coil.tom
 cp tests/readers/loom/shared_region.coil "$SHARED/"
 shared_run() { (cd "$SHARED" && "$COIL" run); }
 expect "loom: storage of a region threads share" 0 "shared region: 4 rounds of 9 threads" shared_run
+expect "loom: the same, all that regions remember checked" 0 "shared region: 4 rounds of 9 threads" \
+  env LOOM_REGION_DEBUG=1 bash -c 'cd "$1" && "$2" run' _ "$SHARED" "$COIL"
+expect "loom: memory another thread's region remembers, given back" 134 "a region of another thread still remembers" \
+  bash -c 'cd "$1" && "$2" build -o elsewhere && LOOM_REGION_DEBUG=1 GIVEN_BACK_ELSEWHERE=1 ./elsewhere' _ "$SHARED" "$COIL"
 
 # ---- a precompiled reader ---------------------------------------------------------
 if out=$(python3 scripts/tests/provider-artifacts.py "$COIL" 2>&1); then
