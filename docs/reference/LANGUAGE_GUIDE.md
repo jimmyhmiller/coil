@@ -1816,7 +1816,10 @@ v-2
   serves where a `(slice u8)` is read: as an argument or a field, for a generic
   `(slice T)`, and through the byte slice's methods and trait impls when the
   `String` has none of its own. It is never lent as a buffer to write:
-  `(fill! (mut s))` is refused.
+  `(fill! (mut s))` is refused. An `(ArrayList String)` serves as an
+  `(ArrayList (slice u8))` too, but a map keyed by one does not serve as a map
+  keyed by the other, nor does what holds such a map: the two types hash
+  differently, so no key would be found.
 
 ```coil
 (module example.unicode)
