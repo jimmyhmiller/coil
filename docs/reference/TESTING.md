@@ -40,8 +40,24 @@ assertion failed: (clamp 42 0 10) == 11
   right: 11
 ```
 
-Each test runs in its own process, so a failure or crash in one test doesn't stop the
-others.
+The tests of a run share one process, so a passing test costs no more than its own
+code. A test that fails or crashes ends that process, and the run goes on with the
+tests that are left in another. `--jobs N` runs them in N processes at once, each
+taking the next test nobody has.
+
+Sharing a process means a test can disturb a later one, through a global it changed or
+memory it corrupted. A test that fails after others ran in its process is run again
+alone, and the run lists those that pass that way. A test that changes what the process
+shares, such as the working directory, the environment or a signal's handler, asks for
+a process of its own:
+
+```coil
+(module example.own-process-test)
+(import "coil.libc" :as libc)
+
+(deftest runs-from-the-root :test/own-process true
+  (assert-eq (libc/chdir c"/") 0))
+```
 
 ## Testing compile errors
 
@@ -285,9 +301,10 @@ else goes to the build.
 | `--verbose[=N]` | off | More output; `--verbose=1` prints the `classify`/`collect` distribution |
 | `--no-fork` | off | Run cases in-process (faster, but a crash ends the run) |
 
-Each case runs in a worker process that records its choices as it makes them,
-so the runner can shrink a property that crashes or hangs as well as one that
-returns false.
+A property's cases run in the test process. When one fails, crashes or hangs, the
+property is run again in a process of its own, with a worker process that records its
+choices as it makes them, so the runner can shrink a property that crashes or hangs as
+well as one that returns false.
 
 ## Fuzz campaigns
 

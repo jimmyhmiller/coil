@@ -2503,8 +2503,10 @@ C's `#line` and Go's `//line` do:
   (assert (<= (clamp 99 0 10) 10)))
 ```
 
-`coil test FILE` runs each `deftest` in its own process, so a crash in one test
-leaves the others running. In a project, `coil test` with no file finds the test
+`coil test FILE` compiles the file once and runs its tests in one process. A test
+that fails or crashes ends that process, and the rest run in another. One that
+changes what the process shares takes a process of its own:
+`(deftest name :test/own-process true …)`. In a project, `coil test` with no file finds the test
 files from `Coil.toml`.
 
 `defprop` states a property over generated inputs and shrinks any failure to a

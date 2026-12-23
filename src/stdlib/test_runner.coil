@@ -8,18 +8,21 @@
 (import "coil.alloc" :as alloc :use *)
 (import "coil.os" :as os)
 (import "coil.temp" :as temp)
+(import "coil.fs" :as fs)
+(import "coil.atomic" :as atomic)
+(import "coil.arraylist" :use *)
+(import "coil.test.process" :as process)
 (import "coil.args" :as coil.args)
 (import "coil.phase" :as phase)
 (import "coil.cc" :as cc)
 (import "coil.meta" :as meta)
 
-(export add-test-main TEST-JOBS-CAP TestJob TestState TEST-SPAWN-FAILED TEST-ONLY-FLAG
-        child? TEST-ARGV-CAP signal)
+(export add-test-main signal)
 
 ; ============================ the test runner ===============================
 ; A `[(prog Code)] -> Code` TRANSFORM. It receives the whole program as modules
 ; ((name form…) …) and, for the FIRST module that defines ≥1 `coil-test$…` and has no
-; `main`, APPENDS a `main` that runs each test in a forked child. Registering this
+; `main`, APPENDS a `main` that runs them. Registering this
 ; transform (by importing this module) is what turns a file of `deftest`s into a
 ; runnable test binary — `coil test` just builds+runs it.
 
@@ -35,6 +38,19 @@
 
 (defn is-test-sym? [(s Code)] (-> bool)
   (starts-with? (primitive/code-str s) "coil-test$"))
+
+;;; `true` when the test defn `f` is marked `:test/own-process true`, else `false`. Its
+;;; annotations are the `:key value` pairs between the name and the parameters.
+(defn marked-own [(f Code)] (-> Code)
+  (let [(mut i) 2
+        (mut own) false]
+    (while (and (< (+ i 1) (primitive/code-count f))
+                (primitive/code-keyword? (primitive/code-nth f i)))
+      (when (and (= (primitive/code-nth f i) `:test/own-process)
+                 (= (primitive/code-nth f (+ i 1)) `true))
+        (set! own true))
+      (set! i (+ i 2)))
+    (if own `true `false)))
 
 ;;; count the test defns in a module (its forms are m[1..])
 (defn count [(m Code) (i i64) (n i64)] (-> i64)
@@ -123,6 +139,7 @@
                                                                                   (primitive/code-str nm)))]
                             (primitive/code-list-push! out
                                                        `(run-one ~disp
+                                                                 ~(marked-own (primitive/code-nth m (load k)))
                                                                  (coil.primitive/fnptr-of ~qname)))))]
                 (store! k (primitive/iadd (load k) 1)))))
     (primitive/code-list-done out)))
@@ -155,6 +172,7 @@
                                   (sub full 10 (len full))]
                             (primitive/code-list-push! out
                                                        `(run-one ~disp
+                                                                 ~(marked-own (primitive/code-nth m (load k)))
                                                                  (coil.primitive/fnptr-of ~nm)))))]
                 (store! k (primitive/iadd (load k) 1)))))
     (primitive/code-list-done out)))
@@ -168,8 +186,8 @@
 ;;; environment variables. Nothing here reads the arguments; it only publishes
 ;;; them.
 ;;;
-;;; `envp` is main's third C argument. Every test runs in a spawned process
-;;; (run-one), and posix_spawn wants the child environment explicitly, so the
+;;; `envp` is main's third C argument. Tests run in spawned processes, and
+;;; posix_spawn wants a child's environment explicitly, so the
 ;;; runner has to keep the one it was started with. Taking it from the C runtime is
 ;;; portable; reaching for `environ` is a per-platform special case.
 (defn emit-local-main [(m Code)] (-> Code)
@@ -346,6 +364,107 @@
 (meta/register-transform add-test-main :phase (phase/Phase::AfterExpand) :modules (phase/Modules::OwnModules))
 
 ; ============================ runtime (linked into the test binary) =========
+;
+; The first process supervises. It starts one worker (`--jobs N`: N of them), a new
+; run of this binary, and a worker runs test after test in the one process. That is
+; what makes a test cost what it does and nothing more.
+;
+; A failed assertion ends the process, as a crash does: Coil does not unwind, and
+; jumping out of the middle of a test would leave its locks held and its values
+; undropped for the next. So the supervisor records the failure and starts another
+; worker, which goes on with the tests that are left. A process is paid for by each
+; failure, not by each test.
+;
+; Tests in one process share its memory, so one can break a later one. A test that
+; fails after others ran in its process is therefore run again alone, and the run says
+; when it passes there. A test that changes what the process shares asks for a process
+; of its own with `:test/own-process true`.
+;
+; Every process is started with posix_spawn (coil.os/spawn) and never with fork, which
+; hands the child of a threaded process locks held by threads it does not have.
+;
+; What the workers and the supervisor share is a mapped file of i64 words, which
+; outlives a worker however it ends:
+;   NEXT     the next test to take. Workers add to it atomically, so each test is
+;            taken once and a slow one holds up only its own worker.
+;   PASSED   how many tests have passed in workers.
+; and for each worker, at `slot`:
+;   CLAIMED  the test it has taken and not finished, plus one, or 0
+;   RUNNING  the same, from the moment the test's own code starts
+;   RAN      how many tests have finished in this process
+;   MINIMIZE nonzero when a failure of the running test is to be reported by
+;            running it alone (coil.test.process/minimize-alone!)
+(const SHARED-HEADER 8)
+
+(const SHARED-SLOT 8)
+
+(const NEXT 0)
+
+(const PASSED 1)
+
+(const CLAIMED 0)
+
+(const RUNNING 1)
+
+(const RAN 2)
+
+(const MINIMIZE 3)
+
+;;; A selected test, as the supervisor knows it. `own` is one with a process of its own.
+(defstruct TestCase [(name String) (index i64) (own bool)])
+
+;;; Why a process was started.
+(defsum Work
+  (Worker [(slot i64)])
+  ;; the test at this place in the list, for its verdict
+  (Alone [(test i64)])
+  ;; one that ended a worker with this status, to report from here
+  (Report [(test i64) (status i64)])
+  ;; one already reported as failed, to learn whether it passes by itself
+  (Recheck [(test i64)]))
+
+(defstruct Job [(pid i64) (work Work)])
+
+(defstruct TestState
+  [(total i64)  ; tests this command line selects
+   (next i64)  ; the index of the test whose run-one call comes next
+   (jobs i64)
+   (failed i64)
+   (passed i64)  ; in processes of their own; the workers' are in the shared file
+   (shared (ptr i64))  ; null before it is mapped, and where it cannot be
+   (slot (ptr i64))  ; in a worker, its own words
+   (taken i64)  ; in a worker, the index it has claimed
+   (state-path String)
+   (tests (ArrayList TestCase))
+   (active (ArrayList Job))
+   (queue (ArrayList Work))  ; processes still to be started, workers aside
+   (failures (ArrayList String))
+   (notes (ArrayList String))])
+
+(defn state [] (-> (ptr TestState))
+  (primitive/alloc-static TestState))
+
+(defn heap [] (-> (dyn alloc/Allocator)) (alloc/malloc-allocator))
+
+(defn wasm-target? [] (-> bool)
+  (match (target-arch)
+    (Wasm32 [] true)
+    (Wasm64 [] true)
+    (X86_64 [] false)
+    (Aarch64 [] false)
+    (Riscv32 [] false)))
+
+;;; CODE where two processes can share memory, and ELSE where they cannot: under the
+;;; wasm host each has a memory of its own, so there every test gets a process, and a
+;;; test program must not import what only sharing needs.
+(defn if-sharing [(code Code) (else Code)] (-> Code)
+  (if (wasm-target?) else code))
+
+;;; Say what stops the run, and stop it.
+(defn give-up! [(why String)] (-> never)
+  (fmt (stderr) "coil test: {}\n" why)
+  (libc/_exit 2))
+
 ;;; Publish the runner's own command line for any library that wants to read it.
 ;;;
 ;;; A one-line wrapper rather than a direct `coil.args/init!` in the expansion,
@@ -355,70 +474,30 @@
 (defn publish-args! [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
   (coil.args/init! argc argv))
 
-; `next` is the index of the test whose turn it is: the synthesized main calls
-; run-one once per test in source order, so the counter names them for the
-; `--coil-test-only` handoff without the transform having to number anything.
-(const TEST-JOBS-CAP 256)
+;;; The environment, from `main`'s third argument, published to coil.os, where every
+;;; spawner in the library reads it. A test that reads an environment knob must see the
+;;; one this process was started with, and so must a process it starts.
+(defn publish-env! [(envp (ptr (ptr i8)))] (-> i64)
+  (os/publish-envp! envp))
 
-(defstruct TestJob [(pid i32) (name String)])
-
-(defstruct TestState
-  [(total i64) (passed i64) (failed i64) (next i64) (jobs i64) (active i64)])
-
-(defn state [] (-> (ptr TestState))
-  (primitive/alloc-static TestState))
-
-(defn jobs [] (-> (ptr (array TestJob TEST-JOBS-CAP)))
-  (primitive/alloc-static (array TestJob TEST-JOBS-CAP)))
-
-;;; Bytewise substring matching is deliberate: test names are source identifiers,
-;;; and filters are literal substrings rather than patterns or locale-aware text.
-(defn name-contains? [(name String) (filter String)] (-> bool)
-  (let [nn (len name)
-        fn (len filter)
-        (mut i) 0
-        (mut found) (= fn 0)]
-    (loop (if (or (load found) (> (primitive/iadd (load i) fn) nn))
-              (break)
-              (let [(mut j) 0
-                    (mut same) true]
-                (loop (if (or (not (load same)) (>= (load j) fn))
-                          (break)
-                          (if (= (get name
-                                      (primitive/iadd (load i) (load j)))
-                                 (get filter (load j)))
-                              (set! j (primitive/iadd (load j) 1))
-                              (set! same false))))
-                (if (load same)
-                    (set! found true)
-                    (set! i (primitive/iadd (load i) 1))))))
-    (load found)))
-
-;;; Repeated filters combine by OR. A missing value is rejected here so the runner
-;;; cannot silently turn a typo into a broad, green test run.
+;;; Repeated filters combine by OR, and match as literal substrings. A missing value is
+;;; rejected here so the runner cannot silently turn a typo into a broad, green run.
 (defn selected? [(name String)] (-> bool)
   (let [n (coil.args/count)
         (mut i) 1
         (mut saw) false
         (mut selected) false]
-    (loop (if (or (load selected) (>= (load i) n))
-              (break)
-              (if (= (coil.args/nth (load i)) "--filter")
-                  (do
-                    (set! saw true)
-                    (when (>= (primitive/iadd (load i) 1) n)
-                      (let [w (stderr)]
-                        (fmt w "coil test: --filter needs a substring\n"))
-                      (libc/_exit 2)
-                      0)
-                    (when (name-contains? name
-                                          (coil.args/nth (primitive/iadd (load i)
-                                                                         1)))
-                      (store! selected true)
-                      0)
-                    (set! i (primitive/iadd (load i) 2)))
-                  (set! i (primitive/iadd (load i) 1)))))
-    (if (load saw) (load selected) true)))
+    (while (and (not selected) (< i n))
+      (if (= (coil.args/nth i) "--filter")
+          (do
+            (set! saw true)
+            (when (>= (+ i 1) n) (give-up! "--filter needs a substring"))
+            (match (find name (coil.args/nth (+ i 1)))
+              (Some [_] (set! selected true))
+              (None [] 0))
+            (set! i (+ i 2)))
+          (set! i (+ i 1))))
+    (or selected (not saw))))
 
 (defn count-selected-one [(name String)] (-> i64)
   (if (selected? name) 1 0))
@@ -431,320 +510,405 @@
           (primitive/cast (fnptr (cc/NativeCc::C) [i32] i64) (primitive/cast (ptr i8) 1)))
   0)
 
-(defn run-begin [(n i64)] (-> i64)
-  ; A test process inherits the compiler driver's project configuration so its
-  ; own runtime can use it. A `coil` launched by a test must discover its project
-  ; afresh instead of mistaking that inherited configuration for its own.
-  (when (child?)
-    (match (os/set-env! (alloc/malloc-allocator) "COIL_TEST_CHILD" "1" true)
-      (Ok [_] 0)
-      (Err [_]
-           (do
-             (fmt (stderr) "coil test: cannot mark test environment\n")
-             (libc/_exit 2)
-             0)))
-    0)
-  (let [s (state)]
-    (set! (.total s) n)
-    (set! (.passed s) 0)
-    (set! (.failed s) 0)
-    (set! (.next s) 0)
-    (set! (.active s) 0)
-    (let [jobs (coil.args/int "--jobs" 1)]
-      (when (<= jobs 0)
-        (let [w (stderr)] (fmt w "coil test: --jobs needs a positive count\n"))
-        (libc/_exit 2)
-        0)
-      (when (> jobs TEST-JOBS-CAP)
-        (let [w (stderr)]
-          (fmt w
-               "coil test: --jobs {} exceeds this runner's limit of {}\n"
-               jobs
-               TEST-JOBS-CAP))
-        (libc/_exit 2)
-        0)
-      (set! (.jobs s) jobs)))
-  ; Under `coil fuzz` a Ctrl-C belongs to the campaign: its supervisor stops the
-  ; workers and prints what the campaign found and covered. The runner must outlive
-  ; that, or the report is written after the shell prompt has come back.
-  (when (and (coil.args/has? "--fuzz") (not (child?)))
-    (ignore-sigint!)
-    0)
-  ; A child prints nothing of its own: its whole output is whatever its one test says,
-  ; so the parent's transcript reads as one run rather than N nested ones.
-  (unless (or (or (child?) (coil.args/has? "--list"))
-              (= n 0))
-    (let [w (stdout)]
-      (fmt w "\nrunning {} test{}\n" n (if (= n 1) "" "s")))
-    0)
+;;; The first word of worker `slot` in the shared words at `shared`.
+(defn slot-at [(shared (ptr i64)) (slot i64)] (-> (ptr i64))
+  (primitive/index shared (+ SHARED-HEADER (* slot SHARED-SLOT))))
+
+(defn word [(words (ptr i64)) (at i64)] (-> i64)
+  (load (primitive/index words at)))
+
+(defn set-word! [(words (ptr i64)) (at i64) (v i64)] (-> i64)
+  (store! (primitive/index words at) v)
   0)
 
-;;; decode a waitpid status (same encoding driver.coil::wait-code decodes): a terminating
-;;; signal in the low 7 bits, else the exit code in the high byte. 0 iff the child ran the
-;;; test and exited 0 — any nonzero (a failed assert's SIGABRT, a segfault, a nonzero exit)
-;;; is a failure.
+;;; Map the shared words at `path`, enough for `slots` workers; null when that fails.
+(defn map-state [(path String) (slots i64)] (-> (ptr i64))
+  (match (fs/map-shared-file (heap) path (* 8 (+ SHARED-HEADER (* slots SHARED-SLOT))))
+    (Ok [p] (primitive/cast (ptr i64) p))
+    (Err [_] (primitive/cast (ptr i64) 0))))
+
+(defn null-words? [(words (ptr i64))] (-> bool)
+  (= (primitive/cast i64 words) 0))
+
+; ---- in a worker ------------------------------------------------------------
+
+(defn worker-begin! [] (-> i64)
+  (let [s (state)
+        slot (coil.args/int process/TEST-WORKER-FLAG 0)
+        words (map-state (coil.args/value process/TEST-STATE-FLAG) (+ slot 1))]
+    (when (null-words? words) (give-up! "a worker cannot map the state it shares with the run"))
+    (set! (.shared s) words)
+    (set! (.slot s) (slot-at words slot))
+    (store! (process/minimize-cell) (primitive/index (.slot s) MINIMIZE))
+    (take-next!)))
+
+;;; Take the next test nobody has. Indices only go up, so one pass over the program's
+;;; tests in source order reaches every test this worker takes.
+(defn take-next! [] (-> i64)
+  (let [s (state)
+        index (atomic/add (primitive/index (.shared s) NEXT) 1)]
+    (set! (.taken s) index)
+    (set-word! (.slot s) CLAIMED (+ index 1))))
+
+;;; Run the test this worker has taken, and take another.
+(defn run-taken! [(name String) (index i64) (own bool) (fp (fnptr (cc/NativeCc::C) [] i64))] (-> i64)
+  (let [s (state)
+        slot (.slot s)]
+    ; one the filter leaves out, or one with its own process, is not this worker's
+    (when (and (selected? name) (not (own-process? own)))
+      (set-word! slot MINIMIZE 0)
+      (set-word! slot RUNNING (+ index 1))
+      (primitive/call-ptr fp)
+      (set-word! slot RUNNING 0)
+      (set-word! slot RAN (+ (word slot RAN) 1))
+      (atomic/add (primitive/index (.shared s) PASSED) 1)
+      (say-passed! name))
+    (take-next!)))
+
+;;; The verdict of a test that passed, in one write, so that two workers' lines do not
+;;; run into each other.
+(defn say-passed! [(name String)] (-> i64)
+  (let [(mut line) (StringBuilder::new (heap))]
+    (format! (mut line) "test {} ... ok\n" name)
+    (fmt (stdout) "{}" (as-str line))
+    0))
+
+; ---- in every process -------------------------------------------------------
+
+;;; Whether a test has a process to itself: one that asks to, and every one under
+;;; `coil fuzz`, whose campaigns supervise processes of their own.
+(defn own-process? [(own bool)] (-> bool)
+  (or own (coil.args/has? "--fuzz")))
+
+(defn run-begin [(n i64)] (-> i64)
+  (let [s (state)]
+    (set! (.total s) n)
+    (set! (.next s) 0)
+    (if (process/child?) (child-begin!) (supervisor-begin! n))))
+
+(defn child-begin! [] (-> i64)
+  (do
+    ; A test process inherits the compiler driver's project configuration so its
+    ; own runtime can use it. A `coil` launched by a test must discover its project
+    ; afresh instead of mistaking that inherited configuration for its own.
+    (match (os/set-env! (heap) "COIL_TEST_CHILD" "1" true)
+      (Ok [_] 0)
+      (Err [_] (give-up! "cannot mark test environment")))
+    (if-sharing
+      (do
+        (when (process/shared?) (worker-begin!))
+        (when (coil.args/has? process/TEST-QUIET-FLAG) (discard-output!)))
+      0)
+    0))
+
+(defn supervisor-begin! [(n i64)] (-> i64)
+  (let [s (state)]
+    (set! (.jobs s) (coil.args/int "--jobs" 1))
+    (when (<= (.jobs s) 0) (give-up! "--jobs needs a positive count"))
+    (set! (.tests s) (ArrayList::new [TestCase] (heap)))
+    (set! (.active s) (ArrayList::new [Job] (heap)))
+    (set! (.queue s) (ArrayList::new [Work] (heap)))
+    (set! (.failures s) (ArrayList::new [String] (heap)))
+    (set! (.notes s) (ArrayList::new [String] (heap)))
+    ; Under `coil fuzz` a Ctrl-C belongs to the campaign: its supervisor stops the
+    ; workers and prints what the campaign found and covered. The runner must outlive
+    ; that, or the report is written after the shell prompt has come back.
+    (when (coil.args/has? "--fuzz") (ignore-sigint!))
+    (unless (or (coil.args/has? "--list") (= n 0))
+      (fmt (stdout) "\nrunning {} test{}\n" n (if (= n 1) "" "s")))
+    0))
+
+(defn discard-output! [] (-> i64)
+  (let [null (libc/open c"/dev/null" (primitive/cast i32 fs/O_WRONLY) 0)]
+    (when (>= null (: 0 i32))
+      (libc/dup2 null 1)
+      (libc/dup2 null 2)
+      (libc/close null))
+    0))
+
+;;; One call for each test, in source order, from the synthesized `main`. The
+;;; supervisor lists the test; a worker runs it when it is the one taken; a process for
+;;; one test runs it and leaves.
+(defn run-one [(name String) (own bool) (fp (fnptr (cc/NativeCc::C) [] i64))] (-> i64)
+  (let [s (state)
+        index (.next s)]
+    (set! (.next s) (+ index 1))
+    (cond (process/shared?)
+            (when (= index (.taken s)) (run-taken! name index own fp))
+          (process/alone?)
+            (when (= index (process/only-index))
+              (primitive/call-ptr fp)
+              ; `_exit` skips atexit, so the test's temporary files go first
+              (temp/cleanup!)
+              (libc/_exit (primitive/cast i32 process/TEST-PASSED)))
+          (selected? name)
+            (if (coil.args/has? "--list")
+                (fmt (stdout) "{}\n" name)
+                (push! (mut (.tests s)) (TestCase :name name :index index :own (own-process? own)))))
+    0))
+
+; ---- the supervisor ---------------------------------------------------------
+
+;;; Decode a waitpid status: 128 and the signal that ended the process, else its exit code.
 (defn wait-code [(st i64)] (-> i64)
   (let [sig (primitive/iand st 127)]
     (if (!= sig 0)
-        (primitive/iadd 128 sig)
+        (+ 128 sig)
         (primitive/iand (primitive/udiv st 256) 255))))
 
-;; ── one process per test, via posix_spawn ────────────────────────────────────
-;; Each test runs in its OWN process so that a failed assert (SIGABRT) or a genuine
-;; crash reports as one failing test instead of ending the run. Threads cannot do this:
-;; both signals are process-wide, so the first failure would take every remaining test
-;; with it, and tests that deliberately abuse memory would corrupt their neighbours.
-;;
-;; The process comes from posix_spawn — the runner RE-EXECS ITSELF with
-;; `--coil-test-only N` — and specifically NOT from fork(). fork() in a process with
-;; more than one thread hands the child an address space whose locks are held by
-;; threads that do not exist in it, and libSystem's own atfork child handler is the
-;; first thing to walk into that:
-;;
-;;   fork -> libSystem_atfork_child -> _notify_fork_child -> _os_alloc_once -> _os_once
-;;        -> _os_once_gate_wait -> _os_once_gate_corruption_abort   (SIGKILL)
-;;   "BUG IN CLIENT OF LIBPLATFORM: os_once_t is corrupt"
-;;
-;; That killed roughly one child per few hundred tests in a project whose test binaries
-;; link a Go c-archive and CoreFoundation — a test binary is multithreaded far more
-;; often than it looks, and none of it is under this runner's control. Retrying such a
-;; child would have papered over it while leaving the other half of the same hazard in
-;; place: a child that inherits a HELD lock deadlocks inside the test instead of dying.
-;; posix_spawn has neither problem, because it builds a fresh process image and runs no
-;; atfork handlers at all. It lives in coil.os (`os/spawn`), which is also where the
-;; property runner reaches for it — extern declarations are not deduplicated across
-;; modules, so the declaration has to be in exactly one place.
-;;
-;; The cost is an exec per test rather than a fork: ~2ms for an ordinary test binary,
-;; ~12ms for a fat one that initialises a Go runtime at startup. `coil test --jobs N`
-;; keeps up to N of these isolated child processes active from one compiled runner.
+;;; Start this binary again with its own command line and what `work` adds to it: the
+;;; whole of the original, since a property reads `--cases`, `--seed` and the rest from
+;;; its own process's arguments. The pid, or a negative number when it cannot start.
+(defn start! [(work Work)] (-> i64)
+  (let [s (state)
+        a (heap)
+        (mut argv) (ArrayList::new [(ptr i8)] a)
+        (mut number) (StringBuilder::new a)]
+    ; `args/nth` borrows from this process's argv, where each is NUL-terminated
+    (for [i (range 0 (coil.args/count))]
+      (push! (mut argv) (primitive/cast (ptr i8) (data (coil.args/nth i)))))
+    (match work
+      (Worker [slot]
+        (do
+          (push! (mut argv) (to-cstr a process/TEST-STATE-FLAG))
+          (push! (mut argv) (to-cstr a (.state-path s)))
+          (push! (mut argv) (to-cstr a process/TEST-WORKER-FLAG))
+          (format! (mut number) "{}" slot)))
+      (Alone [test] (only! (mut argv) (mut number) test))
+      (Report [test _] (only! (mut argv) (mut number) test))
+      (Recheck [test]
+        (do
+          (push! (mut argv) (to-cstr a process/TEST-QUIET-FLAG))
+          (only! (mut argv) (mut number) test))))
+    (push! (mut argv) (to-cstr a (as-str number)))
+    (push! (mut argv) (primitive/cast (ptr i8) 0))
+    (os/spawn (get argv 0) (data (ArrayList::slice argv)) (os/spawn-envp))))
 
-;;; Returned instead of a wait code when the spawn itself failed. Negative, so it can
-;;; never collide with a real child status (0..255, or 128+signal).
-(const TEST-SPAWN-FAILED -1)
+(defn only! [(argv (mut (ArrayList (ptr i8)))) (number (mut StringBuilder)) (test i64)] (-> i64)
+  (push! (mut argv) (to-cstr (heap) process/TEST-ONLY-FLAG))
+  (format! (mut number) "{}" (.index (get (.tests (state)) test)))
+  0)
 
-;;; The flag that turns this binary into "run exactly one test and exit".
-(const TEST-ONLY-FLAG coil.args/TEST-ONLY-FLAG)
+(defn test-named [(test i64)] (-> String)
+  (.name (get (.tests (state)) test)))
 
-;;; The environment, captured from `main`'s third argument and published to coil.os,
-;;; where every spawner in the library reads it. A test that reads an environment knob
-;;; (coil.prop's, or anything a CI job sets) must see the one this process was started
-;;; with, and a property child spawned from inside a test needs the same.
-(defn publish-env! [(envp (ptr (ptr i8)))] (-> i64)
-  (os/publish-envp! envp))
+;;; The place in the list of the test with this index, or -1.
+(defn test-at [(index i64)] (-> i64)
+  (let [s (state)
+        (mut found) -1]
+    (for [i (range 0 (len (.tests s)))]
+      (when (= (.index (get (.tests s) i)) index) (set! found i)))
+    found))
 
-;;; -1 in the parent; the index of the one test to run in a spawned child.
-(defn only-index [] (-> i64)
-  (coil.args/int TEST-ONLY-FLAG -1))
-
-(defn child? [] (-> bool)
-  (>= (only-index) 0))
-
-;;; Room for the runner's own arguments plus the two this adds and the NULL terminator.
-;;; A test runner's command line is a handful of diagnostic flags; a program that manages
-;;; to exceed this is doing something this code should refuse to guess about.
-(const TEST-ARGV-CAP 64)
-
-(defn child-argv [] (-> (ptr (array (ptr i8) TEST-ARGV-CAP)))
-  (primitive/alloc-static (array (ptr i8) TEST-ARGV-CAP)))
-
-(defn index-digits [] (-> (ptr (array u8 24)))
-  (primitive/alloc-static (array u8 24)))
-
-;;; `n` as a NUL-terminated decimal string in a static buffer. Only ever called with a
-;;; test index, so it need not handle negatives.
-(defn index-cstr [(n i64)] (-> (ptr i8))
-  (let [buf (primitive/cast (ptr u8) (index-digits))
-        (mut v) n
-        (mut len) 0]
-    (loop (do
-            (set! (primitive/index buf (load len))
-                  (primitive/cast u8
-                                  (primitive/iadd 48
-                                                  (primitive/urem (load v) 10))))
-            (set! len (primitive/iadd (load len) 1))
-            (set! v (primitive/udiv (load v) 10))
-            (if (= (load v) 0) (break) 0)))
-    (set! (primitive/index buf (load len)) (: 0 u8))
-    ; digits came out least-significant first; reverse them in place.
-    (let [(mut i) 0
-          (mut j) (primitive/isub (load len) 1)]
-      (loop (if (>= (load i) (load j))
-                (break)
-                (let [t (load (primitive/index buf (load i)))]
-                  (set! (primitive/index buf (load i))
-                        (load (primitive/index buf (load j))))
-                  (set! (primitive/index buf (load j)) t)
-                  (set! i (primitive/iadd (load i) 1))
-                  (set! j (primitive/isub (load j) 1))))))
-    (primitive/cast (ptr i8) buf)))
-
-;;; This binary's own argv, plus `--coil-test-only INDEX`. The child needs the whole
-;;; original command line: `coil test` forwards runner flags (`--cases`, `--seed`, …) and
-;;; a property test in the child reads them from its own argv.
-;;;
-;;; The strings are the ones this process was started with. `args/nth` slices point into
-;;; that argv block, where each entry is already NUL-terminated, so they are handed
-;;; straight to the child with nothing copied.
-(defn build-child-argv! [(index i64)] (-> (ptr (ptr i8)))
-  (let [av (primitive/cast (ptr (ptr i8)) (child-argv))
-        n (coil.args/count)]
-    (when (> (primitive/iadd n 3) TEST-ARGV-CAP)
-      (let [w (stderr)]
-        (fmt w
-             "coil test: cannot spawn a test process: {} arguments exceeds the {} this runner carries\n"
-             n
-             TEST-ARGV-CAP))
-      (abort)
-      0)
-    (let [(mut i) 0]
-      (loop (if (>= (load i) n)
-                (break)
-                (do
-                  (set! (primitive/index av (load i))
-                        (primitive/cast (ptr i8)
-                                        (data (coil.args/nth (load i)))))
-                  (set! i (primitive/iadd (load i) 1)))))
-      (set! (primitive/index av n) (literal-cstr TEST-ONLY-FLAG))
-      (set! (primitive/index av (primitive/iadd n 1)) (index-cstr index))
-      (set! (primitive/index av (primitive/iadd n 2))
-            (primitive/cast (ptr i8) 0)))
-    av))
-
-;;; `--coil-test-only` as a C string. The literal is already NUL-terminated in the
-;;; binary's constant data, so this hands over its bytes without an allocator. Named
-;;; test-* like everything else here: `coil test` arranges `:use *` of this module into
-;;; the file under test, so a general-sounding name would collide with the user's own.
-(defn literal-cstr [(s String)] (-> (ptr i8))
-  (primitive/cast (ptr i8) (data s)))
-
-;;; Spawn this binary to run test `index`; return its pid, or -1 when spawning fails.
-(defn spawn-start [(index i64)] (-> i64)
-  (let [av (build-child-argv! index)
-        pid (os/spawn (load (primitive/index av 0)) av (os/spawn-envp))]
-    (if (< pid 0) TEST-SPAWN-FAILED pid)))
-
-;;; Record one finished test and print its verdict.
-(defn report! [(name String) (code i64)] (-> i64)
+(defn record-failure! [(name String) (status i64)] (-> i64)
   (let [s (state)
         w (stdout)]
-    (fmt w "test {} ... " name)
-    (if (= code 0)
-        (do (set! (.passed s) (primitive/iadd (.passed s) 1)) (fmt w "ok\n") 0)
-        (do
-          (set! (.failed s) (primitive/iadd (.failed s) 1))
-          (if (= code TEST-SPAWN-FAILED)
-              (fmt w "FAILED (could not start a test process)\n")
-              (if (> code 128)
-                  (fmt w "FAILED (signal {})\n" (primitive/isub code 128))
-                  (fmt w "FAILED\n")))
-          0))))
-
-;;; Wait for whichever active child finishes first, report it, and remove its slot.
-;;; Waiting for a specific/oldest pid would leave CPUs idle whenever that test is slow
-;;; and later children have already completed.
-(defn wait-any! [] (-> i64)
-  (let [s (state)
-        stp (primitive/alloc-stack i32)]
-    (if (= (.active s) 0)
-        0
-        (do
-          (set! stp 0)
-          (let [pid (libc/waitpid -1 stp 0)
-                n (.active s)
-                jobs (primitive/cast (ptr TestJob) (jobs))
-                (mut found) -1
-                (mut i) 0]
-            (loop (if (>= (load i) n)
-                      (break)
-                      (do
-                        (when (= (load (field (primitive/index jobs (load i))
-                                              pid))
-                                 pid)
-                          (store! found (load i))
-                          (break))
-                        (set! i (primitive/iadd (load i) 1)))))
-            (if (< (load found) 0)
-                (do
-                  (report! "<unknown child>" TEST-SPAWN-FAILED)
-                  (set! (.active s) 0)
-                  0)
-                (do
-                  (let [slot (primitive/index jobs (load found))]
-                    (report! (.name slot)
-                             (wait-code (primitive/cast i64
-                                                        (load stp)))))
-                  (let [(mut j) (load found)]
-                    (loop (if (>= (primitive/iadd (load j) 1) n)
-                              (break)
-                              (do
-                                (set! (primitive/index jobs (load j))
-                                      (load (primitive/index jobs
-                                                             (primitive/iadd (load j)
-                                                                             1))))
-                                (set! j (primitive/iadd (load j) 1))))))
-                  (set! (.active s) (primitive/isub n 1))
-                  0)))))))
-
-(defn enqueue! [(name String) (index i64)] (-> i64)
-  (let [s (state)]
-    (when (>= (load (field s active)) (load (field s jobs))) (wait-any!) 0)
-    (let [pid (spawn-start index)]
-      (if (= pid TEST-SPAWN-FAILED)
-          (report! name TEST-SPAWN-FAILED)
-          (let [slot
-                  (primitive/index (primitive/cast (ptr TestJob) (jobs))
-                                   (.active s))]
-            (set! (.pid slot) (primitive/cast i32 pid))
-            (set! (.name slot) name)
-            (set! (.active s) (primitive/iadd (.active s) 1)))))
+    (set! (.failed s) (+ (.failed s) 1))
+    (push! (mut (.failures s)) name)
+    (cond (> status 128) (fmt w "test {} ... FAILED (signal {})\n" name (- status 128))
+          (< status 0) (fmt w "test {} ... FAILED (could not start a test process)\n" name)
+          (= status 0) (fmt w "test {} ... FAILED (it ended the process, with status 0)\n" name)
+          :else (fmt w "test {} ... FAILED\n" name))
     0))
 
-;;; One call per test, in source order, from the synthesized `main`. In the parent that
-;;; means "spawn a process for test i"; in a child it means "run test i if it is mine".
-(defn run-one [(name String) (fp (fnptr (cc/NativeCc::C) [] i64))] (-> i64)
+(defn record-passed! [(test i64)] (-> i64)
+  (let [s (state)]
+    (set! (.passed s) (+ (.passed s) 1))
+    (say-passed! (test-named test))))
+
+;;; Whether a test is left for a worker to take.
+(defn work-left? [(last i64)] (-> bool)
+  (let [shared (.shared (state))]
+    (and (not (null-words? shared))
+         (<= (atomic/read (primitive/index shared NEXT)) last))))
+
+;;; What the process that did `work` left behind, now that it has ended with `status`.
+(defn finished! [(work Work) (status i64)] (-> i64)
+  (let [s (state)]
+    (match work
+      (Worker [slot] (worker-ended! slot status))
+      (Alone [test]
+        (if (= status process/TEST-PASSED)
+            (record-passed! test)
+            (record-failure! (test-named test) status)))
+      ; It failed in a worker, so it has failed; this run was for the report, and
+      ; its status is the better one unless it passed.
+      (Report [test first]
+        (if (= status process/TEST-PASSED)
+            (do
+              (note-order! test)
+              (record-failure! (test-named test) (if (= first 0) 1 first)))
+            (record-failure! (test-named test) status)))
+      (Recheck [test]
+        (when (= status process/TEST-PASSED) (note-order! test))))
+    0))
+
+(defn note-order! [(test i64)] (-> i64)
+  (push! (mut (.notes (state))) (test-named test))
+  0)
+
+(defn worker-ended! [(slot i64) (status i64)] (-> i64)
   (let [s (state)
-        index (.next s)]
-    (set! (.next s) (primitive/iadd index 1))
-    (if (not (selected? name))
-        0
-        (if (child?)
-            ; THE CHILD: run the one test this process exists for, then leave. A failed
-            ; assert aborts before the exit; a crash dies with its own signal. Either way
-            ; the parent reads the outcome from the exit status. `_exit` skips atexit, so
-            ; the test's temporary files are removed here first (one that aborted leaves
-            ; them to the next coil.temp sweep).
-            (if (= index (only-index))
-                (do (primitive/call-ptr fp) (temp/cleanup!) (libc/_exit 0) 0)
-                0)
-            (if (coil.args/has? "--list")
-                (let [w (stdout)] (fmt w "{}\n" name) 0)
-                (enqueue! name index))))))
+        words (slot-at (.shared s) slot)
+        running (- (word words RUNNING) 1)
+        claimed (- (word words CLAIMED) 1)
+        ran (word words RAN)]
+    (cond (>= running 0)
+            (let [test (test-at running)]
+              (if (!= (word words MINIMIZE) 0)
+                  (push! (mut (.queue s)) (Work::Report test status))
+                  (do
+                    (record-failure! (test-named test) status)
+                    ; the first test of a process was as good as alone
+                    (when (> ran 0) (push! (mut (.queue s)) (Work::Recheck test))))))
+          ; It died between two tests: what one left running, such as a thread, ended
+          ; it. The test it had taken has not run, and gets a process.
+          (!= status 0)
+            (do
+              (when (= ran 0) (give-up! "a worker ended before it ran a test"))
+              (set! (.failed s) (+ (.failed s) 1))
+              (push! (mut (.failures s)) "(a process that ended between two tests)")
+              (if (> status 128)
+                  (fmt (stdout) "a test process ended between two tests (signal {})\n" (- status 128))
+                  (fmt (stdout) "a test process ended between two tests (status {})\n" status))
+              (let [test (test-at claimed)]
+                (when (and (>= test 0) (not (.own (get (.tests s) test))))
+                  (push! (mut (.queue s)) (Work::Alone test))))))
+    0))
+
+;;; Start `work` and remember it, or report that it could not be started.
+(defn begin-work! [(work Work)] (-> i64)
+  (let [s (state)
+        pid (start! work)]
+    (if (>= pid 0)
+        (push! (mut (.active s)) (Job :pid pid :work work))
+        (match work
+          (Worker [_] (give-up! "could not start a test process"))
+          (Recheck [_] 0)
+          (Alone [test] (record-failure! (test-named test) -1))
+          (Report [test status] (record-failure! (test-named test) status))))
+    0))
+
+;;; The lowest worker number no running worker has.
+(defn free-slot [] (-> i64)
+  (let [s (state)
+        (mut slot) 0
+        (mut taken) true]
+    (while taken
+      (set! taken false)
+      (for [job (.active s)]
+        (match (.work job)
+          (Worker [n] (when (= n slot) (set! taken true)))
+          (_ 0)))
+      (when taken (set! slot (+ slot 1))))
+    slot))
+
+(defn wait-any! [] (-> i64)
+  (let [s (state)
+        (mut st) (: 0 i32)
+        pid (primitive/cast i64 (libc/waitpid -1 (mut st) 0))]
+    (when (< pid 0) (give-up! "lost track of the test processes"))
+    (for [i (range 0 (len (.active s)))]
+      (let [job (get (.active s) i)]
+        (when (= (.pid job) pid)
+          (forget-job! i)
+          (finished! (.work job) (wait-code (primitive/cast i64 st)))
+          (break))))
+    0))
+
+;;; Take job `i` out of the running ones; the last takes its place.
+(defn forget-job! [(i i64)] (-> i64)
+  (let [s (state)]
+    (match (pop! (mut (.active s)))
+      (Some [last] (when (< i (len (.active s))) (set! (mut (.active s)) i last)))
+      (None [] 0))
+    0))
+
+;;; Run every listed test. `last` is the index of the last one a worker may take.
+(defn supervise! [] (-> i64)
+  (let [s (state)
+        (mut last) -1
+        (mut sharing) 0]
+    (for [test (.tests s)]
+      (unless (.own test)
+        (set! last (.index test))
+        (set! sharing (+ sharing 1))))
+    (if-sharing (when (> sharing 0) (share-state!)) 0)
+    (for [i (range 0 (len (.tests s)))]
+      (when (or (null-words? (.shared s)) (.own (get (.tests s) i)))
+        (push! (mut (.queue s)) (Work::Alone i))))
+    (let [(mut next) 0]
+      (loop
+        (while (and (< (len (.active s)) (.jobs s))
+                    (or (< next (len (.queue s))) (work-left? last)))
+          ; the workers first: they are what the tests are waiting for
+          (if (and (work-left? last) (< (workers) sharing))
+              (let [slot (free-slot)
+                    words (slot-at (.shared s) slot)]
+                (for [w (range 0 SHARED-SLOT)] (set-word! words w 0))
+                (begin-work! (Work::Worker slot)))
+              (if (< next (len (.queue s)))
+                  (do
+                    (set! next (+ next 1))
+                    (begin-work! (get (.queue s) (- next 1))))
+                  (break))))
+        (when (= (len (.active s)) 0) (break))
+        (wait-any!)))
+    0))
+
+(defn workers [] (-> i64)
+  (let [(mut n) 0]
+    (for [job (.active (state))]
+      (match (.work job)
+        (Worker [_] (set! n (+ n 1)))
+        (_ 0)))
+    n))
+
+;;; Make the file the workers share. Without one the tests still run, each in a process
+;;; of its own, and the run says why it is slow.
+(defn share-state! [] (-> i64)
+  (let [s (state)]
+    (match (temp/path "tests")
+      (Ok [path]
+        (do
+          (set! (.state-path s) path)
+          (set! (.shared s) (map-state path (.jobs s)))))
+      (Err [_] 0))
+    (when (null-words? (.shared s))
+      (fmt (stderr) "coil test: no temporary file to share with a worker; each test runs in its own process\n"))
+    0))
 
 (defn run-end [] (-> i64)
-  ; Reaching here as a child means `--coil-test-only` named a test that does not exist:
-  ; the child would otherwise exit 0 and be recorded as a test that passed without
-  ; running. Say which index, since that is the whole content of the mistake.
-  (when (child?)
-    (let [w (stderr)]
-      (fmt w
-           "coil test: no test with index {} in this binary\n"
-           (only-index)))
-    (libc/_exit 2)
-    0)
-  (loop (if (= (.active (state)) 0) (break) (wait-any!)))
+  (when (process/shared?)
+    (temp/cleanup!)
+    (libc/_exit 0))
+  ; Reaching here means `--coil-test-only` named a test that does not exist: exiting
+  ; as if it had passed would record a test that never ran.
+  (when (process/alone?)
+    (fmt (stderr) "coil test: no test with index {} in this binary\n" (process/only-index))
+    (libc/_exit 2))
+  (let [s (state)]
+    (cond (= (.total s) 0)
+            (do (fmt (stderr) "coil test: 0 tests matched\n") 1)
+          (coil.args/has? "--list") 0
+          :else (do (supervise!) (summary!)))))
+
+;;; Print what failed and the counts; the run's exit status.
+(defn summary! [] (-> i64)
   (let [s (state)
-        w (stdout)
-        p (.passed s)
-        f (.failed s)]
-    (if (= (.total s) 0)
-        (do (fmt (stderr) "coil test: 0 tests matched\n") 1)
-        (if (coil.args/has? "--list")
-            0
-            (do
-              (fmt w
-                   "\ntest result: {}. {} passed; {} failed\n"
-                   (if (= f 0) "ok" "FAILED")
-                   p
-                   f)
-              (if (> f 0) 1 0))))))
+        w (stdout)]
+    (let [passed (+ (.passed s)
+                    (if (null-words? (.shared s)) 0 (word (.shared s) PASSED)))
+          failed (.failed s)
+          unrun (- (.total s) (+ passed failed))]
+      (when (> failed 0)
+        (fmt w "\nfailures:\n")
+        (for [name (.failures s)] (fmt w "    {}\n" name)))
+      (when (> (len (.notes s)) 0)
+        (fmt w "\nThese pass when run alone, so an earlier test in the same process affects them:\n")
+        (for [name (.notes s)] (fmt w "    {}\n" name)))
+      (when (> unrun 0)
+        (fmt w "\n{} test{} did not run\n" unrun (if (= unrun 1) "" "s")))
+      (let [ok (and (= failed 0) (<= unrun 0))]
+        (fmt w "\ntest result: {}. {} passed; {} failed\n" (if ok "ok" "FAILED") passed failed)
+        (if ok 0 1)))))
