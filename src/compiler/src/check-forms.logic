@@ -1,0 +1,777 @@
+// What check.loom decides of forms, literals, types and expressions as it
+// checks them: how a name or a literal is spelled, what a number literal's
+// digits are as a value of the type it is for, where a field lies, what a
+// call's arity and arguments say, what a vector operation's operands must be
+// to each other, which primitive a call names, whether a macro's call is
+// expanded, and how C sees a function. Each reads what it is given and
+// changes nothing; what a check records stays in check.loom.
+use rewrite.model *;
+use coil.reader as rd;
+use rewrite.diag *;
+use rewrite.load *;
+use rewrite.types *;
+use rewrite.meta as meta;
+use rewrite.hostref as hostref;
+use rewrite.conversions as conversions;
+use rewrite.diagnostics as diagnostics;
+use rewrite.codeops as codeops;
+use rewrite.reflect as reflect;
+use rewrite.symbols as symbols;
+use rewrite.traits as traits;
+use rewrite.layout as layout;
+use rewrite.naming as naming;
+use rewrite.calls as calls;
+use rewrite.primitive-table as table;
+use rewrite.lane-rules *;
+use rewrite.primitive-rules *;
+use rewrite.generics (subst_bound);
+use rewrite.calls (callee_hint, place_text, after_first);
+use rewrite.check-decls (fully_expanded);
+use rewrite.dispatch (pointee, find_impl, ensure_method_signature, bind_argument);
+use rewrite.check (Fx, Callee, Called, Place, Refused, LabelPiece, BitWord, FnptrNamed, Operands, Limbs, no_hole,
+                   literal_limbs, limb_bytes, expr_children, ensure_signature, head_local?, recording?, call_is_macro,
+                   variant_named, bracket_value?, attempt_check, given_operand, primitive_result, held_operands);
+use rewrite.check-facts (expr, unit, two, prim, cast_to, int_literal, u64_type, int_bits_of, given_type, said_at, display_name,
+                         last_text, named_shape?, lane_kind?, lane_of, lanes_count, vector_type_of, vector_type_at,
+                         vector_operand_want, wasm_type, unchecked_parameter?, anonymous_typed?, has_hole?, over_64?,
+                         hint_line, constant_value?, named_call_shape?, then_last, abstract_instance?, is_some_impl);
+
+// ---- lists of one ----
+
+fn one_name(n: Text) -> List[Text] = List[Text][n];
+
+fn one_type(t: Type) -> List[Type] = List[Type][t];
+
+// ---- names and spellings ----
+
+// The linker symbol of a function: its module and name.
+fn mangle(module: Text, name: Text) -> Text =
+  "{join { module_part(module, i) for i in 0..len(module) }}__{join { name_part(name, i) for i in 0..len(name) }}";
+
+fn module_part(module: Text, i: i64) -> Text =
+  if module[i] == '.' or module[i] == '-' { "_" } else { loom::slice_text(module, i, i + 1) };
+
+fn name_part(name: Text, i: i64) -> Text =
+  if (name[i] >= 'a' and name[i] <= 'z') or (name[i] >= 'A' and name[i] <= 'Z') or (name[i] >= '0' and name[i] <= '9') or name[i] == '_' {
+    loom::slice_text(name, i, i + 1)
+  } else { "_{name[i] as i64}_" };
+
+// (.name x) or (field x name): a field access.
+fn field_access_form?(s: Syntax) -> bool {
+  yield false when not loom::syntax_list?(s) or loom::syntax_count(s) == 0 or not loom::syntax_symbol?(loom::syntax_nth(s, 0));
+  let h = loom::syntax_name(loom::syntax_nth(s, 0));
+  h == "field" or (len(h) > 1 and h[0] == '.' and h[1] != '.')
+}
+
+// Whether NAME is a character, #\a #\newline #\u41.
+fn character_spelled?(name: Text) -> bool = len(name) >= 3 and name[0] == '#' and name[1] == '\\';
+
+// The byte a character NAME is, or -1 if it names none.
+fn character_code(name: Text) -> i64 {
+  let body = loom::slice_text(name, 2, len(name));
+  if len(body) == 1 { body[0] as i64 }
+  else if body[0] as i64 >= 128 { rd::utf8_decode(body) }
+  else { rd::char_name_code(body) }
+}
+
+// A character literal, #\a: an integer as the reader keeps it, a symbol.
+fn char_literal?(s: Syntax) -> bool = loom::syntax_symbol?(s) and character_spelled?(loom::syntax_name(s));
+
+// Whether NAME begins as a number does.
+fn number_spelled?(name: Text) -> bool {
+  let digits = if len(name) > 1 and name[0] == '-' { 1 } else { 0 };
+  len(name) > digits and name[digits] >= '0' and name[digits] <= '9'
+}
+
+// Whether S is written as a borrow, (mut place).
+relation written_borrow?(s: Syntax) -> bool otherwise false {
+  yield true when #(mut $_) = s;
+}
+
+// Whether a vector of type arguments writes a value, (const V).
+relation written_constant?(given: List[Syntax]) -> bool otherwise false {
+  yield true when item in given, #(const $_) = item;
+}
+
+// Whether E is a body of no forms, (do) or (block* :label).
+relation empty_do?(e: Expr) -> bool otherwise false {
+  yield len(items) == 0 when EDo(items) = e.kind;
+  yield true when EUnit = e.kind, #(block* $_) = e.at;
+  yield true when EUnit = e.kind, #($_) = e.at;
+}
+
+// The pieces of a labels form's PARTS: what each starts with, FORM for the
+// first, a label for each after it, and the statements up to the next label.
+fn label_pieces(parts: List[Syntax], form: Syntax) -> List[LabelPiece] {
+  let at = List[i64][i for i in 0..len(parts), loom::syntax_keyword?(parts[i])];
+  List[LabelPiece][LabelPiece { start: if k == 0 { form } else { parts[at[k - 1]] }, statements: piece_statements(parts, at, k) }
+                   for k in 0..(len(at) + 1)]
+}
+
+fn piece_statements(parts: List[Syntax], at: List[i64], k: i64) -> List[Syntax] =
+  List[Syntax][parts[i] for i in piece_from(at, k)..piece_to(parts, at, k)];
+
+fn piece_from(at: List[i64], k: i64) -> i64 = if k == 0 { 0 } else { at[k - 1] + 1 };
+
+fn piece_to(parts: List[Syntax], at: List[i64], k: i64) -> i64 = if k == len(at) { len(parts) } else { at[k] };
+
+// The symbol (linker-address SYMBOL) of the form FORM names: a string, or a
+// name as written; not empty, and holding no NUL byte, said of FORM, as the
+// reference's parser says it (parse-linker-symbol, a mistake of no place).
+fn linker_symbol(s: Syntax, form: Syntax) -> Result[Text] {
+  reject "linker-address: expects one linker symbol" at s when not loom::syntax_string?(s), not loom::syntax_symbol?(s);
+  let name = if loom::syntax_string?(s) { loom::syntax_string(s) } else { loom::syntax_name(s) };
+  reject "linker symbol must be nonempty and contain no NUL byte" at form when len(name) == 0 or find_byte(name, 0 as u8) >= 0;
+  Ok(name)
+}
+
+// The type a rule names: bool, void, never, i64, Code ...
+fn named_type(name: Text) -> Type =
+  match scalar_named(name) {
+    Some(found) => found,
+    None => fail "a typing rule names the unknown type {name}",
+  };
+
+// ---- a host reference kept in linear memory ----
+
+// A generic type's instance T, made where SITE is: refused if its arguments
+// would keep a host reference in linear memory (hostref.logic).
+fn storable_arguments(t: Type, site: Syntax) -> Result[bool] {
+  reject m at site when mentions_externref?(t), Some(m) = hostref::stored_externref(t);
+  Ok(true)
+}
+
+// T as a type written where a value is made (a cast's target, an
+// ascription): refused, with PLACE said, if it would keep a host reference
+// in linear memory.
+fn written_storage(t: Type, place: Text, site: Syntax) -> Result[bool] {
+  reject "{place}: {m}" at site when mentions_externref?(t), Some(m) = hostref::stored_externref(t);
+  Ok(true)
+}
+
+// ---- a call's arguments ----
+
+// Who CALLEE is, as a mistake names it (diagnostics.logic: callee_named).
+fn callee_who(callee: Callee) -> Text =
+  match diagnostics::callee_named(callee.called) {
+    Some(who) => who,
+    None => fail "diagnostics.logic does not name a callee",
+  };
+
+// Whether ARGS fit PARAMS: as many, or at least as many when the callee is
+// variadic.
+fn check_arity(callee: Callee, s: Syntax, params: List[Type], variadic: bool, args: List[Syntax]) -> Result[bool] {
+  let short = len(args) < len(params) or (not variadic and len(args) != len(params));
+  reject "conflicting types for parameter pack: {len(args)} arguments where {len(params)} are taken" at s
+    when short, ThroughPack(_) = callee.called;
+  let least = if variadic { "at least " } else { "" };
+  reject "{callee_who(callee)} expects {least}{len(params) + callee.before} args, got {len(args) + callee.before}{callee_hint(callee)}" at s
+    when short;
+  Ok(true)
+}
+
+// The argument S, checked as E, for a parameter of type WANT at PLACE: a
+// (mut T) parameter takes a mutable place written as one, (mut x), or a
+// pointer (conversions.logic: unwritten_mut_argument?), and anything else is
+// the argument's mistake. A call through a function pointer takes what it
+// is given, as the reference's call-ptr does.
+// The mistake is said where the argument stands: as written, or, a macro's
+// call, as what it expanded to, so the macros that made it are noted.
+fn written_mut(s: Syntax, e: Expr, want: Type, place: Place) -> Result[bool] {
+  reject "{place_text(place)} is a {type_text(want)} parameter\nhelp: pass a mutable place as (mut …)" at fully_expanded(called.c, s)
+    when ArgumentPlace(called, _) = place, conversions::unwritten_mut_argument?(said_at(e, fully_expanded(called.c, s)), want);
+  Ok(true)
+}
+
+// A pointer E given as it is for a (mut P) parameter WANT that takes it at
+// PLACE (conversions.logic: unlent_pointer?) is refused: only (mut x) lends it.
+fn lent_as_written(e: Expr, want: Type, place: Place) -> Result[bool] {
+  reject "{place_text(place)} has type {type_text(e.ty)} but expected a reference to {type_text(pointee(want))}" at e.at
+    when conversions::unlent_pointer?(e, want);
+  Ok(true)
+}
+
+// Whether E is a pointer to what CALLEE takes whole for its parameter declared
+// PARAM (conversions.logic: takes_whole?).
+relation pointer_given_whole?(callee: Callee, param: Type, e: Expr) -> bool otherwise false {
+  yield conversions::takes_whole?(callee.c, f, param) when Function(f) = callee.called, TPtr(_, _) = given_type(e);
+  yield conversions::takes_whole?(callee.c, f, param) when Method(f) = callee.called, TPtr(_, _) = given_type(e);
+}
+
+// Argument I of the call CALL of F as it is written (after a vector of type
+// arguments); the call itself when it names its arguments or has no such.
+fn written_argument(f: Func, call: Syntax, i: i64) -> Syntax {
+  yield call when loom::null?(call) or not loom::syntax_list?(call);
+  let written = loom::syntax_items_from(call, 1);
+  let args = if len(f.tparams) > 0 and len(written) > 0 and loom::syntax_vector?(written[0]) { after_first(written) } else { written };
+  if named_shape?(f, args) or i >= len(args) { call } else { args[i] }
+}
+
+// A call through a trait object with as many arguments as TM's parameters
+// (traits.logic: dyn_arity_mistake).
+fn dyn_arity(s: Syntax, tm: TraitMethod, args: List[Syntax]) -> Result[bool] {
+  reject m at s when Some(m) = traits::dyn_arity_mistake(tm.trait, tm.name, len(tm.params), len(args));
+  Ok(true)
+}
+
+// What a rule gave, where one must apply.
+fn ruled(e: Option[Expr]) -> Expr = match e { Some(x) => x, None => fail "no rule of methods.judge types an argument" };
+
+fn ruled_call(e: Option[Expr]) -> Expr = match e { Some(x) => x, None => fail "no rule of calls.judge types this call" };
+
+// Each of METHODS as a call names it, `module.Trait::method`, and one of core's `Trait::method`.
+fn qualified_calls(methods: List[TraitMethod]) -> Text =
+  join { "{call_separator(i, len(methods))}`{display_name(methods[i].trait.module)}{methods[i].trait.name}::{methods[i].name}`"
+         for i in 0..len(methods) };
+
+fn call_separator(i: i64, n: i64) -> Text = if i == 0 { "" } else if i == n - 1 { " or " } else { ", " };
+
+// Arguments to a constructor: :name value pairs, or values in field order,
+// as calls.logic says they may be written (construction_mistake), each
+// field's value in declared order.
+fn field_arguments(fx: Fx, s: Syntax, who: Text, of_struct: bool, fields: List[Field], args: List[Syntax]) -> Result[List[Syntax]] {
+  reject "{wrong.msg}" at (if wrong.at < 0 { s } else { args[wrong.at] })
+    when Some(wrong) = calls::construction_mistake(who, of_struct, fields, args);
+  Ok(calls::field_values(calls::named_construction?(of_struct, fields, args), fields, args))
+}
+
+// (Generic [Types...] fields...): the type arguments a construction writes in
+// a bracket after its head, as the reference reads one (parser.coil:
+// parse-bracket-call; resolve.coil: resolve-bracket-call!): a bracket of the
+// shape of type arguments
+// (calls.logic: type_arguments_shape?) followed by :field value pairs is
+// type arguments; followed by anything else, it is an array value when an
+// item certainly is a value, and type arguments otherwise.
+fn written_targ_forms(fx: Fx, args: List[Syntax]) -> Result[Option[List[Syntax]]] {
+  yield Ok(None) when len(args) == 0 or not loom::syntax_vector?(args[0]) or not calls::type_arguments_shape?(args[0]);
+  let items = loom::syntax_items_from(args[0], 0);
+  yield Ok(None) when not named_call_shape?(after_first(args)), try any_bracket_value?(fx, items, 0);
+  Ok(Some(items))
+}
+
+// Whether an item of ITEMS from K is certainly a value (bracket_value?).
+fn any_bracket_value?(fx: Fx, items: List[Syntax], k: i64) -> Result[bool] {
+  yield Ok(false) when k >= len(items);
+  yield Ok(true) when try bracket_value?(fx, items[k]);
+  any_bracket_value?(fx, items, k + 1)
+}
+
+// ---- operands ----
+
+// Operands not yet checked, N of them.
+fn blank_operands(n: i64, s: Syntax) -> Operands =
+  Operands { checked: List[Expr][unit(s) for k in 0..n], types: List[Type][TVoid for k in 0..n],
+             traits: List[Option[TraitDef]][None for k in 0..n], from: TVoid };
+
+// What the operation OP refuses of the operands GIVEN when it runs
+// (codeops.logic: operation_refusal).
+fn code_operation_refusal(op: Text, rule: PrimRule, given: List[Expr], s: Syntax) -> Result[Option[Refused]] =
+  match codeops::operation_refusal(op, len(rule.operands), rule.variadic, given) {
+    Some(r) => Ok(Some(Refused { msg: if r.missing { try missing_operand(op, r.operand, s) } else { r.msg }, operand: r.operand })),
+    None => Ok(None),
+  };
+
+fn missing_operand(op: Text, i: i64, s: Syntax) -> Result[Text] =
+  match codeops::missing(op, i) {
+    Some(m) => Ok(m),
+    None => fail "{op} is not given its operand {i}, and codeops.logic does not say what it says of that",
+  };
+
+// OP's call, which refuses its operand REFUSED (REFUSAL), after PRIOR, the
+// operation that reads OP's operands before REFUSED as OP does, has read
+// them: every operand evaluated, those before REFUSED held for PRIOR.
+fn refused_after(fx: Fx, s: Syntax, op: Text, rule: PrimRule, prior: Text, given: List[Expr], refused: i64, refusal: Expr, result: Type) -> Result[Expr] {
+  let prule = match table::primitive_rule(prior) {
+    Some(r) => r,
+    None => fail "codeops.logic reads {op}'s operands before {refused} with {prior}, which the primitive table does not have",
+  };
+  let ptype = try primitive_result(fx, s, prior, prule, List[Type](), List[Type](), List[Option[TraitDef]]());
+  let operands = try operands_given(fx, op, rule, given, 0, refused, List[Expr]());
+  let reads = held_operands(fx, s, operands, List[Expr][given[k] for k in refused..len(given)], prior, ptype);
+  Ok(expr(EDo(two(reads, refusal)), result, s))
+}
+
+// OUT, then GIVEN's operands from K up to N, each as OP takes it (given_operand).
+fn operands_given(fx: Fx, op: Text, rule: PrimRule, given: List[Expr], k: i64, n: i64, out: List[Expr]) -> Result[List[Expr]] {
+  yield Ok(out) when k >= n;
+  let taken = try given_operand(fx, op, rule, k, given[k]);
+  operands_given(fx, op, rule, given, k + 1, n, then_last(out, taken))
+}
+
+// ---- the primitive a call names ----
+
+// The primitive the call S names by its head, a name no local has, its
+// signature read (ensure_signature).
+relation primitive_declared(fx: Fx, s: Syntax) -> Func {
+  yield f when loom::syntax_list?(s), loom::syntax_count(s) > 0, loom::syntax_symbol?(loom::syntax_nth(s, 0)), not head_local?(fx, s),
+               Ok(Some(DFunc(f))) = lookup(fx.c, fx.m, loom::syntax_name(loom::syntax_nth(s, 0)), loom::syntax_nth(s, 0)),
+               f.kind == "primitive", Ok(_) = ensure_signature(fx.c, f);
+}
+
+// The table's rule of the primitive the call S names, if it names one.
+fn primitive_call_rule(fx: Fx, s: Syntax) -> Option[PrimRule] =
+  match primitive_declared(fx, s) { Some(f) => table::primitive_rule(f.opcode), None => None };
+
+// The primitive the call S names, by its opcode; "" when it names none.
+// The opcode is the primitive's signature, read once it is first wanted
+// (ensure_signature): a session's submission may meet a primitive no
+// code before it called.
+fn primitive_called(fx: Fx, s: Syntax) -> Text =
+  if loom::syntax_vector?(s) { "" } else { match primitive_declared(fx, s) { Some(f) => f.opcode, None => "" } };
+
+// ---- matches ----
+
+// The variant an arm of the match WHOLE names, a mistake said of the match.
+fn arm_variant(fx: Fx, def: SumDef, variant: Syntax, whole: Syntax) -> Result[Variant] =
+  match variant_named(fx, def, try symbol_name(variant), variant) {
+    Ok(v) => Ok(v),
+    Err(d) => Err(error_at(whole, d.msg)),
+  };
+
+// ---- macros and Code ----
+
+// Whether a call of F checked in FX's function is expanded: F is a macro,
+// and the call is not in what a transform after expansion gave back
+// (Compiler.settled), where it is a call of a function over code. What is
+// made since is as written, and is expanded.
+fn expands?(fx: Fx, f: Func) -> Result[bool] {
+  yield Ok(false) when fx.c.settled.has?(fx.m.name), not fx.since;
+  call_is_macro(fx.c, f)
+}
+
+// What the macro call S in a constant's value expanded to when the constant
+// was first checked. A constant is checked wherever it is read, and is the
+// value it was computed with, as the reference expands a program once: read
+// by a later submission of a JIT session, (const S (comptime (f 2))) ran f
+// again, as the session had it by then. Defined again, it is another form,
+// and computed anew.
+//
+// So is a macro call in an instance of a generic function, whose body is the
+// generic's syntax: it is checked as what the generic's own check expanded
+// it to, which is what that check recorded for checkers to ask (recording?).
+// Expanded again, the program checkers are given held the instance's
+// expansion, of which nothing is recorded: (primitive/type-of …) knew no
+// type for any of it.
+fn kept_expansion(fx: Fx, s: Syntax) -> Option[Syntax] {
+  yield None when fx.c.host_phase != 0;
+  yield None when not constant_value?(fx), recording?(fx);
+  fx.c.expansions.find(s)
+}
+
+// ARGS, each checked as a Code value; None when one is not, or fails.
+fn code_values(fx: Fx, args: List[Syntax]) -> Option[List[Expr]] = code_values_from(fx, args, 0, List[Expr]());
+
+fn code_values_from(fx: Fx, args: List[Syntax], k: i64, out: List[Expr]) -> Option[List[Expr]] {
+  yield Some(out) when k >= len(args);
+  match attempt_check(fx, args[k], Some(TCode)) {
+    Ok(checked) => match checked.ty { TCode => code_values_from(fx, args, k + 1, then_last(out, checked)), _ => None },
+    Err(_) => None,
+  }
+}
+
+// ---- traits and function pointers ----
+
+// A trait object of DEF is made only of a trait that has them: the dyn type
+// its deftrait declares (load.loom: deftrait_dyn?).
+fn has_trait_objects(def: TraitDef, s: Syntax) -> Result[bool] {
+  let has = try deftrait_dyn?(def.form);
+  let name = "{display_name(def.module)}{def.name}";
+  reject "trait '{name}' has no trait object — call (defdyn {name}) after the trait" at s when not has;
+  Ok(true)
+}
+
+fn fnptr_named(f: Func) -> FnptrNamed {
+  let named = match f.owner { Some(imp) => naming::inherent_method_symbol(imp, f.name), None => "{f.module}.{f.name}" };
+  let written = match f.owner { Some(_) => loom::slice_text(named, last_text(named, ".") + 1, len(named)), None => f.name };
+  FnptrNamed { symbol: named, written: written }
+}
+
+// (fnptr-of SHOWN) of no function: said with where it is defined.
+fn fnptr_unknown(fx: Fx, s: Syntax, shown: Text) -> Result[Func] =
+  Err(loom::diag(s, "fnptr-of unknown function '{shown}'{hint_line(import_hint(fx.c, fx.m, shown))}"));
+
+// The trait methods NAME that can take N arguments, the first a T, seen
+// from M (calls.logic: takers); of a trait a session declared again, the
+// one it is now: the last is meant.
+fn latest_takers(fx: Fx, m: Module, t: Type, name: Text, n: i64) -> List[TraitMethod] =
+  fold (found: List[TraitMethod] = List[TraitMethod]())
+    for x in calls::takers(fx.c, m, fx.f, abstract_instance?(fx.f), t, name, n)
+    next (with_taker(fx, found, x))
+    gives found;
+
+// FOUND with X among them: a trait a session declared again is the one it
+// was, the last met meant unless it is superseded.
+fn with_taker(fx: Fx, found: List[TraitMethod], x: TraitMethod) -> List[TraitMethod] {
+  yield List[TraitMethod][found..., x] when not exists { a in found, same_trait_name?(a.trait, x.trait) };
+  List[TraitMethod][if same_trait_name?(a.trait, x.trait) and not fx.c.superseded.has?(x.trait.id) { x } else { a } for a in found]
+}
+
+// Whether the trait method TM takes N arguments, the first HEAD, and its
+// trait has an impl for the Self that gives.
+fn takes_first?(fx: Fx, tm: TraitMethod, head: Expr, n: i64) -> Result[bool] {
+  let signed = try ensure_method_signature(fx.c, tm);
+  yield Ok(false) when len(tm.params) != n;
+  let bound = Map[Text, Type]();
+  yield Ok(false) when not bind_argument(tm.params[0], head.ty, bound);
+  match bound.find("Self") {
+    Some(self_type) => Ok(is_some_impl(try find_impl(fx.c, tm.trait, self_type))),
+    None => Ok(false),
+  }
+}
+
+// ---- fields ----
+
+fn default_of(field: Field) -> Syntax = match field.default { Some(d) => d, None => fail "a missing field without a default" };
+
+fn bound_type(bound: Map[Text, Type], name: Text) -> Type =
+  match bound.find(name) { Some(found) => found, None => fail "no type bound to {name}" };
+
+// Where a struct's field starts, by the field's name.
+fn field_offset(def: StructDef, targs: List[Type], name: Syntax) -> Result[i64] {
+  let field = try symbol_name(name);
+  let placed = struct_layout(def, targs);
+  first { Ok(placed.offsets[i]) for i in 0..len(def.fields), def.fields[i].name == field }
+    else Err(loom::diag(name, "{def.name} has no field {field}"))
+}
+
+fn field_index(d: StructDef, name: Syntax) -> Result[i64] {
+  let field = try symbol_name(name);
+  first { Ok(i) for i in 0..len(d.fields), d.fields[i].name == field }
+    else Err(loom::diag(name, "bit struct '{d.name}' has no field '{field}'"))
+}
+
+fn bit_word(pointer: Expr, d: StructDef, i: i64, at: Syntax) -> BitWord {
+  let backing = match layout::backing(d) { Some(b) => b, None => fail "a bit struct without a backing" };
+  let lo = match layout::bit_offset(d, i) { Some(o) => o, None => fail "a bitfield without an offset" };
+  let base = match pointer.ty { TRef(_, pointed) => expr(pointer.kind, TPtr(pointed, false), pointer.at), _ => pointer };
+  if backing > 64 {
+    BitWord { address: expr(EOffset(base, (lo / 64) * 8), TPtr(u64_type(), false), at), ty: u64_type(), shift: lo % 64 }
+  } else {
+    BitWord { address: expr(base.kind, TPtr(TInt(backing, false), false), at), ty: TInt(backing, false), shift: lo }
+  }
+}
+
+// The field's bits, shifted down; narrowing to the field's type keeps them,
+// extended as the type's sign says.
+fn bit_read(pointer: Expr, d: StructDef, i: i64, at: Syntax) -> Expr {
+  let w = bit_word(pointer, d, i, at);
+  let word = cast_to(expr(ELoad(w.address), w.ty, at), u64_type());
+  let shifted = prim("ishr", two(word, expr(EInt(w.shift), u64_type(), at)), u64_type(), at);
+  cast_to(shifted, d.fields[i].ty)
+}
+
+// An array borrowed as a slice: its address and length.
+fn array_slice(array: Expr, t: Type) -> Expr {
+  // An array of bytes given as text while code moves to String
+  // (strings.logic: byte_array_text?) is the String its slice is.
+  let shape = match t { TString => string_representation(), _ => t };
+  let elem = match shape { TSlice(x) => x, _ => fail "array_slice of a non-slice" };
+  expr(ERecord(List[FieldInit][FieldInit { part: 0, value: expr(EBytesOf(array), TPtr(elem, false), array.at) },
+                               FieldInit { part: 1, value: expr(EInt(array_count(array.ty)), i64_type(), array.at) }]),
+       t, array.at)
+}
+
+// What the use of an anonymous function FORM expects of it: a function
+// pointer whose parameters are known (anonymous_typed?); with none, the
+// mistake, said of the form by span alone (derr-at-src).
+fn anonymous_expected(form: Syntax, want: Option[Type]) -> Result[Option[Type]] {
+  let expected = match want { Some(TFn(cc, ps, r, _)) => Some(TFn(cc, ps, r, false)), _ => None };
+  yield Err(error_in(form.source, form.lo, form.hi, diagnostics::uninferred_anonymous())) when not anonymous_typed?(expected);
+  Ok(expected)
+}
+
+// ---- number literals ----
+
+// A literal the reader could not make an i64: a decimal up to 2^64 - 1, for
+// an unsigned 64-bit type, or a hex, octal or binary one up to 64 bits, whose
+// bits fill a 64-bit type of either sign. Wider than 64 bits needs 128-bit
+// integers. None when the text is no number.
+fn wide_literal(s: Syntax, text: Text, want: Option[Type]) -> Result[Option[Expr]] {
+  let negative = len(text) > 0 and text[0] == '-';
+  let sign = if negative { 1 } else { 0 };
+  let radix = literal_radix(text, sign);
+  let start = if radix == 10 { sign } else { sign + 2 };
+  yield Ok(None) when start >= len(text);
+  // The value in 32-bit limbs, low first, so going past 64 and 128 bits (or
+  // the width of a wider type it is for) is seen (check.loom: literal_limbs).
+  let big = match want { Some(TInt(b, _)) => if b > 128 { b } else { 0 }, _ => 0 };
+  let limb_count = if big > 0 { (big + 31) / 32 + 1 } else { 4 };
+  let read = literal_limbs(text, start, radix, limb_count);
+  yield Ok(None) when read.bad;
+  let lo = read.limbs[0] | (read.limbs[1] << (32 as u64));
+  let hi = read.limbs[2] | (read.limbs[3] << (32 as u64));
+  yield Ok(None) when read.digits == 0;
+  yield Ok(Some(try big_value(s, text, read.limbs, negative, radix, wanted, read.over))) when big > 0, Some(wanted) = want;
+  reject "malformed or out-of-range number literal '{text}'" at s when read.over;
+  let wants_wide = match want { Some(TInt(b, _)) => b > 64, _ => false };
+  yield Ok(Some(try wide_value(s, text, lo, hi, negative, radix, want))) when hi != (0 as u64) or wants_wide;
+  let bits = lo as i64;
+  yield Ok(Some(expr(EInt(if negative { 0 - bits } else { bits }), radix_type(want), s))) when radix != 10;
+  yield Ok(Some(expr(EInt(bits), TInt(64, false), s))) when Some(TInt(64, false)) = want, not negative;
+  match want {
+    Some(wanted) => Err(loom::diag(s, "literal {text} does not fit in {type_text(wanted)}")),
+    None => Err(loom::diag(s, "literal {text} does not fit in i64\nhelp: give it a type that holds it, e.g. (: {text} {wide_suggestion(negative, 0 as u64)})")),
+  }
+}
+
+// The radix the digits of TEXT from I are written in: 0x, 0b or 0o before
+// them, else ten.
+fn literal_radix(text: Text, i: i64) -> i64 =
+  if i + 1 < len(text) and text[i] == '0' and (text[i + 1] == 'x' or text[i + 1] == 'X') { 16 }
+  else if i + 1 < len(text) and text[i] == '0' and (text[i + 1] == 'b' or text[i + 1] == 'B') { 2 }
+  else if i + 1 < len(text) and text[i] == '0' and (text[i + 1] == 'o' or text[i + 1] == 'O') { 8 }
+  else { 10 };
+
+// The type of a hex, octal or binary literal of 64 bits: the 64-bit integer
+// the place wants, else i64.
+fn radix_type(want: Option[Type]) -> Type = match want { Some(TInt(64, sg)) => TInt(64, sg), _ => i64_type() };
+
+// The type to suggest for a literal past i64: a negative one is i128; one
+// within 64 bits, u64; wider, u128.
+fn wide_suggestion(negative: bool, hi: u64) -> Text =
+  if negative { "i128" } else if hi == (0 as u64) { "u64" } else { "u128" };
+
+// A literal past 64 bits: the 128-bit value its type, an integer wider than
+// a word, can hold. Decimal literals are the number written (a minus sign
+// negating it); hex, octal and binary ones are bits filling the type.
+fn wide_value(s: Syntax, text: Text, lo: u64, hi: u64, negative: bool, radix: i64, want: Option[Type]) -> Result[Expr] {
+  reject "literal {text} does not fit in {type_text(TInt(b, sg))}" at s when Some(TInt(b, sg)) = want, b <= 64;
+  reject "literal {text} does not fit in {type_text(other)}" at s when Some(other) = want, not int_type?(other);
+  reject "literal {text} does not fit in i64\nhelp: give it a type that holds it, e.g. (: {text} {wide_suggestion(negative, hi)})" at s
+    when not loom::some?(want);
+  let t = match want { Some(w) => w, None => fail "a wide literal for no type" };
+  let bits = int_bits_of(t);
+  let signed = match t { TInt(_, sg) => sg, _ => false };
+  // The magnitude's place: the top bit it reaches.
+  let top = if hi != (0 as u64) { 64 + significant_bits(hi) } else { significant_bits(lo) };
+  let room = if signed { bits - 1 } else { bits };
+  // -2^(bits-1) is the one negative magnitude a signed type holds at its full width.
+  let exactly_min = negative and signed and top == bits and lo == (0 as u64) and hi == ((1 as u64) << ((bits - 65) as u64));
+  reject "literal {text} does not fit in {type_text(t)}" at s
+    when radix == 10, (negative and not signed) or (top > room and not exactly_min);
+  reject "literal {text} does not fit in {type_text(t)}" at s when radix != 10, top > bits;
+  // Negated as two's complement over the two words.
+  yield Ok(expr(EWide(((0 as u64) - lo) as i64, ((0 as u64) - hi - (if lo != (0 as u64) { 1 as u64 } else { 0 as u64 })) as i64), t, s))
+    when negative;
+  Ok(expr(EWide(lo as i64, hi as i64), t, s))
+}
+
+relation int_type?(t: Type) -> bool otherwise false {
+  yield true when TInt(_, _) = t;
+}
+
+// A literal for an integer type wider than 128 bits, LIMBS its magnitude in
+// 32-bit limbs: its bytes at the type's size, the number written (a minus
+// sign negating it, as two's complement) for a decimal, the bits written for
+// hex, octal and binary (check.loom: limb_bytes).
+fn big_value(s: Syntax, text: Text, limbs: List[u64], negative: bool, radix: i64, t: Type, over: bool) -> Result[Expr] {
+  let bits = int_bits_of(t);
+  let signed = match t { TInt(_, sg) => sg, _ => false };
+  let top = fold (reached: i64 = 0) for k in 0..len(limbs), limbs[k] != (0 as u64) next (k * 32 + significant_bits(limbs[k])) gives reached;
+  reject "literal {text} does not fit in {type_text(t)}" at s when over;
+  let room = if signed { bits - 1 } else { bits };
+  // -2^(bits-1): the one magnitude a signed type holds only negated.
+  let only_top = top == bits and not exists { k in 0..len(limbs), limbs[k] != top_limb(bits, k) };
+  let exactly_min = negative and signed and only_top;
+  reject "literal {text} does not fit in {type_text(t)}" at s
+    when radix == 10, (negative and not signed) or (top > room and not exactly_min);
+  reject "literal {text} does not fit in {type_text(t)}" at s when radix != 10, top > bits;
+  // Its bytes, low first, negated over the whole size when it is.
+  Ok(expr(EBig(limb_bytes(limbs, size_of(t), negative)), t, s))
+}
+
+// Limb K of the magnitude 2^(BITS-1).
+fn top_limb(bits: i64, k: i64) -> u64 =
+  if k * 32 <= bits - 1 and bits - 1 < k * 32 + 32 { (1 as u64) << (((bits - 1) - k * 32) as u64) } else { 0 as u64 };
+
+// How many bits X needs: the place of its top set bit, plus one.
+fn significant_bits(x: u64) -> i64 = if x == (0 as u64) { 0 } else { 1 + significant_bits(x >> (1 as u64)) };
+
+relation digit_value(ch: u8) -> i64 otherwise 0 - 1 {
+  yield (ch - '0') as i64 when ch >= '0', ch <= '9';
+  yield (ch - 'a') as i64 + 10 when ch >= 'a', ch <= 'f';
+  yield (ch - 'A') as i64 + 10 when ch >= 'A', ch <= 'F';
+}
+
+// ---- inference variables ----
+
+// A type with what its variables are solved to put in, to the end.
+fn solved(t: Type) -> Type = solved_from(t, meta::meta_state().compiler.solutions, 0);
+
+fn solved_from(now: Type, solutions: Map[Text, Type], rounds: i64) -> Type {
+  yield now when not has_hole?(now) or rounds >= 32;
+  let after = subst_bound(now, solutions);
+  yield now when same_type(after, now);
+  solved_from(after, solutions, rounds + 1)
+}
+
+// The variables in T, as they are met.
+fn hole_names(t: Type) -> List[Text] =
+  match t {
+    TParam(n) => if len(n) > 0 and n[0] == '?' { List[Text][n] } else { List[Text]() },
+    _ => List[Text][h for x in type_parts(t), h in hole_names(x)],
+  };
+
+// The types T is made of, in order.
+fn type_parts(t: Type) -> List[Type] =
+  match t {
+    TPtr(x, _) => List[Type][x],
+    TRef(_, x) => List[Type][x],
+    TSlice(x) => List[Type][x],
+    TArray(x, n) => List[Type][x, n],
+    TVec(x, n) => List[Type][x, n],
+    TStruct(_, xs) => xs,
+    TSum(_, xs) => xs,
+    TFn(_, ps, r, _) => List[Type][ps..., r],
+    TPack(xs) => xs,
+    _ => List[Type](),
+  };
+
+// A value whose type is known where it stands, as a binding's value or a
+// match's subject is: the reference synthesizes it there, so a type
+// argument of a construction in it that nothing has said by then is its
+// mistake, not one later code may settle.
+fn inferred_now(e: Expr) -> Result[bool] {
+  yield Ok(true) when not has_hole?(e.ty);
+  no_hole(meta::meta_state().compiler, solved(e.ty), e.at)
+}
+
+// Where E computes with an integer wider than 64 bits: an expression of
+// such a type, or a call given one; the outermost, or the INNERMOST.
+fn wide_use(e: Expr, innermost: bool) -> Option[Syntax] {
+  let here = over_64?(e.ty) or exists { ECall(_, args) = e.kind, a in args, over_64?(a.ty) };
+  yield Some(e.at) when here, not innermost;
+  first { Some(found) for x in expr_children(e), Some(found) = wide_use(x, innermost) }
+    else (if here { Some(e.at) } else { None })
+}
+
+// ---- vector operations ----
+
+fn vector_operand_fits(k: VKind, e: Expr, values: List[Option[Expr]], targs: List[Type], op: Text, place: Syntax) -> Result[bool] {
+  reject m at place when VKindNamed(name) = k, not lane_kind?(e.ty, name), Some(m) = diagnostics::vector_type_mistake(name, e.ty);
+  reject diagnostics::vector_lane_mistake(op, name) at place when VKindNamed(name) = k, not lane_kind?(e.ty, name);
+  reject "gather/scatter indices must be integer lanes with the value vector's width" at place
+    when VIndicesOf(j) = k, Some(vt) = vector_type_at(j, values, targs),
+         not lane_kind?(e.ty, "indices") or not same_type(lanes_count(e.ty), lanes_count(vt));
+  reject "vector operands must have the same lane type and width" at place
+    when not named_or_indices?(k), Some(Some(w)) = vector_operand_want(k, values, targs), not same_type(e.ty, w);
+  Ok(true)
+}
+
+relation named_or_indices?(k: VKind) -> bool otherwise false {
+  yield true when VKindNamed(_) = k;
+  yield true when VIndicesOf(_) = k;
+}
+
+// What vectors.lanes says two types must be to each other.
+fn vector_check(ch: VCheck, values: List[Expr], targs: List[Type], op: Text, place: Syntax) -> Result[bool] {
+  let a = vector_type_of(ch.a, values, targs);
+  let b = vector_type_of(ch.b, values, targs);
+  // So is how many lanes there are, and how wide.
+  yield Ok(true) when provisional_layout?() and (open?(a) or open?(b));
+  let la = lane_of(a);
+  let lb = lane_of(b);
+  let na = vector_lanes(a);
+  let nb = vector_lanes(b);
+  let broken = (ch.name == "same-count" and na != nb)
+    or (ch.name == "same-size" and na * size_of(la) != nb * size_of(lb))
+    or (ch.name == "same-kind" and is_float(la) != is_float(lb))
+    or (ch.name == "halves" and (size_of(la) != 2 * size_of(lb) or 2 * na != nb))
+    or (ch.name == "word-lanes" and na > 64);
+  reject diagnostics::vector_check_mistake(op, ch.name) at place when broken;
+  Ok(true)
+}
+
+// ---- reflection on types ----
+
+// What OP answers for field I of struct T, as an expression.
+fn field_answer_expr(op: Text, t: Type, i: i64, at: Syntax) -> Expr {
+  let d = match t { TStruct(def, _) => def, _ => fail "reflection of a struct that is not one" };
+  let args = match t { TStruct(_, given) => given, _ => List[Type]() };
+  let f = d.fields[i];
+  match reflect::field_answer(op, f, subst(f.ty, d.tparams, args)) {
+    Some(reflect::FieldAnswer::NameAnswer(text)) => expr(EStr(text), text_type(), at),
+    Some(reflect::FieldAnswer::KindAnswer(kind)) => int_literal(kind, at),
+    None => fail "{op} answers nothing for field {f.name}",
+  }
+}
+
+// A string or integer answer as the literal syntax that writes it.
+fn lift_literal(e: Expr, at: Syntax) -> Syntax =
+  match e.kind {
+    EStr(text) => loom::make_string(text, at),
+    EInt(v) => loom::make_int(v, at),
+    _ => fail "a reflection answer that is no literal",
+  };
+
+// (field-index T "name"): the field's place among those the struct declares.
+fn reflected_field_index(t: Type, name: Syntax) -> Result[i64] {
+  reject "field-index names the field as a string" at name when not loom::syntax_string?(name);
+  yield Ok(0) when unchecked_parameter?(t);
+  let d = match t { TStruct(def, _) => def, _ => fail "reflection of a struct that is not one" };
+  let wanted = loom::syntax_string(name);
+  first { Ok(i) for i in 0..len(d.fields), d.fields[i].name == wanted }
+    else Err(loom::diag(name, "field-index: {type_text(t)} has no field {wanted}"))
+}
+
+// ---- C symbols ----
+
+fn c_symbol_of(f: Func, kind: Text, symbol: Text, at: Syntax, signature_end: Syntax, named_at: Syntax) -> symbols::CSymbol {
+  let sig = "[{join { type_text(p.ty) by " " for p in f.params }}{variadic_text(f)}] -> {type_text(f.result)}";
+  let abi = "{join { "{abi_key(p.ty)}," for p in f.params }}{if f.variadic { "..." } else { "" }}->{abi_key(f.result)}";
+  let by_value = exists { p in f.params, aggregate_passed?(p.ty) };
+  let slice = slice_passed?(f.result) or exists { p in f.params, slice_passed?(p.ty) };
+  let wasm = "{wasm_type(f.result)} ({join { wasm_type(p.ty) by ", " for p in f.params }})";
+  symbols::CSymbol { symbol: symbol, kind: kind, who: "{f.module}.{f.name}", signature: sig,
+                     abi: abi, at: at, signature_end: signature_end, named_at: named_at, by_value: by_value,
+                     slice: slice, wasm: wasm }
+}
+
+fn variadic_text(f: Func) -> Text = if not f.variadic { "" } else if len(f.params) > 0 { " ..." } else { "..." };
+
+relation aggregate_passed?(t: Type) -> bool otherwise false {
+  yield true when TStruct(_, _) = t;
+  yield true when TSum(_, _) = t;
+  yield true when TArray(_, _) = t;
+}
+
+relation slice_passed?(t: Type) -> bool otherwise false {
+  yield true when TSlice(_) = t;
+  yield true when TString = t;
+}
+
+// How C passes a value of type T: an integer by its width, a float by its
+// width, any pointer or function pointer alike, a reference and an
+// aggregate as themselves (the reference's extern-abi-class-eq: pointers and
+// function pointers agree whatever they point to; a (mut T) or (ref T)
+// agrees only with the same reference).
+relation abi_key(t: Type) -> Text otherwise type_text(t) {
+  // Natively each call is built against its own prototype: integers of
+  // any width pass alike.
+  yield "int" when TInt(_, _) = t;
+  yield "int" when TBool = t;
+  yield "float{bits}" when TFloat(bits) = t;
+  yield "ptr" when TPtr(_, _) = t;
+  yield "ptr" when TFn(_, _, _, _) = t;
+  // Nothing comes back from either.
+  yield "void" when TNever = t;
+  yield "void" when TVoid = t;
+}
+
+// The end of an extern's signature as written: the type in its (-> T),
+// after its parameters, or the parameters when it says none.
+fn extern_result_at(f: Func) -> Syntax {
+  let items = loom::syntax_items_from(f.form, 1);
+  first { result_after(items, i) for i in 0..len(items), loom::syntax_vector?(items[i]) } else f.form
+}
+
+relation result_after(items: List[Syntax], i: i64) -> Syntax otherwise items[i] {
+  yield r when i + 1 < len(items), #(-> $r) = items[i + 1];
+}
+
+// ---- mistakes kept ----
+
+// Whether D is among MISTAKES already (check.coil: recover-diag!).
+relation said_before?(mistakes: List[Diag], d: Diag) -> bool otherwise false {
+  yield true when m in mistakes, m.source == d.source, m.lo == d.lo, m.hi == d.hi, m.msg == d.msg;
+}
