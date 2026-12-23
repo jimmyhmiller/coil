@@ -49,17 +49,25 @@ defaults](PROJECTS.md#build-keys) and [toolchain builds](BOOTSTRAP.md).
 
 ### Native optimization levels
 
-- `-O0` and `-O1`: straight from CIR, one function at a time, in one walk: each
+- `-O0`: straight from CIR, one function at a time, in one walk: each
   instruction by the first rule that matches it, registers chosen as the code is
-  written, values read in more than one region given registers of their own.
+  written, values read in more than one region given registers of their own, and
+  the scalar locals used most kept in a register for the whole function.
+- `-O1`: the whole module at once, as a graph, by the backend's light plan
+  (frame objects made values, stores forwarded, the graph simplified; no loop,
+  range or vector passes), for about the compile time of `-O0` and most of the
+  optimizer's gain in run time. With DWARF, `-O1` is compiled as `-O0` is, so
+  that every local is still where a debugger can find it.
 - `-O2` and `-O3` (the same): the whole module at once, as a graph, with
-  inlining, copy forwarding across functions, and the optimizer.
-- With DWARF (the debug profile, or `-g`): functions are compiled one at a time
-  and frame objects stay in memory. Below `-O2` every local a debugger follows
-  has a location (a register or a frame slot, as it changes); from `-O2`, a
-  value that lives only in registers has none. A call in tail position is
-  still a tail call at every level, so a debugger does not show its caller's
-  frame.
+  inlining, copy forwarding across functions, and the whole optimizer.
+- `native.logic` says which: `native_compile`, `native_light?` and `native_level`.
+- With DWARF (the debug profile, or `-g`): functions are compiled one at a time.
+  Below `-O2` every local a debugger follows has a location, in a register or a
+  frame slot, as it changes, and the `frame` section (`.debug_frame`) says how
+  to find each caller and the registers it saved, so a local kept in a register
+  is found in every caller's frame too. From `-O2`, a value that lives only in
+  registers has none. A call in tail position is still a tail call at every
+  level, so a debugger does not show its caller's frame.
 
 ## Files
 

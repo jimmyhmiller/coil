@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from collections import Counter
 from pathlib import Path
 
@@ -50,6 +51,12 @@ def as_it_is(live: Path, to: Path) -> tuple[Path, str]:
         for part in ("src", "tests", "game"):
             if (live / part).is_dir():
                 shutil.copytree(live / part, to / part, ignore=shutil.ignore_patterns("__pycache__", "build"))
+        # what live itself imports, each package beside it that its manifest names
+        manifest = tomllib.loads((live / "Coil.toml").read_text())
+        for name, given in manifest.get("dependencies", {}).items():
+            package = live / given["path"]
+            for root in tomllib.loads((package / "Coil.toml").read_text())["package"].get("source-roots", ["src"]):
+                shutil.copytree(package / root, to / "dependencies" / name / root, ignore=shutil.ignore_patterns("build"))
         if commit(live) == of:
             return to, of
 
