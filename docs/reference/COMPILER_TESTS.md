@@ -6,11 +6,12 @@ checks. Once you're confident in the change and expect most checks to pass,
 push and let [CI](#ci) run its jobs. Neither suite is required locally before
 a push or merge.
 
-Both suites run their steps serially. Time and memory warnings do not fail a step.
+FAST runs several steps at a time (`--jobs`, by default the machine's cores up to
+six), COMPREHENSIVE one. Time and memory warnings do not fail a step.
 
 | Tier | Command | When | Target |
 |---|---|---|---|
-| FAST | `python3 scripts/dev.py test fast --compiler <coil>` | in CI or for a local end-to-end check | 5 minutes serial |
+| FAST | `python3 scripts/dev.py test fast --compiler <coil>` | in CI or for a local end-to-end check | 5 minutes |
 | quick | `python3 scripts/dev.py test fast --compiler <coil> --quick` | while iterating | 60 s |
 | COMPREHENSIVE | `python3 scripts/dev.py test comprehensive` | when broader coverage is needed | about 25 min, plus the x64 host |
 
@@ -39,6 +40,7 @@ Options after the tier go to its harness:
 | `--list` | print the steps |
 | `--only NAME` | run the step NAME, or every step under `NAME/` (repeatable) |
 | `--verbose` | print each step's output, not only a failing step's |
+| `--jobs N` | FAST only: steps to run at a time; `1` for timings to compare |
 | `--no-x64` | COMPREHENSIVE only: leave out the x86-64 Linux host |
 
 ## How a step is judged
@@ -46,7 +48,7 @@ Options after the tier go to its harness:
 `scripts/tests/harness.py` runs each step as a process group and prints one line:
 
 ```text
-ok   #12 diag/compile                  4.1s  peak 0.41GB  cum   88.3s
+ok   #12 diag/compile                  4.1s  peak 0.41GB  at   88.3s
 ```
 
 A step fails when:
@@ -62,9 +64,12 @@ to a pass/fail gate. `peak` is the step's largest process, from polling and from
 the reaped children's `ru_maxrss`; a step whose largest process passes the tier's
 memory line (1.5 GB in FAST, 6 GB in COMPREHENSIVE, 16 GB for the steps that
 compile the whole compiler) gets a warning. At the end the tier reports its ten
-slowest steps, its ten largest, and its serial total, with a warning when the
-total passes the tier's target. Those are the numbers to read when a step needs
+slowest steps, its ten largest, their total and the wall time, with a warning when
+the wall time passes the tier's target. Those are the numbers to read when a step needs
 splitting, trimming or moving to the other tier.
+
+Steps that run at once share only what they read: a step writes in a directory of
+its own under `$COIL_TEST_SCRATCH`, never in the checkout.
 
 Every step gets `$COIL`, the compiler under test, with `coil` first on `PATH`
 as a symlink to it (a nested `coil`, or a coil.jit session, resolves the same

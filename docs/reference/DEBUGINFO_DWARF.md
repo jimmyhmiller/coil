@@ -7,7 +7,7 @@ optimized build, and `-g0` (or `--no-debug`) turns it off.
 
 | Backend | How a variable is found |
 |---|---|
-| native (`--backend native`, a debug build's default) | parameters and mutable variables: a shadow slot; immutable `let`s: location lists, below `-O2` |
+| native (`--backend native`, a debug build's default) | parameters and mutable variables: a shadow slot, or below `-O2` the register the backend keeps one in; immutable `let`s: location lists, below `-O2` |
 | LLVM (`--backend llvm`) | `llvm.dbg.declare` on its storage |
 
 A debug build keeps every function's debug frame, so a parameter stays visible
@@ -62,6 +62,13 @@ location the debugger can read without slowing the program:
   a debugger follows is always computed (never folded into what reads it) and
   kept until the end of its region. From `-O2`, a value only in registers has no
   location.
+- **A variable kept in a register for the whole function**: below `-O2` the
+  backend gives the scalar locals used most a register of their own, and says
+  so (`object-place` in its `direct/walk.pass`); such a variable is described as
+  that register. The `frame` section (`.debug_frame`, from the backend's
+  `native/cfi.pass`) says how each function builds its frame and where it saves
+  the registers it uses, so a debugger finds the variable in every caller's
+  frame too, as the caller had it.
 - **Constants** are described as their value.
 Compile time: debug info is encoded on its own thread.
 

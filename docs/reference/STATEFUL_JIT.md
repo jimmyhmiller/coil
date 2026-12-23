@@ -584,7 +584,8 @@ count is read by  ()
 A dependency is `(KIND NAME WHERE…)`: KIND is `function`, `struct`, `sum`,
 `variant`, `const`, `trait`, `macro` or `primitive`, and a field is
 `(field STRUCT FIELD WHERE…)`. A `primitive` is one the definition's code calls,
-named `coil.primitive.NAME` however the call spells it. A `function` is also code
+named `coil.primitive.NAME` however the call spells it. A `variant` is named by its
+sum, `MODULE.SUM::VARIANT`. A `function` is also code
 that runs without a call the definition writes: each impl method a conversion to
 `(dyn Trait)` puts in the trait object's table, each one a generic it calls may
 reach through its bounds at the types it calls it with, and the `Drop` method of
