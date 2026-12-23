@@ -9,6 +9,9 @@ a push or merge.
 FAST runs several steps at a time (`--jobs`, by default the machine's cores up to
 six), COMPREHENSIVE one. Time and memory warnings do not fail a step.
 
+The first Ctrl-C, or `work stop`, ends the running steps with everything they
+started, starts no more, and exits with 130.
+
 | Tier | Command | When | Target |
 |---|---|---|---|
 | FAST | `python3 scripts/dev.py test fast --compiler <coil>` | in CI or for a local end-to-end check | 5 minutes |

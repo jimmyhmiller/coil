@@ -92,6 +92,8 @@ def steps(quick: bool) -> list[Step]:
         # WebAssembly programs run under node.
         Step("wasm", [PY, f"{FAST}/wasm.py"], long=True),
         Step("wasm/quick", [PY, f"{FAST}/wasm.py", "--quick"], quick=True),
+        # The first Ctrl-C ends a tier and all it started.
+        Step("harness/interrupt", [PY, "scripts/tests/interrupt-test.py"]),
         # Generated units, the namespace index and reader providers stay bounded.
         Step("memory/generated-units", [PY, "scripts/tests/generated-unit-memory.py", "--units", "16", "--no-baseline"]),
         Step("memory/project-scan", [PY, "scripts/tests/project-scan-memory.py"]),
