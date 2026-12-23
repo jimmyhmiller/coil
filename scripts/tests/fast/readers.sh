@@ -23,6 +23,7 @@
 #     unsafe { }, and what would outlive its region;
 #   * each form of Logic, another of its languages, means what it says;
 #   * a lowering whose rules give a typed value gives it, rule by rule;
+#   * an analysis walks a body from its end, its ways meeting, its loops learned;
 #   * a precompiled reader's artifact is reused, invalidated and checked
 #     (scripts/tests/provider-artifacts.py).
 #
@@ -854,6 +855,19 @@ if out=$(cd $R/lowering && "$COIL" build -o "$WORK/lowering-typed" --quiet 2>&1)
     || bad "lowering: a typed lowering's rules give their values" "exit $rc: $out"
 else
   bad "lowering: a typed lowering builds" "$out"
+fi
+
+# ---- an analysis walked from a body's end -----------------------------------------
+# tests/readers/flow/lasts.dataflow: which calls may be the last thing done. The ways of
+# a branch meet, the least for every way and the greatest for some; a loop whose
+# beginning is learned to come to nothing is walked again; a break leaves the scopes
+# inside it, and gives its value as the loop's; steps aside change nothing after them.
+if out=$(cd $R/flow && "$COIL" build -o "$WORK/flow-lasts" --quiet 2>&1); then
+  out=$("$WORK/flow-lasts" 2>&1); rc=$?
+  [ "$rc|$out" = "0|c;|a?;|g;|drop x;7;unwound;|p;q;" ] && ok "flow: an analysis walks from the end, its ways meeting and its loops learned" \
+    || bad "flow: an analysis walks from the end" "exit $rc: $out"
+else
+  bad "flow: an analysis builds" "$out"
 fi
 
 # ---- a precompiled reader ---------------------------------------------------------
