@@ -22,6 +22,9 @@
 #      uses, and the debug information still says where the rest is.
 #   8. link a program with a shared library the native backend compiled: the
 #      functions it inlined and left out are not symbols the library lacks.
+#   9. --gc-sections keeps what is reached only from where a function's own code
+#      does not show it: a constructor (.init_array), a pointer in data, and
+#      dlsym, in a shared library and in an executable linked -rdynamic.
 #
 # Usage: scripts/compiler/oracle/x64/gate-elf.sh <coil-binary>
 set -uo pipefail
@@ -170,6 +173,55 @@ for how in "-O0 --no-debug" "-O1 --no-debug" "-O2 --no-debug" "-O2 -g"; do
   "$WORK/shared"; rc=$?
   [ "$rc" = 42 ] && echo "  ok   — $how: a program links with the shared library and runs" \
                  || { echo "  FAIL — $how: the program exited $rc, want 42"; fail=$((fail+1)); }
+done
+
+# ---- 9. what is reached from elsewhere is kept ----
+cat > "$WORK/reached.coil" <<'EOF'
+(module reached)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(defn started [] (-> (ptr i64)) (primitive/alloc-static i64 0))
+(defn start [] (-> void) (do (set! (started) 20) (do)))
+(defn only-in-data [(x i64)] (-> i64) (+ x 20))
+(defn table [] (-> (ptr (fnptr (cc/NativeCc::C) [i64] i64)))
+  (primitive/alloc-static (fnptr (cc/NativeCc::C) [i64] i64) (fnptr-of only-in-data)))
+(defn total [] (-> i64) (call-ptr (load (table)) (load (started))))
+(defn by-name [(x i64)] (-> i64) (+ x 2))
+(export-c [start :as "reached_start"] [total :as "reached_total"] [by-name :as "reached_by_name"])
+EOF
+cat > "$WORK/reached_init.c" <<'EOF'
+void reached_start(void);
+__attribute__((constructor)) static void run_first(void) { reached_start(); }
+EOF
+cat > "$WORK/reached_main.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+int main(int argc, char **argv) {
+  void *from = argc > 1 ? dlopen(argv[1], RTLD_NOW) : RTLD_DEFAULT;
+  if (argc > 1 && !from) return 1;
+  long (*total)(void) = (long (*)(void))dlsym(from, "reached_total");
+  long (*by_name)(long) = (long (*)(long))dlsym(from, "reached_by_name");
+  if (!total || !by_name) return 2;
+  return by_name(total());
+}
+EOF
+for how in "-O0 -g" "-O0 --no-debug" "-O1 --no-debug" "-O2 -g" "-O2 --no-debug"; do
+  rm -f "$WORK/reached.o" "$WORK/reached" "$WORK/reached.so" "$WORK/reached_shared.o" "$WORK/loads"
+  # shellcheck disable=SC2086
+  if ! made=$("$BIN" emit-obj "$WORK/reached.coil" --backend native $how -o "$WORK/reached.o" 2>&1); then
+    echo "  FAIL — $how: reached.coil does not compile:"; echo "$made" | head -4; fail=$((fail+1)); continue
+  fi
+  cc "$WORK/reached_main.c" "$WORK/reached_init.c" "$WORK/reached.o" -rdynamic -Wl,--gc-sections -ldl -o "$WORK/reached" 2>&1 | head -3
+  "$WORK/reached"; rc=$?
+  [ "$rc" = 42 ] && echo "  ok   — $how: an executable keeps what a constructor, a pointer in data and dlsym reach" \
+                 || { echo "  FAIL — $how: an executable lost what only a constructor, data or dlsym reaches (exit $rc, want 42)"; fail=$((fail+1)); }
+  cc -c -fPIC "$WORK/reached_init.c" -o "$WORK/reached_init.o"
+  # shellcheck disable=SC2086
+  "$BIN" build "$WORK/reached.coil" --shared --backend native $how --link-flag "$WORK/reached_init.o" --link-flag -Wl,--gc-sections \
+    -o "$WORK/reached.so" >/dev/null 2>&1
+  cc "$WORK/reached_main.c" -ldl -o "$WORK/loads" && "$WORK/loads" "$WORK/reached.so"; rc=$?
+  [ "$rc" = 42 ] && echo "  ok   — $how: a shared library keeps its exports and what they, a constructor and data reach" \
+                 || { echo "  FAIL — $how: a shared library lost what is reached from outside it (exit $rc, want 42)"; fail=$((fail+1)); }
 done
 
 echo
