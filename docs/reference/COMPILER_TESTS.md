@@ -7,7 +7,7 @@ cd tests && coil test --suite language --filter closures
 ```
 
 Everything takes about 13 seconds, or 40 the first time after a change to the compiler
-or to what `coil.jit` is built from, which `docs` then builds. A failing run prints what its failing tests said.
+or to what `coil.jit` is built from, which `docs` then builds. The wasm64 run needs Node 24. A failing run prints what its failing tests said.
 
 ## What is tested, and where
 
@@ -16,8 +16,8 @@ place:
 
 | Suite | The question | How |
 |---|---|---|
-| `language` | Does a program mean what the language says? | One test of dense assertions for each idea. Every way of compiling must give the same answers, so it runs on the native backend, on LLVM, each unoptimized and optimized, and on wasm32 and wasm64 |
-| `library` | Does the standard library do what it says? | Mostly properties: a collection against a simple model of it, a format there and back |
+| `language` | Does a program mean what the language says? | One test of dense assertions for each idea. Every way of compiling must give the same answers, so it runs on the native backend, on LLVM, each unoptimized and optimized, on wasm32 and wasm64, and under AddressSanitizer |
+| `library` | Does the standard library do what it says? | Mostly properties: a collection against a simple model of it, a format there and back; and each encoding at the sizes where it changes shape |
 | `compiler/refused` | Is a wrong program refused, for the right reason, at the right place? | Annotated programs, below |
 | `compiler` (the rest) | Do the commands, projects, C interop, the REPL and `coil test` work? | The compiler under test, run as a person runs it |
 | `docs` | Is what the documentation shows true? | A test for each example in `docs/reference`, compared with the output it shows, and one for each file of `src/examples` |
@@ -60,5 +60,9 @@ file is found from its text, `(line-of source "(panic")`, never written as a num
 
 **C interop.** `tests/compiler/project/app` calls C and is called by it, passing a struct
 of each shape the C ABIs treat differently, on both backends.
+
+**Something in the library.** Say what is true of every input, as a property, and add the
+values at the edges by hand: a random `i64` is almost never 65,535. To learn whether a
+test would notice, break the code it covers (turn a `<` into `<=`) and run it.
 
 **A way of compiling.** A row of `TEST_RUNS` in `scripts/dev.py`.
