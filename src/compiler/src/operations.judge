@@ -1,0 +1,504 @@
+// Typing the machine's operations: a call of coil.primitive's NAME.
+//
+// The primitive table (primitives.prims) says what each operation takes and
+// gives; these rules say how a call of one is typed. A call written in a
+// shape no operation has is refused before its operands are looked at, as
+// the reference's parser refuses it. Then the operation's strategy chooses:
+// a few are typed by a rule of their own; the rest by the table, their type
+// arguments first, then their operands as their kinds say, then what they
+// give.
+//
+// ARGS are the call's operands as the call spreads them, which a rule of the
+// table reads; a rule of its own reads the form as written.
+use rewrite.model *;
+use rewrite.types *;
+use rewrite.check *;
+use rewrite.load *;
+use rewrite.dispatch (pointee);
+use rewrite.reflect as reflect;
+use rewrite.conversions as conversions;
+use rewrite.conversions (constant_shaped?);
+use rewrite.diagnostics as diagnostics;
+use rewrite.machine as machine;
+use rewrite.vectors as vectors;
+use rewrite.primitive-table as table;
+use rewrite.primitive-rules *;
+use rewrite.llvmir as llvmir;
+use rewrite.llvmir-rules as llvmir_rules;
+use rewrite.strings as strings;
+use rewrite.ownership as ownership;
+use rewrite.joins as joins;
+use rewrite.operands as operands;
+use rewrite.big-ir as big_rules;
+use rewrite.host (starts_with?);
+
+judgment primitive(op: Text, args: List[Syntax]) -> Expr;
+
+// Machine code is a function's whole body (machine_body reads it there).
+rule primitive $whole : T ~> EUnreachable {
+  when op == "machine-code";
+  reject "machine-code must be the entire body of a defn" at form;
+}
+
+// A form of a fixed shape written in another is read wrong.
+rule primitive $whole : T ~> EUnreachable {
+  Some(shape) = diagnostics::primitive_shape(op);
+  Some(n) = diagnostics::primitive_shape_parts(op);
+  when len(args) != n;
+  reject shape at form;
+}
+
+rule primitive $whole : T ~> EUnreachable {
+  Some(m) = diagnostics::read_mistake(op, args);
+  reject m.message at if m.part >= 0 { args[m.part] } else { form };
+}
+
+// The thread pointer, of a target whose thread pointer is read (machine.logic).
+rule primitive $whole : T ~> EUnreachable {
+  when op == "thread-pointer";
+  Some(m) = machine::thread_pointer_mistake(fx.c.target_arch, fx.c.target_os);
+  reject m at form;
+}
+
+// A vector operation: typed by its rule in vectors.lanes.
+rule primitive $whole : {e.ty} = e {
+  when starts_with?(op, "vector-");
+  Some(r) = vectors::vector_rule(loom::slice_text(op, 7, len(op)));
+  let e = try check_vector(fx, form, op, r, args);
+}
+
+rule primitive $whole : T = whole {
+  Some(r) = table::primitive_rule(op);
+  whole : T by operation(op, r, args);
+}
+
+otherwise primitive $whole reject "the primitive {op} is not implemented";
+
+// An operation of the table, by its strategy.
+judgment operation(op: Text, r: PrimRule, args: List[Syntax]) -> Expr;
+
+// Arithmetic of literals is computed as the type its literals settle on by
+// themselves, and converted to the integer its place wants when every value
+// it can have fits, else refused as a literal that does not fit, said of it
+// (joins.logic: arithmetic_literal?, literal_values).
+rule operation $whole : {w} = if kept { alone } else { cast_to(alone, w) } {
+  Some(w) = want;
+  when joins::arithmetic_literal?(fx, form);
+  let alone = try check_primitive(fx, form, op, args, None);
+  let kept = same_type(alone.ty, w) or not loom::some?(joins::same_number_kind?(alone.ty, w));
+  each $value in fitted_values(alone, w, kept) {
+    let fits = try check_int(fx, form, value, want);
+  }
+}
+
+rule operation $whole : {e.ty} = e {
+  when r.strategy == "fnptr";
+  let e = try check_fnptr_of(fx, form, args, want);
+}
+
+rule operation $whole : {e.ty} = e {
+  when r.strategy == "field";
+  let e = try check_field_pointer(fx, form, args);
+}
+
+rule operation $whole : {e.ty} = e {
+  when r.strategy == "host" or r.strategy == "host-into";
+  let e = try check_code_operation(fx, form, op, r, args);
+}
+
+// (llvm-ir Result [args...] "body"): LLVM's instructions, given the values.
+// The body is read and verified as LLVM reads and verifies it (llvmir.loom):
+// what it would say of one it rejects is said here, when the code is made
+// (compile-time code is made to run); and what making it refuses
+// (llvmir.logic: inline_refusal), inline assembly where LLVM does not
+// assemble it among them, as the native backend, which compile-time code
+// runs on too, has no assembler.
+rule operation $whole : {t} ~> EInlineIr(body, value) {
+  when r.strategy == "llvmir";
+  require len(args) == 3 and loom::syntax_vector?(args[1]) and loom::syntax_string?(args[2])
+    else "expected (llvm-ir Result [args...] \"body\")" at form;
+  let t = try resolve_in(fx, args[0]);
+  each $value in loom::syntax_items_from(args[1], 0) {
+    value : _;
+    let types: Type = value.ty;
+    let held: Text = llvmir_rules::llvm_type(value.ty);
+  }
+  let body = loom::syntax_string(args[2]);
+  let made = fx.c.generates_code or fx.c.compile_time > 0;
+  let verified = if made { llvmir::mistake(fx.c, body, llvmir_rules::llvm_type(t), held, loom::syntax_id(form)) } else { None };
+  forbid Some(m) = verified else m.message at if m.located { form } else { loom::null_syntax() };
+  forbid Some(m) = llvmir_rules::inline_refusal(body, t, types, fx.c.backend == "llvm" and fx.c.compile_time == 0, made)
+    else m at form;
+}
+
+rule operation $whole : T ~> EUnreachable {
+  when r.strategy == "callptr" and len(args) == 0;
+  reject "call-ptr calls a function pointer: (call-ptr f args...)" at form;
+}
+
+// (call-ptr f args...): the function F points at, called with the rest.
+rule operation $whole : {e.ty} = e {
+  when r.strategy == "callptr";
+  let callee = try check(fx, args[0], None);
+  require function_pointer?(callee.ty)
+    else "call-ptr expects a function pointer, got {type_text(seen_type(fx.f.params, callee))}" at form;
+  TFn(_, params, result, variadic) = callee.ty;
+  let e = try called_through(fx, form, pointer_callee(fx), callee, params, variadic, after_first(args), result);
+}
+
+// ---- operations typed by a rule of their own -------------------------------
+
+// The binding macros' checked projections, (primitive/pattern-... ...). Each
+// elaborates to a function of coil.binding.runtime, which checks a sequence's
+// length when it runs; a fixed array's length is checked here.
+
+// (pattern-prefix seq n): the sequence has at least n elements.
+rule operation ($head $seq $n) : i64
+= try runtime_call(fx, "require-{sequence_family(t)}", sequence_targs(t), two(read_through(seq), int_literal(k, n)), form) {
+  when op == "pattern-prefix";
+  seq : _;
+  let t = value_type(seq.ty);
+  require sequence?(t) else "sequence pattern expects Code, a slice, or a fixed array" at form;
+  let k = try pattern_index(n);
+  forbid TArray(_, TParam(name)) = t
+    else "sequence pattern requires an array of literal length, not length '{name}'" at form;
+  forbid TArray(_, TConst(CInt(count))) = t if k > count
+    else "sequence pattern requires more elements than the array contains" at form;
+}
+
+// (pattern-nth seq i): element i, borrowed; of Code, the child itself.
+rule operation ($head $seq $i) : {result.ty} = result {
+  when op == "pattern-nth";
+  seq : _;
+  let t = value_type(seq.ty);
+  require sequence?(t) else "sequence pattern expects Code, a slice, or a fixed array" at form;
+  let k = try pattern_index(i);
+  forbid TArray(_, TParam(name)) = t
+    else "sequence pattern requires an array of literal length, not length '{name}'" at form;
+  forbid TArray(_, TConst(CInt(count))) = t if k >= count
+    else "sequence pattern requires more elements than the array contains" at form;
+  forbid TArray(elem, _) = t if affine?(fx.c, elem)
+    else "sequence pattern cannot move an owning element; borrow or clone it explicitly" at form;
+  forbid TSlice(elem) = t if affine?(fx.c, elem)
+    else "sequence pattern cannot move an owning element; borrow or clone it explicitly" at form;
+  let call = try runtime_call(fx, "{sequence_family(t)}-nth", sequence_targs(t), two(read_through(seq), int_literal(k, i)), form);
+  let result = element_ref(call);
+}
+
+// (pattern-rest seq n): the elements from n on.
+rule operation ($head $seq $n) : {result.ty} = result {
+  when op == "pattern-rest";
+  seq : _;
+  let t = value_type(seq.ty);
+  require sequence?(t) else "sequence pattern expects Code, a slice, or a fixed array" at form;
+  let k = try pattern_index(n);
+  forbid TArray(_, TParam(name)) = t
+    else "sequence pattern requires an array of literal length, not length '{name}'" at form;
+  forbid TArray(_, TConst(CInt(count))) = t if k > count
+    else "sequence pattern requires more elements than the array contains" at form;
+  let result = try runtime_call(fx, "{sequence_family(t)}-rest", sequence_targs(t), two(read_through(seq), int_literal(k, n)), form);
+}
+
+// (pattern-view Type value): the value is of the type the constructor
+// pattern names.
+rule operation ($head $type $value) : i64
+= try runtime_call(fx, "check-struct", one_type(actual), one(value), form) {
+  when op == "pattern-view";
+  value : _;
+  let actual = value_type(value.ty);
+  let written = try pattern_type(fx, type, form);
+  // A constant written for the type names none.
+  forbid Some(m) = reflect::constant_mistake(written) else "{m}" at form;
+  require names_type(written, actual)
+    else "constructor pattern requires {type_text(written)}, got {type_text(actual)}" at form;
+}
+
+// (pattern-fail): where a lowered match's coverage proves no value arrives:
+// the runtime's abort, which gives none.
+rule operation ($head) : {call.ty} = call {
+  when op == "pattern-fail";
+  let call = try runtime_call(fx, "match-fail", List[Type](), List[Expr](), form);
+}
+
+// (pattern-default body) is the body of a lowered match's catch-all, which
+// the match itself reads (check.loom: settled_arms); anywhere else it is
+// written wrong.
+rule operation ($head $parts...) : T ~> EUnreachable {
+  when op == "pattern-default";
+  require false else "pattern-default is only the body of a lowered match's catch-all arm" at form;
+}
+
+// (pattern-project field 0): the field's value, which must not own anything.
+rule operation ($head $projection 0) : {value_type(projection.ty)} = projection {
+  when op == "pattern-project";
+  projection : _;
+  require not affine?(fx.c, value_type(projection.ty))
+    else "constructor pattern cannot move an owning field; borrow or clone it explicitly" at form;
+}
+
+// (pattern-project field 1): a field the pattern ignores, checked only.
+rule operation ($head $projection 1) : i64
+= try runtime_call(fx, "check-struct", one_type(value_type(projection.ty)), one(projection), form) {
+  when op == "pattern-project";
+  projection : _;
+}
+
+// (offsetof Type field): where the field starts in a value of the struct.
+rule operation ($head $type $field) : i64 = int_literal(offset, form) {
+  when op == "offsetof";
+  let t = try resolve_in(fx, type);
+  require struct_type?(t) else "offsetof needs a struct type, got {type_text(t)}" at form;
+  TStruct(def, targs) = t;
+  let offset = try field_offset(def, targs, field);
+}
+
+// (linker-address SYMBOL): the address the linker gives SYMBOL, a string or
+// a name, as a (ptr u8).
+rule operation ($head $symbol) : {TPtr(TInt(8, false), false)} = linker_address(name, symbol, form) {
+  when op == "linker-address";
+  let name = try linker_symbol(symbol, form);
+}
+
+rule operation ($head $parts...) : i64 = int_literal(0, form) {
+  when op == "linker-address";
+  require false else "linker-address: expects one linker symbol" at form;
+}
+
+// ---- reflection: answered while compiling (reflect.logic) ----
+// A type that has no answer is said as the reference's monomorphizer says
+// it, of the function it is in (diagnostics.logic: stage 4); a generic
+// body's type parameter is each instance's type.
+
+// (field-count T): how many fields the struct declares.
+rule operation ($head $type) : i64 = reflected_field_count(t, form) {
+  when op == "field-count";
+  let t = try resolve_in(fx, type);
+  forbid Some(m) = reflect::constant_mistake(t) else "type reflection: {m}" at form;
+  require struct_type?(t) or unchecked_parameter?(t) else "in function '{function_name(fx.c, fx.f)}': field-count: {type_text(t)} is not a struct" at form;
+}
+
+// (variant-count T): how many variants the sum has.
+rule operation ($head $type) : i64 = reflected_variant_count(t, form) {
+  when op == "variant-count";
+  let t = try resolve_in(fx, type);
+  forbid Some(m) = reflect::constant_mistake(t) else "type reflection: {m}" at form;
+  require sum_type?(t) or unchecked_parameter?(t) else "in function '{function_name(fx.c, fx.f)}': variant-count: {type_text(t)} is not a sum" at form;
+}
+
+// (struct? T), (sum? T), (int? T), (float? T), (ptr? T), (array? T).
+rule operation ($head $type) : bool = expr(EBool(reflection_holds(op, t)), TBool, form) {
+  when reflection_predicate?(op);
+  let t = try resolve_in(fx, type);
+  forbid Some(m) = reflect::constant_mistake(t) else "type reflection: {m}" at form;
+}
+
+// (field-name T i), (field-type-kind T i), (field-type-name T i): field i's
+// answer; an index known only at run time selects among the fields'.
+rule operation ($head $type $index) : {answer.ty} = answer {
+  when op == "field-name" or op == "field-type-kind" or op == "field-type-name";
+  let t = try resolve_in(fx, type);
+  forbid Some(m) = reflect::constant_mistake(t) else "field reflection: {m}" at form;
+  require struct_type?(t) or unchecked_parameter?(t) else "in function '{function_name(fx.c, fx.f)}': {op}: {type_text(t)} is not a struct" at form;
+  let answer = try reflect_field(fx, op, t, index, form);
+}
+
+// (field-index T "name"): where the struct declares the field.
+rule operation ($head $type $name) : i64 = int_literal(try reflected_field_index(t, name), form) {
+  when op == "field-index";
+  let t = try resolve_in(fx, type);
+  forbid Some(m) = reflect::constant_mistake(t) else "field-index: {m}" at form;
+  require struct_type?(t) or unchecked_parameter?(t) else "in function '{function_name(fx.c, fx.f)}': field-index: {type_text(t)} is not a struct" at form;
+}
+
+// (bit-get p field): the bits of a field of the (layout/Bits) struct p
+// points at, as the field's type.
+rule operation ($head $pointer $field) : {d.fields[i].ty} = bit_read(pointer, d, i, form) {
+  when op == "bit-get";
+  pointer : _;
+  TStruct(d, _) = value_type(pointer.ty);
+  require d.layout == "Bits" else "bit-get needs a pointer to a (coil.layout.Bits) struct" at form;
+  let i = try field_index(d, field);
+}
+
+// (bit-set! p field v): those bits set to v, which it gives back.
+rule operation ($head $pointer $field $value) : {d.fields[i].ty} = bit_write(fx, pointer, d, i, value, form) {
+  when op == "bit-set!";
+  pointer : _;
+  TStruct(d, _) = value_type(pointer.ty);
+  require d.layout == "Bits" else "bit-set! needs a pointer to a (coil.layout.Bits) struct" at form;
+  let i = try field_index(d, field);
+  value : {d.fields[i].ty};
+}
+
+// (code-known-value value): the value, which is what a constant may hold.
+rule operation ($head $value) : {value.ty} = value {
+  when op == "code-known-value";
+  value : _;
+  require constant_shaped?(value.ty)
+    else "comptime: the value of a `let` it copies is {type_text(value.ty)}, which a constant cannot hold" at form;
+  forbid Some(running) = runs_code_at(value, true)
+    else "a local `comptime` reads must be known while the program compiles, and this part of its value runs code; write the value as (comptime …)" at running;
+}
+
+// (code-without-locals names... value): the value, where reading one of the
+// names is an error unless the value binds it itself.
+rule operation ($head $parts...) : {checked.ty} = checked {
+  when op == "code-without-locals" and len(parts) >= 1;
+  let checked = try check_without(fx, parts, want);
+}
+
+// (code-lift value): syntax that rebuilds the value, keeping its type.
+rule operation ($head $value) : Code = try lift_value(fx, value, form) {
+  when op == "code-lift";
+  value : _;
+}
+
+// (code-specialized-value PARAMS... (quote (comptime E)) E): comptime in a
+// generic body, computed again by each instance with its arguments in place
+// of the generic parameters E reads.
+rule operation ($head $parts...) : {checked.ty} = checked {
+  when op == "code-specialized-value" and len(parts) >= 3;
+  let checked = try check_specialized(fx, parts, want, form);
+}
+
+rule operation $whole : T ~> EUnreachable {
+  when r.strategy == "judged";
+  reject "{op}: this use does not fit it" at form;
+}
+
+// ---- operations typed by the table -----------------------------------------
+
+// Its type arguments, then what it is written with past them.
+rule operation $whole : T = whole {
+  let w = try written_operation(fx, op, r, args, form);
+  whole : T by table(op, r, w);
+}
+
+judgment table(op: Text, r: PrimRule, w: Spelled) -> Expr;
+
+// (alloc-static (array T N) :elements [(index value) ...]): only the named
+// elements are stored; the rest are zero.
+rule table $whole : {TPtr(w.targs[0], false)} ~> storage_expr(r.strategy, w.targs[0], Some(init), w.symbol) {
+  when storage?(r) and len(w.operands) == 2 and loom::syntax_keyword_is?(w.operands[0], "elements");
+  let elements = try sparse_elements(fx, w.targs[0], w.operands[1], form);
+  let init = try laid_out_initializer(fx, elements, op);
+}
+
+// (load x) of a local that holds no pointer but is a place, as the
+// reference passes a struct, sum or array: its value itself, which an owner
+// moves out of it; of a struct or variant built in place, that value.
+rule table $whole : {l.ty} ~> ELocal(l) {
+  when r.strategy == "load" and len(w.operands) == 1 and loom::syntax_symbol?(w.operands[0]);
+  Some(l) = find_local(fx, w.operands[0]);
+  when not l.mutable and not is_pointer(l.ty) and is_pointer(seen_type(fx.f.params, expr(ELocal(l), l.ty, form)));
+}
+
+rule table $whole : {e.ty} = e {
+  when r.strategy == "load" and len(w.operands) == 1 and constructor_form?(fx, w.operands[0]);
+  let e = try check(fx, w.operands[0], None);
+}
+
+// Its operands, each as its kind says (table_operands).
+rule table $whole : T = whole {
+  let o = try table_operands(fx, op, r, w, want, form);
+  whole : T by made(op, r, w, o);
+}
+
+judgment made(op: Text, r: PrimRule, w: Spelled, o: Operands) -> Expr;
+
+// A String's bytes, or bytes as a String: the same bits (strings.logic: crossing?).
+rule made $whole : {w.targs[0]} = crossed(value, w.targs[0], form) {
+  when cast_of_one?(r, w, o);
+  let value = read_value(o.checked[0]);
+  when strings::crossing?(value.ty, w.targs[0]);
+  note_crossing(fx, form, value.ty, w.targs[0]);
+}
+
+rule made $whole : T ~> EUnreachable {
+  when cast_of_one?(r, w, o) and not conversions::castable?(o.from, w.targs[0]);
+  reject "cast only converts among int, float, and ptr, or a borrow to a ptr (got {type_text(o.from)} to {type_text(w.targs[0])})" at form;
+}
+
+// What it gives, once its operands are known. A body that asks the layout
+// of a type only compile-time code holds is compile-time code. An integer
+// wider than 128 bits is computed by LLVM: not where the native backend
+// compiles (as compile-time code is).
+rule made $whole : T = whole {
+  let result = try primitive_result(fx, form, op, r, o.types, w.targs, o.traits);
+  note_phase_types(fx, w.targs);
+  require not (computes?(r.strategy) and (fx.c.backend != "llvm" or fx.c.compile_time > 0) and over_128?(result, o.checked))
+    else big_rules::native_mistake() at form;
+  forbid Some(m) = zeroed_mistake(fx, r, w.targs) else m at form;
+  let operands = stored_as_pointee(op, o.checked);
+  whole : T by gives(op, r, w, operands, o.traits, result);
+}
+
+// What the operation is, once typed: what is known while checking is
+// folded, and the rest is the operation as the table names it.
+judgment gives(op: Text, r: PrimRule, w: Spelled, checked: List[Expr], traits: List[Option[TraitDef]], result: Type) -> Expr;
+
+rule gives $whole : i64 ~> EInt(size_of(w.targs[0])) {
+  when r.strategy == "sizeof";
+}
+
+rule gives $whole : i64 ~> EInt(align_of(w.targs[0])) {
+  when r.strategy == "alignof";
+}
+
+rule gives $whole : bool ~> EBool(loom::some?(ownership::needs_drop(fx.c, w.targs[0]))) {
+  when r.strategy == "drops";
+}
+
+rule gives $whole : {result} ~> storage_expr(r.strategy, w.targs[0], init, w.symbol) {
+  when storage?(r);
+  require len(checked) <= 1 else "{op} takes one initializer" at form;
+  let init = if len(checked) == 1 { Some(try laid_out_initializer(fx, checked[0], op)) } else { None };
+}
+
+rule gives $whole : {result} ~> EStack(w.targs[0]) {
+  when r.strategy == "stack";
+}
+
+// What a pointer points at is a place: read in place when it is lent.
+rule gives $whole : {result} ~> ELoad(checked[0]) {
+  when r.strategy == "load";
+}
+
+// (store! x v) of a (mut x) that owns something is (set! x v): what x held
+// is dropped, as the reference drops it. Through a pointer nothing is:
+// nothing says that what is there is a value.
+rule gives $whole : {result} = if is_void(result) { set } else { gives_zero(set) } {
+  when r.strategy == "store";
+  EAddr(l) = checked[0].kind;
+  when loom::syntax_symbol?(w.operands[0]) and affine?(fx.c, l.ty);
+  let set = expr(ESet(l, checked[1]), TVoid, form);
+}
+
+// (index p i): a reference to a pointer (a (mut p) holding a (ptr T))
+// indexes the pointer it holds; a pointer to an array steps within the
+// array. What is a T in a generic's body is no pointer there, whatever it
+// is in an instance; what is a bare type parameter there is of one type
+// with its step in every instance, an array too (conversions.logic:
+// steps_whole?).
+rule gives $whole : {stepped.ty} = stepped {
+  when r.strategy == "index";
+  let base = try indexed_base(fx, checked[0], form);
+  forbid Some(m) = if is_pointer(base.ty) { None } else { operands::call_mistake(op, "place", "", base.ty) } else m at form;
+  require is_pointer(base.ty) else "index of {type_text(base.ty)}, which its operand's kind admits" at form;
+  let target = pointee(base.ty);
+  let parameter = try reaches_parameter?(fx, "step", target, form);
+  let stepped = match target {
+    TArray(elem, _) => expr(EIndex(base, checked[1], if conversions::steps_whole?(base.ty, parameter) { target } else { elem }),
+                           if parameter { base.ty } else { conversions::indexed_element(base, elem) }, form),
+    _ => expr(EIndex(base, checked[1], target), base.ty, form),
+  };
+}
+
+rule gives $whole : {e.ty} = e {
+  when r.strategy == "dyn";
+  Some(def) = traits[0];
+  let e = try make_dyn(fx, def, checked[1], form);
+}
+
+// The operation as the table names it: (fadd a b) is iadd's.
+rule gives $whole : {result} ~> EPrim(r.name, checked) {}
