@@ -619,6 +619,8 @@ TEST_RUNS = {
     "language": ("--suite", "language", "--backend", "native"),
     "language-O2": ("--suite", "language", "--backend", "native", "-O2"),
     "language-asan": ("--suite", "language", "--sanitize", "address"),
+    "language-interpreted": ("--suite", "language", "--backend", "native"),
+    "language-safety": ("--suite", "language", "--use", "coil.safety"),
     "language-llvm": ("--suite", "language", "--backend", "llvm", "-O0"),
     "language-llvm-O2": ("--suite", "language", "--backend", "llvm", "-O2"),
     "language-wasm32": ("--suite", "language", "--target", "wasm32"),
@@ -646,8 +648,10 @@ def test(args: argparse.Namespace) -> None:
 
     def run(name: str) -> bool:
         started = time.monotonic()
+        # The metaprograms of one run are interpreted, not compiled.
+        env = dict(os.environ, COIL_META_INTERP="1") if name.endswith("-interpreted") else None
         result = subprocess.run([compiler, "test", *TEST_RUNS[name], "--jobs", "2" if len(names) > 1 else str(2 * at_once)],
-                                cwd=ROOT / "tests", text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                                cwd=ROOT / "tests", env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         ok = result.returncode == 0
         summary = next((line for line in result.stdout.splitlines() if line.startswith("test result:")), "")
         said = "" if ok else "".join(line + "\n" for line in result.stdout.splitlines() if not line.endswith(" ... ok"))
