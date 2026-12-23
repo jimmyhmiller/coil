@@ -2547,7 +2547,7 @@ true
 | Integer arithmetic, any width | `iadd isub imul idiv irem`, unsigned `udiv urem`, `iand ior ixor ishl ishr` |
 | Comparison | `icmp-eq`… (integers only); `fcmp-eq`… for floats |
 | Bits | `clz ctz popcount bswap rotl rotr mulhi` |
-| Overflow | `iadd-overflow? isub-overflow? imul-overflow?`; `coil.integer` has `overflowing-add` and friends |
+| Overflow | `iadd-overflow? isub-overflow? imul-overflow?`; `iadd-wrapping isub-wrapping imul-wrapping`, which `--sanitize=undefined` lets wrap; `coil.integer` has `overflowing-add` and friends |
 | Places | `load`, `store!`, `field`, `index` (pointer arithmetic) |
 | Uninitialized storage | `alloc-stack` (frame lifetime), `alloc-stack-bytes`, `alloc-static` (a global cell, with an optional initializer, `:as "symbol"`, or sparse `:elements`) |
 | Storage for each thread | `alloc-thread-local` (a cell for each thread, with an optional constant initializer or sparse `:elements`; see below) |
