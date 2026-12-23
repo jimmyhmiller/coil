@@ -706,5 +706,21 @@ run "$NS/app" "$COIL" build -o "$W/nostdlib-app"
 if [ "$RC" = 0 ]; then "$W/nostdlib-app"; RC=$?; OUT="ran"; fi
 expect 7 "" "a stdlib = false prelude with its own coil.binding builds a program that names (cc/NativeCc::C)"
 
+echo "== readers: each package's own"
+PR="$W/own-readers"
+mkdir -p "$PR/app/src" "$PR/lib/src"
+cp "$ROOT/tests/projects/deps/tools/src/kv.coil" "$PR/lib/src/kv.coil"
+replace "$PR/lib/src/kv.coil" "(module pftools.kv)" "(module lib.kv)"
+cp "$PR/lib/src/kv.coil" "$PR/app/src/kv.coil"
+replace "$PR/app/src/kv.coil" "(module lib.kv)" "(module app.kv)"
+replace "$PR/app/src/kv.coil" "(* value 10)" "(* value 100)"
+printf '[package]\nname = "lib"\n[readers]\n".kv" = "lib.kv/reader"\n[modules]\n"lib.settings" = "src/settings.kv"\n' > "$PR/lib/Coil.toml"
+printf '[package]\nname = "app"\nentry = "src/main.coil"\n[dependencies]\nlib = { path = "../lib" }\n[readers]\n".kv" = "app.kv/reader"\n[modules]\n"app.settings" = "src/settings.kv"\n' > "$PR/app/Coil.toml"
+printf 'width=12\n' > "$PR/lib/src/settings.kv"
+printf 'width=12\n' > "$PR/app/src/settings.kv"
+printf '(module app)\n(import "lib.settings" :as theirs)\n(import "app.settings" :as ours)\n(defn main [] (-> i64) (println "{} {}" theirs/width ours/width) 0)\n' > "$PR/app/src/main.coil"
+run "$PR/app" "$COIL" run
+expect 0 "12 102" "a dependency's files are read with its own reader of their suffix, the program's with the program's"
+
 [ "$FAIL" = 0 ] && echo "projects: PASS" || echo "projects: FAIL"
 exit "$FAIL"
