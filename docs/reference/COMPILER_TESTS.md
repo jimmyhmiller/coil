@@ -228,6 +228,10 @@ Reading or writing an inactive lane would trap. Without `--all-levels`
 this runs the O2 subset that CI runs. Machine code, OS process
 control and native threads have separate host tests.
 
+For a real DOM and streaming compilation check, run
+`node web/browsertest.mjs --compiler build/bin/coil --with-llvm`. The
+[browser tests](../../web/README.md) include an LLVM-free invocation.
+
 To compare generated programs, run the full arithmetic, calling convention,
 memory, recursion, regex and JSON benchmarks from the repository root.
 
