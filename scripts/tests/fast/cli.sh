@@ -1475,6 +1475,26 @@ EOF
         sh -c 'cd "$1" && "$2" run main.coil' _ "$T/new-for" "$COIL" ;;
     *) bad "the for lint leaves constants and later names alone, and keeps a bound's type" "$(cat "$T/new-for/main.coil")" ;;
   esac
+  # Linting keeps the program's top-level macro calls until the checkers of the
+  # program as written have run. One that makes an import gives a struct's field
+  # its type, and an impl of the struct waits for it.
+  mkdir -p "$T/made-import"
+  printf '[package]\nname = "mi"\nentry = "main.coil"\nsource-roots = ["."]\n' > "$T/made-import/Coil.toml"
+  printf '(module mi.state)\n(defstruct State [(n i64)])\n' > "$T/made-import/state.coil"
+  printf '%s' '(module mi.target)
+(defn machine-import [(name Code) (as Code) (alias Code)] (-> Code)
+  `(import ~name :as ~alias))
+' > "$T/made-import/target.coil"
+  printf '%s' '(module mi.main)
+(import "mi.target" :as target)
+(target/machine-import "mi.state" :as st)
+(defstruct Holder [(state (ptr st/State)) (k i64)])
+(impl Copy Holder
+  (copy-witness [(self (ref Holder))] (-> void) 0))
+(defn k-of [(h (ref Holder))] (-> i64) (.k h))
+(defn main [] (-> i64) 0)
+' > "$T/made-import/main.coil"
+  expect_rc 0 "linting a program whose imports a macro makes finds them" sh -c 'cd "$1" && "$2" lint' _ "$T/made-import" "$COIL"
   # A checker registered by the form the compiler knew by name, returning Code,
   # importing coil.lint by its old name: the metaprograms lint makes it a lint
   # registered by coil.lint's macro, taking nothing and returning void.
