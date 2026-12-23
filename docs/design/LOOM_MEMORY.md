@@ -184,6 +184,14 @@ the front end cannot name any of it: that is a type error, not a dangling pointe
 A program of generated modules, WebAssembly, `build-unit`, `--emit-state`, `check` and a
 session keep their compiler, as before.
 
+**A region is one thread's**, and what it makes there it makes without a lock. Threads
+it starts may grow a list it made, so it says so first: `loom::regions_share!()`, of every
+region it is in, and `loom::regions_unshare!` of what that gave once they have ended
+(`host.loom`: `spread`). Only in between are those regions locked. A thread that makes
+something in another's region that was not shared is told so under `LOOM_REGION_DEBUG`.
+What was made last in a region grows and shrinks where it is, and eight of the chunks
+regions gave back keep their pages (`region.coil`: `WARM-CHUNKS`).
+
 **What `unsafe` is left for**: LLVM's C interface, the host's C functions, memory that
 compile-time code asks for, loaded code and its slots, handles a host holds
 (`jit-api.loom`), and the CIR a unit is lowered into.
