@@ -69,7 +69,7 @@ GROUPS: dict[str, list[str]] = {
     # Run with the project below as the working directory.
     "project": ["repl_import_var", "project_context", "project_free", "defalias_imports"],
     # Run in a project whose reader shares statics with the program.
-    "reader-project": ["reader_statics"],
+    "reader-project": ["reader_statics", "session_outlived"],
     # Run in a directory whose Coil.toml has an unknown key.
     "broken-project": ["project_manifest_error"],
     # Run with the scratch directory as the namespace root, for its source providers.
@@ -165,7 +165,7 @@ def make_reader_project(work: Path) -> Path:
     project = work / "reader-project"
     (project / "src").mkdir(parents=True)
     (project / "Coil.toml").write_text(
-        '[package]\nname = "tallies"\nsource-roots = ["src"]\n\n[readers]\n".tal" = "tallies.read/reader"\n')
+        '[package]\nname = "tallies"\nsource-roots = ["src"]\n\n[readers]\n".tal" = "tallies.read/reader"\n".late" = "tallies.late-read/reader"\n')
     (project / "src/shared.coil").write_text(
         '(module tallies.shared)\n(import "coil.primitive" :as primitive)\n(import "coil.cc" :as cc)\n'
         '(export tally mine ask said? say-how begins-at)\n'
@@ -242,6 +242,44 @@ def make_reader_project(work: Path) -> Path:
 ''')
     for name in ("a", "b", "c"):
         (project / f"src/{name}.tal").write_text("")
+    # What outlives the session that ran it (tests/jit/session_outlived.coil): a thread,
+    # started by a reader or by a function a constant calls, that adds to the static the
+    # program has, until told to stop; and a function that runs as the process ends, which
+    # ends it with 9 unless the static is still 77.
+    (project / "src/late.coil").write_text('''(module tallies.late)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator box!])
+(import "coil.cc" :as cc)
+(import "coil.thread" :use [Thread])
+(import "tallies.shared" :as shared)
+(extern usleep :cc (cc/NativeCc::C) [u32] (-> i32))
+(extern atexit :cc (cc/NativeCc::C) [(fnptr (cc/NativeCc::C) [] void)] (-> i32))
+(extern _exit :cc (cc/NativeCc::C) [i32] (-> void))
+
+(defn at-end :cc (cc/NativeCc::C) [] (-> void) (if (= (load (shared/tally)) 77) (do) (_exit 9)))
+(defn end-later [] (-> i64) (atexit (primitive/fnptr-of at-end)) 7)
+(defn add :cc (cc/NativeCc::C) [(nothing (ptr i8))] (-> (ptr i8))
+  (do (while (>= (load (shared/tally)) 0)
+        (store! (shared/tally) (+ (load (shared/tally)) 1))
+        (usleep 1000)
+        0))
+  nothing)
+(defn start [] (-> i64)
+  (Thread::spawn (box! (malloc-allocator) Thread (zeroed Thread)) (primitive/fnptr-of add) (primitive/cast (ptr i8) 0))
+  7)
+''')
+    (project / "src/late-read.coil").write_text('''(module tallies.late-read)
+(import "coil.primitive" :as primitive)
+(import "coil.readers" :as readers)
+(import "tallies.late" :as late)
+(defstruct Late [])
+(impl readers/Reader Late
+  (read [(self Late) (input readers/Input)] (-> readers/Read)
+    (let [name (primitive/datum->syntax (.context input) "total") n (late/start)]
+      (readers/read-all input `(do (defn ~name [] (-> i64) ~n))))))
+(const reader (Late))
+''')
+    (project / "src/d.late").write_text("")
     return project
 
 
