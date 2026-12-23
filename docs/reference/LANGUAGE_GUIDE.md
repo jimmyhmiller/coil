@@ -2435,6 +2435,13 @@ and collection written bare, and `coil.lint.metaprograms` the `checker` and
   its type, `(fnptr (cc/NativeCc::PreserveNone) [i64] i64)`; C calls one only through
   `export-c`, and neither `main` nor a function with `...` can be one.
 - Structs and floats cross the C ABI by value in both directions.
+  A C struct of bitfields is a `(layout/Layout::Bits)` struct, also as a field of a
+  packed one. Bitfields written directly in a packed C struct are not a struct of
+  their own: declare the bytes they fill as an `(array u8 N)`, and C finds them where
+  it looks. On x86-64 Linux, gcc and clang pass some packed structs of at most 16
+  bytes differently, those holding a struct off its alignment whose own data is all
+  aligned, or is bitfields; Coil does as gcc there, so a C library built with clang
+  gets them wrong from Coil, as it does from gcc. On macOS Coil does as clang.
 - `(cast (ptr T) (mut x))` gives C a raw pointer to a local.
 - A Coil function passed to C as a callback is `(fnptr-of f)`, or its address,
   `(cast (ptr i8) (fnptr-of f))`. If the callback takes a struct by value and C is

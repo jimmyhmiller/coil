@@ -3,7 +3,7 @@
 fuzzer of the C ABI, in which the C compiler is what says where everything goes.
 
 Makes random signatures over random structs: nested, holding arrays, bitfields and vectors,
-packed, over-aligned, empty, of every size from 1 byte to past what travels in registers.
+packed (with bitfields, or a struct of them, out of place), over-aligned, empty, of every size from 1 byte to past what travels in registers.
 Each signature is a C function Coil calls, by its name or through a pointer, and a Coil
 function C calls, by its export-c symbol or by its address, taken each way there is, and
 each gives a checksum of every field it was given, or a value made from it. Each is also the unnamed arguments of a
@@ -50,7 +50,8 @@ VECTORS = {"v2u64": ("u64", 2), "v4u32": ("u32", 4), "v4f32": ("f32", 4), "v2f64
 TYPES = {**INTS, **WIDE, **FLOATS, "bool": "_Bool", **{v: v for v in VECTORS}}
 # A struct: its fields' types, what it is aligned to if it says, and "packed" or "bits" if it is
 # laid out so. A field's type is one of the above, S<number> for an earlier struct, T*N for an
-# array, or in a struct of bitfields T:N for N bits of a T.
+# array, or in a struct of bitfields T:N for N bits of a T. A packed struct may end in bitfields
+# of its own, which Coil has as an array of bytes.
 SHAPES: list[tuple[list[str], int, str]] = [(fields, align, "") for fields, align in [
     (["u64", "u64"], 0), (["u64", "u64"], 16), (["u64"], 16), (["f64"], 16), (["f64", "f64"], 0), (["f64", "f64"], 16),
     (["u64", "f64"], 0), (["f64", "u64"], 0), (["u64", "f64"], 16), (["f64", "u64"], 16), (["f32", "f32", "f32"], 0),
@@ -67,7 +68,18 @@ NATIVE_SHAPES: list[tuple[list[str], int, str]] = [
     (["u8*3"], 0, ""), (["i8*5"], 0, ""), (["u8*7"], 0, ""), (["i16*3"], 0, ""), (["bool", "i8"], 0, ""), (["i128"], 0, ""), (["u128", "u8"], 0, ""),
     (["u8", "u32"], 0, "packed"), (["u8", "u8"], 0, "packed"), (["u8", "f64"], 0, "packed"), (["u32", "u64"], 0, "packed"), (["f32", "u8*3"], 0, "packed"),
     (["u16:5", "u16:6", "u16:5"], 0, "bits"), (["u64:40", "u64:20"], 0, "bits"), ([], 0, ""), (["f32*3"], 0, ""), (["f64*2"], 0, ""),
+    # Bitfields in a packed struct: of the struct's own, and in a struct it holds.
+    (["u8", "u32:3", "u32:13", "u32:16"], 0, "packed"), (["u32", "u64:40", "u64:20"], 0, "packed"),
 ]
+# A struct of bitfields that a packed one holds, and what is before it there.
+HELD_BITS: list[tuple[list[str], str]] = [
+    (["u32:3", "u32:13", "u32:16"], "u8"), (["u32:3", "u32:13", "u32:15"], "u8"), (["u32:3", "u32:13", "u32:16"], "u32"), (["u16:16"], "u8"),
+    (["u64:32", "u64:32"], "u32"), (["u64:40", "u64:24"], "u32"), (["u8:5", "u8:3"], "u8"),
+]
+
+
+# How many of these clang passes in another place than gcc.
+HELD_DIFFER = 3
 
 
 def shape(t: str) -> tuple[list[str], int, str]:
@@ -90,8 +102,8 @@ def parts(t: str) -> list[tuple[str, str, str]]:
     if held := array(t):
         return [(held[0], f"{{}}[{k}]", f"(get {{}} {k})") for k in range(held[1])]
     if struct(t):
-        fields, _, layout = shape(t)
-        return [(f, f"{{}}.m{k}", f"({t}-m{k} {{}})" if layout == "bits" else f"(.m{k} {{}})") for k, f in enumerate(fields)]
+        fields = shape(t)[0]
+        return [(f, f"{{}}.m{k}", f"({t}-m{k} {{}})" if ":" in f else f"(.m{k} {{}})") for k, f in enumerate(fields)]
     if t in VECTORS:
         return [(VECTORS[t][0], f"{{}}[{k}]", f"(p/vector-extract {{}} {k})") for k in range(VECTORS[t][1])]
     return []
@@ -104,6 +116,12 @@ def aggregate(t: str) -> bool:
 def scalars(t: str) -> list[str]:
     """The scalars a value holds, in order."""
     return [s for p, _, _ in parts(t) for s in scalars(p)] if aggregate(t) else [t]
+
+
+def own_bits(t: str) -> list[int]:
+    """The widths of the bitfields a packed struct ends in."""
+    fields, _, layout = shape(t)
+    return [bits_of(f) for f in fields if ":" in f] if layout == "packed" else []
 
 
 def places(t: str, c: str, coil: str) -> list[tuple[str, str, str]]:
@@ -123,7 +141,7 @@ def layout(t: str) -> tuple[int, int]:
         if kind == "bits":
             return layout(fields[0].split(":")[0])
         at, most = 0, asked or 1
-        for size, align in map(layout, fields):
+        for size, align in [*map(layout, (f for f in fields if ":" not in f)), (-(-sum(own_bits(t)) // 8), 1)]:
             align = 1 if kind == "packed" else align
             at = -(-at // align) * align + size
             most = max(most, align)
@@ -131,6 +149,44 @@ def layout(t: str) -> tuple[int, int]:
     if t in VECTORS:
         return (VECTORS[t][1] * int(VECTORS[t][0][1:]) // 8,) * 2
     return (1, 1) if t == "bool" else (int(t[1:]) // 8,) * 2
+
+
+def held(t: str, base: int = 0) -> list[tuple[str, int]]:
+    """Each value T at BASE holds, at any depth, and the byte it is at: T first."""
+    out = [(t, base)]
+    if of := array(t):
+        for k in range(of[1]):
+            out += held(of[0], base + k * layout(of[0])[0])
+    elif struct(t) and shape(t)[2] != "bits":
+        at = base
+        for f in shape(t)[0]:
+            if ":" not in f:
+                size, align = layout(f)
+                at = at if shape(t)[2] == "packed" else -(-at // align) * align
+                out += held(f, at)
+                at += size
+    return out
+
+
+def compilers_differ(t: str) -> bool:
+    """Whether gcc and clang pass T in different places on x86-64: a struct of at most 16 bytes
+    that holds one off its alignment, which clang puts in memory for that alone, and gcc if
+    an integer in it is off its own. To gcc a bitfield of 16, 32 or 64 bits at a multiple of
+    its width in its struct is one."""
+    if not struct(t) or not 0 < layout(t)[0] <= 16:
+        return False
+    clang = gcc = False
+    for f, at in held(t):
+        off = at % layout(f)[1] != 0
+        clang |= off
+        if struct(f) and shape(f)[2] == "bits":
+            start = 0
+            for width in map(bits_of, shape(f)[0]):
+                gcc |= width in (16, 32, 64) and start % width == 0 and (at * 8 + start) % width != 0
+                start += width
+        elif not struct(f):
+            gcc |= off
+    return clang != gcc
 
 
 def random_shape(rng: random.Random, wide: bool) -> tuple[list[str], int, str]:
@@ -155,6 +211,13 @@ def random_shape(rng: random.Random, wide: bool) -> tuple[list[str], int, str]:
             t = f"{t}*{rng.choice([1, 2, 3, 3, 4, 5, 7])}"
         if sum(layout(f)[0] for f in [*fields, t]) <= most:
             fields.append(t)
+    if kind == "packed" and rng.random() < 0.3:
+        left = rng.choice([8, 16, 32, 64])
+        base = f"u{left}"
+        while left > 0 and rng.random() < 0.8:
+            width = rng.randint(1, left)
+            fields.append(f"{base}:{width}")
+            left -= width
     align = rng.choice([2, 8, 16, 16, 32, 64]) if kind == "aligned" else 0
     return fields or [rng.choice(small)], align, "packed" if kind == "packed" else ""
 
@@ -194,7 +257,20 @@ def declarations(wide: bool) -> tuple[str, str]:
         c.append(f"typedef struct {attribute}{{ {' '.join(members)} }} S{n};")
         said = f" :layout (layout/Layout::Align {align})" if align else " :layout (layout/Layout::Packed)" if kind == "packed" else ""
         if kind != "bits":
-            coil.append(f"(defstruct S{n}{said} [" + " ".join(f"(m{k} {coil_type(f)})" for k, f in enumerate(fields)) + "])")
+            coil.append(f"(defstruct S{n}{said} [" + " ".join([f"(m{k} {coil_type(f)})" for k, f in enumerate(fields) if ":" not in f]
+                                                                + ([f"(own (array u8 {-(-sum(own) // 8)}))"] if (own := own_bits(f"S{n}")) else [])) + "])")
+            start = 0
+            for k, f in enumerate(fields):
+                if ":" in f:
+                    # A bit at a time: what is right is plain.
+                    coil.append(f"(defn S{n}-m{k} [(v S{n})] (-> u64) (let [(mut r) (: 0 u64)] (for [i (range 0 {bits_of(f)})] "
+                                f"(let [at (+ i {start}) b (cast u64 (get (.own v) (/ at 8)))] "
+                                f"(set! r (| r (<< (& (>> b (cast u64 (% at 8))) 1) (cast u64 i)))))) r))")
+                    start += bits_of(f)
+            if own:
+                word = " ".join(f"(<< (& b{k} {(1 << w) - 1}) {sum(own[:k])})" for k, w in enumerate(own))
+                coil.append(f"(defn S{n}-own [{' '.join(f'(b{k} u64)' for k in range(len(own)))}] (-> (array u8 {-(-start // 8)})) "
+                            f"(let [w (| (: 0 u64) {word})] [{' '.join(f'(cast u8 (>> w {at}))' for at in range(0, start, 8))}]))")
             continue
         backing = fields[0].split(":")[0]
         widths = [f.split(":")[1] for f in fields]
@@ -305,7 +381,9 @@ def whole_in_coil(t: str, each: list[str]) -> str:
         return f"({t} {' '.join(values)})"
     if shape(t)[2] == "bits":
         return f"({t}-of {' '.join(values)})"
-    return f"({t}{''.join(f' :m{k} {v}' for k, v in enumerate(values))})"
+    plain = len(values) - len(own_bits(t))
+    own = f" :own ({t}-own {' '.join(values[plain:])})" if own_bits(t) else ""
+    return f"({t}{''.join(f' :m{k} {v}' for k, v in enumerate(values[:plain]))}{own})"
 
 
 def in_c(t: str, vs: list[int]) -> str:
@@ -555,6 +633,10 @@ def program(rng: random.Random, cases: list[tuple[list[str], str]], wide: bool, 
     return "\n".join(c) + "\n", "\n".join(coil) + "\n", want, said
 
 
+def is_clang(cc: str, target: str) -> bool:
+    return bool(target) or "clang" in subprocess.run([cc, "--version"], capture_output=True, text=True, check=True).stdout
+
+
 def one_round(args: argparse.Namespace, seed: int, cc: str, c_level: str, fixed: int) -> int:
     """How many builds of the program of SEED were wrong."""
     rng = random.Random(seed)
@@ -568,11 +650,24 @@ def one_round(args: argparse.Namespace, seed: int, cc: str, c_level: str, fixed:
     extra = args.shapes if args.shapes is not None else 0 if target else 16
     if extra:
         SHAPES.extend(NATIVE_SHAPES if wide else [])
+        for bits, before in HELD_BITS if wide else []:
+            SHAPES.append((bits, 0, "bits"))
+            SHAPES.append(([before, f"S{len(SHAPES) - 1}"], 0, "packed"))
         for _ in range(extra):
             SHAPES.append(random_shape(rng, wide))
     every = list(range(len(SHAPES)))
+    # Coil passes structs as the platform's C compiler does. Where gcc and clang differ, this is
+    # no test of it with the other one.
+    if machine == "x86_64" and "windows" not in target and "apple" not in target and sys.platform != "darwin" and is_clang(cc, target):
+        differ = [n for n in every if compilers_differ(f"S{n}")]
+        every = [n for n in every if n not in differ]
+        known = [n for n in differ if n < fixed + len(NATIVE_SHAPES) + 2 * len(HELD_BITS)]
+        print(f"left out with {cc}: {len(differ)} of {len(SHAPES)} structs, which gcc passes in registers and clang in memory: "
+              + ", ".join(f"S{n} {shape(f'S{n}')[0]}" for n in differ), flush=True)
+        if extra and wide and len(known) != HELD_DIFFER:
+            raise SystemExit(f"{len(known)} of the structs always tried are left out, not {HELD_DIFFER}")
     # Random structs as often as the fixed ones, however few they are.
-    chosen = every + every[fixed:] * 2
+    chosen = every + [n for n in every if n >= fixed] * 2
     results = ["u64", "S", "S", "S", "v2u64", "v4f32", *(["i128"] if wide and extra else [])]
     cases = [(signature(rng, bool(extra), wide, chosen), rng.choice(results)) for _ in range(args.count)]
     cases = [(types, f"S{rng.choice(chosen)}" if result == "S" else result) for types, result in cases]
@@ -581,7 +676,7 @@ def one_round(args: argparse.Namespace, seed: int, cc: str, c_level: str, fixed:
         # and result, independent of the seed and the number of random cases.
         cases = [([t], t) for t in [*VECTORS, *(f"S{n}" for n in every)]] + cases
     elif extra:
-        cases = [([f"S{n}"], f"S{n}") for n in every[fixed:]] + cases
+        cases = [([f"S{n}"], f"S{n}") for n in every if n >= fixed] + cases
     c, coil, want, said = program(rng, cases, wide, guarded, args.cross)
     with tempfile.TemporaryDirectory(prefix="coil-abi-shapes-") as tmp:
         work = Path(args.keep or tmp).resolve()
