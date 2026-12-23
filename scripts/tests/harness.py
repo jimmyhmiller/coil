@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """The step runner behind `dev.py test fast` and `dev.py test comprehensive`.
 
-A tier is a fixed, ordered list of steps run one after another. Every step:
+A tier is a fixed list of steps. COMPREHENSIVE runs them one after another; FAST,
+whose steps are many small processes, runs `--jobs` of them at a time. Every step:
 
 - passes or fails on its exit status alone. Time and memory never fail a step: a
   busy machine makes every step slower and bigger. They are measured and reported;
 - is timed, and is killed as hung only past the tier's hang limit (or its own);
 - has its process tree watched for its largest process, and a step whose largest
   process passes the tier's memory line gets a warning;
-- prints one line: `ok   #12 diag/types   4.1s  peak 0.41GB  cum 88.3s`.
+- prints one line: `ok   #12 diag/types   4.1s  peak 0.41GB  at  88.3s`,
+  `at` being when it ended, from the tier's start.
 
-At the end the tier reports its slowest steps, its largest, and its serial total,
-with a warning when the total passes the tier's target.
+At the end the tier reports its slowest steps, its largest, their total and
+the wall time, with a warning when the wall time passes the tier's target.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -61,6 +64,9 @@ class Step:
     memory_gb: float | None = None
     # Seconds after which this step is killed as hung, when not the tier's.
     hang_seconds: float | None = None
+    # One of the tier's longest: started before the others when steps run at once,
+    # so that the tier does not end waiting for it alone.
+    long: bool = False
 
 
 def process_table() -> list[tuple[int, int, int, str]]:
@@ -77,6 +83,26 @@ def process_table() -> list[tuple[int, int, int, str]]:
         except ValueError:
             continue
     return rows
+
+
+class SharedTable:
+    """The process table, read at most every 0.2 s however many steps are watched:
+    ps costs real CPU on a loaded machine."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.read_at = float("-inf")
+        self.rows: list[tuple[int, int, int, str]] = []
+
+    def get(self) -> list[tuple[int, int, int, str]]:
+        with self.lock:
+            if time.monotonic() - self.read_at >= 0.2:
+                self.rows = process_table()
+                self.read_at = time.monotonic()
+            return self.rows
+
+
+TABLE = SharedTable()
 
 
 def descendants(root: int, rows: list[tuple[int, int, int, str]]) -> list[tuple[int, int, str]]:
@@ -108,10 +134,9 @@ class Watch(threading.Thread):
         self.done = threading.Event()
 
     def run(self) -> None:
-        # ps costs real CPU on a loaded machine; a short spike between polls is
-        # still caught afterwards through the reaped children's ru_maxrss.
+        # A short spike between polls is still caught afterwards through the reaped children's ru_maxrss.
         while not self.done.wait(0.25):
-            for pid, rss, command in descendants(self.pid, process_table()):
+            for pid, rss, command in descendants(self.pid, TABLE.get()):
                 if rss > self.peak:
                     self.peak, self.peak_command = rss, command
                 if self.violation:
@@ -273,9 +298,9 @@ def resolve_compiler(raw: str) -> str:
 def run_tier(tier: str, steps: list[Step], compiler: str, *, target_seconds: float | None,
              memory_gb: float, hang_seconds: float, refuse_whole_compiler: bool,
              only: list[str] | None = None, verbose: bool = False,
-             extra_env: dict[str, str] | None = None) -> int:
-    """Run STEPS in order and report. TARGET_SECONDS is the serial total the tier
-    aims for (None: none); MEMORY_GB the line a step's largest process is warned
+             extra_env: dict[str, str] | None = None, jobs: int = 1) -> int:
+    """Run STEPS, JOBS at a time (1: in order), and report. TARGET_SECONDS is the wall
+    time the tier aims for (None: none); MEMORY_GB the line a step's largest process is warned
     at; HANG_SECONDS when a step is killed as hung."""
     if only:
         steps = [s for s in steps if any(s.name == o or s.name.startswith(o.rstrip("/") + "/") for o in only)]
@@ -297,17 +322,16 @@ def run_tier(tier: str, steps: list[Step], compiler: str, *, target_seconds: flo
         logs.mkdir()
         env = compiler_env(compiler, scratch)
         env.update(extra_env or {})
-        print(f"== {tier}: {len(steps)} steps, compiler {compiler}", flush=True)
+        print(f"== {tier}: {len(steps)} steps, {jobs} at a time, compiler {compiler}", flush=True)
         results: list[Result] = []
-        cumulative = 0.0
         wall_started = time.monotonic()
-        for index, step in enumerate(steps, 1):
-            result = run_step(step, index, memory_gb, hang_seconds, refuse_whole_compiler, env, logs)
-            cumulative += result.seconds
+
+        def finished(index: int, result: Result) -> None:
+            step = result.step
             results.append(result)
             mark = "FAIL" if not result.ok else "ok  "
             print(f"{mark} #{index:<2} {step.name:<28} {result.seconds:6.1f}s  "
-                  f"peak {result.peak / 1e9:4.2f}GB  cum {cumulative:6.1f}s", flush=True)
+                  f"peak {result.peak / 1e9:4.2f}GB  at {time.monotonic() - wall_started:6.1f}s", flush=True)
             if result.big:
                 print(f"     WARNING its largest process reached {result.peak / 1e9:.2f} GB, past the "
                       f"{result.memory_line / 1e9:.1f} GB line: {result.peak_command[:160]}")
@@ -317,8 +341,20 @@ def run_tier(tier: str, steps: list[Step], compiler: str, *, target_seconds: flo
                 print("\n".join("     | " + line for line in tail(result.log).splitlines()))
             elif verbose:
                 print("\n".join("     | " + line for line in tail(result.log, 400).splitlines()))
+
+        numbered = list(enumerate(steps, 1))
+        arguments = (memory_gb, hang_seconds, refuse_whole_compiler, env, logs)
+        if jobs == 1:
+            for index, step in numbered:
+                finished(index, run_step(step, index, *arguments))
+        else:
+            numbered.sort(key=lambda each: not each[1].long)
+            with ThreadPoolExecutor(jobs) as pool:
+                running = {pool.submit(run_step, step, index, *arguments): index for index, step in numbered}
+                for done in as_completed(running):
+                    finished(running[done], done.result())
         wall = time.monotonic() - wall_started
-    report(tier, results, cumulative, wall, target_seconds if not only else None)
+    report(tier, results, sum(r.seconds for r in results), wall, target_seconds if not only else None)
     failed = [r for r in results if not r.ok]
     if failed:
         print(f"{tier}: FAILED ({len(failed)} of {len(results)} steps: "
@@ -338,9 +374,9 @@ def report(tier: str, results: list[Result], cumulative: float, wall: float,
     for result in sorted(results, key=lambda r: -r.peak)[:10]:
         print(f"     {result.peak / 1e9:5.2f}GB  {result.step.name}")
     target = f", target {target_seconds:.0f}s" if target_seconds is not None else ""
-    print(f"== {tier}: serial total {cumulative:.1f}s of steps, {wall:.1f}s wall{target}")
+    print(f"== {tier}: {cumulative:.1f}s of steps, {wall:.1f}s wall{target}")
     if target_seconds is not None and wall > target_seconds:
-        print(f"{tier}: WARNING the serial wall time {wall:.1f}s is past the {target_seconds:.0f}s target")
+        print(f"{tier}: WARNING the wall time {wall:.1f}s is past the {target_seconds:.0f}s target")
     big = [r for r in results if r.big]
     if big:
         print(f"{tier}: WARNING {len(big)} step(s) past the memory line: "

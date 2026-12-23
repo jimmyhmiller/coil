@@ -133,9 +133,10 @@ Use this format:
 - `coil doc file.coil --documented` — markdown for that module's `;;;`-documented definitions
   (a `;;` block directly above a definition is its doc; a single `;` is not).
 - The compiler is **self-hosted** (written in Coil, in `src/compiler/`). Its tests
-  are two tiers, both serial; `docs/reference/COMPILER_TESTS.md` describes every
-  step. They report each step's time and largest process, and never fail on
-  either: read the report to see where the tiers stand.
+  are two tiers, FAST (several steps at a time) and COMPREHENSIVE (serial);
+  `docs/reference/COMPILER_TESTS.md` describes every step. They report each
+  step's time and largest process, and never fail on either: read the report to
+  see where the tiers stand.
   - **During iteration**, build a candidate after compiler edits with
     `python3 scripts/dev.py build candidate`. Run one relevant step with
     `python3 scripts/dev.py test fast --compiler build/bin/coil-candidate --only NAME`
