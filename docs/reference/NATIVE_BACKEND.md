@@ -252,6 +252,10 @@ Behavioral: runtime equality with the LLVM backend, not equality of code.
   sweep against LLVM.
 - `scripts/tests/native-backend-debug-code.py COIL`: the code of the runtime corpus at
   `-O2` and `-O3` is the same with `-g` as with `--no-debug`, for both machines.
+- `scripts/tests/native-backend-debug-values.py COIL`: what LLDB or GDB shows of
+  `tests/backend/debug-values.coil` at `-O2` and `-O3` (each function under way, its
+  line and its variables) is what it shows of LLVM's unoptimized code, or that the
+  variable is nowhere; at least 35% must be somewhere.
 - `scripts/tests/native-backend.py COIL` (COMPREHENSIVE, and on the x86-64 host in
   `x64/host`): the backend's own `tools/check.py`, from its checkout: every rewrite rule and fact against
   the nodes' meanings, the toy calculator, an object linked in memory and by the
