@@ -61,7 +61,7 @@ GROUPS: dict[str, list[str]] = {
                     "repl_impl_replace", "const_across_submissions", "repl_const_eval", "compile_cancel",
                     "const_generic_trait_method", "generic_replacement", "defalias_rebind",
                     "before_expand_const_replacement", "before_expand_sum_replacement",
-                    "entry_compile_time_code"],
+                    "entry_compile_time_code", "variant_names"],
     "environment": ["deep_source", "env_values", "dependency_facts", "host_environment", "meta_pipeline",
                     "meta_accepted_impl",
                     "meta_generator_later", "frontend_policy", "llvm_backend",
