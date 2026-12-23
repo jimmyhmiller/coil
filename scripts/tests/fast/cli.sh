@@ -1751,6 +1751,8 @@ EOF
       python3 "$ROOT/scripts/tests/native-backend-unit-settings.py" "$COIL"
     expect_rc 0 "debugging information leaves optimized code as it is" \
       python3 "$ROOT/scripts/tests/native-backend-debug-code.py" "$COIL"
+    expect_rc 0 "a debugger shows optimized code's functions, lines and variables as they are" \
+      python3 "$ROOT/scripts/tests/native-backend-debug-values.py" "$COIL"
     expect_rc 0 "loops calling memcmp reload only what a store can change (Stogir O3)" \
       "$COIL" run "$ROOT/tests/backend/stogir-readonly-library-calls.coil" --backend native -O3 --no-debug --debug-checks
     expect_rc 0 "a returned aggregate piece used on one path only is computed on every path (Stogir O3)" \
