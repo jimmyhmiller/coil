@@ -63,41 +63,43 @@ class Record:
     before: list[str] = field(default_factory=list)
 
 
-# Records whose class turns on something their named fields do not show: always tried.
+# Records whose class turns on something their named fields do not show: always tried. What
+# they are, the members checked, and where cimport must refuse to pass them: with sysv (gcc
+# on x86-64), mac (clang on x86-64 macOS) or wasm.
 FIXED = [
     # Floats with padding at some depth are no homogeneous aggregate, and with an unnamed bitfield neither.
-    ("struct { struct { float x; } __attribute__((aligned(8))) a; float b; }", ["a.x", "b"]),
-    ("union { float v[2]; struct { float x; } __attribute__((aligned(8))) i; }", ["v[0]", "v[1]"]),
-    ("struct { struct { float x; int : 0; float y; } a; float z; }", ["a.x", "a.y", "z"]),
-    ("struct { float x; int : 5; }", ["x"]),
-    ("struct { double x; float y; int : 5; }", ["x", "y"]),
-    ("struct { double x; long long : 40; }", ["x"]),
-    ("struct { long long : 40; double x; }", ["x"]),
-    ("union { float f; int : 32; }", ["f"]),
-    ("struct { union { double d; int : 8; }; }", ["d"]),
-    ("struct { union { double d; int : 0; }; float after; }", ["d", "after"]),
+    ("struct { struct { float x; } __attribute__((aligned(8))) a; float b; }", ["a.x", "b"], ""),
+    ("union { float v[2]; struct { float x; } __attribute__((aligned(8))) i; }", ["v[0]", "v[1]"], ""),
+    ("struct { struct { float x; int : 0; float y; } a; float z; }", ["a.x", "a.y", "z"], ""),
+    ("struct { float x; int : 5; }", ["x"], ""),
+    ("struct { double x; float y; int : 5; }", ["x", "y"], "mac"),
+    ("struct { double x; long long : 40; }", ["x"], "mac"),
+    ("struct { long long : 40; double x; }", ["x"], "mac"),
+    ("union { float f; int : 32; }", ["f"], ""),
+    ("struct { union { double d; int : 8; }; }", ["d"], ""),
+    ("struct { union { double d; int : 0; }; float after; }", ["d", "after"], "sysv"),
     # One bitfield, of a type as large as the record and smaller than it.
-    ("struct { int a : 5; }", ["a"]),
-    ("struct { unsigned char a : 5; }", ["a"]),
-    ("struct { int a : 5, : 3; }", ["a"]),
-    ("struct { int a : 5, b : 3; }", ["a", "b"]),
-    ("struct __attribute__((packed)) { int a : 12; }", ["a"]),
-    ("struct { struct { int a : 9; }; }", ["a"]),
-    ("struct __attribute__((packed)) { int a : 5; }", ["a"]),
+    ("struct { int a : 5; }", ["a"], ""),
+    ("struct { unsigned char a : 5; }", ["a"], ""),
+    ("struct { int a : 5, : 3; }", ["a"], ""),
+    ("struct { int a : 5, b : 3; }", ["a", "b"], ""),
+    ("struct __attribute__((packed)) { int a : 12; }", ["a"], ""),
+    ("struct { struct { int a : 9; }; }", ["a"], ""),
+    ("struct __attribute__((packed)) { int a : 5; }", ["a"], "wasm"),
     # A bitfield whose name comes twice, once in a member with a name.
-    ("struct { struct { unsigned a : 7; int b : 6; } in; unsigned a : 3; int b : 9; }", ["in.a", "in.b", "a", "b"]),
-    ("struct { long long pad; struct { unsigned a : 3; int b : 9; }; }", ["pad", "a", "b"]),
+    ("struct { struct { unsigned a : 7; int b : 6; } in; unsigned a : 3; int b : 9; }", ["in.a", "in.b", "a", "b"], ""),
+    ("struct { long long pad; struct { unsigned a : 3; int b : 9; }; }", ["pad", "a", "b"], ""),
     # Names cimport would choose for its own fields.
-    ("struct { unsigned a : 3; signed char _bits0; int : 9; unsigned b : 4; short _unused3; }", ["a", "_bits0", "b", "_unused3"]),
-    ("struct { unsigned _unused3 : 3; unsigned : 4; unsigned b : 5; }", ["_unused3", "b"]),
+    ("struct { unsigned a : 3; signed char _bits0; int : 9; unsigned b : 4; short _unused3; }", ["a", "_bits0", "b", "_unused3"], ""),
+    ("struct { unsigned _unused3 : 3; unsigned : 4; unsigned b : 5; }", ["_unused3", "b"], ""),
     # Anonymous records that a packed one puts out of place.
-    ("struct __attribute__((packed)) { float f; struct { long long a; }; }", ["f", "a"]),
-    ("struct __attribute__((packed)) { short f; struct { signed char a : 3; int b : 20; }; }", ["f", "a", "b"]),
-    ("struct __attribute__((packed)) { signed char f; struct { int b : 16; }; }", ["f", "b"]),
+    ("struct __attribute__((packed)) { float f; struct { long long a; }; }", ["f", "a"], "mac"),
+    ("struct __attribute__((packed)) { short f; struct { signed char a : 3; int b : 20; }; }", ["f", "a", "b"], "mac"),
+    ("struct __attribute__((packed)) { signed char f; struct { int b : 16; }; }", ["f", "b"], "sysv mac"),
     # To gcc a bitfield in a union is the integer that holds it, which these put out of place.
-    ("struct __attribute__((packed)) { short f; union { long long b : 29; }; }", ["f", "b"]),
-    ("struct __attribute__((packed)) { short f; struct { union { int b : 20; } u; } in; }", ["f", "in.u.b"]),
-    ("struct { struct __attribute__((packed)) { union { int b : 9; }; signed char c; } two[2]; }", ["two[0].b", "two[1].c"]),
+    ("struct __attribute__((packed)) { short f; union { long long b : 29; }; }", ["f", "b"], "sysv mac"),
+    ("struct __attribute__((packed)) { short f; struct { union { int b : 20; } u; } in; }", ["f", "in.u.b"], "sysv wasm"),
+    ("struct { struct __attribute__((packed)) { union { int b : 9; }; signed char c; } two[2]; }", ["two[0].b", "two[1].c"], "sysv"),
 ]
 
 
@@ -281,10 +283,20 @@ def coil_file(records: list[Record], bound: str, probed: list[tuple[Record, int]
     return "\n".join(out) + "\n", said
 
 
+def passing(target: str) -> str:
+    """Which of the rules FIXED names TARGET passes records by, "" for this machine: none is "other"."""
+    machine = target or f"{platform.machine()}-{'apple' if sys.platform == 'darwin' else sys.platform}"
+    if machine.startswith("wasm"):
+        return "wasm"
+    if not machine.startswith("x86_64") or "windows" in machine:
+        return "other"
+    return "mac" if "apple" in machine else "sysv"
+
+
 def one_round(args: argparse.Namespace, seed: int) -> int:
     """How many builds of the program of SEED were wrong."""
     maker = Maker(random.Random(seed))
-    for text, paths in FIXED:
+    for text, paths, _ in FIXED:
         maker.fixed(text, paths)
     for _ in range(args.records):
         maker.record()
@@ -307,6 +319,11 @@ def one_round(args: argparse.Namespace, seed: int) -> int:
             why[reason] = why.get(reason, 0) + 1
         for reason, count in sorted(why.items()):
             print(f"left out, seed {seed}: {count} of {len(maker.records)} records, {reason}", flush=True)
+        must = {f"R{k}" for k, (_, _, where) in enumerate(FIXED) if passing(target) in where.split()}
+        if wrong := must ^ {n for n in refused if int(n[1:]) < len(FIXED)}:
+            for n in sorted(wrong):
+                print(f"FAIL seed {seed}: {n} is {'not refused' if n in must else 'refused'}: {FIXED[int(n[1:])][0]}")
+            return 1
         kept = [r for r in maker.records if r.name not in refused]
         if len(kept) < len(maker.records) // 2:
             print(f"FAIL seed {seed}: more than half of the records are refused")
