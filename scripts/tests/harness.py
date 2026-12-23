@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""The step runner behind `dev.py test fast` and `dev.py test comprehensive`.
+"""The step runner behind `dev.py test fast`.
 
-A tier is a fixed list of steps. COMPREHENSIVE runs them one after another; FAST,
-whose steps are many small processes, runs `--jobs` of them at a time. Every step:
+A tier is a fixed list of steps, `--jobs` of them running at a time. Every step:
 
 - passes or fails on its exit status alone. Time and memory never fail a step: a
   busy machine makes every step slower and bigger. They are measured and reported;
@@ -44,7 +43,7 @@ project_config.clear()
 ROOT = Path(__file__).resolve().parent.parent.parent
 
 # Commands that compile the whole compiler. FAST must never run one: each costs
-# minutes and several GB. They belong to COMPREHENSIVE, after `build full`.
+# minutes and several GB. A check that needs one is a step of CI's own.
 WHOLE_COMPILER = re.compile(
     r"src/compiler/(main\w*|jit_api|jit_sdk)\.coil"
     r"|lib/coil/compiler/jit_api\.coil"
@@ -61,11 +60,6 @@ class Step:
     cwd: Path = ROOT
     env: dict[str, str] = field(default_factory=dict)
     quick: bool = False
-    # Comprehensive steps may run whole-compiler commands; FAST steps may not.
-    whole_compiler: bool = False
-    # The memory line for this step's largest process, in GB, when it is not the
-    # tier's (comprehensive's steps that compile the whole compiler).
-    memory_gb: float | None = None
     # Seconds after which this step is killed as hung, when not the tier's.
     hang_seconds: float | None = None
     # One of the tier's longest: started before the others when steps run at once,
@@ -191,8 +185,6 @@ def structural_refusals(steps: list[Step]) -> list[str]:
     """A FAST step whose command line or script names a whole-compiler build."""
     problems = []
     for step in steps:
-        if step.whole_compiler:
-            continue
         text = shlex.join(step.argv)
         if WHOLE_COMPILER.search(text):
             problems.append(f"{step.name}: command names a whole-compiler build: {text}")
@@ -214,7 +206,7 @@ def run_step(step: Step, index: int, memory_gb: float, hang_seconds: float, refu
         return None
     log = logs / f"{index:02d}-{step.name.replace('/', '-')}.log"
     timeout = step.hang_seconds or hang_seconds
-    line = (step.memory_gb or memory_gb) * 1e9
+    line = memory_gb * 1e9
     started = time.monotonic()
     with log.open("wb") as out:
         out.write(f"+ (cd {step.cwd}) {shlex.join(step.argv)}\n".encode())
@@ -222,7 +214,7 @@ def run_step(step: Step, index: int, memory_gb: float, hang_seconds: float, refu
         proc = subprocess.Popen(step.argv, cwd=step.cwd, env={**env, **step.env},
                                 stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                 start_new_session=True)
-        watch = Watch(proc.pid, refuse and not step.whole_compiler)
+        watch = Watch(proc.pid, refuse)
         watch.start()
         timed_out = False
         deadline = started + timeout
@@ -326,7 +318,7 @@ def run_tier(tier: str, steps: list[Step], compiler: str, *, target_seconds: flo
         problems = structural_refusals(steps)
         if problems:
             print("\n".join(problems))
-            print(f"{tier}: FAILED (whole-compiler commands belong to COMPREHENSIVE)")
+            print(f"{tier}: FAILED (a check that builds the compiler is a step of .github/workflows/ci.yml)")
             return 1
 
     interrupt.listen()

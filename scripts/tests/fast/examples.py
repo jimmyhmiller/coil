@@ -11,7 +11,7 @@ Each package is tested on its own (`coil test` at the workspace root costs twice
 the time and six times the memory). statemachine's compile-error tests import
 coil.test.compile, which links the in-process compiler: without a prebuilt
 coil.jit unit that is a whole-compiler build, so FAST runs its other test files
-and COMPREHENSIVE runs that one against an installed toolchain.
+and CI runs that one against an installed toolchain (compile-errors.py).
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[3]
 EXAMPLES = ROOT / "examples"
 PACKAGES = ("calc", "config", "huffman", "kvserver", "logscan", "lru", "mandelbrot",
             "pathfind", "statemachine", "wordfreq")
-# Test files FAST leaves to COMPREHENSIVE: they need the coil.jit unit.
+# Test files FAST leaves to compile-errors.py: they need the coil.jit unit.
 NEEDS_JIT_UNIT = {"statemachine": ["machine_test", "runner_test"]}
 
 COIL = os.environ.get("COIL") or shutil.which("coil") or "coil"

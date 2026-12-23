@@ -1,9 +1,8 @@
 # Compiler testing: a small trust core, deftest for everything else
 
 > **Superseded (2026-10-12).** The compiler's tests were restructured another way;
-> `docs/reference/COMPILER_TESTS.md` describes what exists. Two serial, budgeted
-> tiers replaced the gates this plan meant to shrink. FAST tests an existing
-> compiler and COMPREHENSIVE covers whole-compiler builds. Instead of a deftest
+> `docs/reference/COMPILER_TESTS.md` describes what exists. One suite, FAST,
+> and separate checks that CI runs replaced the gates this plan meant to shrink. Instead of a deftest
 > testkit and canaries, most coverage is end-to-end: eight self-checking runtime
 > programs (`tests/corpus`), byte-exact diagnostic goldens (`tests/diag`), a shell
 > CLI contract (`scripts/tests/fast/cli.sh`), a multi-feature project fixture, and

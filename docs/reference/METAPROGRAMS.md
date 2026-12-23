@@ -246,7 +246,7 @@ than the module it meant.
 A macro can use what another generates: one that calls `fs/write-file` needs the
 `O_CREAT` that `coil.fs`'s own top-level macro produces. A top-level macro runs once its
 own code checks, and the program is expanded with its output. FAST's `cli/cross` step and
-COMPREHENSIVE's `freestanding` step (`build_time.coil`, run under QEMU) check these
+`scripts/tests/freestanding.py` (`build_time.coil`, run under QEMU) check these
 cases.
 
 New API this project added (all shipped):

@@ -3,11 +3,14 @@
 Run simple checks locally while iterating. Use `--only NAME` for one step or
 `--quick` for a short selection. Avoid pushing repeatedly just to run those
 checks. Once you're confident in the change and expect most checks to pass,
-push and let [CI](#ci) run its jobs. Neither suite is required locally before
-a push or merge.
+push to main and let [CI](#ci) run its jobs. Nothing here is required locally
+before a push.
+
+There is one suite, FAST. Everything slower is a separate check, a script of its
+own, and [CI](#ci) is the only place that runs them all.
 
 FAST runs several steps at a time (`--jobs`, by default the machine's cores up to
-six), COMPREHENSIVE one. Time and memory warnings do not fail a step.
+six). Time and memory warnings do not fail a step.
 
 The first Ctrl-C, or `work stop`, ends the running steps with everything they
 started, starts no more, and exits with 130.
@@ -16,13 +19,13 @@ started, starts no more, and exits with 130.
 |---|---|---|---|
 | FAST | `python3 scripts/dev.py test fast --compiler <coil>` | in CI or for a local end-to-end check | 5 minutes |
 | quick | `python3 scripts/dev.py test fast --compiler <coil> --quick` | while iterating | 60 s |
-| COMPREHENSIVE | `python3 scripts/dev.py test comprehensive` | when broader coverage is needed | about 25 min, plus the x64 host |
 
-The tiers test end-to-end behaviour a user can see: programs that run, packages
+The tests check end-to-end behaviour a user can see: programs that run, packages
 that build, diagnostics a user reads, commands and their exit codes. They do not
 pin internal representations, and they do not grow a test per fixed bug. When a
 fix needs a test, extend the end-to-end program or golden file that covers that
-area; when it needs a new kind of check, add a step.
+area; when it needs a new kind of check, add a step to FAST, or to `ci.yml` when it
+builds the compiler, needs an installed one or takes minutes.
 
 ## The loop
 
@@ -43,8 +46,7 @@ Options after the tier go to its harness:
 | `--list` | print the steps |
 | `--only NAME` | run the step NAME, or every step under `NAME/` (repeatable) |
 | `--verbose` | print each step's output, not only a failing step's |
-| `--jobs N` | FAST only: steps to run at a time; `1` for timings to compare |
-| `--no-x64` | COMPREHENSIVE only: leave out the x86-64 Linux host |
+| `--jobs N` | steps to run at a time; `1` for timings to compare |
 
 ## How a step is judged
 
@@ -56,20 +58,18 @@ ok   #12 diag/compile                  4.1s  peak 0.41GB  at   88.3s
 
 A step fails when:
 
-- it exits non-zero, or is killed as hung: after 10 minutes in FAST, an hour in
-  COMPREHENSIVE;
-- in FAST, it names or starts a whole-compiler build (`src/compiler/main*.coil`,
+- it exits non-zero, or is killed as hung after 10 minutes;
+- it names or starts a whole-compiler build (`src/compiler/main*.coil`,
   `jit_api.coil`, `allns`, `dev.py build`/`install`). FAST refuses such a step
   before running anything and kills a process that tries one.
 
 Time and memory are measured, never judged: on a shared machine both are noise
 to a pass/fail gate. `peak` is the step's largest process, from polling and from
 the reaped children's `ru_maxrss`; a step whose largest process passes the tier's
-memory line (1.5 GB in FAST, 6 GB in COMPREHENSIVE, 16 GB for the steps that
-compile the whole compiler) gets a warning. At the end the tier reports its ten
+memory line (1.5 GB) gets a warning. At the end the tier reports its ten
 slowest steps, its ten largest, their total and the wall time, with a warning when
 the wall time passes the tier's target. Those are the numbers to read when a step needs
-splitting, trimming or moving to the other tier.
+splitting, trimming or moving to CI.
 
 Steps that run at once share only what they read: a step writes in a directory of
 its own under `$COIL_TEST_SCRATCH`, never in the checkout.
@@ -126,7 +126,7 @@ FAST are the Stogir rows of
 `scripts/tests/fast/cli.sh objects`, and `scripts/tests/stogir-x86-sweep.py`
 compares it with LLVM over the corpus, the demos, the stdlib suites and the
 examples at -O1, -O2 and -O3. Its own tests (rewrite rules, random programs
-interpreted against compiled, linking) are COMPREHENSIVE's `native-backend` step.
+interpreted against compiled, linking) are `scripts/tests/native-backend.py`, a step of CI.
 
 ### Diagnostics
 
@@ -147,38 +147,45 @@ comments dropped and whitespace closed up. The numbers are still tested: on ever
 run the harness checks that the reported line and column land on that text in the
 file, and otherwise prints `BAD LOCATION`, which fails the gate and refuses a bless.
 
-## COMPREHENSIVE
+## CI
 
-Without `--compiler` it runs `dev.py build full --no-install`, installs that
-compiler into a private prefix (which warms its coil.jit unit), and runs every
-step against that one install. Your installed `coil` is not touched. Run it when
-nothing else heavy is running: the build steps peak near 10 GB.
+`.github/workflows/ci.yml` runs on every push to main, and is the only list of the
+checks beyond FAST. There is no command that runs them together, on purpose:
+**nobody has to run them locally**, before a push or to finish a task. Watch the
+run of what you pushed. When a step fails, run that step's command by itself.
 
-| Step | What it checks |
-|---|---|
-| `build/full`, `build/install` | the self-host fixpoint, and an install that warms the coil.jit unit |
-| `fast` | all of FAST, against the installed compiler |
-| `compile-errors` | `coil.test.compile` suites (they link the in-process compiler) |
-| `installed/*` | the prefix layout and PATH resolution, every stdlib namespace from the install, the coil.jit SDK in a user program, the REPL |
-| `jit/*`, `generated/modules`, `memory/*` | coil.jit sessions, generated units, and their memory bounds at full size |
-| `extern-prototypes`, `aggregates` | whole-compiler checks: C prototypes, no first-class aggregates over 64 bytes in IR |
-| `install-pairing` | install pairing |
-| `wasm/emitter` | builds Stogir’s emitter for both Wasm widths, compares the emitted modules and objects byte for byte with a native emitter, validates them and runs the modules (`scripts/tests/wasm-emitter.py`) |
-| `bootstrap/nollvm` | the LLVM-free compiler (`dev.py build nollvm`) from this host's seed: it links no libLLVM, reproduces itself, passes the native corpus, writes Wasm with no tools on PATH and refuses LLVM object generation |
-| `corpus/*-all`, `corpus/opt3` | every corpus program under `coil.safety`, `-O3` and the interpreted engine |
-| `guide-demos` | every `src/examples` demo builds and exits as `tests/demos.txt` says |
-| `regex-reference`, `prop`, `fuzz`, `simd` | breadth: regex conformance, property tests, the fuzz engine, SIMD in full |
-| `native-backend` | the native backend's own tests, its `tools/check.py` from its checkout (`scripts/compiler/native_backend.py`): every rewrite rule and fact against the nodes' meanings, the languages' toy client, objects linked in memory and by the system linker, calls, CIR's interpreter, and 2000 random programs each through the compile from CIR and the whole pipeline (`scripts/tests/native-backend.py`) |
-| `freestanding` | every `src/examples/freestanding` program links bare-metal (aarch64, riscv32, ESP32-C3) with `ld.lld --gc-sections` and no undefined symbols, then boots under QEMU; needs `brew install lld qemu` |
-| `x64/host` | on the x86-64 Linux host over ssh: the Linux bootstrap, the corpus on LLVM, the C ABI checks, the native backend's x86-64 fixpoint and gates and its own tests, the LLVM-free Linux bootstrap, and an ELF object with more sections than its header counts |
+A check runs whether or not those before it passed, so one run shows every
+failure. A newer push does not end the run of the one before it. The Mac job
+sometimes fails with "The job was not acquired by Runner": GitHub had no Mac to
+give, and nothing was tested; run it again (`gh run rerun ID --failed`).
 
-The x64 step uses `COIL_X64_HOST` (default `computer.jimmyhmiller.com`). That
-host may be unreachable; the step then fails and says so, rather than passing
-having run nothing. `--no-x64` leaves it out deliberately.
+Each job builds the compiler (`dev.py build full`, the self-host fixpoint) and
+installs it into a private prefix, which warms the coil.jit unit. The checks run
+against that install. By itself, a check takes a compiler as its argument or from
+`$COIL`; those marked * need an installed one (`dev.py install --source
+build/bin/coil --dest DIR/bin/coil`).
 
-With `--compiler`, nothing is built. The JIT steps need an installed compiler
-whose prefix holds the warmed unit; `dev.py install --source build/bin/coil
---dest <dir>/bin/coil` makes one.
+| Check | What it checks | Mac | Linux x86-64 |
+|---|---|---|---|
+| FAST | above | ✓ | its `cli/check` |
+| `scripts/tests/c-abi-shapes.py` | C calls with random structs: wasm32 and wasm64 on the Mac, AArch64 under QEMU on Linux | ✓ | ✓ |
+| `scripts/tests/simd.py full` | SIMD in full | ✓ | ✓ |
+| `scripts/tests/installed-toolchain.sh` * | the prefix layout and PATH resolution, every stdlib namespace from the install, coil.jit in a user program, the REPL | ✓ | |
+| `scripts/tests/install-pairing.py` | a compiler is installed only with its own library | ✓ | |
+| `scripts/tests/jit-single-form.py`, `jit-static-session.py` * | the REPL's forms and coil.jit sessions, through LLVM and the native backend | ✓ | ✓ |
+| `scripts/tests/compile-errors.py` * | `coil.test.compile` suites (they link the in-process compiler) | ✓ | |
+| `scripts/tests/generated-modules.py`, `generated-unit-memory.py`, `project-scan-memory.py --full` | generated units, and memory bounds at full size | ✓ | |
+| `scripts/tests/extern-prototypes.py` | the C functions the compiler and library declare agree with the system's headers | ✓ | |
+| `scripts/tests/aggregate-ir-scan.py` | no first-class aggregate over 64 bytes in LLVM IR | ✓ | |
+| `scripts/oracle.py corpus` | every corpus program under `coil.safety`, at `-O3` and with macros interpreted; on Linux LLVM and the native backend | ✓ | ✓ |
+| `scripts/tests/guide-demos.py` | every `src/examples` demo builds and exits as `tests/demos.txt` says | ✓ | |
+| `tests/regex/regex_reference_test.coil`, `scripts/tests/prop.sh`, `fuzz_gate.py` | regex against a reference matcher, property tests, the fuzz engine | ✓ | |
+| `scripts/tests/native-backend.py` | the native backend's own tests, its `tools/check.py` from its checkout (`scripts/compiler/native_backend.py`): every rewrite rule and fact against the nodes' meanings, the languages' toy client, objects linked in memory and by the system linker, calls, CIR's interpreter, and 2000 random programs each through the compile from CIR and the whole pipeline | ✓ | ✓ |
+| `scripts/tests/freestanding.py` | every `src/examples/freestanding` program links bare-metal (aarch64, riscv32, ESP32-C3) with `ld.lld --gc-sections` and no undefined symbols, then boots under QEMU; needs `brew install lld qemu` | ✓ | |
+| `dev.py build nollvm` | the LLVM-free compiler from this host's seed: it links no libLLVM, reproduces itself, passes the native corpus, writes Wasm with no tools on PATH and refuses LLVM object generation | ✓ | ✓ |
+| `scripts/tests/wasm-emitter.py` | builds Stogir’s emitter for both Wasm widths, compares the emitted modules and objects byte for byte with a native emitter, validates them and runs the modules | ✓ | |
+| `scripts/tests/c-abi.py`, `scripts/compiler/oracle/x64/gate-cabi.sh` | the C ABI, LLVM and native against each other, and the System V rules against gcc | in FAST | ✓ |
+| `scripts/compiler/oracle/x64/gate-elf.sh`, `scripts/tests/elf-many-sections.py` | the ELF writer, and an object with more sections than its header counts | | ✓ |
 
 ## Output backends
 
@@ -213,13 +220,6 @@ linking and process startup, validates each Wasm file and writes individual
 samples to the JSON report. `--programs slicesum json_tape` selects a
 subset. Add `--keep DIR` with a new directory for inspecting the binaries
 with `wasm-tools print` or `llvm-objdump -d`.
-
-## CI
-
-The `full` job builds the compiler with `build full`, then runs FAST against it
-and two COMPREHENSIVE slices with `--only`: the
-JIT and generated units (after a private install), and SIMD. The
-`linux` job runs the SIMD slice. The rest of COMPREHENSIVE runs locally.
 
 ## Profiling the compiler
 
