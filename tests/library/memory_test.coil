@@ -4,6 +4,9 @@
 (import "coil.alloc" :use *)
 (import "coil.arc" :use [Arc Weak])
 (import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.leased-region" :as leased)
+(import "coil.persist" :use *)
 (import "coil.debug-allocator" :use [DebugAllocator])
 (import "coil.region" :use [Region])
 (import "coil.scratch" :use [ScratchArena])
@@ -79,3 +82,157 @@
       (forget kept))
     (ScratchArena::close! (mut arena))
     (assert-eq (DebugAllocator::deinit! state) 0)))
+
+;;; A lease on what STATE gives, which counts nothing.
+(defn no-count [(_ (ptr i8))] (-> i64)
+  0)
+
+(defn lease-on [(state (ptr DebugAllocator))] (-> AllocatorLease)
+  (unsafe-allocator-lease-new (DebugAllocator::view state)
+                              (cast (ptr i8) state)
+                              (fnptr-of no-count)
+                              (fnptr-of no-count)))
+
+(deftest a-leased-region-closes-after-its-last-lease
+  (let [state (DebugAllocator::new (malloc-allocator))]
+    (match (leased/new (lease-on state))
+      (None [] (assert false))
+      (Some [lease]
+            (let [(mut first) lease
+                  (mut second) (clone first)]
+              (fill! (allocator-lease-borrow first) 100)
+              (drop (mut first))
+              ; still open to the other
+              (fill! (allocator-lease-borrow second) 100)
+              (drop (mut second)))))
+    (assert-eq (DebugAllocator::deinit! state) 0)))
+
+; ---- values that outlive the memory they were made in -----------------------------------
+
+(defsum Tree
+  (Leaf [(v i64)])
+  (Node [(l (ptr Tree)) (r (ptr Tree)) (tags (slice i64))]))
+
+(derive Persist Tree)
+
+(defstruct Holding
+  [(name (slice u8))
+   (small i32)
+   (weight f64)
+   (kids (ArrayList Tree))
+   (best (Option (ptr Tree)))
+   (index (HashMap (slice u8) i64))
+   (memo i64)
+   (source i64)])
+
+(derive (Persist (field memo (skip)) (field source (id sources))) Holding)
+
+(defn bytes-in [(a (dyn Allocator)) (text String)] (-> (slice u8))
+  (match (alloc [u8] a (len text))
+    (Some [out]
+          (do (for [i (range 0 (len text))] (set! out i (get text i))) out))
+    (None [] (panic "no memory"))))
+
+(defn tree-in [(a (dyn Allocator)) (depth i64) (base i64)] (-> (ptr Tree))
+  (if (= depth 0)
+      (box! a Tree (Leaf base))
+      (let [tags
+              (match (alloc [i64] a 2)
+                (Some [s] s)
+                (None [] (panic "no memory")))]
+        (set! tags 0 depth)
+        (set! tags 1 base)
+        (box! a
+              Tree
+              (Node (tree-in a (- depth 1) (* base 2))
+                    (tree-in a (- depth 1) (+ (* base 2) 1))
+                    tags)))))
+
+(defn total [(t (ref Tree))] (-> i64)
+  (match (load t)
+    (Leaf [v] v)
+    (Node [l r tags]
+          (+ (+ (total l) (total r)) (* 100 (+ (get tags 0) (get tags 1)))))))
+
+(defn holding-in [(a (dyn Allocator))] (-> Holding)
+  (let [(mut kids) (ArrayList::new [Tree] a)
+        (mut index) (HashMap::new [(slice u8) i64] a)]
+    (push! (mut kids) (Leaf 7))
+    (push! (mut kids) (load (tree-in a 3 1)))
+    (for [i (range 0 50)]
+      (set! (mut index)
+            (bytes-in a (get ["one" "two" "three" "four" "five"] (% i 5)))
+            i))
+    (Holding
+      :name (bytes-in a "record")
+      :small (: 5 i32)
+      :weight 2.5
+      :kids kids
+      :best (Some (tree-in a 1 9))
+      :index index
+      :memo 99
+      :source 12)))
+
+(defn holds-all [(h (ref Holding))] (-> i64)
+  (assert-eq (cast String (.name h)) "record")
+  (assert-eq [(cast i64 (.small h))
+              (len (.kids h))
+              (len (.index h))
+              (.memo h)
+              (.source h)]
+             [5 2 5 0 12])
+  (assert-eq (.weight h) 2.5)
+  (assert-eq (total (at (.kids h) 1)) (total (tree-in (malloc-allocator) 3 1)))
+  (assert-eq (match (.best h) (Some [t] (total t)) (None [] 0))
+             (+ (+ 18 19) 1000))
+  (assert-eq (get (.index h) (cast (slice u8) "three")) (Some 47))
+  0)
+
+(deftest a-copy-outlives-what-it-was-made-from
+  (let [a (malloc-allocator)
+        (mut made) (zeroed Region)]
+    (Region::init (mut made) a)
+    (let [h (holding-in (allocator (mut made)))
+          copy (deep-copy h a)
+          bytes (to-bytes h a)]
+      (set! (.name h) 0 (: 88 u8))
+      (Region::close! (mut made))
+      (holds-all copy)
+      (match (from-bytes [Holding] bytes a)
+        (Some [back] (holds-all back))
+        (None [] (assert false)))
+      ; not one byte fewer or more is a value
+      (for [n [0 1 (/ (len bytes) 2) (- (len bytes) 1)]]
+        (assert (match (from-bytes [Holding] (slice::new (data bytes) n) a)
+                  (None [] true)
+                  (_ false)))))))
+
+(defn within? [(range (ptr i8)) (p (ptr i8))] (-> bool)
+  (let [bounds (cast (ptr (array i64 2)) range)
+        at (cast i64 p)]
+    (and (>= at (get (load bounds) 0)) (< at (get (load bounds) 1)))))
+
+(deftest a-value-says-what-it-owns
+  (let [a (malloc-allocator)
+        h (holding-in a)
+        t (tree-in a 2 1)
+        fp (footprint t a 3)
+        (mut notes) (PersistNotes::new a)
+        ; only the left half is where the copy goes
+        left (match (load t) (Node [l _ _] l) (_ t))
+        (mut bounds) [(cast i64 left) (+ (cast i64 left) 1)]
+        copy (copy-sharing t a (fnptr-of within?) (cast (ptr i8) (mut bounds)))]
+    ; the top is a pointer: seven trees, and two tags in each of three
+    (assert-eq (footprint-total fp) (+ (* 7 (sizeof Tree)) (* 3 16)))
+    (note-positions! h (mut notes))
+    (assert (PersistNotes::noted? (mut notes) "sources" 12))
+    (assert (not (PersistNotes::noted? (mut notes) "sources" 13)))
+    (assert-eq (total copy) (total t))
+    (match (load copy)
+      (Node [l r _]
+            (assert-eq [(= (cast i64 l) (cast i64 left))
+                        (match (load t)
+                          (Node [_ was _] (= (cast i64 r) (cast i64 was)))
+                          (_ true))]
+                       [true false]))
+      (_ (assert false)))))
