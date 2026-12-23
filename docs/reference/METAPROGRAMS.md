@@ -552,7 +552,7 @@ New API this project added (all shipped):
   `(KindNotInProgram)` or `(KindNoProgram)`;
   `(meta/declaration NAME)` is the form that declares NAME to another unit: a
   `declare` of a function's exact signature (an aggregate parameter is spelled
-  `(ref T)`, as `fnptr-of` types it) or of a `def`'s storage, a record or sum with
+  `(ref T)`, as the function receives it) or of a `def`'s storage, a record or sum with
   qualified types, or the source of what is instantiated or expanded where it is
   used; `(meta/definition-source NAME)` is the form that defines NAME as written;
   `(meta/dependencies NAME)` is what the definition NAME depends on, every

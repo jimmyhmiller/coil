@@ -460,7 +460,11 @@ can't have it. A C function that does not return can be declared the same way,
 - A C function pointer that takes a struct or sum by value, `(fnptr (cc/NativeCc::C) [Point]
   i64)`, passes it by value as C does. A Coil function takes it by reference, so
   `fnptr-of` or `(fn …)` reaches it through a by-value entry, also when inference
-  supplies the pointer type.
+  supplies the pointer type. Where no pointer type is wanted, `(fnptr-of f)` has
+  the types `f` declares, structs by value, so its address cast to a `(ptr i8)`
+  is one C can call. A `(fnptr (cc/NativeCc::C) [(ref Point)] i64)` that passes the
+  struct by reference is had where that type is written: `(: (fnptr-of f) TYPE)`,
+  `(cast TYPE (fnptr-of f))`, or a parameter or field of it.
 
 ### Compile-time value parameters
 
@@ -2431,8 +2435,9 @@ and collection written bare, and `coil.lint.metaprograms` the `checker` and
   `export-c`, and neither `main` nor a function with `...` can be one.
 - Structs and floats cross the C ABI by value in both directions.
 - `(cast (ptr T) (mut x))` gives C a raw pointer to a local.
-- A Coil function passed to C as a callback is `(fnptr-of f)`. If the callback takes
-  a struct by value, also list the function in `(export-c f)`.
+- A Coil function passed to C as a callback is `(fnptr-of f)`, or its address,
+  `(cast (ptr i8) (fnptr-of f))`; one that takes a struct by value is called as C
+  calls such a function.
 - `(export-c [f :as "name"])` makes a Coil function callable from C.
   It defines that C symbol for the whole program, so every `extern` of the same
   symbol, the standard library's included, binds to your function instead of
