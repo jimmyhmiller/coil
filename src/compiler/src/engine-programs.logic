@@ -1,0 +1,268 @@
+// What engine.loom's drivers of constants, whole-program metaprograms and
+// staged metacompilation decide: each a pure function of what it is given.
+// engine.loom runs the effects in the order it always has, and asks these.
+use rewrite.model *;
+use rewrite.load (Compiler, Module, Submission, SubmittedModule);
+use rewrite.load-facts (submitted_as_read, submission_writes?);
+use rewrite.meta-facts (same_syntax);
+use rewrite.diag-facts (source_of);
+use rewrite.engine (module_declaration?);
+use rewrite.stages as stages;
+use rewrite.jit-rules as jit_rules;
+use rewrite.transform-rules as transform_rules;
+
+// ---- constants a type needs ------------------------------------------------------
+
+// A narrow result's bits, extended as its type says.
+fn extended(raw: i64, bits: i64, signed: bool) -> i64 =
+  if bits >= 64 { raw }
+  else if signed { (raw << (64 - bits)) >> (64 - bits) }
+  else { ((raw as u64) << ((64 - bits) as u64) >> ((64 - bits) as u64)) as i64 };
+
+// The value of a constant whose run gave RAW, as its type TY reads it: a
+// bool by its low bit, an integer extended from its width.
+fn constant_from(ty: Type, raw: i64) -> ConstValue =
+  match ty {
+    TBool => CBool((raw & 1) == 1),
+    TInt(width, sign) => CInt(extended(raw, width, sign)),
+    _ => fail "unreachable constant type",
+  };
+
+// How a def's integer, bool or float part is computed now (fold_scalar):
+// "wide", an integer wider than the word a call gives back, stored where the
+// run is told; "word", an integer or bool the call gives back; "float",
+// given back in a float register, so stored too; "kept", as written.
+relation scalar_fold(ty: Type) -> Text otherwise "kept" {
+  yield "wide" when TInt(width, _) = ty, width > 64;
+  yield "word" when TInt(_, _) = ty;
+  yield "word" when TBool = ty;
+  yield "float" when TFloat(_) = ty;
+}
+
+// A word a run gave back (RAW) as the literal of its type TY.
+fn folded_word(ty: Type, raw: i64) -> Kind =
+  match ty {
+    TBool => EBool((raw & 1) == 1),
+    TInt(width, sign) => EInt(extended(raw, width, sign)),
+    _ => fail "a folded word is an integer or a bool",
+  };
+
+// The float a run stored (RAW, BITS wide) as the double bits EFloat holds.
+fn folded_float(bits: i64, raw: i64) -> Kind =
+  EFloat(if bits == 32 { loom::f32_bits_to_f64_bits(raw) } else { raw });
+
+// The width of the float type TY.
+relation float_bits(ty: Type) -> i64 otherwise 64 {
+  yield width when TFloat(width) = ty;
+}
+
+// The words compile-time code is called with: WORDS, then zeros, eight at
+// least.
+fn call_words(words: List[i64]) -> List[i64] =
+  List[i64][if i < len(words) { words[i] } else { 0 } for i in 0..(if len(words) > 8 { len(words) } else { 8 })];
+
+// The function of no arguments but PARAMS that a constant's expression
+// CHECKED (of type RESULT) is compiled into, under SYMBOL, written in MODULE
+// at FORM.
+fn constant_thunk(module: Text, form: Syntax, params: List[Local], result: Type, symbol: Text, checked: Expr) -> Func =
+  Func { declared: false, name: "<constant>", module: module, form: form, tparams: List[Text](),
+         params: params, result: result, body: List[Syntax](), cc: "C",
+         variadic: false, kind: "defn", symbol: symbol, opcode: "", state: 3,
+         checked: Some(checked), abstract_body: None, decided: None, decided_in: "", made_from: None, calls: None, built: None,
+         targs: List[Type](), generic: List[Text](), exported: false,
+         owner: None, id: 0, bounds: List[Bound](), machine: None, inline: "", copies: "", generics: List[GenericParam]() };
+
+// ---- whole-program checkers and transforms --------------------------------------
+
+// Whether D is said within FORM.
+fn said_within?(d: Diag, form: Syntax) -> bool =
+  not loom::null?(form) and d.source == form.source and d.lo >= form.lo and d.hi <= form.hi;
+
+// Whether a registration of a JIT session's submission SUB, written in
+// MODULE, whose function is not found yet (FOUND false), is looked for again
+// once the top-level macro calls its read deferred are indexed.
+relation indexes_deferred?(found: bool, sub: Submission, module: Text) -> bool otherwise false {
+  yield true when not found, submission_writes?(sub, module), len(sub.deferred) > 0;
+}
+
+// Whether the transform REG runs in PASS of the program as read (BEFORE) or
+// expanded: one of that phase and pass, and, in a pass that runs once, one
+// that has not run.
+relation runs_in_pass?(reg: TransformReg, before: bool, pass: Text, fixpoint: bool) -> bool otherwise false {
+  yield true when reg.before == before, transform_rules::pass(reg.phase, reg.once) == pass, fixpoint or not reg.done;
+}
+
+// Whether the checker's model is built before a transform runs: it is stale,
+// or the pass before hid it and this one reads one.
+fn rebuilds_model?(stale: bool, hidden: bool, modelless: bool) -> bool = stale or (hidden and not modelless);
+
+// Whether the transforms are handed the program's mistakes when the model is
+// built: a pass that reads a model, of a program that does not all check.
+fn mistakes_handed?(modelless: bool, status: Text) -> bool = not modelless and status == "ModelPartial";
+
+// Whether a pass to a fixpoint runs another round because its first ran a
+// transform (transforms.logic: first_round_changes?).
+relation first_round_again?(fixpoint: bool, ran: bool, round: i64, given_back: bool) -> bool otherwise false {
+  yield true when fixpoint, ran, round == 0, transform_rules::first_round_changes?(given_back);
+}
+
+// Whether an impl of IMPLS, made in a module NAMES names, reaches beyond its
+// module (transforms.logic: impl_reaches_beyond?).
+relation impl_reaches_from?(impls: List[ImplDef], names: List[Text]) -> bool otherwise false {
+  yield true when imp in impls, name in names, imp.module == name, transform_rules::impl_reaches_beyond?(imp);
+}
+
+// Whether an impl of IMPLS did not read or resolve (dispatch.loom: ensure_impls).
+relation impl_unread?(impls: List[ImplDef]) -> bool otherwise false {
+  yield true when imp in impls, imp.state == 3;
+}
+
+// Whether the impl IMP is made in one of the program's own modules.
+relation own_impl?(c: Compiler, imp: ImplDef) -> bool otherwise false {
+  yield true when Some(m) = c.modules.find(imp.module), stages::user_module?(c, m);
+}
+
+// The module a record (name form...) a transform gave back names.
+fn record_name(x: Syntax) -> Text = loom::syntax_name(loom::syntax_nth(x, 0));
+
+// Whether the record X is not the module the transform was GIVEN by its
+// name: changed, or a module it made.
+relation module_changed?(given: Map[Text, Syntax], x: Syntax) -> bool otherwise true {
+  yield not same_syntax(was, x) when Some(was) = given.find(record_name(x));
+}
+
+// Whether the submission SUB writes module NAME.
+relation submitted?(sub: Submission, name: Text) -> bool otherwise false {
+  yield true when sm in sub.modules, sm.name == name;
+}
+
+// What the submission SUB writes of module NAME: the last it has of it.
+fn submitted_named(sub: Submission, name: Text) -> Option[SubmittedModule] =
+  last_named(sub.modules, name);
+
+// The replacement an earlier round made of module NAME: the last SUB has.
+fn earlier_replaced(sub: Submission, name: Text) -> Option[SubmittedModule] =
+  last_named(sub.replaced, name);
+
+fn last_named(modules: List[SubmittedModule], name: Text) -> Option[SubmittedModule] {
+  let k = fold (k = -1) for i in 0..len(modules), modules[i].name == name next (i) gives k;
+  if k < 0 { None } else { Some(modules[k]) }
+}
+
+// How the next round takes the record X a transform gave back of the
+// submission SUB, which it was GIVEN (jit.logic: given_back_as).
+fn given_back_take(sub: Submission, x: Syntax, given: Map[Text, Syntax], before: bool) -> Text =
+  jit_rules::given_back_as(submitted?(sub, record_name(x)), given.has?(record_name(x)), before,
+                           module_changed?(given, x), loom::some?(earlier_replaced(sub, record_name(x))));
+
+// How the next round takes each of RECORDS.
+fn given_back_takes(sub: Submission, records: List[Syntax], given: Map[Text, Syntax], before: bool) -> List[Text] =
+  List[Text][given_back_take(sub, x, given, before) for x in records];
+
+// A module's forms as a transform gave them back, GIVEN, with what of it
+// it was not handed (KEPT): its declaration first, the rest after what it
+// gave, so a registration follows the definitions it names.
+fn with_unjoined(kept: List[Syntax], given: List[Syntax]) -> List[Syntax] =
+  List[Syntax][f for part in 0..3, f in (if part == 1 { given } else { kept }),
+               part == 1 or module_declaration?(f) == (part == 0)];
+
+// The modules a JIT session's submission SUB loads that its state did not
+// have, the library's too unless OWN: part of the program its transforms see.
+fn loaded_by_submission(c: Compiler, sub: Submission, own: bool) -> List[Module] =
+  List[Module][m for name in c.module_order, not sub.known.has?(name), not submitted?(sub, name),
+               Some(m) = c.modules.find(name), m.state == 2, not own or stages::user_module?(c, m)];
+
+// Whether a transform has given SUB's modules their places.
+relation arranged?(sub: Submission) -> bool otherwise false {
+  yield true when sm in sub.modules, sm.given;
+}
+
+// The path FORM's source is read from.
+relation source_path(c: Compiler, form: Syntax) -> Text otherwise "" {
+  yield src.path when Some(src) = source_of(c.sources, form.source);
+}
+
+// Whether the first that SM has (EXPANDED, or as read) is the submission's entry.
+relation entry_first?(c: Compiler, sm: SubmittedModule, expanded: bool) -> bool otherwise false {
+  yield true when forms = (if expanded { sm.forms } else { submitted_as_read(sm) }), len(forms) > 0,
+                  source_path(c, forms[0]) == jit_rules::entry_file();
+}
+
+// Whether FORM is a (do …) whose forms stand at the top level.
+relation do_form?(form: Syntax) -> bool otherwise false {
+  yield true when loom::syntax_list?(form), loom::syntax_count(form) > 0, loom::syntax_symbol_is?(loom::syntax_nth(form, 0), "do");
+}
+
+// Whether MADE, what a node was made again from, are the nodes PARTS, in order.
+relation remade_of?(made: List[Syntax], parts: List[Syntax]) -> bool otherwise false {
+  yield true when len(made) == len(parts), not { i in 0..len(made), loom::handle(made[i]) != loom::handle(parts[i]) };
+}
+
+// What was made of FORM's PARTS before, the same ones.
+relation made_before(c: Compiler, form: Syntax, parts: List[Syntax]) -> Syntax {
+  yield r.node when Some(r) = c.remade.find(form), remade_of?(r.parts, parts);
+}
+
+// Whether A and B are the same code: the same node, or nodes of the same
+// shape whose identifiers are spelled and scoped alike.
+relation same_code(a: Syntax, b: Syntax) -> bool otherwise same_syntax(a, b) {
+  yield true when loom::handle(a) == loom::handle(b);
+  yield loom::syntax_symbol?(b) and loom::syntax_name(a) == loom::syntax_name(b) and a.hyg == b.hyg when loom::syntax_symbol?(a);
+  yield same_items?(a, b) when loom::syntax_list?(a) or loom::syntax_vector?(a);
+}
+
+relation same_items?(a: Syntax, b: Syntax) -> bool otherwise false {
+  yield true when loom::syntax_list?(a) == loom::syntax_list?(b), loom::syntax_vector?(a) == loom::syntax_vector?(b),
+                  loom::syntax_count(a) == loom::syntax_count(b),
+                  not { i in 0..loom::syntax_count(a), not same_code(loom::syntax_nth(a, i), loom::syntax_nth(b, i)) };
+}
+
+// Whether HEAD is the word MATCH_WORD: spelled and scoped alike.
+relation match_word?(head: Syntax, match_word: Syntax) -> bool otherwise false {
+  yield true when loom::syntax_symbol?(head), loom::syntax_name(head) == loom::syntax_name(match_word), head.hyg == match_word.hyg;
+}
+
+// The integer S as its source writes it, when that is a character literal
+// (it reads back as its integer).
+relation char_literal_text(c: Compiler, s: Syntax) -> Text {
+  yield loom::slice_text(src.text, s.lo, s.hi)
+    when loom::syntax_int?(s), s.lo >= 0, s.hi > s.lo + 1, Some(src) = source_of(c.sources, s.source),
+         s.hi <= len(src.text), src.text[s.lo] == '#', src.text[s.lo + 1] == '\\';
+}
+
+// ---- staged metacompilation -----------------------------------------------------
+
+// How a stage marker is known: by its name and its scope, never its spelling alone.
+fn marker_key(s: Syntax) -> Text = "{loom::syntax_name(s)}#{s.hyg}";
+
+// Whether ITEM, of what a transform gave back, is a module record: a list
+// headed by the module's name.
+relation module_record?(item: Syntax) -> bool otherwise false {
+  yield true when loom::syntax_list?(item), loom::syntax_count(item) >= 1, loom::syntax_symbol?(loom::syntax_nth(item, 0));
+}
+
+// Whether the node S, of ITEMS, is a request: a list headed by a marker a
+// (stage …) declared, then its entry.
+relation stage_request?(c: Compiler, s: Syntax, items: List[Syntax]) -> bool otherwise false {
+  yield true when loom::syntax_list?(s), len(items) >= 2, loom::syntax_symbol?(items[0]), c.stage_markers.has?(marker_key(items[0]));
+}
+
+// The name of the increment after EARLIER of MODULE's compile-time program.
+fn increment_name(module: Text, earlier: i64) -> Text = "{module}%stage{earlier + 1}";
+
+// How a match the program reads as code is expanded (expanded_form):
+// "normalized", arm by arm as the library normalizes arms; "lowered", into
+// plain matches (refutable.logic); "items", node by node.
+relation match_expansion(c: Compiler, form: Syntax) -> Text otherwise "items" {
+  yield "normalized" when c.code_matches.has?(form), transform_rules::arms_normalized?(form);
+  yield "lowered" when c.code_matches.has?(form), transform_rules::match_lowered?(form);
+}
+
+// The checkers that run on the program as read (BEFORE) or once it checks,
+// in the order they are registered.
+fn checkers_in_phase(checkers: List[CheckerReg], before: bool) -> List[CheckerReg] =
+  List[CheckerReg][reg for reg in checkers, reg.before == before];
+
+// Which program a checker is handed: the program's own modules (1) or all (0),
+// composed once for each.
+fn composition_key(own: bool) -> i64 = if own { 1 } else { 0 };
