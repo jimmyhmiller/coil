@@ -2,10 +2,12 @@
 """The native backend's object is the same bytes for every number of
 threads: functions lowered on workers ("parallel lowering"), copies forwarded
 in phases on workers, functions compiled in waves on DECLARATIVE_THREADS
-threads. A program that cannot be lowered fails with the same first failure
+threads, and with debugging information from -O2 each compiled alone, in waves
+too. A program that cannot be lowered fails with the same first failure
 however many threads there are."""
 from pathlib import Path
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -159,21 +161,15 @@ def failing_program():
 
 
 def failing_static_program():
-    """A function (k90, lowered after k37) that names static storage an earlier
-    one already defined
-    and then meets inline IR that cannot be lowered. Lowered serially it stops
-    at the duplicate definition, which it reaches first; a worker cannot see
-    the duplicate (the module is not its to read) and stops at the inline IR,
-    so the backend thread must still report the duplicate."""
+    """Functions that name one C symbol's storage: k37 and k60 alike, which is
+    the same storage, and k90 with another initial value, which is refused.
+    Whichever thread lowers k90, the refusal needs what k37 laid out."""
     lines = ['(module parallel.failure-static)', '(import "coil.primitive" :as primitive)']
     for i in range(120):
-        if i == 37:
-            body = ('(let [cell (primitive/alloc-static i64 :as "parallel_failure_cell")]\n'
+        if i in (37, 60, 90):
+            value = 5 if i != 90 else 9
+            body = (f'(let [cell (primitive/alloc-static i64 {value} :as "parallel_failure_cell")]\n'
                     f'    (+ (load cell) (k{i - 1} x)))')
-        elif i == 90:
-            body = ('(let [cell (primitive/alloc-static i64 :as "parallel_failure_cell")]\n'
-                    '    (+ (load cell)\n'
-                    '       (primitive/llvm-ir i64 [x] "%r = bogusop $t0 $0, 1\nret $ret %r")))')
         elif i < 2:
             body = f'(+ x {i})'
         else:
@@ -183,16 +179,23 @@ def failing_static_program():
     return '\n'.join(lines) + '\n'
 
 
-def emit(source, output, settings, expect=0):
+# The program compiled whole, and each function alone, for a debugger.
+WHOLE = ['-O3', '--no-debug']
+ALONE = [['-O2'], ['-O3']]
+
+
+def emit(source, output, settings, expect=0, how=WHOLE):
     result = subprocess.run([str(COMPILER), 'emit-obj', str(source), '--backend', 'native',
-                             '-O3', '--no-debug', '-o', str(output)],
+                             *how, '-o', str(output)],
                             cwd=ROOT, env=dict(BASE, **settings),
                             capture_output=True, text=True, timeout=600)
     if expect == 0:
-        assert result.returncode == 0, f'{settings}: {result.stdout}{result.stderr}'
+        assert result.returncode == 0, \
+            f'{how} {settings}: exit code {result.returncode}: {result.stdout}{result.stderr}'
     else:
         assert result.returncode != 0, f'{settings}: accepted'
-    return result.stderr
+    # A panic's trace has addresses, which differ from run to run.
+    return result.stderr.split('stack trace:')[0]
 
 
 with tempfile.TemporaryDirectory(prefix='native-backend-threads-') as temporary:
@@ -203,8 +206,11 @@ with tempfile.TemporaryDirectory(prefix='native-backend-threads-') as temporary:
     closing.write_text(program(True))
     events = directory / 'events.coil'
     events.write_text(events_program())
-    for source in [generated, closing, events, ROOT / 'tests/cli/stogir-live-emission.coil',
-                   ROOT / 'tests/backend/stogir-shim-calls.coil']:
+    sources = [generated, closing, events, ROOT / 'tests/cli/stogir-live-emission.coil']
+    # Its functions are AArch64's bytes.
+    if platform.machine() in ('arm64', 'aarch64'):
+        sources.append(ROOT / 'tests/backend/stogir-shim-calls.coil')
+    for source in sources:
         serial = directory / 'serial.o'
         emit(source, serial, {'COIL_NATIVE_SERIAL': '1', 'DECLARATIVE_THREADS': '1'})
         expected = serial.read_bytes()
@@ -219,22 +225,36 @@ with tempfile.TemporaryDirectory(prefix='native-backend-threads-') as temporary:
                 emit(source, output, setting)
                 assert output.read_bytes() == expected, \
                     f'{source.name}: object differs under {setting} (attempt {attempt})'
+    # Each function alone.
+    for source in [generated, closing, events]:
+        for how in ALONE:
+            serial = directory / 'serial.o'
+            emit(source, serial, {'COIL_NATIVE_SERIAL': '1'}, how=how)
+            expected = serial.read_bytes()
+            assert expected, 'empty object'
+            for setting in [{'DECLARATIVE_THREADS': '2'}, {'DECLARATIVE_THREADS': '8'}, {}]:
+                for attempt in range(2):
+                    output = directory / 'threads.o'
+                    emit(source, output, setting, how=how)
+                    assert output.read_bytes() == expected, \
+                        f'{source.name}: object differs under {how} {setting} (attempt {attempt})'
     # A function that cannot be lowered: the failure reported is the first in
     # lowering order, on every path and in every run.
     for name, text, marker in [('failing', failing_program(), 'bogusop'),
                                ('failing-static', failing_static_program(),
-                                'duplicate static storage symbol')]:
+                                'two statics are named parallel_failure_cell')]:
         failing = directory / f'{name}.coil'
         failing.write_text(text)
-        expected_failure = emit(failing, directory / 'failing.o', {'COIL_NATIVE_SERIAL': '1'},
-                                expect=1)
-        assert marker in expected_failure, expected_failure
-        for setting in [{'DECLARATIVE_THREADS': str(n)} for n in (2, 3, 8, 16)] + [{}]:
-            for attempt in range(6):
-                message = emit(failing, directory / 'failing.o', setting, expect=1)
-                assert message == expected_failure, \
-                    (f'{name}: failure differs under {setting} (attempt {attempt}):\n'
-                     f'{message}\nserial:\n{expected_failure}')
+        for how in [WHOLE, *ALONE]:
+            expected_failure = emit(failing, directory / 'failing.o', {'COIL_NATIVE_SERIAL': '1'},
+                                    expect=1, how=how)
+            assert marker in expected_failure, expected_failure
+            for setting in [{'DECLARATIVE_THREADS': str(n)} for n in (2, 3, 8, 16)] + [{}]:
+                for attempt in range(6 if how is WHOLE else 2):
+                    message = emit(failing, directory / 'failing.o', setting, expect=1, how=how)
+                    assert message == expected_failure, \
+                        (f'{name}: failure differs under {how} {setting} (attempt {attempt}):\n'
+                         f'{message}\nserial:\n{expected_failure}')
     for invalid in ['many', '']:
         message = emit(generated, directory / 'invalid.o', {'DECLARATIVE_THREADS': invalid}, expect=1)
         assert 'DECLARATIVE_THREADS' in message, message
