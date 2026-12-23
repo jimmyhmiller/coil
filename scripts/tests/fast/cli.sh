@@ -2596,6 +2596,30 @@ EOF
 
 # ---------------------------------------------------------------------------
 section_debuginfo() {
+  # On Linux, with gdb: a mutable local the native backend keeps in a register,
+  # read in a caller's frame while a function it calls runs. The callee may have
+  # saved that register; .debug_frame says where.
+  if [ "$HOST_OS" = Linux ] && command -v gdb >/dev/null 2>&1; then
+    printf '%s\n' '(module dbgr)' \
+      '(defn leaf :inline (Never) [(x i64)] (-> i64)' \
+      '  (* x 3))' \
+      '(defn caller :inline (Never) [(n i64)] (-> i64)' \
+      '  (let [(mut total) 0' \
+      '        (mut i) 0]' \
+      '    (while (< i n)' \
+      '      (set! total (+ total (leaf i)))' \
+      '      (set! i (+ i 1)))' \
+      '    total))' \
+      '(defn main [] (-> i64) (- (caller 5) 30))' > "$T/dbgr.coil"
+    local gout
+    "$COIL" build "$T/dbgr.coil" --backend native -o "$T/dbgr" >/dev/null 2>&1
+    gout=$(timeout -k 5 60 gdb -q -batch -ex "break dbgr.leaf" -ex run -ex "ignore 1 2" -ex continue -ex continue \
+           -ex up -ex "info address total" -ex "p total" -ex "p i" -ex kill "$T/dbgr" 2>&1)
+    case "$gout" in
+      *'"total" is a variable in $'*'= 18'*'= 4'*) ok "gdb reads a caller's local kept in a register, from .debug_frame" ;;
+      *) bad "gdb reads a caller's local kept in a register, from .debug_frame" "$(tail -8 <<<"$gout")" ;;
+    esac
+  fi
   if [ "$HOST_OS" != Darwin ] || ! command -v dsymutil >/dev/null 2>&1; then
     echo "  (skip: -g with dsymutil and lldb is checked on the macOS host)"; return
   fi

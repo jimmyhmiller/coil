@@ -21,6 +21,7 @@
 #     that does keeps it, and a precompiled reader may not reflect;
 #   * Loom, the compiler's own language, refuses a raw operation outside
 #     unsafe { }, and what would outlive its region;
+#   * each form of Logic, another of its languages, means what it says;
 #   * a precompiled reader's artifact is reused, invalidated and checked
 #     (scripts/tests/provider-artifacts.py).
 #
@@ -829,6 +830,18 @@ while IFS= read -r line; do
   esac
 done < tests/readers/loom/refused.txt
 loom_case
+
+# ---- what each form of Logic means -----------------------------------------------
+# tests/readers/logic/forms.logic: one line a check, `ok` or what it gave and what
+# was wanted.
+if out=$(cd $R/logic && "$COIL" build -o "$WORK/logic-forms" --quiet 2>&1); then
+  out=$("$WORK/logic-forms" 2>&1); rc=$?
+  checks=$(printf '%s\n' "$out" | grep -c '^ok ')
+  if [ "$rc" = 0 ] && [ "$checks" -gt 0 ]; then ok "logic: $checks forms mean what they say"
+  else bad "logic: the forms mean what they say" "exit $rc, $checks checks: $(printf '%s\n' "$out" | grep -v '^ok ')"; fi
+else
+  bad "logic: the forms build" "$out"
+fi
 
 # ---- a precompiled reader ---------------------------------------------------------
 if out=$(python3 scripts/tests/provider-artifacts.py "$COIL" 2>&1); then

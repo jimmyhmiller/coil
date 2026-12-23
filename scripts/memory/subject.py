@@ -237,7 +237,7 @@ class Subject:
         path = ([str(Path(config).parent)] if config else []) + ["/usr/bin", "/bin", "/usr/sbin"]
         # no more of the environment than a build needs: what runs is the same whoever runs it, and has none of their secrets
         self.env = {"HOME": str(Path.home()), "PATH": ":".join([str(self.compiler.parent)] + path), "TMPDIR": tempfile.gettempdir(),
-                    "COIL_NAMESPACE_ROOTS": f"{live / 'src'}:{work}"}
+                    "COIL_NAMESPACE_ROOTS": ":".join(map(str, [live / "src", *sorted(live.glob("dependencies/*/*")), work]))}
         self.process = None
         self.client = None
 
