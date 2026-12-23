@@ -617,7 +617,6 @@ parameters of a callable `def`.
   means in the struct's module, whatever module constructs the struct.
 - It is checked where a construction takes it, against the field's type.
 - It cannot read the struct's other fields.
-- A positional construction, `(Particle 1 2 20 (Visible))`, gives every field.
 - A construction that names no field is the struct's name alone: `(Settings)`
   when every field has a default, and `(Unit)` for a struct with no fields.
 - A field with a default is a field like any other: a pattern, `derive` and
@@ -1289,7 +1288,8 @@ A sum of exactly two variants, one with no fields and one holding a `(nonnull T)
 (directly, or in a field of a struct it holds), needs no tag: 0 in that
 pointer's word is its empty variant. Such a sum is the size of its payload, so
 `(Option (nonnull T))` is one pointer and `List` below is 16 bytes, not 24.
-Every backend lays it out the same way. `match`, `(primitive/variant-index p)`
+Every backend lays it out the same way: a variant's field takes whole 8-byte words
+on a 32-bit target too, so there `(Option (nonnull T))` is 8 bytes and a pointer 4. `match`, `(primitive/variant-index p)`
 (the index of the variant the sum P points at) and `coil.safety`'s tag check
 all read it as they read a tag.
 
