@@ -20,6 +20,8 @@
 #   7. link an object with --gc-sections: each function and each datum is in a
 #      section of its own, so what nothing reaches is dropped, with what only it
 #      uses, and the debug information still says where the rest is.
+#   8. link a program with a shared library the native backend compiled: the
+#      functions it inlined and left out are not symbols the library lacks.
 #
 # Usage: scripts/compiler/oracle/x64/gate-elf.sh <coil-binary>
 set -uo pipefail
@@ -154,6 +156,20 @@ for how in "-O0 -g" "-O0 --no-debug" "-O1 --no-debug" "-O2 -g" "-O2 --no-debug";
     *-g) if verify=$("$DWARFDUMP" --verify "$WORK/parts.o" 2>&1); then echo "  ok   — $how: llvm-dwarfdump --verify accepts the object"
          else echo "  FAIL — $how: llvm-dwarfdump --verify:"; printf '%s\n' "$verify" | head -5; fail=$((fail+1)); fi ;;
   esac
+done
+
+# ---- 8. a shared library links with a program ----
+for how in "-O0 --no-debug" "-O1 --no-debug" "-O2 --no-debug" "-O2 -g"; do
+  rm -f "$WORK/libparts.so" "$WORK/shared"
+  # shellcheck disable=SC2086
+  "$BIN" build "$WORK/parts.coil" --shared --backend native $how -o "$WORK/libparts.so" >/dev/null 2>&1
+  lnk=$(cc "$WORK/parts_main.c" -L"$WORK" -lparts -Wl,-rpath,"$WORK" -o "$WORK/shared" 2>&1); lrc=$?
+  if [ $lrc -ne 0 ]; then
+    echo "  FAIL — $how: a program does not link with the shared library:"; echo "$lnk" | head -3; fail=$((fail+1)); continue
+  fi
+  "$WORK/shared"; rc=$?
+  [ "$rc" = 42 ] && echo "  ok   — $how: a program links with the shared library and runs" \
+                 || { echo "  FAIL — $how: the program exited $rc, want 42"; fail=$((fail+1)); }
 done
 
 echo
