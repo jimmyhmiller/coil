@@ -461,6 +461,12 @@ expect 0 "" "the consumer links the unit; state, a def it shares, generic static
 # variants, a derive generator, constants, its `main` (an ordinary function in a
 # unit, never a second process entry beside the consumer's), and functions keep
 # their parameter names.
+# An object of a program with no main and no export-c has what its own modules define; what
+# the unit does is only declared there, and is in the unit's object.
+printf '(module pfunit.part)\n(import "pfunit.mathlib" :as mathlib)\n(defn part [] (-> i64) (mathlib/add 40 2))\n' > "$W/units/part.coil"
+run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" emit-obj part.coil --unit "$W/mathlib-unit" -o "$W/part.o"
+OUT="$OUT $(nm "$W/part.o" 2>&1 | grep -c ' [TtW] .*pfunit' | tr -d ' ') defined"
+expect 0 " 1 defined" "an object of a module that uses a unit has the module's functions alone"
 run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build-unit facade.coil -o "$W/facade-unit"
 expect 0 "unit.o" "build-unit builds a module that re-exports another"
 run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build facade_consumer.coil --unit "$W/facade-unit" -o "$W/facade-consumer"
