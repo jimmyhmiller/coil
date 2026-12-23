@@ -82,6 +82,10 @@ def check(number: signal.Signals, jobs: int, forwarded: bool) -> None:
     print(f"ok   {what}")
 
 
+# A tier leaves alone a signal that was ignored when it began, and one begun in the background of a
+# shell script has SIGINT ignored: here they are to be as usual, whatever this test was begun by.
+signal.signal(signal.SIGINT, signal.default_int_handler)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
 for each in (signal.SIGINT, signal.SIGTERM):
     check(each, 2, False)
     check(each, 1, False)
