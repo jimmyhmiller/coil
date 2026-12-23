@@ -83,6 +83,7 @@ FIXED = [
     ("struct { int a : 5, b : 3; }", ["a", "b"]),
     ("struct __attribute__((packed)) { int a : 12; }", ["a"]),
     ("struct { struct { int a : 9; }; }", ["a"]),
+    ("struct __attribute__((packed)) { int a : 5; }", ["a"]),
     # A bitfield whose name comes twice, once in a member with a name.
     ("struct { struct { unsigned a : 7; int b : 6; } in; unsigned a : 3; int b : 9; }", ["in.a", "in.b", "a", "b"]),
     ("struct { long long pad; struct { unsigned a : 3; int b : 9; }; }", ["pad", "a", "b"]),
@@ -93,6 +94,10 @@ FIXED = [
     ("struct __attribute__((packed)) { float f; struct { long long a; }; }", ["f", "a"]),
     ("struct __attribute__((packed)) { short f; struct { signed char a : 3; int b : 20; }; }", ["f", "a", "b"]),
     ("struct __attribute__((packed)) { signed char f; struct { int b : 16; }; }", ["f", "b"]),
+    # To gcc a bitfield in a union is the integer that holds it, which these put out of place.
+    ("struct __attribute__((packed)) { short f; union { long long b : 29; }; }", ["f", "b"]),
+    ("struct __attribute__((packed)) { short f; struct { union { int b : 20; } u; } in; }", ["f", "in.u.b"]),
+    ("struct { struct __attribute__((packed)) { union { int b : 9; }; signed char c; } two[2]; }", ["two[0].b", "two[1].c"]),
 ]
 
 
