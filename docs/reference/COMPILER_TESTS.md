@@ -6,8 +6,8 @@ python3 scripts/dev.py test wasm docs    # the runs whose name holds one of thes
 cd tests && coil test --suite language --filter closures
 ```
 
-Everything takes about 13 seconds, or 40 the first time after a change to the compiler
-or to what `coil.jit` is built from, which `docs` then builds. The wasm64
+Everything takes about 40 seconds, or 80 the first time after a change to the compiler or
+to what `coil.jit` is built from, which `docs` and `compiler` then build. The wasm64
 run needs Node 24, and the test of debug information lldb on a Mac and gdb on Linux. A
 failing run prints what its failing tests said.
 A run that says nothing new for ten minutes is ended, and fails naming the tests that had
