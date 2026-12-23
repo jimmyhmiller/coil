@@ -316,6 +316,12 @@ expect "a type a transform left alone keeps its form" 0 "form (defstruct Ticket 
 expect "a marked caller's dependency is the identifier its declaration has" 0 "marked same, main same" \
   "$COIL" run $M/transformed_facts.coil
 
+# A top-level form that is no declaration and no macro's call is for a transform
+# before expansion to read; one it leaves there is said.
+expect "a transform before expansion reads top-level forms of its own" 7 "" "$COIL" run $M/dialect_forms_ok.coil
+expect "a top-level form no transform reads is an error" 1 "top-level macro 'exit-with' is not in scope here" \
+  "$COIL" run $M/dialect_forms_left.coil
+
 # A library function the state resolved and no compile had checked is checked by
 # the compile that first reaches it, as it would be without the state: here by a
 # macro compiled early, for another macro that needs what it defines.
