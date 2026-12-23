@@ -616,6 +616,11 @@ long through_c(CPair pair, CSize size, int slot, int nested) {
     print("ok   cimport C data models for Wasm, Windows, RV32 and AArch64, linked Wasm C calls")
 
 
+def unit_keys(app: Path, backend: str, target: str) -> list[str]:
+    """What each unit APP keeps of its dependency `helper` was built with."""
+    return [key.read_text() for key in (app / ".coil/units" / backend / target / "helper").glob("*/unit.key")]
+
+
 def units(coil: str, work: Path) -> None:
     helper, app = work / "helper", work / "app"
     for root in (helper, app):
@@ -651,9 +656,9 @@ def units(coil: str, work: Path) -> None:
             run([coil, "build", app, "--backend", backend, "--target", target, "-O2", "-o", module],
                 f"build {target} package using prebuilt unit")
             check_export(module, "main", 19 + width // 8)
-            key = app / ".coil/units" / backend / target / "helper/unit.key"
-            if not key.is_file() or f"target {target} -O2" not in key.read_text():
-                raise Failed(f"missing or incorrect prebuilt object key in {key}")
+            keys = unit_keys(app, backend, target)
+            if not any(f"target {target} -O2" in key for key in keys):
+                raise Failed(f"missing or incorrect prebuilt object key: {keys}")
     # Resolve package defaults before loading the unit and computing pointer offsets.
     # The dependency's own executable defaults must not leak into its consumer.
     manifest = app / "Coil.toml"
@@ -672,9 +677,9 @@ def units(coil: str, work: Path) -> None:
         if f"backend {backend} target {target}" not in built.stdout + built.stderr:
             raise Failed(f"wrong manifest output settings: {built.stdout}{built.stderr}")
         check_export(module, "main", 27 if target == "wasm64" else 23)
-        key = app / ".coil/units" / backend / target / "helper/unit.key"
-        if f"target {target} -O{level} features {features}\n" not in key.read_text():
-            raise Failed(f"wrong inherited settings in {key}: {key.read_text()}")
+        keys = unit_keys(app, backend, target)
+        if not any(f"target {target} -O{level} features {features}\n" in key for key in keys):
+            raise Failed(f"wrong inherited settings: {keys}")
         if name == "package":
             run(["node", "-e", """
 const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
