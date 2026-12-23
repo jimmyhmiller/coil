@@ -1,0 +1,1029 @@
+// How engine.loom walks what compile-time code reaches, runs a metaprogram
+// and places what it made, sets the engine up, and composes the program a
+// whole-program metaprogram is handed, expanded through: each a sequence of
+// effects with the choices between them, as rules tried in order. A rule
+// whose premises do not hold leaves the question to the next, and a rule's
+// effects come after what decides that it applies, so a later rule never
+// makes them again. The effects themselves (lowering, running code, the
+// scratch, regions, the process) stay engine.loom's.
+//
+// The compiler is given to each judgment as C: the context a judgment is
+// called with (engine.loom: drivers_fx, the load rules' cached one) may be
+// another copy's.
+use rewrite.model *;
+use rewrite.diag *;
+use rewrite.load *;
+use rewrite.check *;
+use rewrite.lower (Unit, new_unit, lower_function, lower_entries, lower_entry_as);
+use rewrite.engine as engine;
+use rewrite.engine (BodyCursor, MetaprogramArgs, MetaprogramRun, ProgramParts);
+use rewrite.engine-choices as choices;
+use rewrite.engine-programs as programs;
+use rewrite.engine-rules as engine_rules;
+use rewrite.engine-loading as loading_rules;
+use rewrite.engine-reach as reach_rules;
+use rewrite.meta (meta_state, fresh_mark, pass_kept, scratch_begin, install_meta_state, install_syntax_scratch);
+use rewrite.host (jit_work);
+use rewrite.transform-rules as transform_rules;
+use rewrite.expansion as expansion_rules;
+use rewrite.compile-time as ctime;
+use rewrite.jit-said as jit_said;
+use rewrite.diagnostics as diagnostics;
+use rewrite.stages as stages;
+use rewrite.style as style;
+use rewrite.timings as timings;
+use rewrite.check-decls (in_function);
+use rewrite.check-facts (traced_name);
+
+// ---- what a function needs -------------------------------------------------------
+
+// Every function a call from ROOTS can reach, checked, in the order found;
+// HOST: each as the host world has it (engine.loom: host_copy), but main and
+// code made on the spot, which has no counterpart there.
+judgment reached(c: Compiler, roots: List[Func], host: bool) -> List[Func];
+
+rule reached _ : T = out {
+  each $f in roots {
+    let root = form;
+    root : _ by root_as(c, f, host);
+  }
+  let seen = Map[Text, bool]();
+  let out = List[Func]();
+  each $f in root {
+    let entered = form;
+    entered : _ by root_entered(c, f, seen, out);
+  }
+  let walked = form;
+  walked : _ by reached_from(c, out, seen, 0, host);
+}
+
+// The root F as the walk takes it.
+judgment root_as(c: Compiler, f: Func, host: bool) -> Func;
+
+// In the host world, its counterpart there.
+rule root_as _ : T = try engine::host_copy(c, f) {
+  when host and f.symbol != "" and f.symbol != "main";
+}
+
+// Else itself.
+rule root_as _ : T = f {}
+
+// The root F begun with, its signature read, unless an earlier root of its
+// symbol was (code made on the spot, of no symbol, is each its own).
+judgment root_entered(c: Compiler, f: Func, seen: Map[Text, bool], out: List[Func]) -> bool;
+
+rule root_entered _ : bool = true {
+  when not seen.has?(f.symbol) or f.symbol == "";
+  let signed = try ensure_signature(c, f);
+  { seen.put(f.symbol, true); };
+  { out.push(f); };
+}
+
+// One of its symbol was begun with already.
+rule root_entered _ : bool = false {}
+
+// The functions of OUT from the Ith on, a round at a time: each checked,
+// and what it calls that was not SEEN put at the end of OUT, for the next
+// round.
+judgment reached_from(c: Compiler, out: List[Func], seen: Map[Text, bool], i: i64, host: bool) -> bool;
+
+rule reached_from _ : bool = true {
+  when i < len(out);
+  let end = len(out);
+  each $f in choices::funcs_between(out, i, end) {
+    let one = form;
+    one : _ by reached_one(c, f, out, seen, host);
+  }
+  let rest = form;
+  rest : _ by reached_from(c, out, seen, end, host);
+}
+
+// Every one gone through.
+rule reached_from _ : bool = true {}
+
+// F, reached, checked; then each function it calls not SEEN, at the end of OUT.
+judgment reached_one(c: Compiler, f: Func, out: List[Func], seen: Map[Text, bool], host: bool) -> bool;
+
+rule reached_one _ : bool = true {
+  let checked = try check_function(c, f);
+  // A function still being checked when compile-time code needs it is one
+  // whose checking needs that code's value (compile-time.logic: unready_mistake).
+  forbid Some(m) = ctime::unready_mistake(f, c.computing) else m at f.form;
+  each $g in engine::called_by(c, f) {
+    let callee = form;
+    callee : _ by callee_reached(c, g, out, seen, host);
+  }
+}
+
+// G, called by a function reached, put at the end of OUT unless it was SEEN.
+judgment callee_reached(c: Compiler, g: Func, out: List[Func], seen: Map[Text, bool], host: bool) -> bool;
+
+// Seen already.
+rule callee_reached _ : bool = true {
+  when seen.has?(g.symbol);
+}
+
+// In the host world, as it is there.
+rule callee_reached _ : bool = true {
+  when host;
+  { seen.put(g.symbol, true); };
+  let there = try engine::host_copy(c, g);
+  { out.push(there); };
+}
+
+// Else as it is.
+rule callee_reached _ : bool = true {
+  { seen.put(g.symbol, true); };
+  { out.push(g); };
+}
+
+// The types TS as the host world has them, each in turn.
+judgment host_types(c: Compiler, ts: List[Type]) -> List[Type];
+
+rule host_types _ : T = there {
+  each $t in ts {
+    let there: Type = try engine::host_type(c, t);
+  }
+}
+
+// ---- running ---------------------------------------------------------------------
+
+// What FUNCS needs that has not run yet, compiled and linked; then the
+// address of each is in c.jitted. Lowered in the world it was checked in: in
+// a cross build, the host's.
+judgment functions_loaded(c: Compiler, funcs: List[Func]) -> bool;
+
+rule functions_loaded _ : bool = try loaded {
+  { timings::span_begin("meta.compile"); };
+  { enter_host(c); };
+  let loaded = engine::load_into(c, funcs, c.jitted, true);
+  { leave_host(c); };
+  { timings::span_end("meta.compile"); };
+}
+
+// FUNCS that LOADED_AT does not have yet, lowered into a unit with an entry
+// under each of EXPORTED's C names; NATIVE, for the native backend (whose
+// leaf inlining LLVM leaves to LLVM). Its defs already published are named,
+// never laid out again (lower.loom: Unit.outside).
+judgment session_unit(c: Compiler, funcs: List[Func], exported: List[ExportedFunc], loaded_at: Map[Text, i64], native: bool) -> Unit;
+
+rule session_unit _ : T = u {
+  let u = new_unit();
+  { u.outside = loaded_at; };
+  { u.in_process = true; };
+  { u.exact_tails = c.exact_tails; };
+  { u.leaf_inlining = native; };
+  { u.vector_ir = not native; };
+  each $f in loading_rules::fresh_funcs(funcs, loaded_at) {
+    { jit_work("emit", traced_name(f)); };
+    { lower_function(u, c, f); };
+  }
+  { lower_entries(u, c); };
+  each $e in exported {
+    { lower_entry_as(u, c, e.func, e.symbol, false); };
+  }
+  each $l in u.funcs {
+    { u.roots.push(l.symbol); };
+  }
+  let bound = form;
+  bound : _ by process_cells_bound(c, u, loaded_at);
+}
+
+// Each static cell U would lay out that the program the session runs in has
+// already and shares with it (jit.logic: process_cell?): that program's,
+// named and not laid out again. Thread-local storage, likewise, by its
+// access function: the program's gives each thread the storage the program's
+// own code has, and what the unit laid out for it goes (lower.loom:
+// Unit.thread_local_data).
+judgment process_cells_bound(c: Compiler, u: Unit, loaded_at: Map[Text, i64]) -> bool;
+
+rule process_cells_bound _ : bool = true {
+  let cells = choices::process_cells(c, u, u.cells);
+  each $p in cells {
+    { u.external.set_at(p.id, true); };
+    { loaded_at.put(u.names[p.id], p.at); };
+  }
+  let locals = choices::process_cells(c, u, u.thread_locals);
+  each $p in locals {
+    { u.external.set_at(p.id, true); };
+    { loaded_at.put(u.names[p.id], p.at); };
+  }
+  // The access functions the program's take the place of are gone.
+  { if len(locals) > 0 { u.funcs = choices::unaccessed(u, locals); } };
+  // And what the unit would have laid out for what the program has.
+  let bound = choices::bound_data(u, cells, locals);
+  { if len(bound) > 0 { u.data = choices::unbound_data(u, bound); } };
+}
+
+// ---- a metaprogram run -----------------------------------------------------------
+
+// The compiled metaprogram at ADDRESS called on ARGS, as a macro MODULE.NAME
+// (defined by DEF) expanding at SITE in the module HOME: its syntax made in
+// scratch, marked as that expansion's, and placed at SITE where it has no
+// place of its own. GIVES: it gives back syntax; else (a checker) it gives
+// back nothing, and what it returns is no syntax to read.
+judgment metaprogram_called(c: Compiler, home: Text, module: Text, name: Text, def: Syntax, address: i64, args: MetaprogramArgs, site: Syntax, gives: bool) -> Syntax;
+
+rule metaprogram_called _ : T = placed {
+  let state = meta_state();
+  let outer_mark = state.mark;
+  let outer_site = state.site;
+  let outer_module = state.module;
+  let outer_running = state.running;
+  { state.running = "{module}/{name}"; };
+  { state.mark = fresh_mark(); };
+  let own = state.mark;
+  { c.mark_macros.put(own, "{module}.{name}"); };
+  { c.mark_defs.put(own, def); };
+  { if len(state.within) > 0 { c.mark_parents.put(own, state.within.last()); } };
+  { if not loom::null?(site) { c.mark_sites.put(own, loom::by_itself(pass_kept(site))); } };
+  { state.site = site; };
+  { state.module = home; };
+  { scratch_begin(true); };
+  // A run from no place makes what it is like afresh.
+  { if loom::null?(site) { state.likes = Map[i64, i64](); } };
+  // Run, what it returns promoted out of its scratch, and each node it made
+  // once in each place (engine.loom: metaprogram_ran).
+  let ran = engine::metaprogram_ran(c, address, args, site, gives);
+  let generated = form;
+  generated : _ by run_generated(ran, site);
+  { state.mark = outer_mark; };
+  { state.site = outer_site; };
+  { state.module = outer_module; };
+  { state.running = outer_running; };
+  { state.last_mark = own; };
+  // What the macro built without a place of its own stands where it was
+  // called, so what is reported about it points there.
+  let placed = loom::place_unplaced(ran.result, site);
+  let at_site = form;
+  at_site : _ by placed_at_site(c, placed, site, own, ran.made_after);
+}
+
+// What a run RAN made, as its SITE says.
+judgment run_generated(ran: MetaprogramRun, site: Syntax) -> bool;
+
+// The lists a metaprogram run from no place (a transform, a checker) built
+// are generated, wherever they come to stand: no author wrote them, as the
+// reference's transform output has no context (sx-ctxt -1). What a
+// transform made like the author's forms keeps their places when its output
+// is placed (engine.loom: place_output).
+rule run_generated _ : bool = true {
+  when loom::null?(site);
+  { meta_state().likes_after = ran.made_after; };
+  let marked = ran.result;
+  marked : _ by generated_marked(ran.made_after);
+}
+
+// A run at a call: its places are the call's (placed_at_site).
+rule run_generated _ : bool = true {}
+
+// PLACED, what the run OWN gave back, placed at its SITE.
+judgment placed_at_site(c: Compiler, placed: Syntax, site: Syntax, own: i64, made_after: i64) -> bool;
+
+// A run from no place has none to give.
+rule placed_at_site _ : bool = true {
+  when loom::null?(site);
+}
+
+// What stands at the call is placed there; what it gives back standing at
+// the call (made with no place of its own, or made there) is said there, in
+// expansion of the macro; and so does what the bundled library's templates
+// built, whose places are the library's, not the program's.
+rule placed_at_site _ : bool = true {
+  let at_call = placed;
+  at_call : _ by placed_at_call(c, site, own);
+  { if choices::stands_at_site?(placed, site) { loom::set_made_in!(placed, own); } };
+  let library = form;
+  library : _ by library_placed(c, placed, site, made_after);
+}
+
+// PLACED, at SITE, its library nodes placed there when SITE is the program's.
+judgment library_placed(c: Compiler, placed: Syntax, site: Syntax, made_after: i64) -> bool;
+
+// What it gives back otherwise keeps its place, an atom of its template
+// too: a mistake about `"s` is said where the template has it, as the
+// reference's template atoms keep theirs.
+rule library_placed _ : bool = true {
+  when not library_source?(c, site.source);
+  let nodes = placed;
+  nodes : _ by library_nodes_placed(c, site, made_after);
+}
+
+// A call in the library itself: its places are the library's.
+rule library_placed _ : bool = true {}
+
+// ---- what a run made, placed -----------------------------------------------------
+
+// The node FORM and what it holds, made by a run from no place past
+// MADE_AFTER, marked generated: a list it made, and an atom it made with no
+// place of its own (a datum, code-symbol's); an atom of its template is
+// where the template has it. One it made like a form the author wrote
+// stands for that, as it does once the program is expanded, where the
+// author's forms say which expansion they are of.
+judgment generated_marked(made_after: i64) -> bool;
+
+rule generated_marked _ : bool = true {
+  when loom::null?(form);
+}
+
+rule generated_marked _ : bool = true {
+  { if choices::made_generated?(form, made_after) { loom::set_made_in!(form, engine::GENERATED); } };
+  each $item in choices::items_of(form) {
+    let marked = item;
+    marked : _ by generated_marked(made_after);
+  }
+}
+
+// Each node the expansion made (its identity past MADE_AFTER) once in each
+// place: one it put in several places, a fresh identifier its template
+// splices as a binder and as each read, is a node of its own in each, as
+// the reference's templates build every node they place; what the call
+// gave it (an argument, spliced twice) stays one node, as the program
+// wrote it once. SEEN: whether each identity made (past MADE_AFTER) was
+// met.
+judgment places_owned(made_after: i64, seen: List[bool]) -> bool;
+
+rule places_owned _ : bool = true {
+  when loom::null?(form);
+}
+
+rule places_owned _ : bool = true {
+  let id = loom::syntax_id(form);
+  let owned = form;
+  owned : _ by place_owned(made_after, seen, id);
+  each $item in choices::items_of(form) {
+    let held = item;
+    held : _ by places_owned(made_after, seen);
+  }
+}
+
+// The node FORM, of identity ID, in its place.
+judgment place_owned(made_after: i64, seen: List[bool], id: i64) -> bool;
+
+// Made in the run and met before: a node of its own here, like in each
+// place what it was made like.
+rule place_owned _ : bool = true {
+  when id > made_after and id - made_after - 1 < len(seen) and seen[id - made_after - 1];
+  { loom::renew_syntax_id!(form); };
+  { match meta_state().likes.find(id) { Some(like) => meta_state().likes.put(loom::syntax_id(form), like), None => {} } };
+}
+
+// Made in the run and met first here: noted.
+rule place_owned _ : bool = true {
+  when id > made_after and id - made_after - 1 < len(seen);
+  { seen.set_at(id - made_after - 1, true); };
+}
+
+// Not made in the run: as it is.
+rule place_owned _ : bool = true {}
+
+// Each list and vector of FORM the library's templates built in a run that
+// made the nodes past MADE_AFTER, placed at SITE, as the reference builds
+// them with no place of their own (expansion.logic: library_list_at_site?);
+// what the templates quote (a symbol, a literal) keeps its place in the
+// library, and what the run was given, and what it holds, keep theirs.
+judgment library_nodes_placed(c: Compiler, site: Syntax, made_after: i64) -> bool;
+
+// Nothing, or what is not the library's: as it is.
+rule library_nodes_placed _ : bool = true {
+  when loom::null?(form) or not library_source?(c, form.source);
+}
+
+// A list the templates built: placed, and what it holds.
+rule library_nodes_placed _ : bool = true {
+  when expansion_rules::library_list_at_site?(choices::sequence?(form), true, loom::syntax_id(form) > made_after);
+  { loom::set_place!(form, site); };
+  each $item in choices::items_of(form) {
+    let placed = item;
+    placed : _ by library_nodes_placed(c, site, made_after);
+  }
+}
+
+// Anything else keeps its place.
+rule library_nodes_placed _ : bool = true {}
+
+// FORM, of what the expansion OWN gave back, and what it holds, placed at
+// SITE, its call, where they stand there (expansion.logic:
+// stands_at_call?): with no place of their own, or lists the expansion's
+// templates built; and noted as the expansion's where nothing made them.
+judgment placed_at_call(c: Compiler, site: Syntax, own: i64) -> bool;
+
+rule placed_at_call _ : bool = true {
+  when loom::null?(form);
+}
+
+rule placed_at_call _ : bool = true {
+  let list = choices::sequence?(form);
+  let made_here = list and form.ctxt != 0 and expansion_mark(c, form.ctxt) == own;
+  { if expansion_rules::stands_at_call?(form.lo >= 0, list, made_here) {
+      loom::set_place!(form, site);
+      if list and form.ctxt == 0 { loom::set_made_in!(form, own); }
+    } };
+  each $item in choices::items_of(form) {
+    let placed = item;
+    placed : _ by placed_at_call(c, site, own);
+  }
+}
+
+// FORM, of what the transform run RUN gave back, and what it holds, placed
+// at REP where they have no place of their own (transforms.logic:
+// unplaced_output?).
+judgment output_placed(c: Compiler, rep: Syntax, run: i64) -> bool;
+
+rule output_placed _ : bool = true {
+  when loom::null?(form);
+}
+
+rule output_placed _ : bool = true {
+  let list = choices::sequence?(form);
+  let made_by_run = list and run > 0 and expansion_mark(c, loom::made_in(form)) == run and not reach_rules::authored?(meta_state().likes, form, meta_state().likes_after);
+  { if transform_rules::unplaced_output?(form.lo >= 0, list, made_by_run) { loom::set_place!(form, rep); } };
+  each $item in choices::items_of(form) {
+    let placed = item;
+    placed : _ by output_placed(c, rep, run);
+  }
+}
+
+// What the lowering of a match wrote with no place of its own, placed at
+// the match AT, as the reference stamps it.
+judgment generated_placed(at_match: Syntax) -> bool;
+
+// Nothing, or what has a place: as it is, and what it holds.
+rule generated_placed _ : bool = true {
+  when loom::null?(form) or form.lo >= 0;
+}
+
+rule generated_placed _ : bool = true {
+  { loom::set_place!(form, at_match); };
+  each $item in choices::items_of(form) {
+    let placed = item;
+    placed : _ by generated_placed(at_match);
+  }
+}
+
+// Each match the lowering wrote (headed by the vocabulary's MATCH_WORD) is
+// a match the program reads as code.
+judgment generated_matches_noted(c: Compiler, match_word: Syntax) -> bool;
+
+// A list headed by the match word: noted, and what it holds.
+rule generated_matches_noted _ : bool = true {
+  when loom::syntax_list?(form) and not loom::syntax_vector?(form) and loom::syntax_count(form) > 0
+       and programs::match_word?(loom::syntax_nth(form, 0), match_word);
+  { c.code_matches.put(form, true); };
+  each $item in loom::syntax_items_from(form, 0) {
+    let noted = item;
+    noted : _ by generated_matches_noted(c, match_word);
+  }
+}
+
+// Any other list or vector: what it holds; an atom: nothing.
+rule generated_matches_noted _ : bool = true {
+  each $item in choices::items_of(form) {
+    let noted = item;
+    noted : _ by generated_matches_noted(c, match_word);
+  }
+}
+
+// ---- the engine set up -----------------------------------------------------------
+
+// The engine, installed where the loader and checker reach it, with
+// nothing under way.
+judgment engine_installed(c: Compiler) -> bool;
+
+rule engine_installed _ : bool = true {
+  { c.expand_top = loom::code_address(engine::expand_top_level); };
+  { c.expand_call = loom::code_address(engine::expand); };
+  { c.is_macro = loom::code_address(engine::macro?); };
+  { install_meta_state(choices::expansion_state(c)); };
+  { install_syntax_scratch(); };
+}
+
+// ---- whole-program checkers ------------------------------------------------------
+
+// Where the checker F is in the lint profile, when one is given and holds
+// it. A profile that does not open is not used: the checkers are compiled.
+judgment profile_checker(c: Compiler, f: Func) -> Option[i64];
+
+// No profile given.
+rule profile_checker _ : T = None {
+  when c.lint_profile == "";
+}
+
+// The profile opened already.
+rule profile_checker _ : T = checkers.find(f.symbol) {
+  Some(checkers) = c.profile_checkers;
+}
+
+// Opened now, once: one that does not open holds none.
+rule profile_checker _ : T = opened.find(f.symbol) {
+  let opened = choices::profile_opened(c);
+  { c.profile_checkers = Some(opened); };
+}
+
+// The functions each of CURSORS's modules came to define since it was walked:
+// checking a body can expand a macro that adds definitions to its module, and
+// what was there already is covered. Each cursor then stands past them.
+judgment bodies_added(cursors: List[BodyCursor]) -> List[Func];
+
+rule bodies_added _ : T = choices::all_funcs(added) {
+  each $cursor in cursors {
+    let added: List[Func] = choices::funcs_after(cursor.module, cursor.next);
+    { cursor.next = len(cursor.module.order); };
+  }
+}
+
+// The mistakes after the first a check of F that went on past them found,
+// each said as F's.
+judgment recovered_kept(c: Compiler, f: Func) -> bool;
+
+rule recovered_kept _ : bool = true {
+  each $d in c.recovered {
+    { c.body_errors.push(in_function(c, f, d)); };
+  }
+  { c.recovered = List[Diag](); };
+}
+
+// The checker's model fails at D: partial from now on, and D noted where it
+// fails (check-error).
+judgment model_failed(c: Compiler, d: Diag) -> bool;
+
+rule model_failed _ : bool = true {
+  { if c.trace { style::say(jit_said::model_said(d.msg)); } };
+  { c.model_status = "ModelPartial"; };
+  // A form read wrong (diagnostics.logic: stage 2).
+  { if diagnostics::stage(d.msg) == 2 { c.model_unread = true; } };
+  { c.check_errors.put("{d.source}:{d.lo}:{d.hi}", d.msg); };
+}
+
+// S with each request in it answered, innermost first: a node with no
+// request in it is itself.
+judgment requests_answered(c: Compiler) -> Syntax;
+
+// An atom holds no request.
+rule requests_answered _ : T = form {
+  when not loom::syntax_list?(form) and not loom::syntax_vector?(form);
+}
+
+rule requests_answered _ : T = x {
+  each $item in loom::syntax_items_from(form, 0) {
+    let answered = item;
+    answered : _ by requests_answered(c);
+  }
+  let x = form;
+  x : _ by request_answered(c, answered);
+}
+
+// The node FORM, its items ITEMS answered.
+judgment request_answered(c: Compiler, items: List[Syntax]) -> Syntax;
+
+// A request: the staged entry it names run on its arguments, its result
+// standing where the request was. The entry is the newest increment's that
+// declares it (stages.logic: staged_entry).
+rule request_answered _ : T = try engine::run_macro(c, found.increment, found.f, choices::syntax_after(items, 2), form) {
+  when programs::stage_request?(c, form, items);
+  require loom::syntax_symbol?(items[1]) else stages::stage_request_mistake() at form;
+  forbid None = stages::staged_entry(c, loom::syntax_name(items[1])) else stages::no_staged_entry(loom::syntax_name(items[1])) at items[1];
+  Some(found) = stages::staged_entry(c, loom::syntax_name(items[1]));
+}
+
+// Nothing in it changed: itself.
+rule request_answered _ : T = form {
+  when not choices::changed?(form, items);
+}
+
+// Else made again of what it holds now.
+rule request_answered _ : T = loom::make_sequence(items, loom::syntax_vector?(form), form) {}
+
+// ---- the program composed ------------------------------------------------------
+
+// The program read through as engine.loom: composed_program reads it: the
+// core library, the entry, then the program's other modules, each module
+// that joins it in the order it joins, with its forms that join. A staged
+// increment is compiled apart and never joins the program.
+judgment program_parts(c: Compiler, expanded: bool, own: bool) -> ProgramParts;
+
+rule program_parts _ : T = p {
+  let p = choices::new_parts(expanded);
+  { p.own = own; };
+  let core = try engine::read_core(c, p);
+  let entry = try engine::read_module(c, p, c.entry);
+  each $inc in choices::increments(c) {
+    { p.read.put(inc.name, true); };
+  }
+  each $name in c.module_order {
+    let one = form;
+    one : _ by user_module_read(c, p, name);
+  }
+}
+
+// Module NAME read into P when it is one of the program's own.
+judgment user_module_read(c: Compiler, p: ProgramParts, name: Text) -> bool;
+
+rule user_module_read _ : bool = try engine::read_module(c, p, name) {
+  Some(m) = c.modules.find(name);
+  when stages::user_module?(c, m);
+}
+
+// Else left out.
+rule user_module_read _ : bool = true {}
+
+// Module NAME's forms as the program reads them, alone: what its imports
+// read is left to them.
+judgment module_parts(c: Compiler, name: Text, expanded: bool) -> ProgramParts;
+
+rule module_parts _ : T = p {
+  let p = choices::new_parts(expanded);
+  each $other in choices::others(c.module_order, name) {
+    { p.read.put(other, true); };
+  }
+  let read = try engine::read_module(c, p, name);
+}
+
+// The forms top-level FORM is in the program: after expansion (EXPANDED),
+// what checking expanded it to, a (do …) of them spliced; else as written,
+// unless the expander rewrites it before any metaprogram runs
+// (transforms.logic: read_as_written?).
+judgment form_pieces(c: Compiler, expanded: bool, done: Map[i64, Option[Syntax]]) -> List[Syntax];
+
+// Expanded: what checking expanded it to.
+rule form_pieces _ : T = choices::top_level_forms(x) {
+  when expanded;
+  let x = form;
+  x : _ by expanded_through(c, done);
+}
+
+// Read as written.
+rule form_pieces _ : T = loom::list_of(form) {
+  when transform_rules::read_as_written?(form);
+}
+
+// Else as the expander rewrote it before any metaprogram ran.
+rule form_pieces _ : T = choices::top_level_forms(choices::expansion_of(c, form)) {}
+
+// The forms of FORMS, of module M, a whole-program metaprogram (EXPANDED:
+// one after expansion) is not handed (transforms.logic: joins?): its
+// declaration, the loader's own and, after expansion, its registrations. A
+// module a transform gives back keeps them.
+judgment unjoined_forms(c: Compiler, m: Module, forms: List[Syntax], expanded: bool) -> List[Syntax];
+
+rule unjoined_forms _ : T = choices::unjoined(c, m, pieces, expanded) {
+  let done = Map[i64, Option[Syntax]]();
+  each $f in forms {
+    let pieces = f;
+    pieces : _ by form_pieces(c, expanded, done);
+  }
+}
+
+// ---- the program expanded through ------------------------------------------------
+
+// FORM with each macro call in it its expansion, itself expanded. DONE has
+// what each node already became, so syntax that expansions share is built
+// once, not once for every way to reach it; a node under way is a call
+// whose expansion contains itself.
+judgment expanded_through(c: Compiler, done: Map[i64, Option[Syntax]]) -> Syntax;
+
+// Nothing, and quoted syntax, which is data: what is in it may be code
+// elsewhere too (a comptime left for its instances), which is expanded there.
+rule expanded_through _ : T = form {
+  when loom::null?(form) or engine::quoted?(form);
+}
+
+// Most atoms are leaves of the expansion graph. They cannot recurse or
+// change, so neither walking nor memoizing them is necessary. A checked
+// copy or an explicit expansion is an edge even on an atom.
+rule expanded_through _ : T = form {
+  when not loom::syntax_list?(form) and not loom::syntax_vector?(form);
+  None = c.expansions.find(form);
+  None = c.checked_copies.find(form);
+}
+
+// Done already: what it became.
+rule expanded_through _ : T = x {
+  Some(Some(x)) = done.find(loom::handle(form));
+}
+
+// Else noted as under way (a visit in progress is distinct from an unseen
+// node and from a completed expansion, even one yielding null), expanded,
+// and what it became noted.
+rule expanded_through _ : T = out {
+  forbid Some(None) = done.find(loom::handle(form)) else jit_said::expansion_contains_itself() at form;
+  { done.put(loom::handle(form), None); };
+  let out = form;
+  out : _ by expanded_once(c, done);
+  { done.put(loom::handle(form), Some(out)); };
+}
+
+// FORM, under way, expanded.
+judgment expanded_once(c: Compiler, done: Map[i64, Option[Syntax]]) -> Syntax;
+
+// A checked copy (an operand of (+ a b c) is checked as a copy within
+// (+ (+ a b) c)): followed only if checking changed it.
+rule expanded_once _ : T = if loom::handle(x) != loom::handle(checked) { x } else { form } {
+  None = c.expansions.find(form);
+  Some(checked) = c.checked_copies.find(form);
+  let x = checked;
+  x : _ by expanded_through(c, done);
+}
+
+// A macro call: its expansion, expanded through.
+rule expanded_once _ : T = x {
+  Some(expansion) = c.expansions.find(form);
+  let x = expansion;
+  x : _ by expanded_through(c, done);
+}
+
+// A match the program reads as code (engine-programs.logic:
+// match_expansion), its arms normalized as the library normalizes them.
+rule expanded_once _ : T = x {
+  when programs::match_expansion(c, form) == "normalized";
+  let x = form;
+  x : _ by normalized_match(c, done);
+}
+
+// A match the program reads as code with a refutable arm: lowered.
+rule expanded_once _ : T = x {
+  when programs::match_expansion(c, form) == "lowered";
+  let x = form;
+  x : _ by lowered_refutable(c, done);
+}
+
+// Any other list or vector: its items.
+rule expanded_once _ : T = x {
+  let x = form;
+  x : _ by expanded_items(c, done);
+}
+
+// The list or vector FORM, its items expanded through: a new one only if an
+// item changed, made of the original nodes up to it.
+judgment expanded_items(c: Compiler, done: Map[i64, Option[Syntax]]) -> Syntax;
+
+rule expanded_items _ : T = x {
+  each $item in loom::syntax_items_from(form, 0) {
+    let part = item;
+    part : _ by expanded_through(c, done);
+  }
+  let x = form;
+  x : _ by remade_if_changed(c, part);
+}
+
+// FORM with PARTS, its items expanded: itself when none changed.
+judgment remade_if_changed(c: Compiler, parts: List[Syntax]) -> Syntax;
+
+rule remade_if_changed _ : T = form {
+  when not choices::changed?(form, parts);
+}
+
+rule remade_if_changed _ : T = x {
+  let x = form;
+  x : _ by remade_from(c, parts);
+}
+
+// FORM, a node checking checked, with PARTS, its own expanded: what checking
+// decided of it (type-of, code-decl) is still of it.
+judgment remade_from(c: Compiler, parts: List[Syntax]) -> Syntax;
+
+// Made of the same parts as before, it is the node made then.
+rule remade_from _ : T = node {
+  Some(node) = programs::made_before(c, form, parts);
+}
+
+// Else made now, and noted.
+rule remade_from _ : T = node {
+  let node = loom::remade_sequence(parts, loom::syntax_vector?(form), form);
+  { c.remade.put(form, Remade { parts: parts, node: node }); };
+}
+
+// The match FORM with a refutable arm, code of the program's, as the
+// program after expansion has it: lowered into plain matches
+// (refutable.logic), what the lowering wrote placed where the match is, and
+// that expanded through, its matches normalized arm by arm. One the
+// lowering cannot read is as written: its mistake is the checker's to say.
+// The value and each arm's body are expanded first: the lowering copies
+// what it places into the lists it makes, and an expansion is known by its
+// node.
+judgment lowered_refutable(c: Compiler, done: Map[i64, Option[Syntax]]) -> Syntax;
+
+rule lowered_refutable _ : T = x {
+  let bodies = form;
+  bodies : _ by bodies_expanded(c, done);
+  let x = form;
+  x : _ by lowered_from(c, done, bodies);
+}
+
+// The match FORM, its value and arms' bodies BODIES expanded.
+judgment lowered_from(c: Compiler, done: Map[i64, Option[Syntax]], bodies: List[Syntax]) -> Syntax;
+
+// Of the same ones as before it is what was made of them then.
+rule lowered_from _ : T = node {
+  Some(node) = programs::made_before(c, form, bodies);
+}
+
+rule lowered_from _ : T = x {
+  let lowering = form;
+  lowering : _ by match_lowering(c, engine::with_bodies(form, bodies));
+  let x = form;
+  x : _ by lowering_expanded(c, done, bodies, lowering);
+}
+
+// The match FORM as its LOWERING came to.
+judgment lowering_expanded(c: Compiler, done: Map[i64, Option[Syntax]], bodies: List[Syntax], lowering: Option[Syntax]) -> Syntax;
+
+// Lowered: its matches noted as code, expanded through, and kept as what
+// BODIES made.
+rule lowering_expanded _ : T = node {
+  Some(lowered) = lowering;
+  let noted = lowered;
+  noted : _ by generated_matches_noted(c, c.match_vocabulary[0]);
+  let node = lowered;
+  node : _ by expanded_through(c, done);
+  { c.remade.put(form, Remade { parts: bodies, node: node }); };
+}
+
+// Not lowered: its items.
+rule lowering_expanded _ : T = x {
+  let x = form;
+  x : _ by expanded_items(c, done);
+}
+
+// The match FORM's value and each of its arms' bodies, form by form,
+// expanded through.
+judgment bodies_expanded(c: Compiler, done: Map[i64, Option[Syntax]]) -> List[Syntax];
+
+rule bodies_expanded _ : T = choices::sequence_of(value, body) {
+  let value = loom::syntax_nth(form, 1);
+  value : _ by expanded_through(c, done);
+  each $b in choices::arm_bodies(form) {
+    let body = b;
+    body : _ by expanded_through(c, done);
+  }
+}
+
+// The match PREPARED, written as the match FORM, lowered as the reference
+// lowers it (refutable.logic) and placed at FORM; none when the lowering
+// cannot read it, whose mistake is the checker's to say.
+judgment match_lowering(c: Compiler, prepared: Syntax) -> Option[Syntax];
+
+rule match_lowering _ : T = lowered {
+  let vocabulary = form;
+  vocabulary : _ by match_vocabulary(c);
+  let lowered = engine::lowered_in_region(c, prepared, vocabulary);
+  let placed = form;
+  placed : _ by lowering_placed(lowered);
+}
+
+// What the lowering of the match FORM wrote, LOWERED, placed at FORM.
+judgment lowering_placed(lowered: Option[Syntax]) -> bool;
+
+rule lowering_placed _ : bool = true {
+  Some(written) = lowered;
+  let placed = written;
+  placed : _ by generated_placed(form);
+}
+
+// Nothing written.
+rule lowering_placed _ : bool = true {}
+
+// The words the lowering of a match writes, made once a compilation: its
+// words are a template's, whatever match they are written for.
+judgment match_vocabulary(c: Compiler) -> List[Syntax];
+
+rule match_vocabulary _ : T = c.match_vocabulary {
+  when len(c.match_vocabulary) > 0;
+}
+
+rule match_vocabulary _ : T = c.match_vocabulary {
+  let binding = try require_module(c, "coil.binding", form);
+  let vocabulary = form;
+  vocabulary : _ by binding_function(c, binding, "match-vocabulary");
+  let made = try engine::run_macro(c, binding, vocabulary, loom::list_of(form), loom::null_syntax());
+  { c.match_vocabulary = loom::syntax_items_from(made, 0); };
+}
+
+// The function coil.binding, BINDING, declares as NAME.
+judgment binding_function(c: Compiler, binding: Module, name: Text) -> Func;
+
+rule binding_function _ : T = f {
+  Some(DFunc(f)) = binding.decls.find(name);
+}
+
+otherwise binding_function _ reject jit_said::binding_lacks(name);
+
+// The match FORM, code of the program's, as the program after expansion has
+// it: its value expanded, and each arm with its body expanded, as the
+// library normalizes the arm when it does (transforms.logic:
+// arm_normalized?). An arm the library refuses is as written: its mistake
+// is the checker's to say.
+judgment normalized_match(c: Compiler, done: Map[i64, Option[Syntax]]) -> Syntax;
+
+rule normalized_match _ : T = x {
+  let binding = try require_module(c, "coil.binding", form);
+  let normalizer = form;
+  normalizer : _ by binding_function(c, binding, "normalize-match-arm");
+  let value = loom::syntax_nth(form, 1);
+  value : _ by expanded_through(c, done);
+  each $arm in loom::syntax_items_from(form, 2) {
+    let normal = arm;
+    normal : _ by arm_normalized(c, done, binding, normalizer);
+  }
+  // The match checking checked, its parts expanded.
+  let x = form;
+  x : _ by remade_from(c, choices::sequence_of(loom::syntax_nth(form, 0), choices::sequence_of(value, normal)));
+}
+
+// The match arm FORM as the program after expansion has it.
+judgment arm_normalized(c: Compiler, done: Map[i64, Option[Syntax]], binding: Module, normalizer: Func) -> Syntax;
+
+// One the library does not normalize: expanded through.
+rule arm_normalized _ : T = x {
+  when not transform_rules::arm_normalized?(form);
+  let x = form;
+  x : _ by expanded_through(c, done);
+}
+
+// Else its head and pattern as written, its body expanded, then normalized.
+rule arm_normalized _ : T = normal {
+  each $b in loom::syntax_items_from(form, 2) {
+    let body = b;
+    body : _ by expanded_through(c, done);
+  }
+  let normal = form;
+  normal : _ by arm_remade(c, binding, normalizer, choices::sequence_of(loom::syntax_nth(form, 0), choices::sequence_of(loom::syntax_nth(form, 1), body)));
+}
+
+// The match arm FORM of PARTS, normalized by the library's NORMALIZER.
+judgment arm_remade(c: Compiler, binding: Module, normalizer: Func, parts: List[Syntax]) -> Syntax;
+
+// Of the same parts as before, the arm is what was made of them then. (In a
+// session, each edit of a program had the library read every arm of every
+// match again, and made the forms around them again.)
+rule arm_remade _ : T = normal {
+  Some(normal) = programs::made_before(c, form, parts);
+}
+
+rule arm_remade _ : T = normal {
+  let expanded = loom::make_sequence(parts, false, form);
+  let made_after = loom::syntax_id_mark();
+  let normal = form;
+  normal : _ by library_normal(c, expanded, made_after, engine::run_library_reader(c, binding, normalizer, loom::list_of(expanded), form));
+  { c.remade.put(form, Remade { parts: parts, node: normal }); };
+}
+
+// The arm FORM, EXPANDED, as the library's normalizer RAN on it.
+judgment library_normal(c: Compiler, expanded: Syntax, made_after: i64, ran: Result[Syntax]) -> Syntax;
+
+// Normalized: the lists the library's template built stand where the arm is.
+rule library_normal _ : T = normal {
+  Ok(normal) = ran;
+  let placed = normal;
+  placed : _ by library_nodes_placed(c, form, made_after);
+}
+
+// Refused: as written.
+rule library_normal _ : T = expanded {}
+
+// PATTERN bound to VALUE as coil.binding's destructure binds it: the let*
+// pairs; none when it refuses the pattern.
+judgment destructured(c: Compiler, pattern: Syntax, value: Syntax) -> Option[List[Syntax]];
+
+rule destructured _ : T = choices::let_pairs(engine::run_library_reader(c, binding, f, loom::list_of(loom::make_sequence(choices::pair_of(pattern, value), true, loom::null_syntax())), pattern)) {
+  Ok(binding) = require_module(c, "coil.binding", loom::null_syntax());
+  Some(DFunc(f)) = binding.decls.find("destructure");
+}
+
+// No coil.binding, or no destructure in it.
+rule destructured _ : T = None {}
+
+// D, said of the match arm FORM, as said of the do the library's
+// normalize-match-arm makes of an arm of several forms: in that macro's
+// expansion at the arm (rendered notes it), as the reference, which reads
+// its arms through it, says it.
+judgment said_in_normalized_arm(c: Compiler, d: Diag) -> Diag;
+
+rule said_in_normalized_arm _ : T = loom::diag(at_arm, d.msg) {
+  Ok(binding) = require_module(c, "coil.binding", form);
+  Some(DFunc(normalizer)) = binding.decls.find("normalize-match-arm");
+  let mark = fresh_mark();
+  { c.mark_macros.put(mark, "coil.binding.normalize-match-arm"); };
+  { c.mark_defs.put(mark, normalizer.form); };
+  { c.mark_sites.put(mark, loom::by_itself(form)); };
+  let at_arm = loom::relocate(form, form);
+  { loom::set_made_in!(at_arm, mark); };
+}
+
+// No coil.binding, or no normalizer in it: as it is.
+rule said_in_normalized_arm _ : T = d {}
+
+// What compile-time code's runtime is started by, once per compilation:
+// coil.meta-runtime's meta-runtime-install!, given the compiler's
+// allocation callbacks; none when the library has no such module.
+judgment meta_runtime_entry(c: Compiler) -> Option[Func];
+
+rule meta_runtime_entry _ : T = None {
+  when not c.paths.has?("coil.meta-runtime");
+}
+
+rule meta_runtime_entry _ : T = Some(install) {
+  let m = try require_module(c, "coil.meta-runtime", form);
+  require loom::some?(choices::installer(m)) else "coil.meta-runtime has no meta-runtime-install!" at loom::null_syntax();
+  Some(install) = choices::installer(m);
+}
