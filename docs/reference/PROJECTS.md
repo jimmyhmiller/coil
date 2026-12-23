@@ -208,6 +208,16 @@ coil build-unit engine/src/engine.coil -o build/engine-unit
 coil build app.coil --unit build/engine-unit
 ```
 
+A unit can be used only by the build of the compiler that made it, whether it is given
+with `--unit` or is one of an installation's. Its interface and object follow that
+compiler's own layouts and names, which no version promises to the next, and its
+library is loaded into the compiler as it compiles. A unit another build made is an
+error that names both compilers: build it again with the one you use. `build-unit`
+over an old unit does so. Two compilers built from the same sources are one build, and
+so is a copied installation. The first line of the unit's `unit.key` is the build that
+made it, the first line of `coil.toolchain` beside a compiler the build that is; a unit
+without a key is refused too.
+
 A unit links only into a build that uses the same backend (`--backend`); a
 mismatch is an error that names both. The installed toolchain ships `coil.jit`
 as a prebuilt unit, which is why importing it builds quickly.
