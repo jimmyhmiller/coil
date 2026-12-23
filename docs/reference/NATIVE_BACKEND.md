@@ -22,6 +22,10 @@ and C argument classification. Use `--print-backend` to see the decision.
 The frontend uses the same architecture and OS fields as Stogir before
 lowering arguments and choosing record offsets. A Win32, MinGW or Cygwin
 OS selects the Windows ABI. The vendor alone does not select Mach-O.
+An ELF object has each function, datum and thread-local variable in a
+section of its own (`.text.NAME`, `.data..NAME`, `.tdata.NAME`), so a
+link with `--gc-sections` drops what nothing reaches, as `-dead_strip`
+does by a Mach-O object's symbols.
 For native Apple arm64, a versioned macOS or Darwin target sets the
 minimum OS in the object and in a direct link, with a floor of macOS 11.
 The x86-64 and AArch64 targets require 64-bit pointers in Coil. This

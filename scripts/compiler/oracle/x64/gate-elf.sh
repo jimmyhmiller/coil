@@ -17,6 +17,9 @@
 #      linker concatenates their debug sections, so each object's offsets into
 #      .debug_str, .debug_line and .debug_abbrev must be relocated, or the
 #      second compile unit reads the first one's strings and lines.
+#   7. link an object with --gc-sections: each function and each datum is in a
+#      section of its own, so what nothing reaches is dropped, with what only it
+#      uses, and the debug information still says where the rest is.
 #
 # Usage: scripts/compiler/oracle/x64/gate-elf.sh <coil-binary>
 set -uo pipefail
@@ -120,6 +123,38 @@ if "$BIN" emit-obj "$WORK/gelib.coil" --backend native -g -o "$WORK/gelib.o" >/d
 else
   echo "  FAIL — could not build or link the two-object program"; fail=$((fail+1))
 fi
+
+# ---- 7. what nothing reaches is dropped ----
+cat > "$WORK/parts.coil" <<'EOF'
+(module parts)
+(import "coil.primitive" :as primitive)
+(defn kept-count [] (-> (ptr i64)) (primitive/alloc-static i64 40))
+(defn own-count [] (-> (ptr i64)) (primitive/alloc-thread-local i64 1))
+(defn unused-count [] (-> (ptr i64)) (primitive/alloc-static i64 7))
+(defn kept [(x i64)] (-> i64) (+ x (+ (load (kept-count)) (load (own-count)))))
+(defn unused [(x i64)] (-> i64) (do (println "unused {}" x) (+ x (load (unused-count)))))
+(export-c [kept :as "parts_kept"] [unused :as "parts_unused"])
+EOF
+printf 'long parts_kept(long);\nint main(void) { return parts_kept(1); }\n' > "$WORK/parts_main.c"
+for how in "-O0 -g" "-O0 --no-debug" "-O1 --no-debug" "-O2 -g" "-O2 --no-debug"; do
+  rm -f "$WORK/parts.o" "$WORK/parts"
+  # shellcheck disable=SC2086  # HOW is several flags
+  "$BIN" emit-obj "$WORK/parts.coil" --backend native $how -o "$WORK/parts.o" >/dev/null 2>&1
+  if ! lnk=$(cc "$WORK/parts_main.c" "$WORK/parts.o" -Wl,--gc-sections -o "$WORK/parts" 2>&1) || [ -n "$lnk" ]; then
+    echo "  FAIL — $how: linking with --gc-sections: $lnk"; fail=$((fail+1)); continue
+  fi
+  "$WORK/parts"; rc=$?
+  left=$(nm "$WORK/parts" 2>&1)
+  case "$rc $left" in
+    "42 "*parts_unused*|"42 "*unused-count*) echo "  FAIL — $how: --gc-sections kept what nothing reaches"; fail=$((fail+1)) ;;
+    "42 "*parts_kept*) echo "  ok   — $how: --gc-sections drops an unused function and its data, and the rest runs" ;;
+    *) echo "  FAIL — $how: exit $rc, want 42 and parts_kept: $left"; fail=$((fail+1)) ;;
+  esac
+  case "$how" in
+    *-g) if verify=$("$DWARFDUMP" --verify "$WORK/parts.o" 2>&1); then echo "  ok   — $how: llvm-dwarfdump --verify accepts the object"
+         else echo "  FAIL — $how: llvm-dwarfdump --verify:"; printf '%s\n' "$verify" | head -5; fail=$((fail+1)); fi ;;
+  esac
+done
 
 echo
 [ "$fail" = 0 ] && { echo "x64 gate-elf: PASS"; exit 0; } || { echo "x64 gate-elf: $fail check(s) FAILED"; exit 1; }

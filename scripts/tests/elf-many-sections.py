@@ -4,10 +4,11 @@
     scripts/tests/elf-many-sections.py <coil>        (on x86-64 Linux)
 
 An ELF header's e_shnum is 16 bits. An object with 0xff00 sections or more says
-0 there and keeps the count in section 0's sh_size. LLVM gives each function its
-own section, so a big enough program at -O0 crosses that line (the compiler
-itself has over 90,000), and `coil build` must still see which symbols it leaves
-undefined: here curl's, which make the build link Coil's bundled libcurl.
+0 there and keeps the count in section 0's sh_size. LLVM and the native backend
+both give each function its own section, so a big enough program at -O0 crosses
+that line (the compiler itself has over 90,000), and `coil build` must still see
+which symbols it leaves undefined: here curl's, which make the build link Coil's
+bundled libcurl.
 
 The program has FUNCTIONS functions in a chain from main, and calls the HTTP
 client only when given an argument, so running it needs no network.
@@ -20,6 +21,28 @@ import tempfile
 
 FUNCTIONS = 70000
 SHN_LORESERVE = 0xFF00
+
+
+def check(coil: str, work: str, source: str, how: list[str]) -> None:
+    label = " ".join(how)
+    flags = ["--backend", *how, "-O0"]
+    obj = os.path.join(work, "many.o")
+    subprocess.run([coil, "emit-obj", source, *flags, "-o", obj], check=True, stdout=subprocess.DEVNULL)
+    with open(obj, "rb") as f:
+        header = f.read(64)
+    shnum = int.from_bytes(header[60:62], "little")
+    if shnum != 0:
+        raise SystemExit(f"elf-many-sections: FAIL — the object ({label}) has e_shnum {shnum}, so it does not "
+                         f"test extended section numbering; raise FUNCTIONS past {SHN_LORESERVE}")
+    exe = os.path.join(work, "many")
+    built = subprocess.run([coil, "build", source, *flags, "-o", exe],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if built.returncode != 0:
+        tail = "\n".join(built.stdout.splitlines()[-8:])
+        raise SystemExit(f"elf-many-sections: FAIL — the build ({label}) did not link:\n{tail}")
+    ran = subprocess.run([exe])
+    if ran.returncode != 0:
+        raise SystemExit(f"elf-many-sections: FAIL — the program ({label}) exited {ran.returncode}")
 
 
 def main() -> int:
@@ -56,25 +79,9 @@ def main() -> int:
       (fetch)
       (if (= (f0 0) ''' + str(FUNCTIONS) + ''') 0 1)))
 ''')
-    flags = ["--backend", "llvm", "-O0", "--no-debug"]
-    obj = os.path.join(work, "many.o")
-    subprocess.run([coil, "emit-obj", source, *flags, "-o", obj], check=True, stdout=subprocess.DEVNULL)
-    with open(obj, "rb") as f:
-        header = f.read(64)
-    shnum = int.from_bytes(header[60:62], "little")
-    if shnum != 0:
-        raise SystemExit(f"elf-many-sections: FAIL — the object has e_shnum {shnum}, so it does not "
-                         f"test extended section numbering; raise FUNCTIONS past {SHN_LORESERVE}")
-    exe = os.path.join(work, "many")
-    built = subprocess.run([coil, "build", source, *flags, "-o", exe],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if built.returncode != 0:
-        tail = "\n".join(built.stdout.splitlines()[-8:])
-        raise SystemExit(f"elf-many-sections: FAIL — the build did not link:\n{tail}")
-    ran = subprocess.run([exe])
-    if ran.returncode != 0:
-        raise SystemExit(f"elf-many-sections: FAIL — the program exited {ran.returncode}")
-    print(f"elf-many-sections: PASS ({FUNCTIONS} functions, e_shnum 0, linked with libcurl, ran)")
+    for backend, debug in (("llvm", "--no-debug"), ("native", "--no-debug"), ("native", "-g")):
+        check(coil, work, source, [backend, debug])
+    print(f"elf-many-sections: PASS ({FUNCTIONS} functions by LLVM and the native backend, e_shnum 0, linked with libcurl, ran)")
     return 0
 
 
