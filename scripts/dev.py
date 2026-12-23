@@ -127,12 +127,15 @@ def build(args: argparse.Namespace) -> None:
     command = ["scripts/compiler/rebootstrap.sh"]
     if args.output:
         command.append(args.output)
-    env = None
-    if args.no_install:
-        env = os.environ.copy()
-        env["COIL_SKIP_INSTALL"] = "1"
-    execute(*command, env=env)
-    build_tools(Path(args.output) if args.output else ROOT / "build" / "bin" / "coil")
+    execute(*command)
+    built = Path(args.output) if args.output else ROOT / "build" / "bin" / "coil"
+    build_tools(built)
+    # After its tools are built: an install takes the ones beside the compiler,
+    # which until then are an earlier build's.
+    if args.no_install or os.environ.get("COIL_SKIP_INSTALL", "0") == "1":
+        print("user-level install skipped")
+        return
+    execute(sys.executable, "scripts/dev.py", "install", "--source", str(built))
 
 
 def verify_toolchain_pair(binary: Path) -> str:
@@ -291,7 +294,7 @@ def install(args: argparse.Namespace) -> None:
     destination = install_destination(args.dest)
     if args.build:
         built = ROOT / "build" / "bin" / "coil"
-        build(argparse.Namespace(variant=args.variant, output=str(built), no_install=False))
+        build(argparse.Namespace(variant=args.variant, output=str(built), no_install=True))
         source = built
     else:
         source = Path(args.source).expanduser()

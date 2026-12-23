@@ -29,6 +29,11 @@ an optimized build; `-g0` (or `--no-debug`) turns it off. On macOS the build
 gathers `<exe>.dSYM` beside the executable. See `DEBUGINFO_DWARF.md` for how
 each backend finds variables.
 
+On Linux every build also says how each function's frame is built (`.eh_frame`), so
+that a panic's trace is whole and a C++ exception can pass through Coil's functions.
+`--no-unwind-tables` leaves that out, for a smaller executable: a few percent of an
+optimized one.
+
     coil build app.coil -o app
     lldb ./app -o "breakpoint set --file app.coil --line 12" -o run -o "frame variable"
 

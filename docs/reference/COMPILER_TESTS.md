@@ -172,6 +172,7 @@ build/bin/coil --dest DIR/bin/coil`).
 | `scripts/tests/simd.py full` | SIMD in full | ✓ | ✓ |
 | `scripts/tests/installed-toolchain.sh` * | the prefix layout and PATH resolution, every stdlib namespace from the install, coil.jit in a user program, the REPL | ✓ | |
 | `scripts/tests/install-pairing.py` | a compiler is installed only with its own library | ✓ | |
+| `scripts/tests/build-install.py` | `dev.py build full` installs the tools it built, and with `--no-install` nothing | ✓ | |
 | `scripts/tests/jit-single-form.py`, `jit-static-session.py` * | the REPL's forms and coil.jit sessions, through LLVM and the native backend | ✓ | ✓ |
 | `scripts/tests/compile-errors.py` * | `coil.test.compile` suites (they link the in-process compiler) | ✓ | |
 | `scripts/tests/generated-modules.py`, `generated-unit-memory.py`, `project-scan-memory.py --full` | generated units, and memory bounds at full size | ✓ | |

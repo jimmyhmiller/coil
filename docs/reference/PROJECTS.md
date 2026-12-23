@@ -157,14 +157,20 @@ mono_pkg    = { git = "https://example.com/mono.git", branch = "main", subdir = 
 engine = { path = "../engine", prebuilt = true }
 ```
 
-Coil compiles a prebuilt dependency once into `.coil/units/<backend>/<name>`
-and links it from then on, recompiling only when its sources, the compiler or
-the build options change. Its sources are every file it was made from: those of
-the packages it depends on, what its readers and `include-str` read, and the
-manifests. A file that a macro or `(comptime …)` opens itself is not known:
-name it in the module with `(depends-on "path")`. The options are those that
-change its code, the `-O` level among them, so a unit is kept for one level at
-a time. Consumers compile against a small interface instead of the dependency's
+Coil compiles a prebuilt dependency once into a folder of
+`.coil/units/<backend>/<name>` and links it from then on, recompiling only when
+its sources, the compiler or the build options change. Its sources are every
+file it was made from: those of the packages it depends on, what its readers and
+`include-str` read, the C headers a `cimport` read (the system's among them, so
+an updated SDK is noticed), and the manifests. A file that a macro or
+`(comptime …)` opens itself is not known: name it in the module with
+`(depends-on "path")`. Nor is an environment variable that such code reads: when
+one changes, remove `.coil/units`. The options are those that change its code,
+the `-O` level among them, and a unit is kept for each; one whose sources changed is
+removed when the next is built, once no compile uses it. A unit is moved into
+place whole, so builds may run at the same time, and one that is killed leaves
+no unit. A dependency's own prebuilt dependencies are compiled into its unit.
+Consumers compile against a small interface instead of the dependency's
 whole source. The dependency's manifest needs an `entry` naming the module to
 prebuild; without one, Coil prints a note and compiles it from source. Only the
 names the module makes public go into the interface: the ones its `(export …)`
@@ -474,6 +480,9 @@ With that, an import of `src/data/people.json`, the module
   `[readers]` gives it, may name none; anything else is an error.
 - A reader runs while the file that imports with it is being loaded, so it is
   defined in another module.
+- A package's files are read as its own `[readers]` says, whatever a package
+  that depends on it reads files of that suffix with. A suffix it does not map
+  is read as the program's packages say.
 - A file under a source root whose suffix the package's own `[readers]` maps
   is a module named by its place: the package's name (a workspace member's,
   below its workspace's), the directories below the root, and the file's name,

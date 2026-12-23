@@ -380,6 +380,37 @@ def standalone(coil: str, work: Path) -> None:
     print("ok   wasm32/64 standalone host, math, allocation, file I/O, symbol lookup, C library and callbacks")
 
 
+def orphans(coil: str, work: Path) -> None:
+    """A process may end without waiting for its children: they still do their work."""
+    source = work / "orphans.coil"
+    source.write_text("""(module orphans)
+(import "coil.cc" :as cc)
+(extern posix_spawnp :cc (cc/NativeCc::C) [(ptr i32) (ptr i8) (ptr i8) (ptr i8) (ptr (ptr i8)) (ptr (ptr i8))] (-> i32))
+(extern puts :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+(extern nanosleep :cc (cc/NativeCc::C) [(ptr i64) (ptr i8)] (-> i32))
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [(mut pause) (: [0 200000000] (array i64 2)) (mut pid) (: 0 i32)
+        (mut args) (zeroed (array (ptr i8) 4)) (mut env) (zeroed (array (ptr i8) 1))]
+    (when (> argc 1) (nanosleep (cast (ptr i64) (mut pause)) (cast (ptr i8) 0)))
+    (when (< argc 3)
+      (for [i (range 0 3)] (set! args i (if (<= (cast i32 i) argc) (load argv) (cast (ptr i8) 0))))
+      (set! args (+ (cast i64 argc) 1) (cast (ptr i8) 0))
+      (when (!= 0 (posix_spawnp (mut pid) (load argv) (cast (ptr i8) 0) (cast (ptr i8) 0)
+                                (cast (ptr (ptr i8)) (mut args)) (cast (ptr (ptr i8)) (mut env))))
+        (puts c"not spawned")))
+    (puts (match argc (1 c"parent ends") (2 c"child ends") (_ c"grandchild ends")))
+    3))
+""")
+    host = ROOT / "src/tooling/wasm-host/run-standalone.mjs"
+    for width in (32, 64):
+        module = work / f"orphans{width}.wasm"
+        run([coil, "build", source, "--target", f"wasm{width}-unknown-unknown", "-o", module], "build orphans.coil")
+        ran = run(["node", host, module], f"orphans on wasm{width}", expect_ok=False)
+        if ran.returncode != 3 or ran.stdout != "parent ends\nchild ends\ngrandchild ends\n":
+            raise Failed(f"orphans on wasm{width}: exit {ran.returncode}, {ran.stdout!r}{ran.stderr[-2000:]}")
+    print("ok   wasm32/64 children nobody waits for, and theirs, still run to their end")
+
+
 def json_client(coil: str, work: Path) -> None:
     """Exercise the real parser, allocator, argv, files and formatted output."""
     source = ROOT / "src/benchmarks/json_tape.coil"
@@ -585,6 +616,11 @@ long through_c(CPair pair, CSize size, int slot, int nested) {
     print("ok   cimport C data models for Wasm, Windows, RV32 and AArch64, linked Wasm C calls")
 
 
+def unit_keys(app: Path, backend: str, target: str) -> list[str]:
+    """What each unit APP keeps of its dependency `helper` was built with."""
+    return [key.read_text() for key in (app / ".coil/units" / backend / target / "helper").glob("*/unit.key")]
+
+
 def units(coil: str, work: Path) -> None:
     helper, app = work / "helper", work / "app"
     for root in (helper, app):
@@ -620,9 +656,9 @@ def units(coil: str, work: Path) -> None:
             run([coil, "build", app, "--backend", backend, "--target", target, "-O2", "-o", module],
                 f"build {target} package using prebuilt unit")
             check_export(module, "main", 19 + width // 8)
-            key = app / ".coil/units" / backend / target / "helper/unit.key"
-            if not key.is_file() or f"target {target} -O2" not in key.read_text():
-                raise Failed(f"missing or incorrect prebuilt object key in {key}")
+            keys = unit_keys(app, backend, target)
+            if not any(f"target {target} -O2" in key for key in keys):
+                raise Failed(f"missing or incorrect prebuilt object key: {keys}")
     # Resolve package defaults before loading the unit and computing pointer offsets.
     # The dependency's own executable defaults must not leak into its consumer.
     manifest = app / "Coil.toml"
@@ -641,9 +677,9 @@ def units(coil: str, work: Path) -> None:
         if f"backend {backend} target {target}" not in built.stdout + built.stderr:
             raise Failed(f"wrong manifest output settings: {built.stdout}{built.stderr}")
         check_export(module, "main", 27 if target == "wasm64" else 23)
-        key = app / ".coil/units" / backend / target / "helper/unit.key"
-        if f"target {target} -O{level} features {features}\n" not in key.read_text():
-            raise Failed(f"wrong inherited settings in {key}: {key.read_text()}")
+        keys = unit_keys(app, backend, target)
+        if not any(f"target {target} -O{level} features {features}\n" in key for key in keys):
+            raise Failed(f"wrong inherited settings: {keys}")
         if name == "package":
             run(["node", "-e", """
 const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
@@ -721,7 +757,7 @@ def main() -> int:
         print(f"FAIL wasm needs {' and '.join(missing)} on PATH (brew install node wasm-tools)")
         return 1
     checks = [wasm32_program] if args.quick else [
-        wasm32_program, comparisons, target_models, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone, driver,
+        wasm32_program, comparisons, target_models, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone, orphans, driver,
         json_client, recursion, irregular, units, externref_misuse,
     ]
     failures = 0
