@@ -663,6 +663,9 @@ section_check() {
 (defsum S (A [(x (array S 2))]) (B))|sum 'layout-case.S' contains itself by value
 (defstruct A [(b B)]) (defstruct B [(c (array C 2))]) (defsum C (One [(a A)]) (Two))|contains itself by value \(layout-case.A -> layout-case.B -> layout-case.C -> layout-case.A\)
 (defstruct G [T] [(v T)]) (defstruct H [(g (G H))])|struct 'layout-case.H' contains itself by value
+(defstruct B [T] [(q (ptr (B (A i64)))) (y T)]) (defsum A [T] (C [(x (B (A i64)))])) (defn size [] (-> i64) (sizeof (A i64)))|sum '\(layout-case.A T\)' contains itself by value \(\(layout-case.A T\) -> \(layout-case.B \(layout-case.A i64\)\) -> \(layout-case.A i64\)\)
+(defsum D0 [T] (V0 [(a (D2 T)) (b (D0 (D2 T)))]) (V1 [(a i64)])) (defsum D2 [T] (V2 [(a T)]) (V3 [(a (D0 (D2 (D2 T))))])) (defn size [] (-> i64) (sizeof (D0 i64)))|contains itself by value
+(defstruct D3 [T] [(a (D2 (ptr (D3 i64)))) (b i64)]) (defsum D2 [T] (V2 [(a D0) (b T)])) (defsum D4 [T] (V4 [(a (ptr T))]) (V5 [(a (D2 (D4 (D3 i64))))])) (defstruct D0 [(a i64) (b (D4 (D2 i64)))]) (defn size [] (-> i64) (sizeof (D3 i64)))|contains itself by value
 (defstruct S :layout (layout/Layout::Packed) :size 8 [(a u8)])|:size and :align apply to a :layout \(Explicit\) struct
 (defsum Mine (Packed)) (defstruct S :layout (Mine::Packed) [(a u8)])|:layout value has type layout-case.Mine but expected coil.layout.Layout
 (defstruct S :does/not-exist true [(a u8)])|unknown annotation ':does/not-exist'
