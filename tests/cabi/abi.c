@@ -107,6 +107,12 @@ int64_t invoke_callbacks(int64_t (*s4_callback)(S4), int64_t (*s8_callback)(S8),
   return s4_callback(s4) + s8_callback(s8) + target_callback(target) + s32_callback(s32);
 }
 
+/* The same, of functions Coil gives as addresses with no type. */
+int64_t invoke_addresses(void *s4, void *s8, void *target, void *s32) {
+  return invoke_callbacks((int64_t (*)(S4))s4, (int64_t (*)(S8))s8,
+                          (int64_t (*)(Target))target, (int64_t (*)(S32))s32);
+}
+
 /* A C function returning an aggregate built from a Coil callback's result. */
 Pair c_pair_from(Pair (*make)(int64_t), int64_t n) {
   Pair p = make(n);
