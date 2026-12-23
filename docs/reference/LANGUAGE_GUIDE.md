@@ -2441,7 +2441,8 @@ and collection written bare, and `coil.lint.metaprograms` the `checker` and
   given a plain address, write the pointer's type, or C calls the wrong entry and the
   function reads the struct's contents as an address:
   `(cast (ptr i8) (cast (fnptr (cc/NativeCc::C) [Point] i64) (fnptr-of f)))`. A
-  parameter of that `fnptr` type, or an `(export-c f)`, does the same.
+  parameter of that `fnptr` type, or an `(export-c f)`, does the same. `coil lint` warns
+  where such an address is given straight to an `extern`.
 - `(export-c [f :as "name"])` makes a Coil function callable from C. `(export-c draw-line)`
   names the symbol after the function, its hyphens as underscores: `draw_line`.
   It defines that C symbol for the whole program, so every `extern` of the same
