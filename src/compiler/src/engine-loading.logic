@@ -1,0 +1,186 @@
+// What the engine loads, links and publishes, and what a session's data and
+// its own code come to (engine.loom: running, a session's data). Lowering,
+// linking, laying data out and filling in addresses stay in engine.loom, as
+// effects; which functions are fresh, what a unit publishes and needs, what
+// of it stays apart, and which compile-time code a session's publication
+// makes stale are said here.
+use rewrite.model *;
+use rewrite.load (Compiler, CompiledCode, OwnCells, library_module?);
+use rewrite.lower (Unit, Lowered);
+use rewrite.engine (Needs, Split, Address, process_address, declared_types_of);
+use rewrite.jit-rules as jit_rules;
+use rewrite.stages as stages;
+use native-backend.view as view;
+use native-backend.cir.ops as ops;
+
+// ---- loading ---------------------------------------------------------------------
+
+// Those of FUNCS not loaded yet (LOADED_AT).
+fn fresh_funcs(funcs: List[Func], loaded_at: Map[Text, i64]) -> List[Func] = [f for f in funcs, not loaded_at.has?(f.symbol)];
+
+// The compile-time code U calls, which was compiled before it: where each function
+// it does not define is, each once.
+fn code_used(c: Compiler, u: Unit, loaded_at: Map[Text, i64]) -> List[CompiledCode] =
+  [code for i in 0..len(u.names), u.external[i], loaded_at.has?(u.names[i]), Some(code) = c.compiled_in.find(u.names[i])
+   distinct by loom::handle(code)];
+
+// Whether U, compile-time code of FUNCS, may leave an address of its own, a function's
+// or of what it laid out, where something may follow it once its run is over: in a
+// static or def of the program's or through a function of its, with a C function (one
+// registered to run at exit is called as the process ends), or at an address it has as
+// a number. All it reaches but those are the compiler's operations, which copy what
+// they are given, and compile-time code, of which the same is asked.
+relation leaves_something?(c: Compiler, u: Unit, funcs: List[Func]) -> bool otherwise false {
+  yield true when f in funcs, loom::some?(f.machine);
+  yield true when f in funcs, Some(body) = f.checked,
+                  region { stages::reaches_by_number?(body, library_module?(c, f.module)) };
+  // What it calls by name (stages.logic: name_leaves?).
+  yield true when i in 0..len(u.names), u.external[i], stages::name_leaves?(c, u, i);
+}
+
+// The first name U leaves to this process that it does not have, "" when
+// it has them all.
+relation undefined_in_process(u: Unit, loaded_at: Map[Text, i64]) -> Text otherwise "" {
+  yield u.names[id] when id in 0..len(u.names), id < len(u.external), u.external[id],
+                         process_address(u.names[id], loaded_at) == 0;
+}
+
+// The program's exports the library of U has in place of the program's
+// (lower.loom: lower_absent_export), when C code is linked with it: those
+// that are neither U's nor this process's (NOWHERE, a table of nothing
+// loaded, for process_address), each once.
+fn absent_exports(c: Compiler, u: Unit, nowhere: Map[Text, i64]) -> List[Text] {
+  yield List[Text][] when len(c.meta_link_flags) == 0;
+  [e.symbol for e in c.exports, not loom::some?(u.ids.find(e.symbol)), process_address(e.symbol, nowhere) == 0
+   distinct by e.symbol]
+}
+
+// ---- what a unit publishes -------------------------------------------------------
+
+// The symbols the function L's code names.
+fn symbols_named(u: Unit, l: Lowered) -> List[i64] {
+  yield List[i64][t.impl] when Some(t) = l.trampoline;
+  yield List[i64][] when l.machine != "";
+  [s for v in 0..view::value_count(l.body), op = view::op(l.body, v),
+     op == ops::SYM or op == ops::CALL or op == ops::TAILCALL or op == ops::SHIMCALL,
+     s = view::imm(l.body, v), s >= 0, s < len(u.names)]
+}
+
+// What U publishes: each function it defines, each export, each static a C
+// name is given to, and each def's storage.
+fn published_ids(u: Unit) -> List[i64] =
+  [List[i64][l.symbol for l in u.funcs]..., List[i64][d.symbol for d in u.data, d.exported]..., u.defs...,
+   List[i64][id for id in u.cells, not u.external[id]]...];
+
+// Of what U publishes, the cells of its functions (alloc-static), which are
+// the session's (engine.loom: published_cells).
+fn published_cells(u: Unit) -> Map[i64, bool] = Map[i64, bool] { id => true for id in u.cells, not u.external[id] };
+
+// What a submission's code takes from the code published before it, by name
+// (engine.loom: Needs), its transaction entry being the unit's symbol OWN.
+fn needs_of(u: Unit, own: i64, loaded_at: Map[Text, i64]) -> Needs {
+  let by_entry = Map[i64, bool] { id => true for l in u.funcs, l.symbol == own, id in symbols_named(u, l) };
+  let by_rest = Map[i64, bool] { id => true for id in List[i64][List[i64][s for l in u.funcs, l.symbol != own, s in symbols_named(u, l)]...,
+                                                                 List[i64][p for d in u.data, p in d.pointees]...] };
+  let taken = List[i64][i for i in 0..len(u.names), u.external[i], loaded_at.has?(u.names[i])];
+  Needs { code: List[Text][u.names[i] for i in taken, not (by_entry.has?(i) and not by_rest.has?(i))],
+          entry: List[Text][u.names[i] for i in taken, by_entry.has?(i), not by_rest.has?(i)],
+          reached: by_rest.has?(own) or u.addressed.has?(own) }
+}
+
+// Whether F is a definition of the program's, which a host can retire by its
+// name: what a module declares, or an impl's method; no instance of a
+// generic, and no anonymous function.
+relation definition?(c: Compiler, f: Func) -> bool otherwise false {
+  yield false when len(f.targs) > 0;
+  yield true when loom::some?(f.owner);
+  yield true when Some(m) = c.modules.find(f.module), key in m.order, Some(DFunc(g)) = m.decls.find(key), g.symbol == f.symbol;
+}
+
+// The functions whose addresses the program is given (engine.loom: Address).
+fn addresses(c: Compiler, u: Unit) -> List[Address] =
+  [Address { held: u.names[id], symbol: f.symbol, definition: f.symbol == u.names[id] and definition?(c, f),
+             origin: made_from_symbol(f), types: declared_types_of(f.targs) }
+   for id in loom::map_keys(u.addressed), Some(f) = u.addressed.find(id)];
+
+relation made_from_symbol(f: Func) -> Text otherwise "" { yield g.symbol when Some(g) = f.made_from; }
+
+// ---- what stays apart ------------------------------------------------------------
+
+// U's functions that are put apart (jit.logic: put_apart?), each with every
+// function of U it names, through the data it names as well, in the order
+// they are met. INDEX and DATUM: where each function and datum of U is.
+closure apart_symbols(c: Compiler, u: Unit, index: Map[i64, i64], datum: Map[i64, i64]) ->* i64 by it of it {
+  yield id when id in loom::map_keys(u.addressed), Some(f) = u.addressed.find(id), index.has?(id),
+                jit_rules::put_apart?(true, f.symbol == u.names[id] and definition?(c, f));
+  from id yield s when s in named_by(u, index, datum, id);
+}
+
+// What U's symbol ID names: a function's code, a datum's pointers, or nothing.
+fn named_by(u: Unit, index: Map[i64, i64], datum: Map[i64, i64], id: i64) -> List[i64] {
+  yield symbols_named(u, u.funcs[k]) when Some(k) = index.find(id);
+  yield u.data[k].pointees when Some(k) = datum.find(id);
+  List[i64][]
+}
+
+// U's functions that stay apart from the rest, and what they take from code
+// published before it (LOADED_AT): what stays needs nothing of what goes.
+fn split_apart(c: Compiler, u: Unit, loaded_at: Map[Text, i64]) -> Split {
+  let index = Map[i64, i64] { u.funcs[i].symbol => i for i in 0..len(u.funcs) };
+  let datum = Map[i64, i64] { u.data[i].symbol => i for i in 0..len(u.data) };
+  let taken = apart_symbols(c, u, index, datum);
+  let held = Map[i64, bool] { id => true for id in taken };
+  Split { apart: List[Lowered][l for l in u.funcs, held.has?(l.symbol)], rest: List[Lowered][l for l in u.funcs, not held.has?(l.symbol)],
+          imported: List[Text][u.names[id] for id in taken, not index.has?(id), not datum.has?(id), loaded_at.has?(u.names[id])] }
+}
+
+// The names a session's unit U defines, of its published IDS: those of the
+// code that stays apart (SPLIT), and the rest but its functions' cells
+// (CELLS); each export under another name with its function.
+record PublishedNames { defined: List[Text], apart: List[Text] }
+
+fn published_names(u: Unit, ids: List[i64], cells: Map[i64, bool], split: Split) -> PublishedNames {
+  let apart = Map[i64, bool] { l.symbol => true for l in split.apart };
+  PublishedNames {
+    defined: List[Text][List[Text][u.names[id] for id in ids, not apart.has?(id), not cells.has?(id)]...,
+              List[Text][u.names[a.symbol] for a in u.aliases, not apart.has?(a.target)]...],
+    apart: List[Text][List[Text][u.names[id] for id in ids, apart.has?(id)]...,
+            List[Text][u.names[a.symbol] for a in u.aliases, apart.has?(a.target)]...] }
+}
+
+// ---- compile-time code with cells of its own -------------------------------------
+
+// The statics and defs compile-time code of U laid out itself.
+fn own_cell_names(u: Unit) -> List[Text] = [u.names[id] for id in List[i64][u.cells..., u.defs...], not u.external[id]];
+
+// The compile-time code with cells of its own that U calls, each once.
+fn own_code_used(c: Compiler, u: Unit, loaded_at: Map[Text, i64]) -> List[i64] =
+  [id for i in 0..len(u.names), u.external[i], loaded_at.has?(u.names[i]), Some(id) = c.own_code.find(u.names[i]) distinct by id];
+
+// The number the next of C's code with cells of its own is known by.
+fn next_own_id(c: Compiler) -> i64 {
+  yield 1 when len(c.own_cells) == 0;
+  c.own_cells[len(c.own_cells) - 1].id + 1
+}
+
+// The numbers of C's code with cells of its own that the session's
+// publication of PUBLISHED makes stale: what has a copy of a cell published
+// since, and what uses code made stale before it.
+fn forgotten_own(c: Compiler, published: Map[Text, i64]) -> Map[i64, bool] =
+  Map[i64, bool] { id => true for id in stale_own(c, published) };
+
+fn stale_own(c: Compiler, published: Map[Text, i64]) -> List[i64] =
+  fold (gone = List[i64][]) for code in c.own_cells
+    next (if copies_published?(code, published, gone) { [gone..., code.id] } else { gone }) gives gone;
+
+relation copies_published?(code: OwnCells, published: Map[Text, i64], gone: List[i64]) -> bool otherwise false {
+  yield true when name in code.cells, published.has?(name);
+  yield true when used in code.uses, used in gone;
+}
+
+// Whether the runtime compile-time code has must be started again: what
+// started it is compiled no more (engine.loom: install_meta_runtime).
+relation meta_runtime_stale?(c: Compiler) -> bool otherwise false {
+  yield true when Some(m) = c.modules.find("coil.meta-runtime"), Some(DFunc(f)) = m.decls.find("meta-runtime-install!"),
+                  not c.jitted.has?(f.symbol);
+}
