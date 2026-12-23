@@ -474,6 +474,9 @@ With that, an import of `src/data/people.json`, the module
   `[readers]` gives it, may name none; anything else is an error.
 - A reader runs while the file that imports with it is being loaded, so it is
   defined in another module.
+- A package's files are read as its own `[readers]` says, whatever a package
+  that depends on it reads files of that suffix with. A suffix it does not map
+  is read as the program's packages say.
 - A file under a source root whose suffix the package's own `[readers]` maps
   is a module named by its place: the package's name (a workspace member's,
   below its workspace's), the directories below the root, and the file's name,
