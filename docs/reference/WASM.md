@@ -210,6 +210,12 @@ to the declared type. A C boolean result uses bit zero. Return `0` or
 the return ABI directly to the callee, so hosts must also extend narrow
 results according to their signature.
 
+Both backends implement casts between 128-bit integers and `f32` or `f64`
+in the module. Float to integer discards the fractional part, saturates
+at the signed or unsigned 128-bit limits and maps NaN to zero. A cast to
+a narrower integer of 65–127 bits then keeps the low bits. Integer to
+float rounds to the nearest representable value with ties to even.
+
 A C variadic function receives one additional pointer after its fixed
 parameters. It points to a buffer of naturally aligned arguments with C
 default promotions. A narrow integer occupies four bytes and a `float`
