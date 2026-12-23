@@ -86,6 +86,9 @@ cmp "$RUN_DIR/stage2.o" "$RUN_DIR/stage3.o" \
   || { echo "FIXPOINT FAIL: the objects differ"; exit 2; }
 echo "  fixed point: PASS ($(wc -c < "$RUN_DIR/stage2.o") bytes)"
 
+echo "=== GATE: the language's tests with the LLVM-free compiler ==="
+(cd tests && "$S2" test --suite language --backend native) || { echo "the language's tests FAILED"; exit 1; }
+
 echo "=== REFUSAL: a build through LLVM says the compiler links none ==="
 printf '(defn main [] (-> i64) 0)\n' > "$RUN_DIR/llvm.coil"
 refusal=$("$S2" build "$RUN_DIR/llvm.coil" --backend llvm -o "$RUN_DIR/llvm" 2>&1)
