@@ -22,6 +22,7 @@
 #   * Loom, the compiler's own language, refuses a raw operation outside
 #     unsafe { }, and what would outlive its region;
 #   * each form of Logic, another of its languages, means what it says;
+#   * a lowering whose rules give a typed value gives it, rule by rule;
 #   * a precompiled reader's artifact is reused, invalidated and checked
 #     (scripts/tests/provider-artifacts.py).
 #
@@ -841,6 +842,17 @@ if out=$(cd $R/logic && "$COIL" build -o "$WORK/logic-forms" --quiet 2>&1); then
   else bad "logic: the forms mean what they say" "exit $rc, $checks checks: $(printf '%s\n' "$out" | grep -v '^ok ')"; fi
 else
   bad "logic: the forms build" "$out"
+fi
+
+# ---- a lowering whose rules give a typed value -------------------------------------
+# tests/readers/lowering/named.lowering: rules that give Text, not a CIR value, tried in
+# order, one whose premises fail passing to the next; it lowers into no state of lower.rt's.
+if out=$(cd $R/lowering && "$COIL" build -o "$WORK/lowering-typed" --quiet 2>&1); then
+  out=$("$WORK/lowering-typed" 2>&1); rc=$?
+  [ "$rc|$out" = "0|zero|minus 3 times 5|7|2 times 5" ] && ok "lowering: a typed lowering's rules give their values" \
+    || bad "lowering: a typed lowering's rules give their values" "exit $rc: $out"
+else
+  bad "lowering: a typed lowering builds" "$out"
 fi
 
 # ---- a precompiled reader ---------------------------------------------------------
