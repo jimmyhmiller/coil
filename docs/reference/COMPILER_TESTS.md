@@ -235,12 +235,27 @@ memory, recursion, regex and JSON benchmarks from the repository root.
 python3 scripts/benchmarks/outputs.py --compiler build/bin/coil --levels 0 1 2 3 --json outputs.json
 ```
 
-Every build reports its selected backend. Every launch must return the
+The compiler reports its selected backend. Every launch must return the
 expected full-width checksum. The tool alternates backend order, includes
 linking and process startup, validates each Wasm file and writes individual
 samples to the JSON report. `--programs slicesum json_tape` selects a
 subset. Add `--keep DIR` with a new directory for inspecting the binaries
-with `wasm-tools print` or `llvm-objdump -d`.
+with `wasm-tools print` or `llvm-objdump -d`. Use `--csv outputs.csv` to
+record every timing in a table, or `--wasm-strip` to compare deployment
+sizes with both Wasm link paths stripped.
+
+`--targets host --baseline-host /path/to/old/coil` also builds and runs
+both host backends with a second compiler. Pass
+`--baseline-wasm /path/to/old/coil` to compare its LLVM Wasm backend
+with the LLVM and direct writers of `--compiler`. The script selects the
+backend by name even on versions that predate `--print-backend`, and the
+JSON report records whether each baseline supports the flag. Keep each compiler with its own SDK
+and use the same source files for both. Choose `--builds` and `--runs`
+to control the number of samples. Use `--tape-iterations` to change
+how many times `json_tape` parses its input per process. Under `--keep`,
+each combination gets its own directory, for example
+`wasm32-llvm-O3/slicesum.wasm`. This keeps the linked module name
+independent of the compiler, backend and optimization level.
 
 ## Profiling the compiler
 

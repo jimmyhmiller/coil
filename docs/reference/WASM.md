@@ -259,6 +259,16 @@ binary prefix. End pointers refer to the first unconsumed byte. The
 host also provides `qsort` and `bsearch` with guest comparators. Pass a C
 function pointer and export `__indirect_function_table` for the callbacks.
 
+### Exceptions through a guest
+
+A return restores the linear stack pointer. Throwing a JavaScript
+exception through guest frames or trapping skips those return paths in
+both backends. The engine unwinds its own call stack, but guest frames
+can remain allocated and earlier stores remain visible. Prefer a normal
+error result for recoverable failures. If a call aborts, discard the
+instance unless the application explicitly knows how to recover its
+state. Restoring only `__stack_pointer` does not undo other changes.
+
 ## Features and memory
 
 `--wasm-stack-size=N` reserves N MiB for the linear stack, 16 by default.
