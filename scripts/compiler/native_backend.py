@@ -15,6 +15,7 @@ build/native-backend/<sha>.
     native_backend.py copy DIR             # its sources (not its tests) into DIR, not there yet
     native_backend.py name-beside COIL.TOML  # make a copy of the compiler's manifest name ../native-backend
 """
+import os
 import re
 import shutil
 import subprocess
@@ -68,11 +69,15 @@ def checkout() -> Path:
     shutil.rmtree(staged, ignore_errors=True)
     staged.mkdir(parents=True)
     git = ["git", "-C", str(staged)]
+    # Under a hook or `git bisect run` GIT_DIR and others name Coil's repository, and git goes
+    # by them, not by the directory: it would fetch into that one.
+    theirs = subprocess.run(["git", "rev-parse", "--local-env-vars"], check=True, capture_output=True, text=True).stdout.split()
+    env = {k: v for k, v in os.environ.items() if k not in theirs}
     try:
         for step in (git + ["init", "-q"],
                      git + ["fetch", "-q", "--depth", "1", dep["git"], sha],
                      git + ["-c", "advice.detachedHead=false", "checkout", "-q", "FETCH_HEAD"]):
-            subprocess.run(step, check=True)
+            subprocess.run(step, check=True, env=env)
     except subprocess.CalledProcessError as e:
         shutil.rmtree(staged, ignore_errors=True)
         raise SystemExit(f"native-backend: could not check out {dep['git']} at {sha}: {e}")
