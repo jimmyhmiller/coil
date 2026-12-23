@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import os
 import shlex
-import subprocess
 import sys
 import tempfile
 import time
@@ -32,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "jit"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cleanup_on_signal  # noqa: E402
+import limits  # noqa: E402
 cleanup_on_signal.install()
 
 ARGS = [arg for arg in sys.argv[1:] if not arg.startswith("--jit=")]
@@ -61,13 +61,15 @@ GROUPS: dict[str, list[str]] = {
                     "repl_impl_replace", "const_across_submissions", "repl_const_eval", "compile_cancel",
                     "const_generic_trait_method", "generic_replacement", "defalias_rebind",
                     "before_expand_const_replacement", "before_expand_sum_replacement",
-                    "entry_compile_time_code", "variant_names"],
+                    "entry_compile_time_code", "variant_names", "export_apart"],
     "environment": ["deep_source", "env_values", "dependency_facts", "host_environment", "meta_pipeline",
                     "meta_accepted_impl",
                     "meta_generator_later", "frontend_policy", "llvm_backend",
                     "cimport_header_change"],
     # Run with the project below as the working directory.
     "project": ["repl_import_var", "project_context", "project_free", "defalias_imports"],
+    # Run in a project whose reader shares statics with the program.
+    "reader-project": ["reader_statics"],
     # Run in a directory whose Coil.toml has an unknown key.
     "broken-project": ["project_manifest_error"],
     # Run with the scratch directory as the namespace root, for its source providers.
@@ -81,9 +83,8 @@ TAKES_ARGV = {"static_no_replay"}
 SESSION_ROOTS = {"sessions": str(FIXTURES)}
 
 
-def run(*args, env=None, cwd=ROOT, timeout=240):
-    result = subprocess.run(list(map(str, args)), cwd=cwd, text=True,
-                            capture_output=True, timeout=timeout, env=env or TOOLCHAIN_ENV)
+def run(*args, env=None, cwd=ROOT, cpu=900):
+    result = limits.run(args, cwd=cwd, cpu=cpu, env=env or TOOLCHAIN_ENV)
     assert result.returncode == 0, (args, result.returncode, result.stdout[-4000:], result.stderr[-4000:])
     return result
 
@@ -114,16 +115,14 @@ def host_source(group: str, fixtures: list[str]) -> str:
 
 
 def terminal_repl_checks(project: Path) -> None:
-    terminal = subprocess.run([str(COMPILER), "repl"], cwd=project, text=True,
-        input=":load project-dependency.values\n(answer)\n:quit\n",
-        capture_output=True, timeout=120, env=TOOLCHAIN_ENV)
+    terminal = limits.run([COMPILER, "repl"], cwd=project,
+        input=":load project-dependency.values\n(answer)\n:quit\n", cpu=300, env=TOOLCHAIN_ENV)
     assert terminal.returncode == 0, (terminal.returncode, terminal.stdout, terminal.stderr)
     assert "42" in terminal.stdout, (terminal.stdout, terminal.stderr)
     print("PASS: terminal REPL uses the current project manifest", flush=True)
     if sys.platform == "darwin":
-        app = subprocess.run([str(COMPILER), "repl", "--app", "project-host.app"],
-            cwd=project, text=True, input=":run\n", capture_output=True,
-            timeout=120, env=TOOLCHAIN_ENV)
+        app = limits.run([COMPILER, "repl", "--app", "project-host.app"],
+            cwd=project, input=":run\n", cpu=300, env=TOOLCHAIN_ENV)
         assert app.returncode == 0, (app.returncode, app.stdout, app.stderr)
         assert "Type :run" in app.stdout, (app.stdout, app.stderr)
         print("PASS: project app REPL compiles and launches in one JIT session", flush=True)
@@ -159,6 +158,93 @@ def make_project(work: Path) -> Path:
     return project
 
 
+def make_reader_project(work: Path) -> Path:
+    """A project whose .tal files are read by a reader that shares a static, a def,
+    thread-local storage and coil.fs with the program, asks for files on several threads
+    at once, and has statics of its own."""
+    project = work / "reader-project"
+    (project / "src").mkdir(parents=True)
+    (project / "Coil.toml").write_text(
+        '[package]\nname = "tallies"\nsource-roots = ["src"]\n\n[readers]\n".tal" = "tallies.read/reader"\n')
+    (project / "src/shared.coil").write_text(
+        '(module tallies.shared)\n(import "coil.primitive" :as primitive)\n(import "coil.cc" :as cc)\n'
+        '(export tally mine ask said? say-how begins-at)\n'
+        '(defn tally [] (-> (ptr i64)) (primitive/alloc-static i64))\n'
+        '(defn mine [] (-> (ptr i64)) (primitive/alloc-thread-local i64))\n'
+        '(defn mine-now :cc (cc/NativeCc::C) [] (-> i64) (load (mine)))\n'
+        '(defn ask [] (-> (ptr (fnptr (cc/NativeCc::C) [] i64))) (primitive/alloc-static (fnptr (cc/NativeCc::C) [] i64)))\n'
+        '(defn said? [] (-> (ptr bool)) (primitive/alloc-static bool))\n'
+        '(defn say-how [] (-> i64) (store! (ask) (primitive/fnptr-of mine-now)) (store! (said?) true) 0)\n'
+        '(def begins-at i64 1000)\n')
+    (project / "src/read.coil").write_text('''(module tallies.read)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator box!])
+(import "coil.cc" :as cc)
+(import "coil.fs" :as fs)
+(import "coil.meta" :as meta)
+(import "coil.readers" :as readers)
+(import "coil.thread" :use [Thread])
+(import "tallies.shared" :as shared)
+
+(defn look :cc (cc/NativeCc::C) [(found (ptr i8))] (-> (ptr i8))
+  (for [_ (range 0 50)]
+    (match (fs/exists? (malloc-allocator) "no-such-file.tal")
+      (Ok [there] (when (not there) (store! (primitive/cast (ptr i64) found) 1)))
+      (Err [_] 0)))
+  found)
+
+(defn looked [] (-> i64)
+  (let [threads (primitive/alloc-stack (array Thread 4))
+        found (primitive/alloc-stack (array i64 4))
+        (mut total) 0]
+    (for [i (range 0 4)]
+      (store! (primitive/index found i) 0)
+      (Thread::spawn (primitive/index threads i) (primitive/fnptr-of look) (primitive/cast (ptr i8) (primitive/index found i))))
+    (for [i (range 0 4)]
+      (Thread::join (primitive/index threads i))
+      (set! total (+ total (load (primitive/index found i)))))
+    total))
+
+; What it keeps from file to file: how many it read, and of those how many for the
+; compile, a session's submission, that it read the last for. In memory of its own.
+(defstruct Kept [(files i64) (build i64) (within i64)])
+(defn kept [] (-> (ptr Kept))
+  (let [cell (primitive/alloc-static (ptr Kept))]
+    (when (= (primitive/cast i64 (load cell)) 0)
+      (store! cell (box! (malloc-allocator) Kept (Kept :files 0 :build 0 :within 0))))
+    (load cell)))
+
+; The thread-local the program has, as the program finds it on this thread, which is not
+; the program's own, once this has set the one it has itself; 0 before the program says
+; how to ask.
+(defn asked [] (-> i64)
+  (if (load (shared/said?))
+      (do (store! (shared/mine) 2)
+          (primitive/call-ptr (load (shared/ask))))
+      0))
+
+; What the file defines says the tally it found, which it then adds one to.
+(defstruct Tal [])
+(impl readers/Reader Tal
+  (read [(self Tal) (input readers/Input)] (-> readers/Read)
+    (let [k (kept) build (meta/read-context-build (.context input))]
+      (when (!= build (.build k)) (set! (.build k) build) (set! (.within k) 0))
+      (set! (.files k) (+ (.files k) 1))
+      (set! (.within k) (+ (.within k) 1))
+      (let [found (+ shared/begins-at (+ (* 10 (load (shared/tally))) (looked)))
+            n (+ (* 100000 (.files k)) (+ (* 10000 (asked)) found))
+            name (primitive/datum->syntax (.context input) "total")
+            files (primitive/datum->syntax (.context input) "within")
+            within (.within k)]
+        (store! (shared/tally) (+ (load (shared/tally)) 1))
+        (readers/read-all input `(do (defn ~name [] (-> i64) ~n) (defn ~files [] (-> i64) ~within)))))))
+(const reader (Tal))
+''')
+    for name in ("a", "b", "c"):
+        (project / f"src/{name}.tal").write_text("")
+    return project
+
+
 def make_broken_project(work: Path) -> Path:
     project = work / "broken-project"
     project.mkdir()
@@ -167,8 +253,7 @@ def make_broken_project(work: Path) -> Path:
 
 
 def broken_manifest_checks(project: Path) -> None:
-    terminal = subprocess.run([str(COMPILER), "repl"], cwd=project, text=True, input=":quit\n",
-        capture_output=True, timeout=120, env=TOOLCHAIN_ENV)
+    terminal = limits.run([COMPILER, "repl"], cwd=project, input=":quit\n", cpu=300, env=TOOLCHAIN_ENV)
     assert terminal.returncode == 1, (terminal.returncode, terminal.stdout, terminal.stderr)
     assert "error: Coil.toml:3: unknown key 'entrypoint'" in terminal.stderr, (terminal.stdout, terminal.stderr)
     print("PASS: the terminal REPL reports a malformed manifest and exits 1", flush=True)
@@ -232,7 +317,7 @@ def main() -> None:
             shipped = COMPILER.parent.parent / "lib/coil/compiler"
             sdk = shipped if (shipped / "src/jit-api.loom").exists() else ROOT / "src/compiler"
             run(COMPILER, "build-unit", "src/jit-api.loom", "-o", unit.resolve(),
-                "--backend", "llvm", f"--jit={JIT}", "-O3", "--quiet", cwd=sdk, timeout=1200)
+                "--backend", "llvm", f"--jit={JIT}", "-O3", "--quiet", cwd=sdk, cpu=1800)
         # The unit depends on the compiler and library files it read, each recorded
         # by its library-relative name so a copied or moved toolchain keeps the unit.
         sources = (unit / "unit.sources").read_text()
@@ -249,6 +334,7 @@ def main() -> None:
         build_env = dict(TOOLCHAIN_ENV, COIL_NAMESPACE_ROOTS=str(FIXTURES))
 
         project = make_project(work)
+        reader_project = make_reader_project(work)
         broken = make_broken_project(work)
         providers = make_providers(work)
         terminal_repl_checks(project)
@@ -276,6 +362,8 @@ def main() -> None:
                 env["COIL_NAMESPACE_ROOTS"] = SESSION_ROOTS[group]
             if group == "project":
                 cwd = project
+            if group == "reader-project":
+                cwd = reader_project
             if group == "broken-project":
                 cwd = broken
             if group == "providers":
@@ -283,8 +371,7 @@ def main() -> None:
                 args = [providers / "dependency.coil"]
             if group == "meta-main":
                 env["COIL_META_MAIN"] = "1"
-            result = subprocess.run([str(binary), *map(str, args)], cwd=cwd, env=env, text=True,
-                                    capture_output=True, timeout=600)
+            result = limits.run([binary, *args], cwd=cwd, env=env, cpu=1200)
             print(result.stdout, end="", flush=True)
             ran = time.monotonic() - begin - built
             if result.returncode != 0:
