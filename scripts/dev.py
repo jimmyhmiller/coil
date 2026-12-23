@@ -634,6 +634,12 @@ def test(args: argparse.Namespace) -> None:
     names = [name for name in TEST_RUNS if not args.names or any(part in name for part in args.names)]
     if not names:
         raise SystemExit(f"no test run is named {' or '.join(args.names)}; there are {', '.join(TEST_RUNS)}")
+    if any("wasm64" in name for name in names):
+        node = shutil.which("node")
+        version = subprocess.run([node, "--version"], text=True, stdout=subprocess.PIPE).stdout.strip() if node else "none"
+        if not node or int(version.removeprefix("v").split(".")[0]) < 24:
+            raise SystemExit(f"the wasm64 tests need Node 24 or newer (docs/reference/WASM.md), and `node` here is {version}; "
+                             "name other runs to go without them")
     compiler = str(Path(args.compiler).resolve())
     # Half of the processors at work: each run is a compile, then a few processes of tests.
     at_once = max(1, (os.cpu_count() or 2) // 4)
