@@ -2543,7 +2543,7 @@ macro COIL_HALF — a double expression, not an integer constant
 (callback (fnptr (coil.cc.NativeCc::C) [(ptr i8)] void))
 (chain (fnptr (coil.cc.NativeCc::C) [i8] (fnptr (coil.cc.NativeCc::C) [f64] i32)))
 (extern coil_get_loader :cc (coil.cc.NativeCc::C) [] (-> (fnptr (coil.cc.NativeCc::C) [(ptr i8) (ptr i32)] (ptr u8))))
-(defstruct coil_uninspectable :layout (Explicit)
+(defstruct coil_unnamed_member :layout (Explicit) :size 16 :align 8 [(whole i32 :at 0) (real f32 :at 0) (state i64 :at 8)])
 (const COIL_MOST_NEGATIVE -9223372036854775808)
 (const COIL_INT64_MIN -9223372036854775808)
 (const COIL_ONCE_A_SENTINEL -9999999999)
@@ -2584,8 +2584,7 @@ EOF
 EOF
   expect_rc 7 "SIG_IGN from signal.h ignores a signal" "$COIL" run "$T/ignore.coil"
 
-  # An anonymous record is named by its typedef; one whose fields cannot be spelled
-  # stays opaque at clang's layout.
+  # An anonymous record is named by its typedef; a union has each member at its start.
   cat > "$T/anon.h" <<'EOF'
 typedef struct { int width; int height; } ReproSize;
 ReproSize repro_size_value(int width, int height);
@@ -2598,8 +2597,7 @@ EOF
   local anon
   anon=$(cat "$T/anon.coil" 2>/dev/null)
   case "$anon" in
-    *"(defstruct ReproSize [(width i32) (height i32)])"*"(defstruct ReproState :layout (Explicit) :size 128 :align 8 [])"*|\
-    *"(defstruct ReproState :layout (Explicit) :size 128 :align 8 [])"*"(defstruct ReproSize [(width i32) (height i32)])"*)
+    *"(defstruct ReproSize [(width i32) (height i32)])"*"(defstruct ReproState :layout (Explicit) :size 128 :align 8 [(bytes (array i8 128) :at 0) (wide i64 :at 0)])"*)
       ok "cimport names anonymous records by their typedef" ;;
     *) bad "cimport names anonymous records by their typedef" "$anon" ;;
   esac
@@ -2608,6 +2606,24 @@ EOF
     *) bad "cimport lays a bitfield struct out as :layout (Bits)" "$anon" ;;
   esac
   expect_rc 0 "the generated layout bindings check" "$COIL" check "$T/anon.coil"
+
+  # Records C gives by value and is given back: packed, aligned, of bitfields, unions,
+  # with unnamed members, of vectors.
+  cc -O1 -Wno-psabi -c tests/cli/cimport_records.c -o "$T/records.o"
+  local how
+  for how in "--backend native" "--backend native --release" "--backend llvm --release"; do
+    # shellcheck disable=SC2086
+    expect_rc 0 "cimported records cross to C and back ($how)" "$COIL" run tests/cli/cimport_records.coil $how --link-flag "$T/records.o"
+  done
+  "$COIL" cimport tests/cli/cimport_records.h -o "$T/records.coil" >/dev/null 2>&1
+  expect_rc 0 "the generated bindings of those records check" "$COIL" check "$T/records.coil"
+  case "$(cat "$T/records.coil")" in
+    *"function unbound_by_value — it takes or gives Unbound by value"*"function unbound_held — it takes or gives HoldsUnbound by value"*"(extern unbound_by_pointer "*)
+      ok "cimport leaves out a function that takes a record it cannot bind, and says so" ;;
+    *) bad "cimport leaves out a function that takes a record it cannot bind, and says so" "$(grep -n unbound "$T/records.coil")" ;;
+  esac
+  printf '(module unbound)\n(cimport "%s" :use [unbound_by_value])\n(defn main [] (-> i64) 0)\n' "$PWD/tests/cli/cimport_records.h" > "$T/unbound.coil"
+  expect_rc_out 1 "unbound_by_value cannot be bound" "nor does :use bind one" "$COIL" check "$T/unbound.coil"
 
   # :use selects single enumerators and nothing else.
   printf 'enum { COIL_POLL_IN = 1, COIL_POLL_OUT = 4 };\nenum coil_color { COIL_RED, COIL_BLUE = 7 };\n' > "$T/enums.h"

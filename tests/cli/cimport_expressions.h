@@ -34,8 +34,8 @@ void coil_set_trace(coil_trace_callback cb);
 void coil_set_loader(unsigned char *(*loader)(const char *, int *));
 unsigned char *(*coil_get_loader(void))(const char *, int *);
 
-/* Still opaque: an anonymous union member has no field name to bind. */
-struct coil_uninspectable {
+/* A member with no name has its members beside the struct's own. */
+struct coil_unnamed_member {
   union { int whole; float real; };
   long state;
 };
