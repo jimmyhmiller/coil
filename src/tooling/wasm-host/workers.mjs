@@ -50,5 +50,12 @@ export function children() {
       Atomics.wait(changed, 0, epoch);
     }
   }
-  return { spawn, wait };
+  // Call THEN once every child has ended, those nobody waited for too.
+  function ended(then) {
+    const running = [...jobs.values()].filter(job => Atomics.load(job.status, 0) < 0);
+    let left = running.length;
+    if (!left) then();
+    for (const { worker } of running) worker.once('exit', () => { if (!--left) then(); });
+  }
+  return { spawn, wait, ended };
 }
