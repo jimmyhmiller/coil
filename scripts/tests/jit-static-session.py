@@ -68,6 +68,8 @@ GROUPS: dict[str, list[str]] = {
                     "cimport_header_change"],
     # Run with the project below as the working directory.
     "project": ["repl_import_var", "project_context", "project_free", "defalias_imports"],
+    # Run in a project whose reader shares statics with the program.
+    "reader-project": ["reader_statics", "session_outlived", "session_released"],
     # Run in a directory whose Coil.toml has an unknown key.
     "broken-project": ["project_manifest_error"],
     # Run with the scratch directory as the namespace root, for its source providers.
@@ -153,6 +155,163 @@ def make_project(work: Path) -> Path:
     (project / "src/user.coil").write_text(
         '(module project-host.user)\n(import "project-dependency.shapes" :as shapes)\n'
         '(import "project-dependency.shapes" :use [P])\n(defn old [] (-> i64) (shapes/get (P :x 41)))\n')
+    return project
+
+
+def make_reader_project(work: Path) -> Path:
+    """A project whose .tal files are read by a reader that shares a static, a def,
+    thread-local storage and coil.fs with the program, asks for files on several threads
+    at once, and has statics of its own."""
+    project = work / "reader-project"
+    (project / "src").mkdir(parents=True)
+    (project / "Coil.toml").write_text(
+        '[package]\nname = "tallies"\nsource-roots = ["src"]\n\n[readers]\n".tal" = "tallies.read/reader"\n".late" = "tallies.late-read/reader"\n')
+    (project / "src/shared.coil").write_text(
+        '(module tallies.shared)\n(import "coil.primitive" :as primitive)\n(import "coil.cc" :as cc)\n'
+        '(export tally mine ask said? say-how begins-at)\n'
+        '(defn tally [] (-> (ptr i64)) (primitive/alloc-static i64))\n'
+        '(defn mine [] (-> (ptr i64)) (primitive/alloc-thread-local i64))\n'
+        '(defn mine-now :cc (cc/NativeCc::C) [] (-> i64) (load (mine)))\n'
+        '(defn ask [] (-> (ptr (fnptr (cc/NativeCc::C) [] i64))) (primitive/alloc-static (fnptr (cc/NativeCc::C) [] i64)))\n'
+        '(defn said? [] (-> (ptr bool)) (primitive/alloc-static bool))\n'
+        '(defn say-how [] (-> i64) (store! (ask) (primitive/fnptr-of mine-now)) (store! (said?) true) 0)\n'
+        '(def begins-at i64 1000)\n')
+    (project / "src/read.coil").write_text('''(module tallies.read)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator box!])
+(import "coil.cc" :as cc)
+(import "coil.fs" :as fs)
+(import "coil.meta" :as meta)
+(import "coil.readers" :as readers)
+(import "coil.thread" :use [Thread])
+(import "tallies.shared" :as shared)
+
+(defn look :cc (cc/NativeCc::C) [(found (ptr i8))] (-> (ptr i8))
+  (for [_ (range 0 50)]
+    (match (fs/exists? (malloc-allocator) "no-such-file.tal")
+      (Ok [there] (when (not there) (store! (primitive/cast (ptr i64) found) 1)))
+      (Err [_] 0)))
+  found)
+
+(defn looked [] (-> i64)
+  (let [threads (primitive/alloc-stack (array Thread 4))
+        found (primitive/alloc-stack (array i64 4))
+        (mut total) 0]
+    (for [i (range 0 4)]
+      (store! (primitive/index found i) 0)
+      (Thread::spawn (primitive/index threads i) (primitive/fnptr-of look) (primitive/cast (ptr i8) (primitive/index found i))))
+    (for [i (range 0 4)]
+      (Thread::join (primitive/index threads i))
+      (set! total (+ total (load (primitive/index found i)))))
+    total))
+
+; What it keeps from file to file: how many it read, and of those how many for the
+; compile, a session's submission, that it read the last for. In memory of its own.
+(defstruct Kept [(files i64) (build i64) (within i64)])
+(defn kept [] (-> (ptr Kept))
+  (let [cell (primitive/alloc-static (ptr Kept))]
+    (when (= (primitive/cast i64 (load cell)) 0)
+      (store! cell (box! (malloc-allocator) Kept (Kept :files 0 :build 0 :within 0))))
+    (load cell)))
+
+; The thread-local the program has, as the program finds it on this thread, which is not
+; the program's own, once this has set the one it has itself; 0 before the program says
+; how to ask.
+(defn asked [] (-> i64)
+  (if (load (shared/said?))
+      (do (store! (shared/mine) 2)
+          (primitive/call-ptr (load (shared/ask))))
+      0))
+
+; What the file defines says the tally it found, which it then adds one to.
+(defstruct Tal [])
+(impl readers/Reader Tal
+  (read [(self Tal) (input readers/Input)] (-> readers/Read)
+    (let [k (kept) build (meta/read-context-build (.context input))]
+      (when (!= build (.build k)) (set! (.build k) build) (set! (.within k) 0))
+      (set! (.files k) (+ (.files k) 1))
+      (set! (.within k) (+ (.within k) 1))
+      (let [found (+ shared/begins-at (+ (* 10 (load (shared/tally))) (looked)))
+            n (+ (* 100000 (.files k)) (+ (* 10000 (asked)) found))
+            name (primitive/datum->syntax (.context input) "total")
+            files (primitive/datum->syntax (.context input) "within")
+            within (.within k)]
+        (store! (shared/tally) (+ (load (shared/tally)) 1))
+        (readers/read-all input `(do (defn ~name [] (-> i64) ~n) (defn ~files [] (-> i64) ~within)))))))
+(const reader (Tal))
+''')
+    for name in ("a", "b", "c"):
+        (project / f"src/{name}.tal").write_text("")
+    # What outlives the session that ran it (tests/jit/session_outlived.coil): a thread,
+    # started by a reader or by a function a constant calls, that adds to the static the
+    # program has, until told to stop; and a function that runs as the process ends, which
+    # ends it with 9 unless the static is still 77. The rest leaves no address in truth,
+    # but does what may, as far as the compiler can tell.
+    (project / "src/late.coil").write_text('''(module tallies.late)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator box!])
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+(import "coil.thread" :use [Thread])
+(import "tallies.shared" :as shared)
+(extern usleep :cc (cc/NativeCc::C) [u32] (-> i32))
+(extern atexit :cc (cc/NativeCc::C) [(fnptr (cc/NativeCc::C) [] void)] (-> i32))
+(extern _exit :cc (cc/NativeCc::C) [i32] (-> void))
+
+(defn at-end :cc (cc/NativeCc::C) [] (-> void) (if (= (load (shared/tally)) 77) (do) (_exit 9)))
+(defn end-later [] (-> i64) (atexit (primitive/fnptr-of at-end)) 7)
+(extern __cxa_atexit :cc (cc/NativeCc::C) [(fnptr (cc/NativeCc::C) [(ptr i8)] void) (ptr i8) (ptr i8)] (-> i32))
+(defn at-end-of :cc (cc/NativeCc::C) [(nothing (ptr i8))] (-> void) (at-end))
+(defn end-later-as-c++ [] (-> i64)
+  (__cxa_atexit (primitive/fnptr-of at-end-of) (primitive/cast (ptr i8) 0) (primitive/cast (ptr i8) 0))
+  7)
+; Where the process keeps an address: its environment, and what a C function returns.
+(extern localeconv :cc (cc/NativeCc::C) [] (-> (ptr (ptr i8))))
+(defn leave-at [(at (ptr (ptr i64)))] (-> i64)
+  (let [was (load at)] (store! at (shared/tally)) (store! at was) 7))
+(defn leave-in-environment [] (-> i64) (leave-at (primitive/cast (ptr (ptr i64)) (os/environment))))
+(defn leave-in-result [] (-> i64) (leave-at (primitive/cast (ptr (ptr i64)) (localeconv))))
+; A C function that is not known is given one in parts for all that its declaration says,
+; or as of another type; and an address is a step from 1.
+(extern dup2 :cc (cc/NativeCc::C) [i32 i32] (-> i32))
+(defn leave-in-parts [] (-> i64) (dup2 -1 -1) (+ 7 (* 0 (load (shared/tally)))))
+(defn leave-as-number [] (-> i64)
+  (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr i8)] i32) (primitive/fnptr-of usleep)) (primitive/cast (ptr i8) 0))
+  (+ 7 (* 0 (load (shared/tally)))))
+(defn leave-by-step [] (-> i64)
+  (primitive/cast i64 (primitive/index (primitive/cast (ptr i8) 1) (load (shared/tally))))
+  7)
+(defn add :cc (cc/NativeCc::C) [(nothing (ptr i8))] (-> (ptr i8))
+  (do (while (>= (load (shared/tally)) 0)
+        (store! (shared/tally) (+ (load (shared/tally)) 1))
+        (usleep 1000)
+        0))
+  nothing)
+(defn start [] (-> i64)
+  (Thread::spawn (box! (malloc-allocator) Thread (zeroed Thread)) (primitive/fnptr-of add) (primitive/cast (ptr i8) 0))
+  7)
+''')
+    (project / "src/late-read.coil").write_text('''(module tallies.late-read)
+(import "coil.primitive" :as primitive)
+(import "coil.readers" :as readers)
+(import "tallies.late" :as late)
+(defstruct Late [])
+(impl readers/Reader Late
+  (read [(self Late) (input readers/Input)] (-> readers/Read)
+    (let [name (primitive/datum->syntax (.context input) "total") n (late/start)]
+      (readers/read-all input `(do (defn ~name [] (-> i64) ~n))))))
+(const reader (Late))
+''')
+    (project / "src/d.late").write_text("")
+    # What a session that ends gives back though compile-time code read it, printed, and
+    # looked for a file (tests/jit/session_released.coil).
+    (project / "src/large.coil").write_text('''(module tallies.large)
+(import "coil.primitive" :as primitive)
+(defn table [] (-> (ptr (array i64 500000))) (primitive/alloc-static (array i64 500000)))
+(defn at [(i i64)] (-> (ptr i64)) (primitive/index (primitive/cast (ptr i64) (table)) i))
+(defn fill [(n i64)] (-> i64) (for [i (range 0 500000)] (store! (at i) n)) 0)
+(defn read-back [] (-> i64) (load (at 3)))
+''')
     return project
 
 
@@ -245,6 +404,7 @@ def main() -> None:
         build_env = dict(TOOLCHAIN_ENV, COIL_NAMESPACE_ROOTS=str(FIXTURES))
 
         project = make_project(work)
+        reader_project = make_reader_project(work)
         broken = make_broken_project(work)
         providers = make_providers(work)
         terminal_repl_checks(project)
@@ -272,6 +432,8 @@ def main() -> None:
                 env["COIL_NAMESPACE_ROOTS"] = SESSION_ROOTS[group]
             if group == "project":
                 cwd = project
+            if group == "reader-project":
+                cwd = reader_project
             if group == "broken-project":
                 cwd = broken
             if group == "providers":

@@ -15,6 +15,7 @@ build/native-backend/<sha>.
     native_backend.py copy DIR             # its sources (not its tests) into DIR, not there yet
     native_backend.py name-beside COIL.TOML  # make a copy of the compiler's manifest name ../native-backend
 """
+import os
 import re
 import shutil
 import subprocess
@@ -52,6 +53,15 @@ def pinned() -> dict:
     return workspace
 
 
+def git_environment() -> dict[str, str]:
+    """The environment for a git told its directory. Under a hook or `git bisect run` GIT_DIR and
+    others name the repository git is in, and git goes by them, not by the directory. The
+    configuration given in variables stays."""
+    named = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True).stdout.split()
+    theirs = {"GIT_QUARANTINE_PATH", *(v for v in named if not v.startswith("GIT_CONFIG"))}
+    return {k: v for k, v in os.environ.items() if k not in theirs}
+
+
 def checkout() -> Path:
     """The backend's directory: the named one, or the pinned commit's checkout."""
     dep = pinned()
@@ -68,11 +78,12 @@ def checkout() -> Path:
     shutil.rmtree(staged, ignore_errors=True)
     staged.mkdir(parents=True)
     git = ["git", "-C", str(staged)]
+    env = git_environment()
     try:
         for step in (git + ["init", "-q"],
                      git + ["fetch", "-q", "--depth", "1", dep["git"], sha],
                      git + ["-c", "advice.detachedHead=false", "checkout", "-q", "FETCH_HEAD"]):
-            subprocess.run(step, check=True)
+            subprocess.run(step, check=True, env=env)
     except subprocess.CalledProcessError as e:
         shutil.rmtree(staged, ignore_errors=True)
         raise SystemExit(f"native-backend: could not check out {dep['git']} at {sha}: {e}")

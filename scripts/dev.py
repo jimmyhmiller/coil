@@ -179,7 +179,7 @@ def refuse_downgrade(new_stamp: str, destination: Path, allow: bool) -> None:
     if not new_commit or not old_commit or new_commit == old_commit:
         return
     contains = subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", old_commit, new_commit],
-                              capture_output=True).returncode == 0
+                              capture_output=True, env=native_backend.git_environment()).returncode == 0
     if not contains:
         raise SystemExit(
             f"install: {destination} is {old_commit[:12]}, which this build ({new_commit[:12]}) does not "

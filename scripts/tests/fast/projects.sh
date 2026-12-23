@@ -57,6 +57,12 @@ case "$(uname -s)" in
   *) LINK_FLAG=-Wl,--gc-sections ;;
 esac
 
+# The repositories made here are their own, whatever repository a hook or `git bisect run`
+# that this runs under is of, and whatever the user's git is told to do.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+
 # The git dependency: a repository created now, pinned by its commit.
 GIT="$W/deps/gitlib"
 git -C "$GIT" init -q && git -C "$GIT" add . \
@@ -91,6 +97,52 @@ checkouts=$(find "$APP/.coil/deps" -mindepth 1 -maxdepth 1 -type d -name "*-$SHA
 [ "$(printf '%s\n' "$checkouts" | grep -c .)" = 1 ] \
   && ok "the git dependency is checked out once, at its pinned SHA" \
   || bad "git dependency checkout" "$checkouts"
+
+# git runs a hook, and what `git bisect run` tries, with variables that name the repository
+# they are in (in a worktree, at least). A dependency is fetched into its own directory all
+# the same, also when that repository has the dependency's commit and could go to it.
+HOOKED="$W/hooked"
+mine() { git -C "$HOOKED" -c user.name=coil -c user.email=coil@example.invalid -c commit.gpgsign=false "$@"; }
+git clone -q "$GIT" "$W/hooked-main" && git -C "$W/hooked-main" worktree add -q -b work "$HOOKED"
+mkdir -p "$HOOKED/user/src"
+printf '[package]\nname = "hooked"\n\n[dependencies]\ngitlib = { git = "%s", sha = "%s" }\n' "$GIT" "$SHA" > "$HOOKED/user/Coil.toml"
+printf '(module hooked.main)\n(defn main [] (-> i64) 0)\n' > "$HOOKED/user/src/main.coil"
+printf '.coil/\n' > "$HOOKED/.gitignore"
+printf '#!/bin/sh\ncd user && "%s" check > "%s" 2>&1; echo "check exit $?" >> "%s"\n' "$COIL" "$W/hook.log" "$W/hook.log" > "$W/hooked-main/.git/hooks/post-commit"
+chmod +x "$W/hooked-main/.git/hooks/post-commit"
+mine add -A && mine commit -qm one
+first=$(git -C "$HOOKED" rev-parse HEAD)
+OUT=$(cat "$W/hook.log"); RC=0
+expect 0 "check exit 0" "a git dependency is fetched under a git hook"
+[ "$(git -C "$HOOKED" symbolic-ref HEAD 2>&1)" = refs/heads/work ] && [ -z "$(git -C "$HOOKED" status --porcelain)" ] \
+  && [ "$(git -C "$HOOKED/user/.coil/deps"/*-"$SHA" rev-parse HEAD 2>&1)" = "$SHA" ] \
+  && ok "and the repository of the hook stays on its branch" \
+  || bad "and the repository of the hook stays on its branch" "$(git -C "$HOOKED" status 2>&1)"
+rm "$W/hooked-main/.git/hooks/post-commit"
+# A clone such a fetch left with nothing checked out is checked out now.
+DEP=$(echo "$HOOKED/user/.coil/deps"/*-"$SHA")
+rm -rf "$DEP" && git clone -q --no-checkout "$GIT" "$DEP"
+run "$HOOKED/user" "$COIL" check
+[ "$RC" = 0 ] && [ -z "$(git -C "$DEP" status --porcelain)" ] \
+  && ok "a git dependency that was cloned and not checked out is checked out" \
+  || bad "a git dependency that was cloned and not checked out is checked out" "exit $RC: $OUT"
+# Configuration in variables is the user's to give, as for a mirror.
+sed "s|git = \"[^\"]*\"|git = \"https://example.invalid/gitlib\"|" "$HOOKED/user/Coil.toml" > "$W/mirrored.toml"
+mkdir -p "$W/mirrored/src" && cp "$W/mirrored.toml" "$W/mirrored/Coil.toml" && cp "$HOOKED/user/src/main.coil" "$W/mirrored/src/"
+run "$W/mirrored" env GIT_CONFIG_COUNT=1 "GIT_CONFIG_KEY_0=url.$GIT.insteadOf" GIT_CONFIG_VALUE_0=https://example.invalid/gitlib "$COIL" check
+expect 0 "" "git's configuration in variables is used to fetch a git dependency"
+run "$W/mirrored" env GIT_CONFIG_COUNT=1 "GIT_CONFIG_KEY_0=url.$GIT.insteadOf" GIT_CONFIG_VALUE_0=https://example.invalid/gitlib "$COIL" check
+expect 0 "" "and to know it again"
+for n in two three four; do echo "; $n" >> "$HOOKED/user/src/main.coil"; mine commit -qam "$n"; done
+printf '#!/bin/sh\ncd "%s/user" && rm -rf .coil/deps && "%s" check && ! grep -q three src/main.coil\n' "$HOOKED" "$COIL" > "$W/bisected.sh"
+git -C "$HOOKED" bisect start HEAD "$first" > /dev/null 2>&1
+run "$HOOKED" git bisect run sh "$W/bisected.sh"
+expect 0 "    three" "a git dependency is fetched under git bisect run, which finds the commit it looks for"
+git -C "$HOOKED" bisect reset > /dev/null 2>&1
+[ "$(git -C "$HOOKED" symbolic-ref HEAD 2>&1)" = refs/heads/work ] && [ "$(git -C "$HOOKED" log -1 --format=%s)" = four ] \
+  && [ "$(git -C "$HOOKED" config core.bare)" != true ] \
+  && ok "and its repository stays as it was" \
+  || bad "and its repository stays as it was" "$(git -C "$HOOKED" status 2>&1)"
 
 APP_WANT="clamp 10
 settings 12x30
@@ -409,6 +461,12 @@ expect 0 "" "the consumer links the unit; state, a def it shares, generic static
 # variants, a derive generator, constants, its `main` (an ordinary function in a
 # unit, never a second process entry beside the consumer's), and functions keep
 # their parameter names.
+# An object of a program with no main and no export-c has what its own modules define; what
+# the unit does is only declared there, and is in the unit's object.
+printf '(module pfunit.part)\n(import "pfunit.mathlib" :as mathlib)\n(defn part [] (-> i64) (mathlib/add 40 2))\n' > "$W/units/part.coil"
+run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" emit-obj part.coil --unit "$W/mathlib-unit" -o "$W/part.o"
+OUT="$OUT $(nm "$W/part.o" 2>&1 | grep -c ' [TtW] .*pfunit' | tr -d ' ') defined"
+expect 0 " 1 defined" "an object of a module that uses a unit has the module's functions alone"
 run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build-unit facade.coil -o "$W/facade-unit"
 expect 0 "unit.o" "build-unit builds a module that re-exports another"
 run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build facade_consumer.coil --unit "$W/facade-unit" -o "$W/facade-consumer"
