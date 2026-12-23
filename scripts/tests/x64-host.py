@@ -68,7 +68,7 @@ echo "== ELF output"
 scripts/compiler/oracle/x64/gate-elf.sh build/bin/coil
 echo "== the native backend's own tests: rules, linking, calls, CIR, the fuzzers"
 python3 scripts/tests/native-backend.py build/bin/coil
-echo "== an LLVM -O0 object with more sections than e_shnum counts still links"
+echo "== -O0 objects with more sections than e_shnum counts still links"
 python3 scripts/tests/elf-many-sections.py build/bin/coil
 echo "== the LLVM-free Linux compiler from its committed seed (else the compiler built above): no libLLVM, its fixpoint, the corpus"
 PATH="$PWD/build/bin:$PATH" python3 scripts/dev.py build nollvm
