@@ -510,3 +510,7 @@ while (exitHandlers.length) {
 }
 for (const fd of opened.keys()) fs.closeSync(fd);
 for (const { dir } of directories.values()) dir.closeSync();
+// Exit rather than return. A thread that returns waits until V8's background compiling, of
+// every thread, is done, and that can itself wait for a thread that has returned to collect
+// its garbage: two children that ended together then never end.
+process.exit();
