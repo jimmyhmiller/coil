@@ -514,6 +514,8 @@ With that, an import of `src/data/people.json`, the module
   to the file being read. They key a prebuilt unit like its sources do, so
   editing one rebuilds the unit; a missing file is a load error. `include-str`
   files key units the same way.
+- A reader's code is compiled at `-O2` (`--meta-opt` says otherwise), whatever
+  the program's own `-O`, and the library is kept in `~/.cache/coil`.
 - Different suffixes can use different readers, and one program may import
   several guest languages. A compilation compiles its readers once, together,
   so readers that share modules share that work, and each reader's helpers
