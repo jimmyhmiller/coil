@@ -1449,6 +1449,32 @@ open(sys.argv[1], "w").write(
       expect_rc 50 "the for lint fixes a project that no longer checks" sh -c 'cd "$1" && "$2" run main.coil' _ "$T/old-for" "$COIL" ;;
     *) bad "the for lint fixes a project that no longer checks" "$(cat "$T/old-for/main.coil" "$T/old-for/mac.coil" "$T/old-for/user.coil")" ;;
   esac
+  # What is right already is left alone: a for over a constant, and one whose
+  # pair names a later let binds again. A bound the old for gave a type keeps it.
+  mkdir -p "$T/new-for"
+  printf '[package]\nname = "nf"\nentry = "main.coil"\nsource-roots = ["."]\n' > "$T/new-for/Coil.toml"
+  cat > "$T/new-for/main.coil" <<'EOF'
+(module new-for)
+(const KINDS (: [1 5 7] (slice i64)))
+(defn constant [] (-> i64)
+  (let [(mut t) 0]
+    (for [k KINDS]
+      (when (= k 5) (continue))
+      (set! t (+ t k)))
+    t))
+(defn main [] (-> i64)
+  (let [(mut t) (constant)]
+    (for [key value] [[1 2] [3 4]] (set! t (+ t (* key value))))
+    (for [i (: 0 u64) 4] (set! t (+ t (cast i64 i))))
+    (let [value 5] (+ t value))))
+EOF
+  (cd "$T/new-for" && "$COIL" lint --rule coil.lint.for --fix >/dev/null 2>&1 </dev/null)
+  case "$(cat "$T/new-for/main.coil")" in
+    *'(for [k KINDS]'*'(for [[key value] [[1 2] [3 4]]]'*'(for [i (range (: 0 u64) 4)]'*'(let [value 5] (+ t value))'*)
+      expect_rc 33 "the for lint leaves constants and later names alone, and keeps a bound's type" \
+        sh -c 'cd "$1" && "$2" run main.coil' _ "$T/new-for" "$COIL" ;;
+    *) bad "the for lint leaves constants and later names alone, and keeps a bound's type" "$(cat "$T/new-for/main.coil")" ;;
+  esac
   # A checker registered by the form the compiler knew by name, returning Code,
   # importing coil.lint by its old name: the metaprograms lint makes it a lint
   # registered by coil.lint's macro, taking nothing and returning void.
