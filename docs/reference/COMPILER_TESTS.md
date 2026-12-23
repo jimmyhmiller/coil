@@ -169,6 +169,7 @@ build/bin/coil --dest DIR/bin/coil`).
 |---|---|---|---|
 | FAST | above | ✓ | its `cli/check` |
 | `scripts/tests/c-abi-shapes.py` | C calls with random structs: wasm32 and wasm64 on the Mac, AArch64 under QEMU on Linux | ✓ | ✓ |
+| `scripts/tests/cimport-records.py` | random C records bound by `cimport` and passed both ways, against the C compiler: on the machine itself in FAST, and as above | ✓ | ✓ |
 | `scripts/tests/simd.py full` | SIMD in full | ✓ | ✓ |
 | `scripts/tests/installed-toolchain.sh` * | the prefix layout and PATH resolution, every stdlib namespace from the install, coil.jit in a user program, the REPL | ✓ | |
 | `scripts/tests/install-pairing.py` | a compiler is installed only with its own library | ✓ | |

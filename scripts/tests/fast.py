@@ -89,6 +89,8 @@ def steps(quick: bool) -> list[Step]:
         # The C ABI in both directions, and extern aliases.
         Step("c-abi", [PY, "scripts/tests/c-abi.py"], quick=True),
         Step("c-abi-shapes", [PY, "scripts/tests/c-abi-shapes.py", "--count", "140"], quick=True),
+        # What cimport binds of a header's records, passed both ways.
+        Step("cimport-records", [PY, "scripts/tests/cimport-records.py"]),
         # WebAssembly programs run under node.
         Step("wasm", [PY, f"{FAST}/wasm.py"], long=True),
         Step("wasm/quick", [PY, f"{FAST}/wasm.py", "--quick"], quick=True),
