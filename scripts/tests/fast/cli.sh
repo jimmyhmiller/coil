@@ -1854,6 +1854,17 @@ EOF
     expect_rc 87 "a literal wider than 128 bits keeps its value ($opt; 1111 mod 256)" \
       "$COIL" run --backend llvm "$opt" "$T/wide-literal.coil"
   done
+  # A build that saves its state is compiled as the build without it is: its
+  # metaprograms are told the same options, and the same backend compiles it.
+  cat > "$T/state.coil" <<'EOF'
+(module state)
+(import "coil.primitive" :as primitive)
+(defn color [] (-> Code) (if (= (primitive/lint-param "state.color" "none") "blue as=sky") `40 `1))
+(defn main [] (-> i64) (color))
+EOF
+  if "$COIL" build "$T/state.coil" --lint-param "state.color=blue as=sky" --emit-state "$T/state.saved" -o "$T/state" >"$T/state.log" 2>&1; then
+    expect_rc 40 "a build that saves its state tells its metaprograms --lint-param" "$T/state"
+  else bad "a build that saves its state tells its metaprograms --lint-param" "$(cat "$T/state.log")"; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -2281,6 +2292,23 @@ EOF
       esac ;;
     *) bad "an inlined CSR operation is its instruction, not a call" "emit-ir failed: $rv_ir" ;;
   esac
+  # A module reached through what another module's bodies name is the program's,
+  # as in a build for the host: its mistakes are said, and its C exports made.
+  mkdir -p "$T/xdeep"
+  printf '[package]\nname = "xdeep"\nentry = "main.coil"\n' > "$T/xdeep/Coil.toml"
+  printf '(module xdeep.main)\n(import "xdeep.ui" :as ui)\n(defn start [] (-> i64) (ui/install))\n(export-c start)\n' > "$T/xdeep/main.coil"
+  printf '(module xdeep.ui)\n(import "xdeep.button" :as button)\n(export install)\n(defn install [] (-> i64) (button/create))\n' > "$T/xdeep/ui.coil"
+  printf '(module xdeep.button)\n(export create)\n(defn create [] (-> i64) 1)\n(defn click [] (-> i64) 2)\n(export-c [click :as "onclick"])\n' > "$T/xdeep/button.coil"
+  local xdeep
+  if xdeep=$(cd "$T/xdeep" && "$COIL" build --emit obj --target x86_64-unknown-linux-gnu -o "$T/xdeep.o" 2>&1); then
+    case "$(LC_ALL=C tr -c '[:alnum:]_.' '\n' < "$T/xdeep.o")" in
+      *onclick*) ok "a cross build makes the C exports of a module its imports import" ;;
+      *) bad "a cross build makes the C exports of a module its imports import" "no onclick in the object" ;;
+    esac
+  else bad "a cross build makes the C exports of a module its imports import" "$xdeep"; fi
+  printf '(defn planted [] (-> u32) (: 1 u64))\n' >> "$T/xdeep/button.coil"
+  expect_rc_out 1 "function 'xdeep.button.planted': body has type u64" "a cross check says the mistakes of a module its imports import" \
+    bash -c 'cd "$1" && "$2" check main.coil --target x86_64-unknown-linux-gnu' _ "$T/xdeep" "$COIL"
 }
 
 # ---------------------------------------------------------------------------
