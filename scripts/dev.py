@@ -618,11 +618,13 @@ TEST_RUNS = {
     "docs": ("--suite", "docs"),
     "language": ("--suite", "language", "--backend", "native"),
     "language-O2": ("--suite", "language", "--backend", "native", "-O2"),
+    "language-asan": ("--suite", "language", "--sanitize", "address"),
     "language-llvm": ("--suite", "language", "--backend", "llvm", "-O0"),
     "language-llvm-O2": ("--suite", "language", "--backend", "llvm", "-O2"),
     "language-wasm32": ("--suite", "language", "--target", "wasm32"),
     "language-wasm64": ("--suite", "language", "--target", "wasm64"),
     "library": ("--suite", "library", "--backend", "native"),
+    "library-asan": ("--suite", "library", "--sanitize", "address"),
     "library-llvm-O2": ("--suite", "library", "--backend", "llvm", "-O2"),
 }
 

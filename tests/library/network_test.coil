@@ -1,0 +1,136 @@
+;;; Sockets and HTTP, each between two threads of the test over the loopback.
+(module suite.library.network)
+(import "coil.alloc" :use *)
+(import "coil.cc" :as cc)
+(import "coil.http.client" :as client)
+(import "coil.http.server" :as server)
+(import "coil.slice" :use [subslice])
+(import "coil.socket" :use *)
+(import "coil.string" :as str :use [StringBuilder])
+(import "coil.thread" :use [Thread])
+
+;;; A listener on a port the system chose, and what its thread is to answer.
+(defstruct Service [(listener TcpListener) (port i64) (thread Thread) (served i64)])
+
+;;; Listen, and have a thread run ANSWER with the Service. Returns the port.
+(defn start! [(s (mut Service)) (answer (fnptr (cc/NativeCc::C) [(ptr i8)] (ptr i8)))] (-> i64)
+  (match (TcpListener::listen (malloc-allocator) (field s listener) "127.0.0.1" 0 true 8)
+    (Ok [_] 0)
+    (Err [_] (panic "cannot listen")))
+  (match (TcpListener::port (field s listener))
+    (Ok [p] (set! (.port s) p))
+    (Err [_] (panic "no port")))
+  (Thread::spawn (field s thread) answer (cast (ptr i8) s))
+  (.port s))
+
+(defn accepted [(s (ptr Service)) (c (mut TcpConnection))] (-> i64)
+  (match (TcpListener::accept (field s listener) c) (Ok [_] 0) (Err [_] (panic "cannot accept"))))
+
+(defn write-all! [(c (mut TcpConnection)) (text String)] (-> i64)
+  (let [(mut at) 0]
+    (while (< at (len text))
+      (match (TcpConnection::write c (index (cast (ptr i8) (data text)) at) (- (len text) at))
+        (Ok [n] (set! at (+ at n)))
+        (Err [_] (panic "cannot write"))))
+    0))
+
+;;; What C sends until it closes, or until STOP says that is all.
+(defn read-until [(c (mut TcpConnection)) (stop (fnptr (cc/NativeCc::C) [String] bool))] (-> String)
+  (let [(mut got) (StringBuilder::new (malloc-allocator))
+        (mut buffer) (zeroed (array u8 4096))]
+    (loop
+      (when (stop (as-str got)) (break))
+      (match (TcpConnection::read c (cast (ptr i8) (mut buffer)) 4096)
+        (Ok [n] (do (when (= n 0) (break))
+                    (push-str! (mut got) (cast String (subslice (: (mut buffer) (slice u8)) 0 n)))))
+        (Err [_] (panic "cannot read"))))
+    (finish! (mut got))))
+
+; ---- TCP ----------------------------------------------------------------------------
+
+(defn echo [(arg (ptr i8))] (-> (ptr i8))
+  (let [s (cast (ptr Service) arg)
+        (mut c) (zeroed TcpConnection)]
+    (accepted s (mut c))
+    (write-all! (mut c) (read-until (mut c) (fn [got] (ends-with? got "."))))
+    (TcpConnection::close! (mut c))
+    arg))
+
+; More than a socket holds at once, so that writes and reads are partial.
+(deftest tcp-carries-everything-in-order
+  (let [(mut s) (zeroed Service)
+        port (start! (mut s) (fnptr-of echo))
+        (mut c) (zeroed TcpConnection)
+        (mut sent) (StringBuilder::new (malloc-allocator))]
+    (for [i (range 0 200000)] (str/format! (mut sent) "{} " i))
+    (push-str! (mut sent) ".")
+    (match (TcpConnection::connect (malloc-allocator) (mut c) "127.0.0.1" port)
+      (Ok [_] 0)
+      (Err [_] (panic "cannot connect")))
+    (write-all! (mut c) (as-str sent))
+    (assert (= (read-until (mut c) (fn [_] false)) (as-str sent)))
+    (TcpConnection::close! (mut c))
+    (Thread::join (field (mut s) thread))
+    (TcpListener::close! (field (mut s) listener))
+    ; nobody listens now
+    (assert (match (TcpConnection::connect (malloc-allocator) (mut c) "127.0.0.1" port)
+              (Ok [_] false)
+              (Err [_] true)))))
+
+; ---- HTTP ---------------------------------------------------------------------------
+
+;;; Answers one request with what it was: its method, target, a header, its body.
+(defn describe [(arg (ptr i8))] (-> (ptr i8))
+  (let [s (cast (ptr Service) arg)
+        (mut c) (zeroed TcpConnection)]
+    (accepted s (mut c))
+    (match (server/parse-request (malloc-allocator)
+             (cast (slice u8) (read-until (mut c) (fn [got] (ends-with? got "end")))))
+      (Ok [r]
+        (let [said (str/format (malloc-allocator) "{} {} {} {}" (server/method r) (server/target r)
+                               (server/header r "x-one") (cast String (server/body r)))]
+          (write-all! (mut c) (str/format (malloc-allocator)
+                                "HTTP/1.1 201 Created\r\nX-Two: 2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}"
+                                (len said) said))))
+      (Err [e] (write-all! (mut c) "HTTP/1.1 400 Bad\r\nContent-Length: 0\r\n\r\n")))
+    (TcpConnection::close! (mut c))
+    arg))
+
+(deftest http-both-ways
+  (let [a (malloc-allocator)
+        (mut s) (zeroed Service)
+        port (start! (mut s) (fnptr-of describe))
+        (mut request) (client/Request :method "POST"
+                                      :url (str/format a "http://127.0.0.1:{}/a?b=c" port)
+                                      :headers [(client/Header :name "X-One" :value "1")]
+                                      :body (cast (slice u8) "the end")
+                                      :connect-timeout-ms 5000 :timeout-ms 5000
+                                      :follow-redirects false :ca-info "")]
+    (match (client/request a (cast (ptr client/Request) (mut request)))
+      (Ok [r]
+        (do (assert-eq (client/response-status r) 201)
+            (assert-eq (cast String (client/response-body r)) "POST /a?b=c 1 the end")
+            0))
+      (Err [e] (panic "{}" e)))
+    (Thread::join (field (mut s) thread))
+    (TcpListener::close! (field (mut s) listener))))
+
+(defn parses [(text String)] (-> (Result server/Request server/Error))
+  (server/parse-request (malloc-allocator) (cast (slice u8) text)))
+
+(deftest http-requests
+  (match (parses "PUT /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\nGET")
+    (Ok [r]
+      (do (assert-eq (cast String (server/body r)) "abcde")
+          (assert-eq (server/header r "HOST") "h")
+          (assert-eq (server/header r "none") "")
+          (assert (server/keep-alive? r))
+          ; the next request is left
+          (assert-eq (server/consumed r) (- (len "PUT /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\nGET") 3))))
+    (Err [_] (assert false)))
+  (for [bad ["GET\r\n\r\n" "GET / HTTP/9.9\r\n\r\n" "GET / HTTP/1.1\r\nno colon\r\n\r\n"
+             ; two lengths, or a length and chunks, is how requests are smuggled
+             "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab"
+             "POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+             "POST / HTTP/1.1\r\nContent-Length: x\r\n\r\n"]]
+    (assert (match (parses bad) (Ok [_] false) (Err [_] true)))))
