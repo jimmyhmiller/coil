@@ -129,8 +129,9 @@ using it pays that layout at each level; it is still correct. `code-copy` and
   their bounds hold, so `(Option S)` lists Debug only when `S` has it) — ask it of a
   type as `type-of` reports it, in a checker or semantic transform, where the
   checked program exists, and it answers `(TraitsUnknown)` anywhere else;
-  `code-field-count/name/kind/type`, `code-hidden-field-types` (a list of the types
-  of a struct's `:hidden` fields, which those leave out), `code-variant-*`
+  `code-field-count/name/kind/type`, `code-field-bits` (a bitfield's width, -1 of
+  any other field), `code-hidden-field-types` (a list of the types of a struct's
+  `:hidden` fields, which those leave out), `code-variant-*`
   (including `code-variant-field-name`/`-type`, which reflect a variant's
   PAYLOAD fields by `(SUM VARIANT-INDEX FIELD-INDEX)` — the type comes back
   structured, e.g. `(coil.core.Option String)`, so a derive over an existing
