@@ -722,5 +722,17 @@ printf '(module app)\n(import "lib.settings" :as theirs)\n(import "app.settings"
 run "$PR/app" "$COIL" run
 expect 0 "12 102" "a dependency's files are read with its own reader of their suffix, the program's with the program's"
 
+# A module of the program's that the toolchain's own packages have one of too, met
+# after an import of theirs loaded them.
+echo "== a module named as one of the toolchain's"
+TN="$W/toolchain-name"
+mkdir -p "$TN/src"
+printf '[package]\nname = "object"\nentry = "src/main.coil"\n' > "$TN/Coil.toml"
+printf '(module object.reader)\n(defn seven [] (-> i64) 7)\n' > "$TN/src/reader.coil"
+printf '(module object.mid)\n(import "object.reader" :as r)\n(defn eight [] (-> i64) (+ (r/seven) 1))\n' > "$TN/src/mid.coil"
+printf '(module object.main)\n(import "native-backend.cir.ops" :as ops)\n(import "object.mid" :as mid)\n(defn main [] (-> i64) (println "{}" (mid/eight)) 0)\n' > "$TN/src/main.coil"
+run "$TN" "$COIL" run
+expect 0 "8" "a program's module is its own though the toolchain has one of its name"
+
 [ "$FAIL" = 0 ] && echo "projects: PASS" || echo "projects: FAIL"
 exit "$FAIL"
