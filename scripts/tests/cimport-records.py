@@ -105,7 +105,7 @@ FIXED = [
     # A bitfield as wide as an integer, in a record of bitfields a packed one holds out of
     # place, puts it in memory, as Coil sees; bits C has nothing in are no integer.
     ("struct __attribute__((packed)) { signed char f; struct { unsigned a : 3, b : 13; int c : 16; } in; }", ["f", "in.a", "in.b", "in.c"], ""),
-    ("struct __attribute__((packed)) { signed char f; struct { unsigned a : 3, b : 13; int : 0; int c : 9; } in; }", ["f", "in.a", "in.b", "in.c"], ""),
+    ("struct __attribute__((packed)) { signed char f; struct { unsigned long long a : 3, b : 13; int : 0; int c : 9; } in; }", ["f", "in.a", "in.b", "in.c"], ""),
     # One that is out of place in a record is so in what holds that, wherever.
     ("struct { struct __attribute__((packed)) { short f; union { long long b : 29; }; } in; }", ["in.f", "in.b"], "sysv mac"),
     ("struct { struct __attribute__((packed)) { float f; struct { long long a; }; } in; }", ["in.f", "in.a"], "mac"),
