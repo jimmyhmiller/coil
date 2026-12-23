@@ -2924,6 +2924,26 @@ EOF
           0)
       (coil.primitive/iadd 9223372036854775807 (cast i64 argc))))
 EOF
+  # coil.integer's operations wrap on purpose and say whether they did.
+  cat > "$T/ubsan-wrap.coil" <<'EOF'
+(module ubsan-wrap)
+(import "coil.integer" :use [overflowing-add overflowing-sub overflowing-mul])
+(defn main [] (-> i64)
+  (let [top (: 9223372036854775807 i64)
+        low (: -9223372036854775808 i64)
+        a (overflowing-add top 1)
+        s (overflowing-sub low 1)
+        m (overflowing-mul top 2)
+        b (overflowing-add (: 127 i8) (: 1 i8))]
+    (println "{} {}, {} {}, {} {}, {} {}"
+             (.value a) (.overflow a) (.value s) (.overflow s)
+             (.value m) (.overflow m) (.value b) (.overflow b))
+    0))
+EOF
+  if build "$T/ubsan-wrap.coil" "$T/ubsan-wrap" --sanitize=undefined -O1; then
+    expect_rc_out 0 '^-9223372036854775808 true, 9223372036854775807 true, -2 true, -128 true$' \
+      "--sanitize=undefined lets the overflowing operations wrap" "$T/ubsan-wrap"
+  fi
   if build "$T/ubsan.coil" "$T/ubsan" --sanitize=undefined -O1; then
     # Only the byte-slice hash is part of a persistent format.
     expect_rc_out 0 '^(-?[0-9]+ ){2}-1792535898324117685( -?[0-9]+){3}$' \
