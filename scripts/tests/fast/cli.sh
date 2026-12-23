@@ -2625,6 +2625,20 @@ EOF
   printf '(module unbound)\n(cimport "%s" :use [unbound_by_value])\n(defn main [] (-> i64) 0)\n' "$PWD/tests/cli/cimport_records.h" > "$T/unbound.coil"
   expect_rc_out 1 "unbound_by_value cannot be bound" "nor does :use bind one" "$COIL" check "$T/unbound.coil"
 
+  # A bitfield of an enum has the sign of the enum's type, where C is told one.
+  printf 'enum told : int { TOLD_A = 1 };\nenum small : unsigned char { SMALL_A = 1 };\nenum untold { UNTOLD_A = 1 };\ntypedef struct { enum told a : 3; enum untold b : 29; } Told;\ntypedef struct { enum small a : 3; } Small;\n' > "$T/told.h"
+  expect_rc_out 0 "cimport reads the type an enum is given" \
+    "(defstruct Told :layout (Bits) :backing i32 [(a :bits i3) (b :bits u29)])" "$COIL" cimport "$T/told.h"
+  expect_rc_out 0 "cimport reads the unsigned type an enum is given" \
+    "(defstruct Small :layout (Bits) :backing i8 [(a :bits u3)])" "$COIL" cimport "$T/told.h"
+
+  # A record C passes by what its fields do not show is bound, and is not passed by value.
+  printf 'typedef struct { union { double d; int : 0; }; } Ends;\nEnds ends_given(void);\nvoid ends_at(Ends *p);\n' > "$T/ends.h"
+  expect_rc_out 0 "cimport says why it leaves out a function whose record C passes by its unnamed bitfields" \
+    "function ends_given — it takes or gives Ends by value, which Coil could not do as C does: a bitfield of no bits in it is an integer to gcc" \
+    "$COIL" cimport "$T/ends.h" --target x86_64-unknown-linux-gnu
+  expect_rc_out 0 "one that takes a pointer to it is bound" "(extern ends_at " "$COIL" cimport "$T/ends.h" --target x86_64-unknown-linux-gnu
+
   # :use selects single enumerators and nothing else.
   printf 'enum { COIL_POLL_IN = 1, COIL_POLL_OUT = 4 };\nenum coil_color { COIL_RED, COIL_BLUE = 7 };\n' > "$T/enums.h"
   printf '(module selected-enums)\n(cimport "%s" :use [COIL_POLL_IN COIL_BLUE])\n(defn main [] (-> i64) (+ (cast i64 COIL_POLL_IN) (cast i64 COIL_BLUE)))\n' "$T/enums.h" > "$T/enums.coil"
