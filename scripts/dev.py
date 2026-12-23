@@ -666,6 +666,8 @@ def unreported(root: int, lines: list[str]) -> str:
 def test(args: argparse.Namespace) -> None:
     """Run the tests of Coil, several runs at once: what each says when it fails, and its time."""
     runs = SLOW_RUNS if args.slow else TEST_RUNS
+    if args.stuck is None:
+        args.stuck = 3600 if args.slow else 600
     names = [name for name in runs if not args.names or any(part in name for part in args.names)]
     if not names:
         raise SystemExit(f"no test run is named {' or '.join(args.names)}; there are {', '.join(runs)}")
@@ -689,6 +691,9 @@ def test(args: argparse.Namespace) -> None:
         started = time.monotonic()
         # The metaprograms of one run are interpreted, not compiled.
         env = dict(os.environ, COIL_META_INTERP="1") if name.endswith("-interpreted") else None
+        if args.slow:
+            # A script may run another: what each says is to be seen as it says it.
+            env = dict(os.environ, PYTHONUNBUFFERED="1")
         if interrupt.STOP.is_set():
             return False
         child = subprocess.Popen(command(name), cwd=ROOT if args.slow else ROOT / "tests", env=env,
@@ -776,8 +781,8 @@ def parser() -> argparse.ArgumentParser:
     command = commands.add_parser("test", help="run the tests of Coil")
     command.add_argument("names", nargs="*", help=f"only the runs whose name holds one of these: {', '.join(TEST_RUNS)}")
     command.add_argument("--compiler", default="build/bin/coil-candidate")
-    command.add_argument("--stuck", type=float, default=600, metavar="SECONDS",
-                         help="end a run that has said nothing new for so long, and name its tests that had not ended (default 600)")
+    command.add_argument("--stuck", type=float, metavar="SECONDS",
+                         help="end a run that has said nothing new for so long, and name its tests that had not ended (default 600, or 3600 of the slow checks)")
     command.add_argument("--slow", action="store_true",
                          help=f"the slow checks instead, a script each, some needing tools of their own: {', '.join(SLOW_RUNS)}")
     command.set_defaults(func=test)

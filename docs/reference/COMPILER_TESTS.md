@@ -84,7 +84,8 @@ python3 scripts/dev.py test --slow c-abi memory    # those whose name holds one 
 
 Each takes minutes, or needs a tool or a machine not everyone has, and is a script of
 `scripts/tests` whose first lines say what it checks and needs. Run the one that covers
-what you changed: CI does not run them.
+what you changed: CI does not run them. One is ended when it says
+nothing for an hour.
 
 | Check | What it holds Coil to |
 |---|---|
