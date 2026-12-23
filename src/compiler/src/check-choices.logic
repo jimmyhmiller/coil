@@ -1,0 +1,443 @@
+// What check.loom decides of forms as a function's checker meets them: whether a
+// form is an operator's call, a function's address, a construction, a literal
+// branch; what a vector of type arguments is; what a comptime's parameters are in
+// an instance; and what the effect helpers that stay in check.loom (fold_left,
+// note_copy, check_written_inside, fields_in_written_order, selected_answer,
+// note_value_read, note_primitive) ask before they record anything. Each reads
+// the checker FX, and changes nothing of it.
+use rewrite.model *;
+use rewrite.diag *;
+use rewrite.load *;
+use rewrite.types *;
+use rewrite.traits as traits;
+use rewrite.linking as linking;
+use rewrite.engine as engine;
+use rewrite.meta as meta;
+use rewrite.dependencies as dependency_rules;
+use rewrite.dispatch (find_impl);
+use rewrite.check (Fx, PendingBreak, InstanceArguments, find_local, has_local, resolve_in, bracket_value?,
+                   expands?, primitive_called, literal_syntax?, library_source?, impl_needs, lift_literal,
+                   field_answer_expr, program_owner, recording?, hole, borrow, place?, pack_symbol, char_literal?);
+use rewrite.check-facts (callee_named?, value_param?, is_some_impl, spread?, written_in?, effect_free?, expr, trait_shown, argument_syntax);
+
+// ---- operators and callees ----
+
+// Whether a call's head is core's operator NAME: not a local, and the trait
+// method the name finds is coil.core's.
+relation core_operator?(fx: Fx, head: Syntax, name: Text) -> bool otherwise false {
+  yield tm.trait.module == "coil.core" and tm.name == name
+    when loom::syntax_symbol?(head), None = find_local(fx, head), core_spelling?(loom::syntax_name(head), name),
+         Ok(Some(DTraitMethod(tm))) = lookup(fx.c, fx.m, loom::syntax_name(head), head);
+}
+
+// NAME, coil.core.NAME or coil.core/NAME, compared without building them.
+fn core_spelling?(spelled: Text, name: Text) -> bool =
+  spelled == name
+    or (len(spelled) == len(name) + 10 and loom::slice_text(spelled, 10, len(spelled)) == name
+        and (loom::slice_text(spelled, 0, 10) == "coil.core." or loom::slice_text(spelled, 0, 10) == "coil.core/"));
+
+// Core's associative arithmetic and bitwise operators, which take any number
+// of operands past two.
+fn variadic_operator?(fx: Fx, head: Syntax) -> bool =
+  core_operator?(fx, head, "+") or core_operator?(fx, head, "-") or core_operator?(fx, head, "*")
+    or core_operator?(fx, head, "/") or core_operator?(fx, head, "&") or core_operator?(fx, head, "|")
+    or core_operator?(fx, head, "^");
+
+// (op a b c ...) as (op (op a b) c) ...: what fold_left records the copies of.
+fn left_folded(head: Syntax, operands: List[Syntax], at: Syntax) -> Syntax =
+  fold (acc = operands[0]) for i in 1..len(operands), x = operands[i]
+    next (loom::relocate(#($head $acc $x), at)) gives acc;
+
+// Whether S is a name of a function, a primitive or a macro, no local's:
+// an argument that, as an anonymous function's, is checked once what its
+// parameter wants is known (callee_as_function).
+fn named_callee?(fx: Fx, s: Syntax) -> Result[bool] {
+  yield Ok(false) when not loom::syntax_symbol?(s) or has_local(fx, s);
+  Ok(callee_named?(try lookup(fx.c, fx.m, loom::syntax_name(s), s)))
+}
+
+// Whether S is (fn ...) or (fn* ...), an anonymous function, by no local's name.
+relation anonymous?(fx: Fx, s: Syntax) -> bool otherwise false {
+  yield true when loom::syntax_list?(s), loom::syntax_count(s) >= 2, head = loom::syntax_nth(s, 0),
+                  loom::syntax_symbol?(head), not has_local(fx, head),
+                  loom::syntax_name(head) == "fn" or loom::syntax_name(head) == "fn*";
+}
+
+// The result type a body writes first, (-> R); none if it writes none.
+fn written_result(fx: Fx, body: List[Syntax]) -> Result[Option[Type]] =
+  match written_result_form(body) { Some(r) => Ok(Some(try resolve_in(fx, r))), None => Ok(None) };
+
+relation written_result_form(body: List[Syntax]) -> Syntax {
+  yield r when len(body) > 0, #(-> $r) = body[0];
+}
+
+// Whether S calls a function: not a macro, a primitive or a local.
+fn function_call?(fx: Fx, s: Syntax) -> Result[bool] {
+  yield Ok(false) when not loom::syntax_list?(s) or loom::syntax_count(s) == 0;
+  let head = loom::syntax_nth(s, 0);
+  yield Ok(false) when not loom::syntax_symbol?(head) or has_local(fx, head);
+  match try lookup(fx.c, fx.m, loom::syntax_name(head), head) {
+    Some(DFunc(f)) => Ok(f.kind != "primitive" and not (try expands?(fx, f))),
+    _ => Ok(false),
+  }
+}
+
+// Whether S is (load P), by whatever name the primitive is called.
+fn loaded?(fx: Fx, s: Syntax) -> bool =
+  loom::syntax_list?(s) and loom::syntax_count(s) == 2 and primitive_called(fx, s) == "load";
+
+// Whether S is (fnptr-of …), a function's address.
+relation address_form?(fx: Fx, s: Syntax) -> bool otherwise false {
+  yield f.kind == "primitive" and f.name == "fnptr-of"
+    when loom::syntax_list?(s), loom::syntax_count(s) > 0, head = loom::syntax_nth(s, 0),
+         loom::syntax_symbol?(head), not has_local(fx, head),
+         Ok(Some(DFunc(f))) = lookup(fx.c, fx.m, loom::syntax_name(head), head);
+}
+
+// Whether the argument S, a function's address, is checked after the
+// call's other arguments: its parameter, KNOWN as far as the call has told
+// it, is a function pointer the call has yet to tell. What the others bind
+// of its parameters it is taken at (a generic function's instance, or an
+// entry that receives a struct by value, as C passes it), and what it gives
+// tells the call's result; checked first, before they had bound its
+// parameters, a struct one was the reference the function receives.
+relation deferred_address?(fx: Fx, s: Syntax, known: Type) -> bool otherwise false {
+  yield open?(known) and address_form?(fx, s) when TFn(_, _, _, _) = known;
+}
+
+// What a function's address S, (fnptr-of f), given where a function pointer
+// of type KNOWN is wanted whose parameters are known and whose result is
+// not yet, is checked against: that pointer, its result a hole, a fresh one
+// for this argument, as the reference checks a generic callee's argument
+// while its own result is open (generics.logic: result_constrains?).
+relation pointer_want(fx: Fx, s: Syntax, known: Type) -> Type {
+  yield TFn(cc, ps, hole(fx.c, "R", "function pointer result", s), v)
+    when address_form?(fx, s), TFn(cc, ps, r, v) = known, not any_open?(ps), open?(r);
+}
+
+// (Variant ...) or (Struct ...): a construction.
+relation constructor_form?(fx: Fx, s: Syntax) -> bool otherwise false {
+  yield true when loom::syntax_list?(s), loom::syntax_count(s) > 0, head = loom::syntax_nth(s, 0),
+                  loom::syntax_symbol?(head), not has_local(fx, head),
+                  Ok(Some(DVariant(_))) = lookup(fx.c, fx.m, loom::syntax_name(head), head);
+  yield true when loom::syntax_list?(s), loom::syntax_count(s) > 0, head = loom::syntax_nth(s, 0),
+                  loom::syntax_symbol?(head), not has_local(fx, head),
+                  Ok(Some(DStruct(_))) = lookup(fx.c, fx.m, loom::syntax_name(head), head);
+}
+
+// ---- type arguments ----
+
+// Whether a call's leading vector is type arguments rather than an array
+// literal: each item a type, or an integer where its parameter is a value
+// parameter, (const N i64). The first item that is not settles it.
+relation type_arguments?(fx: Fx, f: Func, start: i64, given: List[Syntax]) -> bool otherwise true {
+  yield false when k in 0..len(given), not type_argument?(fx, f, f.tparams[start + k], given[k]);
+}
+
+// Whether ITEM, written for the type parameter PARAM of F, is one: a value
+// written where it is a value parameter; else a type there is, or a name that
+// is certainly no value (resolve.coil: bracket-element-is-value?): a type
+// argument, which says what is wrong with it.
+relation type_argument?(fx: Fx, f: Func, param: Text, item: Syntax) -> bool otherwise false {
+  yield value_param?(f, param) when value_written?(item);
+  yield true when Ok(_) = resolve_in(fx, item);
+  yield false when loom::syntax_symbol_is?(item, "true") or loom::syntax_symbol_is?(item, "false")
+                   or loom::syntax_string?(item) or loom::syntax_float?(item);
+  yield true when Ok(false) = bracket_value?(fx, item);
+}
+
+// An integer, a keyword or (const V): a value, never a type.
+relation value_written?(item: Syntax) -> bool otherwise false {
+  yield true when loom::syntax_int?(item) or loom::syntax_keyword?(item);
+  yield true when #(const $_) = item;
+}
+
+// Whether GIVEN reads only as types, never as an array's values: each a
+// type, and none a literal or a name of a value (parser.coil:
+// parse-bracket-call keeps both readings of a bracket that has both).
+relation types_only?(fx: Fx, given: List[Syntax]) -> bool otherwise true {
+  yield false when g in given, not only_type?(fx, g);
+}
+
+relation only_type?(fx: Fx, g: Syntax) -> bool otherwise true {
+  yield false when loom::syntax_int?(g) or loom::syntax_float?(g) or loom::syntax_string?(g) or loom::syntax_keyword?(g) or char_literal?(g);
+  yield false when loom::syntax_symbol?(g), loom::syntax_symbol_is?(g, "true") or loom::syntax_symbol_is?(g, "false");
+  yield false when loom::syntax_symbol?(g), Some(_) = find_local(fx, g);
+  yield false when loom::syntax_symbol?(g), Ok(Some(d)) = lookup(fx.c, fx.m, loom::syntax_name(g), g), names_value?(d);
+  yield false when Err(_) = resolve_in(fx, g);
+}
+
+// A declaration that names a value: a constant, a static, a value's alias or a
+// function.
+relation names_value?(d: Decl) -> bool otherwise false {
+  yield true when DConst(_, _) = d;
+  yield true when DStatic(_, _) = d;
+  yield true when DValueAlias(_, _, _) = d;
+  yield true when DFunc(_) = d;
+}
+
+// Whether every item of GIVEN is a type.
+relation type_arguments_all?(fx: Fx, given: List[Syntax]) -> bool otherwise true {
+  yield false when g in given, Err(_) = resolve_in(fx, g);
+}
+
+// What an impl's type parameters are bound to, BOUND in the generic's body,
+// in the instance: each that its type arguments settle.
+fn instance_bound(fx: Fx, bound: Map[Text, Type]) -> Map[Text, Type] =
+  Map[Text, Type] { n => is for n in loom::map_keys(bound), Some(t) = bound.find(n), is = subst(t, fx.tparams, fx.targs), not open?(is) };
+
+// The type arguments TARGS a function of coil.binding.runtime F is called
+// with, by its type parameters.
+fn runtime_bound(f: Func, targs: List[Type]) -> Map[Text, Type] =
+  Map[Text, Type] { f.tparams[i] => targs[i] for i in 0..len(targs) };
+
+// What keeps T from TRAIT's impls: several equally specific, or what the
+// one that would be its still needs.
+fn unmet_needs(fx: Fx, trait: TraitDef, t: Type) -> Text =
+  if traits::ambiguous?(fx.c, trait, t) {
+    "; several impls of '{trait_shown(trait)}' accept '{type_text(t)}' and none is more specific"
+  } else {
+    impl_needs(fx.c, if provisional_layout?() { Some(fx.f) } else { None }, trait, t)
+  };
+
+// Whether TARGET, an array, is one of the type arguments TARGS: what a pointer is
+// stepped over in the instance of a body that takes a pack (generic-body.judge).
+relation array_argument?(targs: List[Type], target: Type) -> bool otherwise false {
+  yield true when TArray(_, _) = target, t in targs, same_type(t, target);
+}
+
+// The module and the name of the trait a method is chosen of, if any.
+fn trait_module_of(trait: Option[TraitDef]) -> Text = match trait { Some(t) => t.module, None => "" };
+
+fn trait_name_of(trait: Option[TraitDef]) -> Text = match trait { Some(t) => t.name, None => "" };
+
+// ---- spreading packs ----
+
+// Arguments with each `args...` in a function whose spread parameter is
+// args replaced by its parameters, args.0, args.1, ..., in order.
+fn spread_packs(fx: Fx, args: List[Syntax]) -> List[Syntax] {
+  yield args when not { a in args, spread?(a) };
+  List[Syntax][x for a in args, x in spread_of(fx, a)]
+}
+
+fn spread_of(fx: Fx, a: Syntax) -> List[Syntax] {
+  yield List[Syntax][a] when not spread?(a);
+  let base = loom::slice_text(loom::syntax_name(a), 0, len(loom::syntax_name(a)) - 3);
+  let n = iterate (k = 0) while parameter_called?(fx, "{base}.{k}") next (k + 1) gives k;
+  List[Syntax][pack_symbol("{base}.{k}", a) for k in 0..n]
+}
+
+relation parameter_called?(fx: Fx, n: Text) -> bool otherwise false {
+  yield true when p in fx.f.params, p.name == n;
+}
+
+// ---- borrows ----
+
+// (mut e): a mutable borrow already is itself; anything else is borrowed.
+relation mutable_borrow(fx: Fx, e: Expr) -> Expr otherwise borrow(fx, e, TRef(true, e.ty)) {
+  yield e when TRef(true, _) = e.ty;
+  // A pointer that is no place, a field reached through one: what it
+  // points at, lent.
+  yield borrow(fx, e, TRef(true, e.ty)) when TPtr(_, _) = e.ty, place?(e);
+  yield expr(e.kind, TRef(true, inner), e.at) when TPtr(inner, _) = e.ty;
+}
+
+// BASE lent mutably: a mutable borrow as it is, a pointer as one.
+relation mutably_lent(fx: Fx, base: Expr) -> Expr otherwise mutable_borrow(fx, base) {
+  yield base when TRef(true, _) = base.ty;
+  yield expr(base.kind, TRef(true, inner), base.at) when TPtr(inner, _) = base.ty;
+}
+
+// Whether core's FieldGet has an impl for KEY, (Field T :name).
+fn computed_read?(fx: Fx, key: Type) -> Result[bool] =
+  match traits::core_trait(fx.c, "FieldGet") {
+    Some(getter) => Ok(is_some_impl(try find_impl(fx.c, getter, key))),
+    None => Ok(false),
+  };
+
+// ---- the copies of forms that are checked ----
+
+// Whether COPY, in what the check made, is another form than ORIGINAL: only a
+// form can be a macro's call, or have one in it.
+fn checked_copy?(original: Syntax, copy: Syntax) -> bool =
+  (loom::syntax_list?(original) or loom::syntax_vector?(original)) and loom::handle(original) != loom::handle(copy);
+
+// ---- constructions ----
+
+// Whether the fields WRITTEN, by their places, are in the order they are
+// declared: each after the one written before it. A field left to its default,
+// which no one wrote, is no reordering.
+relation in_declared_order?(written: List[i64]) -> bool otherwise true {
+  yield false when i in 1..len(written), written[i] < written[i - 1];
+}
+
+// Whether a construction's fields INITS have an effect to order: values with
+// none (literals, names) stay where they are, so a constant's construction
+// stays a constant.
+relation effects_to_order?(inits: List[FieldInit]) -> bool otherwise false {
+  yield true when init in inits, not effect_free?(init.value);
+}
+
+// The order a bit struct's N fields are written in: those WRITTEN, then any no
+// one wrote, in declared order.
+fn bits_order(written: List[i64], n: i64) -> List[i64] {
+  let rest: List[i64] = [k for k in 0..n, not field_written?(written, k)];
+  List[i64][written..., rest...]
+}
+
+relation field_written?(written: List[i64], k: i64) -> bool otherwise false {
+  yield true when w in written, w == k;
+}
+
+// What storage begins as is laid out with the program, as a def's value is
+// (linking.logic): its first part that is not a constant is the mistake of
+// OP's initializer, said where the part is written. The initializer, its
+// numbers folded as a def's are (constant).
+fn laid_out_initializer(fx: Fx, init: Expr, op: Text) -> Result[Expr] {
+  yield Err(error_in(part.at.source, part.at.lo, part.at.hi, m))
+    when Some(part) = linking::unlinked_part(init), Some(m) = linking::unlinked_initializer_mistake(op, part);
+  engine::fold_constant(fx.c, init, fx.m.name)
+}
+
+// ---- breaks ----
+
+// Whether the kept break PB is one of another target, written inside T, that
+// T's closing checks now (check_written_inside): not yet checked so.
+relation early_candidate?(pb: PendingBreak, t: Target) -> bool otherwise false {
+  yield true when pb.target.id != t.id, None = pb.early, written_in?(pb, t);
+}
+
+// The kept breaks MINE that waited for their target's type: those whose value
+// was OUTCOME none.
+fn waiting_breaks(mine: List[PendingBreak], outcome: List[Option[Expr]]) -> List[PendingBreak] =
+  List[PendingBreak][mine[i] for i in 0..len(mine), None = outcome[i]];
+
+// A kept break that waits for its target's type: no value yet.
+fn no_exit() -> Option[Expr] = None;
+
+// What a judgment of an expression gave: the expression, or what was wrong;
+// no rule, WHAT's, is a bug in it.
+fn ruled_expr(r: Result[Option[Expr]], what: Text) -> Result[Expr] =
+  match r { Ok(Some(e)) => Ok(e), Ok(None) => fail "{what} has no rule for this", Err(d) => Err(d) };
+
+// ---- if: the branches' value ----
+
+// What the else branch is checked as: what the place WANT wants, or else
+// what the then branch A, written YES, gave, unless that is a literal,
+// which takes the else branch's type instead; nothing when it is nothing,
+// or never returns.
+relation branch_expected(fx: Fx, yes: Syntax, a: Expr, want: Option[Type]) -> Type {
+  yield w when Some(w) = want, not is_void(w);
+  yield a.ty when None = want, not is_never(a.ty), not is_void(a.ty), not literal_branch?(fx, yes);
+}
+
+// A branch written as a literal (literal_syntax?: a number, or a constant
+// that is one), or an if choosing between them; not (: 0 u32), which says
+// its type.
+relation literal_branch?(fx: Fx, s: Syntax) -> bool otherwise false {
+  yield true when literal_syntax?(fx, s);
+  yield literal_branch?(fx, loom::syntax_nth(s, 2)) and literal_branch?(fx, loom::syntax_nth(s, 3))
+    when loom::syntax_list?(s), loom::syntax_count(s) == 4, loom::syntax_symbol_is?(loom::syntax_nth(s, 0), "if");
+}
+
+// ---- vector operations ----
+
+// The result type a vector operation writes first, [(vec T N)]; none if
+// it writes none.
+fn requested_vector(fx: Fx, args: List[Syntax]) -> Result[Option[Type]] {
+  yield Ok(None) when not (len(args) > 0 and loom::syntax_vector?(args[0]));
+  let items = loom::syntax_items_from(args[0], 0);
+  reject "vector primitive expects one result type: [(vec T N)]" at args[0] when len(items) != 1;
+  Ok(Some(try resolve_in(fx, items[0])))
+}
+
+// Where a mistake in a vector operation S's vectors is said: at it, but of
+// no place when it is in the library.
+fn vector_place(fx: Fx, s: Syntax) -> Syntax =
+  if not loom::null?(s) and library_source?(fx.c, s.source) { loom::null_syntax() } else { s };
+
+// No operand of N checked yet.
+fn unchecked_operands(n: i64) -> List[Option[Expr]] = List[Option[Expr]][None for _ in 0..n];
+
+// The operands CHECKED, once each is.
+relation all_checked(checked: List[Option[Expr]]) -> List[Expr] {
+  yield List[Expr][e for c in checked, Some(e) = c] when every c in checked satisfies { Some(_) = c };
+}
+
+// ---- reflection on types ----
+
+// (if (= k 0) a0 (if (= k 1) a1 ... trap)): the answer OP gives of the field
+// of T the index K holds, among N, made where AT is, the last answer first.
+fn answer_chain(k: Syntax, op: Text, t: Type, at: Syntax, n: i64) -> Syntax {
+  let trap = loom::make_string("call void @llvm.trap()\nunreachable", at);
+  let start = loom::relocate(#(coil.primitive/llvm-ir never [] $trap), at);
+  fold (chain = start) for j in 0..n next (answer_step(k, op, t, at, n - 1 - j, chain)) gives chain
+}
+
+fn answer_step(k: Syntax, op: Text, t: Type, at: Syntax, i: i64, chain: Syntax) -> Syntax {
+  let number = loom::make_int(i, at);
+  let test = loom::relocate(#(coil.core.= $k $number), at);
+  let answer = lift_literal(field_answer_expr(op, t, i, at), at);
+  loom::relocate(#(if $test $answer $chain), at)
+}
+
+// ---- comptime in an instance ----
+
+// Whether a generic parameter of PARAMS has no value where the body is
+// checked: a generic body checked as itself. The first parameter that says
+// either way, or is no name, settles it.
+fn unknown_parameters?(fx: Fx, params: List[Syntax]) -> Result[bool] =
+  first { r for p in params, unknown_parameter(fx, p) -> r } else Ok(false);
+
+relation unknown_parameter(fx: Fx, p: Syntax) -> Result[bool] {
+  yield Err(d) when Err(d) = symbol_name(p);
+  yield Ok(true) when Ok(name) = symbol_name(p), k in 0..len(fx.tparams), fx.tparams[k] == name,
+                      k < len(fx.targs), TParam(_) = fx.targs[k];
+}
+
+// Each value parameter of PARAMS bound to a zeroed value of its declared type.
+fn zeroed_parameters(fx: Fx, params: List[Syntax]) -> Result[List[Syntax]] {
+  yield Err(d) when p in params, Err(d) = symbol_name(p);
+  Ok(List[Syntax][x for p in params, Ok(name) = symbol_name(p), k in 0..len(fx.tparams), fx.tparams[k] == name,
+                     k < len(fx.f.generics), ConstParam(_, pt) = fx.f.generics[k], x in zeroed_pair(p, pt)])
+}
+
+fn zeroed_pair(p: Syntax, pt: Type) -> List[Syntax] {
+  let written = meta::type_syntax(pt);
+  List[Syntax][p, loom::relocate(#(coil.primitive/zeroed $written), p)]
+}
+
+// What an instance gives the generic parameters a comptime reads: a value
+// bound by a let, BINDS; a type written in place of the name. A name that is
+// no generic parameter of the instance is the mistake.
+fn instance_arguments(fx: Fx, params: List[Syntax]) -> Result[InstanceArguments] {
+  yield Err(d) when p in params, parameter_problem(fx, p) -> d;
+  Ok(fold (names: List[Text] = List[Text](), values: List[Syntax] = List[Syntax](), binds: List[Syntax] = List[Syntax]())
+       for p in params, Ok(name) = symbol_name(p), k in 0..len(fx.tparams), fx.tparams[k] == name, k < len(fx.targs)
+       next (if value_argument?(fx.targs[k]) { names } else { List[Text][names..., name] },
+             if value_argument?(fx.targs[k]) { values } else { List[Syntax][values..., argument_syntax(fx.targs[k], p)] },
+             if value_argument?(fx.targs[k]) { List[Syntax][binds..., p, argument_syntax(fx.targs[k], p)] } else { binds })
+       gives InstanceArguments { names: names, values: values, binds: binds })
+}
+
+relation parameter_problem(fx: Fx, p: Syntax) -> Diag {
+  yield d when Err(d) = symbol_name(p);
+  yield loom::diag(p, "code-specialized-value: {name} is no generic parameter of the instance being checked")
+    when Ok(name) = symbol_name(p), not { k in 0..len(fx.tparams), fx.tparams[k] == name, k < len(fx.targs) };
+}
+
+relation value_argument?(t: Type) -> bool otherwise false {
+  yield true when TConst(_) = t;
+}
+
+// ---- what a definition depends on ----
+
+// Who the code FX checks is, as what it reads is noted: the function's
+// definition, or a constant's value.
+fn reading_owner(fx: Fx) -> Text =
+  if fx.f.kind == "defn" { program_owner(fx.c, fx.f) } else { fx.f.symbol };
+
+// Whether a primitive the code FX checks calls is noted: an instance's code is
+// its generic's, whose own check said so.
+fn primitive_noted?(fx: Fx) -> bool =
+  recording?(fx) and not dependency_rules::instance_at_uses?(fx.f.targs);
