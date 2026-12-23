@@ -634,6 +634,19 @@ TEST_RUNS = {
 }
 
 
+def unreported(root: int, lines: list[str]) -> str:
+    """Which tests of the run under way below ROOT, a `coil test` that printed LINES, have not ended."""
+    table = subprocess.run(["ps", "-axo", "ppid=,command="], capture_output=True, text=True).stdout
+    # The program of tests, run by itself or by node, and then its options.
+    program = next((words[:k + 1] for line in table.splitlines() for parent, *words in [line.split()]
+                    if parent == str(root) for k, word in enumerate(words) if "rewrite-test-" in word.rsplit("/")[-1]), None)
+    if program is None:
+        return "it was still compiling"
+    listed = subprocess.run([*program, "--list"], capture_output=True, text=True, timeout=60).stdout.split("\n")
+    ended = {line.removeprefix("test ").rsplit(" ... ", 1)[0] for line in lines if line.startswith("test ") and " ... " in line}
+    return "these have not ended: " + ", ".join(name for name in listed if name and name not in ended)
+
+
 def test(args: argparse.Namespace) -> None:
     """Run the tests of Coil, several runs at once: what each says when it fails, and its time."""
     names = [name for name in TEST_RUNS if not args.names or any(part in name for part in args.names)]
@@ -660,10 +673,28 @@ def test(args: argparse.Namespace) -> None:
                                  start_new_session=True)
         with running_lock:
             running.append(child)
-        output, _ = child.communicate()
+        lines: list[str] = []
+        latest = time.monotonic()
+
+        def read() -> None:
+            nonlocal latest
+            for line in child.stdout:
+                lines.append(line.rstrip("\n"))
+                latest = time.monotonic()
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        stuck = ""
+        while reader.is_alive():
+            reader.join(0.1)
+            if not stuck and time.monotonic() - latest > args.stuck and not interrupt.STOP.is_set():
+                stuck = f"nothing new for {args.stuck:g} s: {unreported(child.pid, lines)}"
+                interrupt.end_tree(child.pid)
+        child.wait()
         if interrupt.STOP.is_set():
             return False
-        ok = child.returncode == 0
+        output = "\n".join([*lines, stuck])
+        ok = child.returncode == 0 and not stuck
         summary = next((line for line in output.splitlines() if line.startswith("test result:")), "")
         said = "" if ok else "".join(line + "\n" for line in output.splitlines() if not line.endswith(" ... ok"))
         print(f"{said}{name:18} {'ok' if ok else 'FAILED':6} {time.monotonic() - started:6.1f} s  {summary.removeprefix('test result: ')}", flush=True)
@@ -722,6 +753,8 @@ def parser() -> argparse.ArgumentParser:
     command = commands.add_parser("test", help="run the tests of Coil")
     command.add_argument("names", nargs="*", help=f"only the runs whose name holds one of these: {', '.join(TEST_RUNS)}")
     command.add_argument("--compiler", default="build/bin/coil-candidate")
+    command.add_argument("--stuck", type=float, default=600, metavar="SECONDS",
+                         help="end a run that has said nothing new for so long, and name its tests that had not ended (default 600)")
     command.set_defaults(func=test)
 
     command = commands.add_parser("benchmark", help="run benchmarks")

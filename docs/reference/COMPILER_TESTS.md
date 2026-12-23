@@ -8,6 +8,8 @@ cd tests && coil test --suite language --filter closures
 
 Everything takes about 13 seconds, or 40 the first time after a change to the compiler
 or to what `coil.jit` is built from, which `docs` then builds. The wasm64 run needs Node 24. A failing run prints what its failing tests said.
+A run that says nothing new for ten minutes is ended, and fails naming the tests that had
+not (`--stuck SECONDS`). The first Ctrl-C ends every run, and exits with 130.
 
 ## What is tested, and where
 
