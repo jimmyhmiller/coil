@@ -12,6 +12,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -609,6 +611,46 @@ def memory(args: argparse.Namespace) -> None:
     raise SystemExit(tool.run(args))
 
 
+# What Coil's tests run as: each suite of tests/Coil.toml, the language's once for each
+# way there is to compile a program. docs/reference/COMPILER_TESTS.md says what each is for.
+TEST_RUNS = {
+    "compiler": ("--suite", "compiler"),
+    "docs": ("--suite", "docs"),
+    "language": ("--suite", "language", "--backend", "native"),
+    "language-O2": ("--suite", "language", "--backend", "native", "-O2"),
+    "language-llvm": ("--suite", "language", "--backend", "llvm", "-O0"),
+    "language-llvm-O2": ("--suite", "language", "--backend", "llvm", "-O2"),
+    "language-wasm32": ("--suite", "language", "--target", "wasm32"),
+    "language-wasm64": ("--suite", "language", "--target", "wasm64"),
+    "library": ("--suite", "library", "--backend", "native"),
+    "library-llvm-O2": ("--suite", "library", "--backend", "llvm", "-O2"),
+}
+
+
+def test(args: argparse.Namespace) -> None:
+    """Run the tests of Coil, several runs at once: what each says when it fails, and its time."""
+    names = [name for name in TEST_RUNS if not args.names or any(part in name for part in args.names)]
+    if not names:
+        raise SystemExit(f"no test run is named {' or '.join(args.names)}; there are {', '.join(TEST_RUNS)}")
+    compiler = str(Path(args.compiler).resolve())
+    # Half of the processors at work: each run is a compile, then a few processes of tests.
+    at_once = max(1, (os.cpu_count() or 2) // 4)
+
+    def run(name: str) -> bool:
+        started = time.monotonic()
+        result = subprocess.run([compiler, "test", *TEST_RUNS[name], "--jobs", "2" if len(names) > 1 else str(2 * at_once)],
+                                cwd=ROOT / "tests", text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        ok = result.returncode == 0
+        summary = next((line for line in result.stdout.splitlines() if line.startswith("test result:")), "")
+        said = "" if ok else "".join(line + "\n" for line in result.stdout.splitlines() if not line.endswith(" ... ok"))
+        print(f"{said}{name:18} {'ok' if ok else 'FAILED':6} {time.monotonic() - started:6.1f} s  {summary.removeprefix('test result: ')}", flush=True)
+        return ok
+
+    with ThreadPoolExecutor(at_once) as pool:
+        if not all(list(pool.map(run, names))):
+            raise SystemExit(1)
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
@@ -637,6 +679,11 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--allow-downgrade", action="store_true",
                          help="install even when the installed compiler was built from a newer commit")
     command.set_defaults(func=install)
+
+    command = commands.add_parser("test", help="run the tests of Coil")
+    command.add_argument("names", nargs="*", help=f"only the runs whose name holds one of these: {', '.join(TEST_RUNS)}")
+    command.add_argument("--compiler", default="build/bin/coil-candidate")
+    command.set_defaults(func=test)
 
     command = commands.add_parser("benchmark", help="run benchmarks")
     command.add_argument("kind", choices=("runtime", "compile-scale", "frontend"), nargs="?", default="runtime")

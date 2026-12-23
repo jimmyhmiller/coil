@@ -32,10 +32,11 @@ macro before checking, and by default a metaprogram after.
   of module records (see “Transforms” below).
 - **Dialects**: *import* a module that contains those registrations: one
   `(import "safe_dialect")` applies its whole stack.
-- **From the CLI, optionally**: `coil run app.coil --use lint.coil` imports a
-  metaprogram module (which registers its own checker) **without editing the
-  source**. Repeatable; works on `run` and `build`. This is how you run a linter on
-  demand: `coil run app.coil --use lint.coil`.
+- **From the CLI, optionally**: `coil run app.coil --use app.lint` imports the
+  metaprogram module `app.lint` (which registers its own checker) **without editing
+  the source**. Repeatable; works on `run`, `build`, `check`, `test` and `lint`. It
+  names a module, found as an import's is (beside the file, or in the project), not
+  a file.
 
 They share one substrate: the `Code` value, the `code-*` operations, type reflection and
 the compiled engine. An ordered stack of checkers/transformers is what we mean by a

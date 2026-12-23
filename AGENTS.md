@@ -133,10 +133,18 @@ Use this format:
   `python3 scripts/dev.py build candidate`. `python3 scripts/dev.py build full`
   is the release: it builds the fixpoint and installs. **Do not run it while
   diagnosing or iterating.**
-- **There is no test suite.** Every test in this repository was deleted on
-  2026-12-22, to be designed again from first principles. Do not bring an old
-  test back from git history, and do not add one before the design is settled.
-  Until then CI proves only that the compiler rebuilds itself to a fixpoint.
+- **Tests.** `python3 scripts/dev.py test` runs all of them against the candidate, in
+  ten configurations, in about 13 seconds (a name, `test wasm`, runs the ones it is
+  part of). They are Coil programs in `tests/`, run with `coil test`;
+  [docs/reference/COMPILER_TESTS.md](docs/reference/COMPILER_TESTS.md) says what each
+  suite is for and where a new case goes. The suite was designed from first principles
+  on 2026-12-22 after every earlier test was deleted: do not bring an old one back from
+  git history.
+- **Adding a test.** Not one per fixed bug: extend the test of the area. A test shares
+  its process with others and must not compile anything unless it is in
+  `tests/compiler` or `tests/docs`, where a compile is what is tested.
+- **Never pin a line number of a file on disk in an expectation.** Name the source text
+  and derive the line from it, as `tests/compiler` does.
 - ⚠ **`build full` peaks near 10.3 GB of memory.** Compiling the compiler once
   costs about 5.2 GB (measured 2026-11-24: the largest single process of `build
   candidate`), and the fixpoint step in `scripts/compiler/rebootstrap.sh`
@@ -178,7 +186,8 @@ Use this format:
 - `docs/reference/LANGUAGE_GUIDE.md` — the language reference. Tooling lives in the task
   guides beside it: `PROJECTS.md`, `TESTING.md`, `DEBUGGING.md`, `STATEFUL_JIT.md`,
   `WASM.md`. `coil guide` prints them as the compiler was built with them
-  (`src/compiler/src/library.loom` includes each with `include-str`).
+  (`src/compiler/src/library.loom` includes each with `include-str`). Each ```` ```coil ````
+  block in them must run and print the ```` ```output ```` block after it: `dev.py test docs`.
 - `src/stdlib/*.coil` — the standard library (the real API surface). It is not
   embedded in the compiler: compiler and library are one toolchain, installed
   together by `python3 scripts/dev.py install` into `<prefix>/bin/coil` +
@@ -233,6 +242,8 @@ Use this format:
   compiler compiles; nothing is generated. Its tests are its own `tests/`, which its
   `tools/check.py` runs. See
   `docs/reference/NATIVE_BACKEND.md`.
+- `tests/` — the tests, a Coil package: `language`, `library`, `compiler` and `docs`, each
+  a suite of `tests/Coil.toml` (`docs/reference/COMPILER_TESTS.md`).
 
 ## Workspaces
 
