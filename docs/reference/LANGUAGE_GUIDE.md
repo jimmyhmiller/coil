@@ -2433,7 +2433,8 @@ and collection written bare, and `coil.lint.metaprograms` the `checker` and
 - `(cast (ptr T) (mut x))` gives C a raw pointer to a local.
 - A Coil function passed to C as a callback is `(fnptr-of f)`. If the callback takes
   a struct by value, also list the function in `(export-c f)`.
-- `(export-c [f :as "name"])` makes a Coil function callable from C.
+- `(export-c [f :as "name"])` makes a Coil function callable from C. `(export-c draw-line)`
+  names the symbol after the function, its hyphens as underscores: `draw_line`.
   It defines that C symbol for the whole program, so every `extern` of the same
   symbol, the standard library's included, binds to your function instead of
   libc's, as when C objects are linked and one defines what another declares. The
