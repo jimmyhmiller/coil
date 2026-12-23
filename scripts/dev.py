@@ -634,6 +634,21 @@ TEST_RUNS = {
 }
 
 
+# What takes minutes, or tools and machines not everyone has: `test --slow`. Each is a
+# program of its own in scripts/tests, whose first lines say what it checks and needs.
+SLOW_RUNS = {
+    "backend": ("native-backend.py", "{coil}"),
+    "c-abi": ("c-abi-shapes.py", "--compiler", "{coil}", "--rounds", "8"),
+    "elf-sections": ("elf-many-sections.py", "{coil}"),
+    "extern-prototypes": ("extern-prototypes.py", "{coil}"),
+    "freestanding": ("freestanding.py", "--compiler", "{coil}"),
+    "memory-repl": ("repl-growth.py", "{coil}"),
+    "memory-scan": ("project-scan-memory.py", "{coil}"),
+    "memory-units": ("generated-unit-memory.py", "{coil}"),
+    "wasm-emitter": ("wasm-emitter.py", "--compiler", "{coil}"),
+}
+
+
 def unreported(root: int, lines: list[str]) -> str:
     """Which tests of the run under way below ROOT, a `coil test` that printed LINES, have not ended."""
     table = subprocess.run(["ps", "-axo", "ppid=,command="], capture_output=True, text=True).stdout
@@ -649,10 +664,11 @@ def unreported(root: int, lines: list[str]) -> str:
 
 def test(args: argparse.Namespace) -> None:
     """Run the tests of Coil, several runs at once: what each says when it fails, and its time."""
-    names = [name for name in TEST_RUNS if not args.names or any(part in name for part in args.names)]
+    runs = SLOW_RUNS if args.slow else TEST_RUNS
+    names = [name for name in runs if not args.names or any(part in name for part in args.names)]
     if not names:
-        raise SystemExit(f"no test run is named {' or '.join(args.names)}; there are {', '.join(TEST_RUNS)}")
-    if any("wasm64" in name for name in names):
+        raise SystemExit(f"no test run is named {' or '.join(args.names)}; there are {', '.join(runs)}")
+    if any("wasm" in name and name != "language-wasm32" for name in names):
         node = shutil.which("node")
         version = subprocess.run([node, "--version"], text=True, stdout=subprocess.PIPE).stdout.strip() if node else "none"
         if not node or int(version.removeprefix("v").split(".")[0]) < 24:
@@ -660,7 +676,13 @@ def test(args: argparse.Namespace) -> None:
                              "name other runs to go without them")
     compiler = str(Path(args.compiler).resolve())
     # Half of the processors at work: each run is a compile, then a few processes of tests.
-    at_once = max(1, (os.cpu_count() or 2) // 4)
+    at_once = 1 if args.slow else max(1, (os.cpu_count() or 2) // 4)
+
+    def command(name: str) -> list[str]:
+        if args.slow:
+            script, *rest = SLOW_RUNS[name]
+            return [sys.executable, "-u", str(ROOT / "scripts" / "tests" / script), *(each.format(coil=compiler) for each in rest)]
+        return [compiler, "test", *TEST_RUNS[name], "--jobs", "2" if len(names) > 1 else str(2 * at_once)]
 
     def run(name: str) -> bool:
         started = time.monotonic()
@@ -668,9 +690,8 @@ def test(args: argparse.Namespace) -> None:
         env = dict(os.environ, COIL_META_INTERP="1") if name.endswith("-interpreted") else None
         if interrupt.STOP.is_set():
             return False
-        child = subprocess.Popen([compiler, "test", *TEST_RUNS[name], "--jobs", "2" if len(names) > 1 else str(2 * at_once)],
-                                 cwd=ROOT / "tests", env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 start_new_session=True)
+        child = subprocess.Popen(command(name), cwd=ROOT if args.slow else ROOT / "tests", env=env,
+                                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         with running_lock:
             running.append(child)
         lines: list[str] = []
@@ -688,7 +709,8 @@ def test(args: argparse.Namespace) -> None:
         while reader.is_alive():
             reader.join(0.1)
             if not stuck and time.monotonic() - latest > args.stuck and not interrupt.STOP.is_set():
-                stuck = f"nothing new for {args.stuck:g} s: {unreported(child.pid, lines)}"
+                last = f"it last said {lines[-1:]}" if args.slow else unreported(child.pid, lines)
+                stuck = f"nothing new for {args.stuck:g} s: {last}"
                 interrupt.end_tree(child.pid)
         child.wait()
         if interrupt.STOP.is_set():
@@ -755,6 +777,8 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--compiler", default="build/bin/coil-candidate")
     command.add_argument("--stuck", type=float, default=600, metavar="SECONDS",
                          help="end a run that has said nothing new for so long, and name its tests that had not ended (default 600)")
+    command.add_argument("--slow", action="store_true",
+                         help=f"the slow checks instead, a script each, some needing tools of their own: {', '.join(SLOW_RUNS)}")
     command.set_defaults(func=test)
 
     command = commands.add_parser("benchmark", help="run benchmarks")

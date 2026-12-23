@@ -72,3 +72,27 @@ values at the edges by hand: a random `i64` is almost never 65,535. To learn whe
 test would notice, break the code it covers (turn a `<` into `<=`) and run it.
 
 **A way of compiling.** A row of `TEST_RUNS` in `scripts/dev.py`.
+
+## The slow checks
+
+```sh
+python3 scripts/dev.py test --slow                 # all of them, one at a time
+python3 scripts/dev.py test --slow c-abi memory    # those whose name holds one of these
+```
+
+Each takes minutes, or needs a tool or a machine not everyone has, and is a script of
+`scripts/tests` whose first lines say what it checks and needs. Run the one that covers
+what you changed: CI does not run them.
+
+| Check | What it holds Coil to |
+|---|---|
+| `backend` | the native backend's own tests, from its checkout |
+| `c-abi` | random signatures over random structs, called both ways between C and Coil. The script also takes other targets, C compilers and seeds |
+| `elf-sections` | an ELF object with more sections than its header counts links (x86-64 Linux) |
+| `extern-prototypes` | the C functions the compiler and library declare agree with the system's headers |
+| `freestanding` | programs with no OS link with nothing undefined, and boot under QEMU |
+| `memory-repl`, `memory-scan`, `memory-units` | what a session, a project's unimported files and compiled units leave in memory |
+| `wasm-emitter` | the wasm backend, itself compiled to wasm, writes the bytes the native one does |
+
+`scripts/tests/pipeline-differential.py REFERENCE CANDIDATE` compares what two compilers
+make of the tests and examples, for a change that should alter nothing.
