@@ -425,6 +425,19 @@ assert re.fullmatch(r"coil [^\s()]+(?: \(commit [0-9a-f]+, \d{4}-\d{2}-\d{2}(?:,
   expect_rc_out 0 '^\+\+\+ b?/?.*fixing.coil' "lint --diff prints a patch" "$COIL" lint "$T/fixing.coil" --diff
   out=$("$COIL" lint "$T/fixing.coil" --rule coil.lint.variant-names 2>&1)
   case "$out" in *warning*) bad "lint --rule runs only that rule" "$out" ;; *) ok "lint --rule runs only that rule" ;; esac
+  # What a static-assert names is used, in a program and in a module with no main.
+  local asserted='(import "coil.primitive" :as p)\n(defstruct Pair [(a i64) (b i64)])\n(static-assert (= (p/sizeof Pair) 16) "Pair size")\n'
+  printf "(module asserting)\n$asserted(defn main [] (-> i64) 0)\n" > "$T/asserting.coil"
+  printf "(module asserting-lib)\n$asserted" > "$T/asserting_lib.coil"
+  for out in asserting asserting_lib; do
+    expect_rc "0" "lint of $out succeeds" "$COIL" lint "$T/$out.coil"
+    case "$("$COIL" lint "$T/$out.coil" 2>&1)" in
+      *"nothing in this module needs"*) bad "an import only a static-assert uses is used ($out)" "lint calls it unused" ;;
+      *) ok "an import only a static-assert uses is used ($out)" ;;
+    esac
+  done
+  printf '(module asserting-badly)\n(static-assert (= 1 "one") "sizes")\n' > "$T/asserting_badly.coil"
+  expect_rc_out 1 "static-assert" "check reads the static-asserts of a module with no main" "$COIL" check "$T/asserting_badly.coil"
   mkdir -p "$T/rulefile/src" "$T/rulefile/lint"
   printf '[package]\nname = "rulefile"\nentry = "src/main.coil"\n\n[lint]\nrules = ["lint/no_todo.coil"]\n' > "$T/rulefile/Coil.toml"
   printf '(module rulefile.main)\n(defn main [] (-> i64) 0)\n' > "$T/rulefile/src/main.coil"
