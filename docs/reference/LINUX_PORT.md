@@ -53,13 +53,10 @@ except where noted):
 `dev.py build full` proves the fixpoint and runs no tests. The tests that run on
 Linux:
 
-- COMPREHENSIVE's `x64/host` step (`scripts/tests/x64-host.py`, run from a Mac over
-  ssh) bootstraps on the Linux host, runs the runtime corpus on the LLVM backend
-  (`python3 scripts/oracle.py corpus llvm`), then self-hosts through the native
-  backend, runs its gates (see `NATIVE_BACKEND.md`), and bootstraps the
-  LLVM-free Linux compiler.
-- CI's `linux` job builds with `dev.py build full` and runs the SIMD slice of
-  COMPREHENSIVE.
+- CI's `linux` job builds with `dev.py build full`, then runs the runtime corpus on
+  the LLVM and native backends, the coil.jit sessions, the C ABI and ELF gates (see
+  `NATIVE_BACKEND.md`), the native backend's own tests, the SIMD tests, and the
+  LLVM-free Linux bootstrap.
 - `python3 scripts/dev.py test fast --compiler build/bin/coil` runs on Linux too;
   its Mach-O-only checks (`-g` with dsymutil and lldb, Mach-O cross-links) are
   macOS-host checks.

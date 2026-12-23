@@ -169,7 +169,7 @@ the same series (`refresh-seed.sh all` plus the Linux pair).
   through `coil repl`. It records RSS and wall time per submission, reports the
   slope of each, and fails only on what the current step claims (from step 3 on,
   RSS slope under 100 KB per submission). It runs in FAST if it fits the budget,
-  otherwise in COMPREHENSIVE. ~150 lines.
+  otherwise in CI. ~150 lines.
 
 ### Step 1 — the `Persist` derive (stdlib)
 

@@ -129,7 +129,9 @@ using it pays that layout at each level; it is still correct. `code-copy` and
   their bounds hold, so `(Option S)` lists Debug only when `S` has it) — ask it of a
   type as `type-of` reports it, in a checker or semantic transform, where the
   checked program exists, and it answers `(TraitsUnknown)` anywhere else;
-  `code-field-count/name/kind/type`, `code-variant-*`
+  `code-field-count/name/kind/type`, `code-field-bits` (a bitfield's width, -1 of
+  any other field), `code-hidden-field-types` (a list of the types of a struct's
+  `:hidden` fields, which those leave out), `code-variant-*`
   (including `code-variant-field-name`/`-type`, which reflect a variant's
   PAYLOAD fields by `(SUM VARIANT-INDEX FIELD-INDEX)` — the type comes back
   structured, e.g. `(coil.core.Option String)`, so a derive over an existing
@@ -246,7 +248,7 @@ than the module it meant.
 A macro can use what another generates: one that calls `fs/write-file` needs the
 `O_CREAT` that `coil.fs`'s own top-level macro produces. A top-level macro runs once its
 own code checks, and the program is expanded with its output. FAST's `cli/cross` step and
-COMPREHENSIVE's `freestanding` step (`build_time.coil`, run under QEMU) check these
+`scripts/tests/freestanding.py` (`build_time.coil`, run under QEMU) check these
 cases.
 
 New API this project added (all shipped):

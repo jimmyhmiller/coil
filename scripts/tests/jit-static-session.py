@@ -9,8 +9,8 @@ group's fixtures as modules and calls their `main`s in turn, so the suite pays
 for eight links of the coil.jit unit rather than sixty. A host prints `== NAME`
 to stderr before each fixture, so a crash names the fixture it happened in.
 
-The unit comes from COIL_TEST_JIT_UNIT (the comprehensive tier passes the
-installed toolchain's warmed one); without it this builds one, which compiles
+The unit comes from COIL_TEST_JIT_UNIT (CI passes the installed
+toolchain's warmed one); without it this builds one, which compiles
 the whole compiler.
 
 `--jit=native` builds the unit and every host with coil.jit's native-only

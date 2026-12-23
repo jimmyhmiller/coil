@@ -239,7 +239,7 @@ ever needed to contain *more* metas, the two passes would become a fixpoint loop
 - **FAST's `diag/compile` step**: `tests/diag/compile/names.coil` pins the located
   name-resolution errors (undefined and unbound names, a name not imported, an
   `:exclude`d trait method, ambiguous `:use`, a private re-export) in one run.
-- **COMPREHENSIVE's `installed/allns` step**: every advertised `coil.*` namespace
+- **`scripts/tests/installed-toolchain.sh allns`** (CI): every advertised `coil.*` namespace
   resolves from an install, outside the checkout.
 - `scripts/tests/pipeline-differential.py` (manual): a change to resolution that is
   meant to preserve meaning must leave `dump-checked` and `dump-mono` byte-identical.

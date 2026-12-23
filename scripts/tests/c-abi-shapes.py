@@ -561,7 +561,10 @@ def program(rng: random.Random, cases: list[tuple[list[str], str]], wide: bool, 
         # C calls Coil, through a pointer or by the function's C symbol.
         steps = " ".join(coil_steps(t, f"a{i}") for i, t in enumerate(types))
         done = whole_in_coil(result, [made_in_coil(s, k) for k, s in enumerate(results)]) if whole else "h"
-        coil.append(f"(defn taken{n} :cc (cc/NativeCc::C) [{' '.join(f'(a{i} {coil_type(t)})' for i, t in enumerate(types))}] (-> {coil_type(result)}) "
+        # One of Coil's own convention is reached through an entry that takes what C gives; one
+        # that is not to be inlined there is called from it.
+        own = ":cc (cc/NativeCc::C)" if n % 2 else ":inline (Never)" if n % 4 else ""
+        coil.append(f"(defn taken{n} {own} [{' '.join(f'(a{i} {coil_type(t)})' for i, t in enumerate(types))}] (-> {coil_type(result)}) "
                     f"(let [(mut h) (: 0 u64)] {steps} {done}))")
         ways = ["by its symbol", "through a pointer", "by an address", "by an address a local held", "by an address a static held",
                 "by an address a function gave", "by a function literal's address"]
@@ -677,6 +680,14 @@ def one_round(args: argparse.Namespace, seed: int, cc: str, c_level: str, fixed:
         cases = [([t], t) for t in [*VECTORS, *(f"S{n}" for n in every)]] + cases
     elif extra:
         cases = [([f"S{n}"], f"S{n}") for n in every if n >= fixed] + cases
+    if wide and extra:
+        # A struct copied to the stack, where the arguments of a call made last would go.
+        copied = [f"S{n}" for n in range(fixed) if layout(f"S{n}")[0] > 16][:3]
+        cases = [(["u64"] * 8 + [t] * n, "u64") for t in copied for n in (1, 3)] + cases
+        # A struct of one word aligned to 16 takes 16 bytes of the stack, once the registers are gone.
+        for t, left in (("u64", 6), ("f64", 8)):
+            one = f"S{SHAPES.index(([t], 16, ''))}"
+            cases = [([t] * n + [one] * many + [t, "u8"], "u64") for n in (left - 1, left, left + 1) for many in (1, 2)] + cases
     c, coil, want, said = program(rng, cases, wide, guarded, args.cross)
     with tempfile.TemporaryDirectory(prefix="coil-abi-shapes-") as tmp:
         work = Path(args.keep or tmp).resolve()
