@@ -333,6 +333,13 @@ repl() {
     *"(Point :x 10 :y 20)"*"(Hidden :x 1)"*"(Hidden :x 2)"*) ok "repl prints values with Debug, and others from their structure" ;;
     *) bad "repl prints values with Debug, and others from their structure" "$out" ;;
   esac
+  out=$(repl_session '(import "coil.layout" :as layout)' \
+    '(defstruct Pixel :layout (layout/Layout::Bits) [(red :bits u5) (level :bits i6) (rest :bits u5)])' \
+    '(Pixel :red 31 :level -7 :rest 3)')
+  case "$out" in
+    *"(Pixel :red 31 :level -7 :rest 3)"*) ok "repl prints a struct of bitfields" ;;
+    *) bad "repl prints a struct of bitfields" "$out" ;;
+  esac
 }
 
 case "$SECTION" in
