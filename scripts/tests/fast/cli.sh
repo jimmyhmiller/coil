@@ -3253,6 +3253,18 @@ EOF
   else
     bad "coil test in a project runs the tests" "exit $rc: $out"
   fi
+  # A name selects test files by path, whether or not a directory has that name.
+  mkdir -p "$T/proj/lib"
+  out=$(cd "$T/proj" && "$COIL" test lib 2>&1); rc=$?
+  case "$rc:$out" in
+    0:*"1 passed; 0 failed"*) ok "coil test NAME selects test files though a directory has the name" ;;
+    *) bad "coil test NAME selects test files though a directory has the name" "exit $rc: $out" ;;
+  esac
+  out=$(cd "$T/proj" && "$COIL" test lib --list 2>&1); rc=$?
+  [ "$rc:$out" = "0:tests/lib_test.coil" ] && ok "coil test NAME --list lists the files NAME selects" \
+    || bad "coil test NAME --list lists the files NAME selects" "exit $rc: $out"
+  expect_rc_out 1 "no test file path contains 'nowhere'" "coil test NAME --list says when no file matches" \
+    sh -c 'cd "$1" && "$2" test nowhere --list' _ "$T/proj" "$COIL"
   # Two test files that declare one module: the second's tests were dropped.
   mkdir -p "$T/dupmod/tests"
   printf '[package]\nname = "dupmod"\n' > "$T/dupmod/Coil.toml"
