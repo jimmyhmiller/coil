@@ -92,6 +92,38 @@ checkouts=$(find "$APP/.coil/deps" -mindepth 1 -maxdepth 1 -type d -name "*-$SHA
   && ok "the git dependency is checked out once, at its pinned SHA" \
   || bad "git dependency checkout" "$checkouts"
 
+# git runs a hook, and what `git bisect run` tries, with variables that name the repository
+# they are in (in a worktree, at least). A dependency is fetched into its own directory all
+# the same, also when that repository has the dependency's commit and could go to it.
+HOOKED="$W/hooked"
+mine() { git -C "$HOOKED" -c user.name=coil -c user.email=coil@example.invalid -c commit.gpgsign=false "$@"; }
+git clone -q "$GIT" "$W/hooked-main" && git -C "$W/hooked-main" worktree add -q -b work "$HOOKED"
+mkdir -p "$HOOKED/user/src"
+printf '[package]\nname = "hooked"\n\n[dependencies]\ngitlib = { git = "%s", sha = "%s" }\n' "$GIT" "$SHA" > "$HOOKED/user/Coil.toml"
+printf '(module hooked.main)\n(defn main [] (-> i64) 0)\n' > "$HOOKED/user/src/main.coil"
+printf '.coil/\n' > "$HOOKED/.gitignore"
+printf '#!/bin/sh\ncd user && "%s" check > "%s" 2>&1; echo "check exit $?" >> "%s"\n' "$COIL" "$W/hook.log" "$W/hook.log" > "$W/hooked-main/.git/hooks/post-commit"
+chmod +x "$W/hooked-main/.git/hooks/post-commit"
+mine add -A && mine commit -qm one
+first=$(git -C "$HOOKED" rev-parse HEAD)
+OUT=$(cat "$W/hook.log"); RC=0
+expect 0 "check exit 0" "a git dependency is fetched under a git hook"
+[ "$(git -C "$HOOKED" symbolic-ref HEAD 2>&1)" = refs/heads/work ] && [ -z "$(git -C "$HOOKED" status --porcelain)" ] \
+  && [ "$(git -C "$HOOKED/user/.coil/deps"/*-"$SHA" rev-parse HEAD 2>&1)" = "$SHA" ] \
+  && ok "and the repository of the hook stays on its branch" \
+  || bad "and the repository of the hook stays on its branch" "$(git -C "$HOOKED" status 2>&1)"
+rm "$W/hooked-main/.git/hooks/post-commit"
+for n in two three four; do echo "; $n" >> "$HOOKED/user/src/main.coil"; mine commit -qam "$n"; done
+printf '#!/bin/sh\ncd "%s/user" && rm -rf .coil/deps && "%s" check && ! grep -q three src/main.coil\n' "$HOOKED" "$COIL" > "$W/bisected.sh"
+git -C "$HOOKED" bisect start HEAD "$first" > /dev/null 2>&1
+run "$HOOKED" git bisect run sh "$W/bisected.sh"
+expect 0 "    three" "a git dependency is fetched under git bisect run, which finds the commit it looks for"
+git -C "$HOOKED" bisect reset > /dev/null 2>&1
+[ "$(git -C "$HOOKED" symbolic-ref HEAD 2>&1)" = refs/heads/work ] && [ "$(git -C "$HOOKED" log -1 --format=%s)" = four ] \
+  && [ "$(git -C "$HOOKED" config core.bare)" != true ] \
+  && ok "and its repository stays as it was" \
+  || bad "and its repository stays as it was" "$(git -C "$HOOKED" status 2>&1)"
+
 APP_WANT="clamp 10
 settings 12x30
 path 42
