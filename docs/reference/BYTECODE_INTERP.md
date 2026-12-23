@@ -264,23 +264,3 @@ symbol in the process (and no host hook), a callback into a function whose
 signature C cannot express, and a `declare`d (prebuilt) function, whose machine
 code is in another unit's object.
 
-## Gate
-
-The interpreter is a lane of the runtime corpus (`tests/corpus`, see
-`docs/reference/COMPILER_TESTS.md`). FAST's `corpus/interp` step runs
-
-```sh
-python3 scripts/oracle.py corpus interp --compiler <coil-bin>
-```
-
-which runs each of the eight corpus programs under `coil dev interp` and compares
-its stdout and exit status with the program's reference, the output its compiled
-arm64 and LLVM builds agree on. Runtime equality with the compiled program is the
-contract. `numerics.coil` computes with 128-bit integers, which the interpreter
-refuses by design (its cells hold 64 bits); the lane checks that it is refused
-with the diagnostic that says so (`interp-refused=` in `tests/corpus/corpus.txt`).
-
-The corpus programs do not read `argv[0]`, so an interpreted run and a compiled
-binary see the same program behaviour wherever the binary lives. The
-`src/examples` demos, which the old 56-entry gate also interpreted, are now run
-compiled only, by COMPREHENSIVE's `guide-demos` step.

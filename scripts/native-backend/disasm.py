@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Disassemble the `code: xx xx ...` line that `the fuzzer (scripts/tests/native-backend.py builds it) run as `fuzz 1 SEED`` prints.
+"""Disassemble the `code: xx xx ...` line that `the fuzzer (the backend's tools/check.py builds it) run as `fuzz 1 SEED`` prints.
 
     fuzz 1 7 | python3 scripts/native-backend/disasm.py [a64|x64]
 """

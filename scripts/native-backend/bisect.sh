@@ -2,7 +2,7 @@
 # Which function does what is being tried go wrong in? Builds the Coil compiler
 # with the trial on for the first N functions only, halving N, and runs the
 # command given (which must succeed with the trial off and fail with it on).
-#   scripts/native-backend/bisect.sh 'build/bin/coil-self check tests/corpus/numerics.coil 2>&1 | grep -q error && exit 1 || exit 0'
+#   scripts/native-backend/bisect.sh 'build/bin/coil-self check program.coil 2>&1 | grep -q error && exit 1 || exit 0'
 set -uo pipefail
 tree=$(cd "$(dirname $0)/../.." && pwd)
 cd "$tree"

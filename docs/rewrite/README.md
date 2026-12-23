@@ -9,7 +9,7 @@ Read [AGENTS.md](../../AGENTS.md) for where a change belongs,
 [DESIGN.md](DESIGN.md) for the design, [memory-tool.md](memory-tool.md) for a program that grows, and [handoff.md](handoff.md) for the
 state of the work, what has been measured and what is left. The handoff was
 written before the merge, from a repository of the rewrite's own: its
-`tests/X.sh` are `compiler-tests/X.sh` here, its root (Coil.toml, `src/`,
+`tests/X.sh` are deleted, its root (Coil.toml, `src/`,
 `dsls/`, `build/`) is `src/compiler`, its `lib/coil/stdlib` and
 `lib/coil/prelude.coil` are `src/stdlib` and `src/compiler/prelude.coil`, its
 `vendor/declarative` is `src/native-backend`, its `vendor/coil-docs/reference` is
@@ -25,15 +25,11 @@ written before the merge, from a repository of the rewrite's own: its
 | [src/stdlib/](../../src/stdlib/), [src/compiler/prelude.coil](../../src/compiler/prelude.coil) | The standard library and the prelude (`coil.core`) every Coil program reads |
 | [docs/reference/](../reference/) | The guides `coil guide` and `coil doc` print, embedded in the compiler |
 | [scripts/native/](../../scripts/native/) | The pinned libcurl build `coil.http.client` links |
-| [compiler-tests/](../../compiler-tests/) | The compiler's suites, each comparing it with the reference |
 
 The repository's Coil.toml is coil's workspace, as before, with no members:
 the compiler is a package of its own (a workspace member's modules are named
 `coil.<member>.*`; the compiler's are named by its languages), and files
-outside a package (`tests/`, `src/examples`, `compiler-tests/`, ...) compile
-beside the workspace, against its `tests` directory. The compiler's suites
-are `compiler-tests/`, outside `tests/`, so coil's tests do not see their
-modules.
+outside a package (`src/examples`, ...) compile beside the workspace.
 
 ## Building
 
@@ -53,15 +49,15 @@ it from a stage zero twice, checks the fixpoint and installs it.
 
 The first build on a machine needs some `coil`: an installed one, a
 `build/release/rewrite` from before, or the seed in `bootstrap/seeds/native`.
-After that it builds itself (`compiler-tests/selfhost.sh` checks that the
-result is a fixpoint). It needs LLVM
+After that it builds itself (`dev.py build full` checks that the result is a
+fixpoint). It needs LLVM
 (`llvm-config` on PATH, for the LLVM backend it links), a C toolchain and, for
 `coil.http.client`, the archives `scripts/native/build-curl.sh` builds.
 
 ## Installing it as `coil`
 
 ```sh
-compiler-tests/install-toolchain.sh PREFIX  # PREFIX/bin/coil and PREFIX/lib/coil
+python3 scripts/dev.py install --source build/bin/coil --dest PREFIX/bin/coil  # and PREFIX/lib/coil
 ```
 
 lays it out as the reference installs itself: the compiler as `bin/coil` with
@@ -76,29 +72,6 @@ A compiler run from `build/` reads `src/stdlib` beside it, but has no prebuilt
 `coil.jit` units: a program that imports `coil.jit` compiles the compiler
 into itself, which takes minutes and gigabytes. Measure and use the installed
 toolchain.
-
-## Testing
-
-Each suite runs the reference (`coil` on PATH: an installation of the
-compiler before the merge) and this compiler on the same inputs and compares;
-most read the inputs coil's tests have always had (`tests/corpus`,
-`tests/diag`, `tests/jit`, `scripts/tests`, ...). The common ones:
-
-```sh
-compiler-tests/run.sh -q          # differential programs, native and LLVM
-compiler-tests/golden.sh all      # diagnostics, byte for byte
-compiler-tests/corpus.sh          # tests/corpus
-compiler-tests/projects.sh        # Coil.toml projects, readers and reader artifacts
-compiler-tests/commands.sh        # command lines over several files
-compiler-tests/jit-sessions.sh    # coil.jit sessions
-compiler-tests/reference-harness.sh   # scripts/tests/fast's suites
-compiler-tests/real-projects.sh   # real projects next to this one
-compiler-tests/selfhost.sh        # the compiler building itself twice
-```
-
-Run them with `COIL_STDLIB=~/.cargo/lib/coil/stdlib` when the reference
-installed there was built from another commit than `src/stdlib`'s. Every run of
-this compiler in a suite is under a memory and time cap (`compiler-tests/capped.sh`).
 
 ## Memory
 

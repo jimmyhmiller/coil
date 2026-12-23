@@ -15,10 +15,7 @@ python3 scripts/dev.py example freestanding-riscv32
 python3 scripts/dev.py example esp32c3 --build-only
 ```
 
-`python3 scripts/tests/freestanding.py` builds all of them, links each with
-`ld.lld --gc-sections`, requires zero undefined symbols, and boots the aarch64 and
-riscv32 images. It is the `freestanding` step of COMPREHENSIVE and needs
-`brew install lld qemu`.
+They need `brew install lld qemu`.
 
 ## The contract
 

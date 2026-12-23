@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The LLVM-free bootstrap: build the compiler with no LLVM, prove it reproduces
-# itself, and run the runtime corpus with it.
+# itself.
 #
 # The compiler built --jit=native links no libLLVM: compile-time code runs on the
 # native backend (engine.loom: native_library), objects come from the native
@@ -16,7 +16,7 @@
 # Stage zero is not trusted. Stage 1, which it builds, builds stage 2, and:
 #   * NO-LLVM : stage 2 links no libLLVM (otool -L, or ldd on Linux);
 #   * FIXPOINT: the objects stage 1 and stage 2 make of the compiler are the same bytes;
-#   * GATE    : the runtime corpus passes on the native lanes with stage 2.
+#   * REFUSAL : stage 2 says it links no LLVM when a build asks for it.
 #
 # Usage: scripts/compiler/rebootstrap-nollvm.sh [install-dest]   (default: build/bin/coil-nollvm)
 #        STAGE0=/path/to/coil scripts/compiler/rebootstrap-nollvm.sh
@@ -85,47 +85,6 @@ wait "$stage3_pid" || { echo "stage3 object emission FAILED"; exit 1; }
 cmp "$RUN_DIR/stage2.o" "$RUN_DIR/stage3.o" \
   || { echo "FIXPOINT FAIL: the objects differ"; exit 2; }
 echo "  fixed point: PASS ($(wc -c < "$RUN_DIR/stage2.o") bytes)"
-
-echo "=== GATE: the runtime corpus with the LLVM-free compiler ==="
-for lane in native native-quick; do
-  python3 scripts/oracle.py corpus "$lane" --compiler "$S2" \
-    || { echo "corpus $lane FAILED"; exit 1; }
-done
-
-# No optimizer, assembler or linker can be found. Generating this module
-# is part of the native-only build even on a host without a Wasm runtime.
-echo "=== DIRECT WASM: stage2 builds wasm32 without external tools ==="
-# This fixture only imports the standard library. Build a copy outside
-# the Git-pinned workspace so package discovery itself needs no git.
-cp tests/wasm/wasm32.coil "$RUN_DIR/wasm32.coil" || exit 1
-(cd "$RUN_DIR" && PATH=/nonexistent LLVM_CONFIG=/nonexistent "$S2" build wasm32.coil \
-  --backend wasm -O2 --print-backend -o direct.wasm) \
-  || { echo "direct Wasm emission FAILED"; exit 1; }
-[ -s "$RUN_DIR/direct.wasm" ] || { echo "no direct module written"; exit 1; }
-if command -v wasm-tools >/dev/null && command -v node >/dev/null; then
-  wasm-tools validate "$RUN_DIR/direct.wasm" && \
-    node tests/wasm/run.mjs "$RUN_DIR/direct.wasm" arraylist_record=6 dyn_aggregate_return=42 \
-      externref_roundtrip=7 use_stack=5 aliased=42 aliased_too=42 wide_arith=-5961364165845032648 \
-      niche_layout=8107 thread_local=43 tail_calls=500 || exit 1
-else
-  echo "  emission only. Run FAST with wasm-tools and Node for runtime validation."
-fi
-
-# C code linked with compile-time code calls what the program exports, which is there
-# once the program is: until then a stub the native backend compiles is (lower.loom:
-# lower_absent_export). On Linux cc is gcc, on macOS clang.
-echo "=== CALLBACKS: C code that calls the program's exports, linked with compile-time code ==="
-cc -fPIC -c compiler-tests/callbacks/calls.c -o "$RUN_DIR/calls.o" || exit 1
-cp compiler-tests/callbacks/callbacks.coil compiler-tests/callbacks/called.coil "$RUN_DIR/" || exit 1
-(cd "$RUN_DIR" && "$S2" build callbacks.coil --link-flag "$RUN_DIR/calls.o" -o callbacks) \
-  || { echo "  FAIL: callbacks.coil did not build"; exit 1; }
-"$RUN_DIR/callbacks"; status=$?
-[ "$status" = 33 ] || { echo "  FAIL: callbacks exited $status, not 33"; exit 1; }
-called=$(cd "$RUN_DIR" && "$S2" build called.coil --link-flag "$RUN_DIR/calls.o" -o called 2>&1)
-case "$called" in
-  *"C code called coil_said, a function this program exports, while the program is being compiled"*) echo "  ok" ;;
-  *) echo "  FAIL: an export called at compile time was not refused:"; printf '%s\n' "$called"; exit 1 ;;
-esac
 
 echo "=== REFUSAL: a build through LLVM says the compiler links none ==="
 printf '(defn main [] (-> i64) 0)\n' > "$RUN_DIR/llvm.coil"

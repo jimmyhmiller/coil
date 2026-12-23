@@ -16,24 +16,16 @@ Both run on macOS arm64 and Linux x86-64, and pick that host's seed.
 ## Fast inner loop
 
 Do not use a full rebootstrap to diagnose ordinary compiler-source or core-operation
-changes. Build one candidate after editing compiler sources, then choose a
-focused check or the quick suite.
+changes. Build one candidate after editing compiler sources.
 
 ```sh
 python3 scripts/dev.py build candidate
-python3 scripts/dev.py test fast --compiler build/bin/coil-candidate --only corpus
-python3 scripts/dev.py test fast --compiler build/bin/coil-candidate --quick
 ```
 
 The candidate command builds the compiler once with the `coil` on `PATH`. It does not
 run a fixpoint or install anything.
 
-CI runs FAST. Once you're confident in the change, push without waiting for
-a full local suite. See [Compiler tests](COMPILER_TESTS.md) for CI coverage
-and optional local checks.
-
 To prove the fixpoint and install the compiler, run `python3 scripts/dev.py build full`.
-This command does not run the test suites.
 
 Candidate builds and both bootstraps compile the package against this
 checkout's standard library, even when stage zero comes from an older
@@ -88,11 +80,7 @@ committed LLVM-free seed for this host (`coil-seed-nollvm`,
 
 1. **No LLVM**: stage 2 links no libLLVM (`otool -L`, `ldd`).
 2. **Fixpoint**: the objects stage 1 and stage 2 make of the compiler are the same bytes.
-3. **Corpus**: `tests/corpus` passes on the `native` and `native-quick` lanes with stage 2.
-4. **WebAssembly**. Stage 2 writes a standalone wasm32 module with an empty tool
-   search path. When `wasm-tools` and Node are present, it validates and runs
-   the module. Both tools are required for the FAST Wasm tests.
-5. **Refusal**. Stage 2 rejects a request for LLVM object generation.
+3. **Refusal**. Stage 2 rejects a request for LLVM object generation.
 
 ## Install globally
 
@@ -124,9 +112,6 @@ the requested operation.
 
 The compiler hosts compile-time native code and needs a matching native
 seed. Compiling a program to WebAssembly is available from either seed.
-`python3 scripts/tests/wasm-emitter.py --compiler build/bin/coil-nollvm`
-compiles Stogir's emitter to both Wasm widths, runs each emitter and compares
-its modules and relocatable objects byte for byte with a native build.
 
 No seed is trusted: every rebootstrap rebuilds the compiler from source and checks the
 fixpoint, so a stale or tampered seed cannot slip through. Each `SEED_VERSION*` names

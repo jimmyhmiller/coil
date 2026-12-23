@@ -4,9 +4,7 @@
 
 Run simple checks locally while iterating. Avoid repeated pushes just to run
 those checks in CI. Once you're confident in the change and expect most
-checks to pass, push and let CI run its jobs. Neither FAST nor COMPREHENSIVE
-is a required local step before a push or merge. Use the relevant local
-checks when investigating a failure or testing something CI doesn't cover.
+checks to pass, push and let CI run its jobs.
 
 Whenever a problem is solved, or work reaches a stopping point with changes in
 this repository, install the resulting Coil toolchain globally, commit the
@@ -49,8 +47,7 @@ before; the native backend is a repository of its own (below).
   (Coil.toml's `[readers]` and `[modules]`): no generator, no generated
   checkout, no Python in the build.
 - Check a change through the built compiler on real Coil input, accepted and
-  refused, against the reference (the compiler before the merge, installed),
-  with source locations: `compiler-tests/*.sh` are the suites that compare.
+  refused, with source locations.
 
 ## Live code: the JIT produces code, nothing else
 
@@ -132,37 +129,14 @@ Use this format:
   library rather than a missing binary.
 - `coil doc file.coil --documented` — markdown for that module's `;;;`-documented definitions
   (a `;;` block directly above a definition is its doc; a single `;` is not).
-- The compiler is **self-hosted** (written in Coil, in `src/compiler/`). Its tests
-  are two tiers, both serial; `docs/reference/COMPILER_TESTS.md` describes every
-  step. They report each step's time and largest process, and never fail on
-  either: read the report to see where the tiers stand.
-  - **During iteration**, build a candidate after compiler edits with
-    `python3 scripts/dev.py build candidate`. Run one relevant step with
-    `python3 scripts/dev.py test fast --compiler build/bin/coil-candidate --only NAME`
-    or use `--quick` for a short selection (aiming for 60 s).
-  - **FAST** runs in CI. To run it locally, use
-    `python3 scripts/dev.py test fast --compiler <candidate>`. It warns after
-    5 minutes or when a process exceeds 1.5 GB. It never builds the compiler.
-  - **COMPREHENSIVE** provides broader coverage when needed. Run it with
-    `python3 scripts/dev.py test comprehensive`. It runs `build full` once,
-    installs into a private prefix and runs FAST plus every check that needs a whole-compiler build or an
-    installed toolchain (JIT, generated units, all namespaces, the wasm self-host,
-    memory caps, breadth lanes), about 25 minutes. Its x64 step runs on
-    `computer.jimmyhmiller.com` over ssh; when that host is unreachable the step
-    fails and says so, and `--no-x64` leaves it out.
-  - **The release**: `python3 scripts/dev.py build full` builds the fixpoint and
-    installs. **Do not run it, or COMPREHENSIVE, while diagnosing or iterating.**
-- **Adding a test.** Do not add a test per fixed bug. Extend the end-to-end
-  program that covers the area: a section of a `tests/corpus` program (rebless
-  with `python3 scripts/oracle.py corpus bless --only NAME`), a case in a
-  `tests/diag` file (`python3 scripts/oracle.py diag bless …`, then read the
-  golden), a check in `scripts/tests/fast/cli.sh`, a deftest in a `tests/stdlib`
-  suite. A step that builds the compiler belongs in COMPREHENSIVE.
-- **Never pin a line number of a file on disk in an expectation.** Reformatting
-  or editing that file must not break the test. Name the source text and derive
-  the line from it, as the `safety-traps` table in `cli.sh` and the `tests/diag`
-  goldens do. A file that must stay unformatted is not named `*.coil`
-  (`tests/cli/fmt/*_input.coil.in`).
+- The compiler is **self-hosted**. After compiler edits build a candidate with
+  `python3 scripts/dev.py build candidate`. `python3 scripts/dev.py build full`
+  is the release: it builds the fixpoint and installs. **Do not run it while
+  diagnosing or iterating.**
+- **There is no test suite.** Every test in this repository was deleted on
+  2026-12-22, to be designed again from first principles. Do not bring an old
+  test back from git history, and do not add one before the design is settled.
+  Until then CI proves only that the compiler rebuilds itself to a fixpoint.
 - ⚠ **`build full` peaks near 10.3 GB of memory.** Compiling the compiler once
   costs about 5.2 GB (measured 2026-11-24: the largest single process of `build
   candidate`), and the fixpoint step in `scripts/compiler/rebootstrap.sh`
@@ -184,12 +158,6 @@ Use this format:
   searches accordingly. The causes inside a single compile are tracked in the
   `coil-bugs` pad: the self-build frontend re-parses and re-checks the expanded
   program, and expansion re-resolves it several times.
-- **Changing expansion, resolution or checking without meaning to change meaning?**
-  Build a reference compiler from the commit before your change and run
-  `python3 scripts/tests/pipeline-differential.py <reference> <candidate> --jobs 1`.
-  It compares `dump-checked` and `dump-mono` over the compiler, `src/examples`,
-  `tests/corpus`, `tests/diag` and `tests/stdlib`; anything but `0 differ` is a
-  behaviour change to explain. It is a manual pre-merge check, not a gate.
 - ⚠ **Two ways a shell gate reports a result it never established.** Both were
   found live in shell gates since deleted, in checks that had been green
   or red for months without meaning anything:
@@ -210,9 +178,7 @@ Use this format:
 - `docs/reference/LANGUAGE_GUIDE.md` — the language reference. Tooling lives in the task
   guides beside it: `PROJECTS.md`, `TESTING.md`, `DEBUGGING.md`, `STATEFUL_JIT.md`,
   `WASM.md`. `coil guide` prints them as the compiler was built with them
-  (`src/compiler/src/library.loom` includes each with `include-str`). Every
-  ```` ```coil ```` example must pass `python3 scripts/docs/check-guide-examples.py
-  --compiler <candidate> docs/reference/<FILE>.md`; run it after editing one.
+  (`src/compiler/src/library.loom` includes each with `include-str`).
 - `src/stdlib/*.coil` — the standard library (the real API surface). It is not
   embedded in the compiler: compiler and library are one toolchain, installed
   together by `python3 scripts/dev.py install` into `<prefix>/bin/coil` +
@@ -264,14 +230,9 @@ Use this format:
   languages it is written in (`lang/`), the files written in them (`backend/`,
   `targets/`, `direct/`, `cir/`, `native/`), the runtime (`rt/`) and the adapter
   from CIR (`adapter/`). Its `[readers]` make each file in a language Coil as the
-  compiler compiles; nothing is generated. Its tests are its `tests/`, which its
-  `tools/check.py` runs (`scripts/tests/native-backend.py` runs that). See
+  compiler compiles; nothing is generated. Its tests are its own `tests/`, which its
+  `tools/check.py` runs. See
   `docs/reference/NATIVE_BACKEND.md`.
-- `tests/` — what the two test tiers run: `corpus` (the runtime programs), `diag`
-  (diagnostic goldens), `cli`, `projects`, `stdlib`, `meta`, `readers`, `cabi`,
-  `wasm`, `simd`, `jit`, `http`, `comprehensive`, plus `prop` and `fuzz` (property
-  and fuzz targets) and `bootstrap` (the portable bootstrap's runtime). The
-  scripts are `scripts/tests/`; `docs/reference/COMPILER_TESTS.md` maps them.
 
 ## Workspaces
 

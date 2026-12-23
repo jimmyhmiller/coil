@@ -245,9 +245,7 @@ than the module it meant.
 
 A macro can use what another generates: one that calls `fs/write-file` needs the
 `O_CREAT` that `coil.fs`'s own top-level macro produces. A top-level macro runs once its
-own code checks, and the program is expanded with its output. FAST's `cli/cross` step and
-COMPREHENSIVE's `freestanding` step (`build_time.coil`, run under QEMU) check these
-cases.
+own code checks, and the program is expanded with its output.
 
 New API this project added (all shipped):
 
@@ -302,8 +300,7 @@ New API this project added (all shipped):
   qualified names collide harmlessly and are untouched, which is why a `cond`-shaped
   rewrite still reads exactly as written. So a rule may bind around the author's code
   — `(let [tmp 1] (primitive/imul ~their-node tmp))` — without silently rebinding
-  their `tmp`; it is rendered `(let [tmp__1 1] (primitive/imul tmp tmp__1))`. Pinned by
-  `tests/meta/suggestion_capture_rule.coil` in FAST's `meta` step.
+  their `tmp`; it is rendered `(let [tmp__1 1] (primitive/imul tmp tmp__1))`.
 - **`(primitive/delete NODE MSG)`** — a `warn` that proposes REMOVING the node. Deletion is a
   separate op rather than a `suggest` with an empty replacement for two reasons: no
   `Code` value renders as nothing, and a deletion legitimately covers source the
@@ -378,14 +375,12 @@ New API this project added (all shipped):
   checker) and FN returns those records **`do`-wrapped**: `` `(do ~@records) ``. Every
   form in a returned module record is tagged with that module, so a transform may EMIT
   new top-level defns (a GC dialect's per-type `trace-T`, a root table, a runtime
-  import) or drop forms. Demo:
-  `tests/meta/addforms.coil` emits a whole new defn.
+  import) or drop forms.
 
   The `do` is not optional padding, and it is the easiest thing to get wrong: a
   return value that is not a `do` bundle is read as ONE module record, so handing
   back the argument unchanged — the identity transform — fails with *"a module
-  record's head must be its name symbol"*. `tests/meta/safe_dialect.coil`
-  shows the shape.
+  record's head must be its name symbol"*.
 - **Phase selection.** The two-item registrations keep their semantic behavior: they
   run after expansion and have access to the checked model. A phase is a value of
   `coil.phase.Phase`, written under `(import "coil.phase" :as phase)`. Add
@@ -417,8 +412,7 @@ New API this project added (all shipped):
   i64; 0 = a global const/function), recorded by the type-checker per reference.
   Two references with the same positive id name the SAME local, so a checker
   distinguishes a **shadowed** local from its outer namesake — which name-matching
-  cannot. This is what a borrow/move checker keys its dataflow on. Demo:
-  `tests/meta/borrowlike.coil` (a use-after-free checker).
+  cannot. This is what a borrow/move checker keys its dataflow on.
 - **Generic reflection.** `code-field-type`/`code-field-kind` accept a type
   **instantiation** `(Gen A B)`, not only a bare name, and substitute the type
   parameters — `code-field-type (Pair i64 (ptr u8)) 1` → `(ptr u8)`. So a derive/
@@ -439,7 +433,7 @@ New API this project added (all shipped):
   `inc`→`iadd`, where `inc` is undefined until the rewrite). The authoritative
   strict check happens once, after the fixpoint. So one primitive covers
   both type-aware rewrites and syntactic desugarings: rewriting a marker by the
-  wrapped call's real return type, or `inc`→`iadd` (`tests/meta/safe_dialect.coil`).
+  wrapped call's real return type, or `inc`→`iadd`.
 - **`(meta/register-transform-once FN)`** — the single-pass semantic variant. It receives the
   same checked program and its output still receives the authoritative strict
   resolve/typecheck, but Coil does not execute it a second time to prove a
@@ -465,8 +459,7 @@ New API this project added (all shipped):
   the checker did not resolve does not, so a binding such as `(open bool)` in a field or
   parameter list answers `(DeclUnresolved)` rather than naming whatever `open` is. A type
   reference such as `wb/Box` resolves to its module too, even when `Box` is defined in
-  several. `tests/meta/run_code_main_decls.coil` lists the answers for a module's method
-  calls.
+  several.
 - **`(primitive/model-status)` → a `primitive/ModelStatus`**: `(ModelComplete)`,
   `(ModelPartial)` or `(NoModel)` — whether the model the transform is reading is of
   a program that fully checks, one that partly checks, or no model at all. A
@@ -495,7 +488,7 @@ New API this project added (all shipped):
   substitution counts as dropped. `(DropsUnknown WHY)` when the compilation
   elaborated no such function (one that did not check). A checker that gives some
   types a rule of their own -- never dropped implicitly, say -- reads it instead of
-  redoing the ownership analysis. `tests/meta/drops.coil` prints a program's.
+  redoing the ownership analysis.
 - **`(primitive/check-form FORM)` → a `primitive/FormCheck`**: in a macro, whether FORM
   is an expression where the macro was called, and of what type. This is the checker
   asked while the function around the call is being checked, so FORM sees the caller's
@@ -526,8 +519,7 @@ New API this project added (all shipped):
 - **`(primitive/type-of NODE)` → the expression's inferred type**, a
   `primitive/TypeAnswer`: `(TypeIs TYPE)` with TYPE as `Code` (e.g. `i64`,
   `(ptr i64)`), or `(TypeUnknown)`. This is the type the real type-checker inferred, not
-  syntax — a call `(getf)` reports `f64` because `getf` returns `f64`. Demo:
-  `tests/meta/nofloat.coil` bans floating-point-typed expressions.
+  syntax — a call `(getf)` reports `f64` because `getf` returns `f64`.
 - **`(primitive/code-file NODE)` → the source file name** of a node, and **`(primitive/code-from-user? NODE)`
   → bool** (true for a real file, false for a bundled `<…>` source). So a linter can
   *scope itself*, warning only where `(primitive/code-from-user? f)`, which
@@ -575,8 +567,6 @@ New API this project added (all shipped):
   list EXPOSE ([STATEFUL_JIT.md](STATEFUL_JIT.md)). These are functions a metaprogram
   calls. The compiler does nothing with them by itself, and what to hand over is
   always the caller's choice.
-  `tests/jit/host_environment*.coil` embed an environment and hand it
-  to a session.
 - **`(meta/register-checker FN)` / `(meta/register-transform FN)` /
   `(lint/register-lint FN)`** — register a whole-program metaprogram. Each is a macro
   over the declaration `(register-metaprogram :checker FN option…)` (or `:transform`,
@@ -586,7 +576,7 @@ New API this project added (all shipped):
 - **A dialect is a single import.** A module that contains checker and transform
   registrations *is* a dialect — importing it applies the whole stack (import order =
   pass order; transformers run before checkers). No new syntax; the module is the
-  manifest. See `tests/meta/safe_dialect.coil`.
+  manifest.
 
 ## The engine: everything compiles
 
@@ -595,7 +585,7 @@ program (`metalower.coil`: `Code` -> opaque handle, code ops -> boundary calls),
 compiles it with the ordinary pipeline (cached content-addressed under
 `~/.cache/coil/metaprog`), and runs each entry as **native code**. Everything the
 language can do, a metaprogram can do — generics, HashMap, `malloc`, libc FFI at
-expansion time (`tests/meta/samecode_test.coil` runs the same code both ways).
+expansion time.
 
 This covers **every** compile-time call site with one semantics: macros, `comptime`,
 checkers and transforms. So a helper behaves the same whichever reaches it.

@@ -295,7 +295,7 @@ returns false.
 you allow, instead of a fixed number of cases:
 
 ```sh
-coil fuzz tests/fuzz/json_fuzz.coil --time 300 --jobs 4 --sanitize=address
+coil fuzz tests/json_fuzz.coil --time 300 --jobs 4 --sanitize=address
 ```
 
 The program is built with coverage instrumentation. Workers mutate a shared
@@ -333,5 +333,4 @@ Everything a campaign writes lives under `.coil/fuzz/<property>/`:
 
 A finding (false, a crash, a sanitizer report or a hang) is shrunk and saved to
 `.coil/pbt/` like any counterexample, so a plain `coil test` replays it from
-then on. Fuzzing needs the LLVM toolchain named by `llvm-config --bindir`. The
-standard library's own targets are in `tests/fuzz/`.
+then on. Fuzzing needs the LLVM toolchain named by `llvm-config --bindir`.

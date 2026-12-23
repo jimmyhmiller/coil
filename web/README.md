@@ -12,8 +12,6 @@ diagnostics and a runnable wasm module come out; nothing reaches a server.
 ```
 python3 web/build.py --wasm coilc.wasm   # stage web/dist/ (also writes .br/.gz)
 python3 web/serve.py          # http://127.0.0.1:8000/
-node web/selftest.mjs         # gate: the host logic, under Node
-node web/browsertest.mjs      # gate: the real thing, in headless Chrome
 ```
 
 ## What it costs

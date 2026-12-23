@@ -24,5 +24,5 @@ from `git archive COMMIT PATH` and record the commit here.
 
 `lib/coil` is laid out as an installation's `<prefix>/lib/coil` is: a
 compiler built here (`build/PROFILE/rewrite`) reads it as its library
-(project.logic: library_candidates), and tests/install-toolchain.sh installs
+(project.logic: library_candidates), and `dev.py install` installs
 it beside the compiler.

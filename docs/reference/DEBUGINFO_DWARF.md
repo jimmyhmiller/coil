@@ -98,7 +98,3 @@ linker resolves them; there is no separate gathering step.
 - No lexical blocks in the LLVM backend: every local is visible in its whole
   function.
 
-Gated in FAST's `cli/debuginfo` step (`scripts/tests/fast/cli.sh`): a line
-breakpoint from the `.dSYM` alone, and on each macOS backend (native in a debug
-build, LLVM with `-g`) parameters, locals, a sum and a struct at a line
-breakpoint; `-g0` gathers nothing.

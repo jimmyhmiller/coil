@@ -25,4 +25,4 @@ Design just enough language vocabulary to express those answers. Build the sourc
 | Self-hosting | The replacement builds its readers and its own source, then that compiler repeats the build and passes the same behavioral checks. |
 | Size and performance | Pin revisions and workloads. Count authored compiler, DSL machinery and backend source. Record cold and warm compilation time, peak memory and generated-program performance at comparable optimization settings. |
 
-Use the [reference test guide](../coil/docs/reference/COMPILER_TESTS.md) to locate existing suites. Record the individual outcomes and workloads behind a result. A small native example demonstrates only the behavior it exercises.
+Record the individual outcomes and workloads behind a result. A small native example demonstrates only the behavior it exercises.

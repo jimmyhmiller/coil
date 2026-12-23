@@ -38,7 +38,7 @@ stops the build. A cross link needs the platform's linker, SDK and
 libraries. Use `--emit obj` for a separate link, for example
 
 ```sh
-coil build tests/wasm/abi.coil --target wasm32 --backend auto --emit obj --print-backend -o abi.o
+coil build program.coil --target wasm32 --backend auto --emit obj --print-backend -o program.o
 ```
 
 Without a backend setting, debug builds follow this table. On a native
@@ -227,31 +227,9 @@ also has to be valid for the requested machine.
 ## Gates
 
 Behavioral: runtime equality with the LLVM backend, not equality of code.
-
-- `python3 scripts/oracle.py corpus native|native-debug|native-quick|native-quick-debug`
-  builds the runtime corpus at `-O3`, `-O3` with DWARF, `-O0`, and `-O0` with DWARF,
-  and compares each program's output and exit status with the references the LLVM
-  build blessed. FAST runs `corpus/native`; the LLVM-free bootstraps gate on
-  `native-quick`.
-- `scripts/tests/c-abi.py` links native and LLVM objects together and against C;
-  `scripts/compiler/oracle/x64/gate-cabi.sh` checks the System V eightbyte rules
-  against **gcc**, `gate-elf.sh` the ELF objects the native backend writes.
-  COMPREHENSIVE's x64 step (`scripts/tests/x64-host.py`) runs all three on the
-  x86-64 Linux host.
-- `python3 scripts/dev.py build full` reaches its stage2 == stage3 fixpoint
-  through the native backend, on macOS arm64 and on x86-64 Linux.
-- FAST's `cli/debuginfo` step sets a breakpoint by line in a debug build and reads
-  parameters and locals; `cli/objects` runs the tail-call, wide-arithmetic and
-  frame tests at `-O1` and `-O3`; `scripts/tests/native-backend-unit-settings.py`,
-  `native-backend-threads.py` and `stogir-x86-sweep.py` cover settings, threads and a
-  sweep against LLVM.
-- `scripts/tests/native-backend.py COIL` (COMPREHENSIVE, and on the x86-64 host in
-  `x64/host`): the backend's own `tools/check.py`, from its checkout: every rewrite rule and fact against
-  the nodes' meanings, the toy calculator, an object linked in memory and by the
-  system linker, calls with several results and every way of passing an
-  argument, CIR's interpreter (made from `cir.ops`), and 2000 random programs
-  each through the compile from CIR (against that interpreter) and through the
-  whole graph pipeline (every transformation must fire).
+`python3 scripts/dev.py build full` reaches its stage2 == stage3 fixpoint
+through the native backend, on macOS arm64 and on x86-64 Linux. The backend's
+own repository has its own tests (`tools/check.py`).
 
 ## An LLVM-backend bug the x86-64 work surfaced
 `codegen.coil` classified a by-value aggregate purely from its type, so a
@@ -260,5 +238,3 @@ an aggregate in registers only if enough are still free at its position, and
 otherwise the whole thing goes in memory; it never half-spills. `c-signature`
 now tracks integer and SSE register consumption across the parameter list and
 demotes an aggregate to `byval` when either file would overflow, as clang does.
-`gate-cabi.sh` covers both sides of that boundary (`c_p2_fits`/`c_f2_fits` stay
-in the last free registers, `c_p2_over`/`c_mix_over` must demote).

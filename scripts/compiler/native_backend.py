@@ -6,9 +6,8 @@ own, coil-stogir-declarative. The workspace's Coil.toml and the compiler's
 (src/compiler/Coil.toml) both name it under [dependencies] as `native-backend`,
 the same way: a git repository at a pinned commit, or a directory to develop
 the two together. Coil fetches a git dependency itself when it compiles; this
-is for what else needs the sources: the toolchain's library (dev.py install,
-compiler-tests/install-toolchain.sh), stage 0's, the toolchain stamp and the
-backend's own tests. A pinned commit is checked out once, under
+is for what else needs the sources: the toolchain's library (dev.py install),
+stage 0's and the toolchain stamp. A pinned commit is checked out once, under
 build/native-backend/<sha>.
 
     native_backend.py                      # print the backend's directory, checking it out if need be

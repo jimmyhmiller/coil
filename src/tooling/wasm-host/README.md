@@ -3,8 +3,7 @@
 From the repository root, with Node 24 or newer on PATH, run
 
 ```sh
-coil run tests/bootstrap/errno.coil --backend wasm
-coil test tests/stdlib/string_test.coil --target wasm64 --jobs 3
+coil run src/examples/sums.coil --backend wasm
 coil build src/benchmarks/json_tape.coil --target wasm32 -O2 -o parser.wasm
 printf '[1,2,3]\n' > input.json
 node src/tooling/wasm-host/run-standalone.mjs --file input.json parser.wasm input.json 3
@@ -48,11 +47,7 @@ missing imports and exits with status 2 before invoking the entry point.
   `env.__indirect_function_table`. It must avoid overlapping data, stack
   and table ranges. For arbitrary C libraries link the objects together
   with `coil build --link-flag LIB.o` so the linker lays out those ranges.
-  [The C fixture](../../../tests/wasm/host.c) exercises both directions.
 
-Run `python3 scripts/tests/fast/wasm.py --compiler build/bin/coil` for
-the integration suite. The older `run-coil-wasm.mjs`, `run-sidemodule.mjs`
+The older `run-coil-wasm.mjs`, `run-sidemodule.mjs`
 and `b1-*` files are experiments for a previous compiler. The current
-compiler executes compile-time code on the host. The Stogir emitter
-itself runs in both Wasm widths in
-[the nested compilation test](../../../scripts/tests/wasm-emitter.py).
+compiler executes compile-time code on the host.

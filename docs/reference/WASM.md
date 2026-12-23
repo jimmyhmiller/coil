@@ -150,13 +150,12 @@ with memory64 and table64 enabled for wasm64. From a checkout run
 ```sh
 printf '[1,2,3]\n' > input.json
 coil run src/benchmarks/json_tape.coil --target wasm32 --wasm-file input.json -- input.json 3
-coil test tests/stdlib/string_test.coil --target wasm64 --jobs 3
 ```
 
 The parser prints `12` for three passes over four tokens. The guest gets
 standard I/O, its own initially empty environment and explicit access to
 each exact path allowed with `--wasm-file`. The guest can modify or remove
-such paths. Tests run in fresh worker instances. An unknown import is
+such paths. `coil test` runs each test in a fresh worker instance. An unknown import is
 reported by module and name. For custom imports, instantiate the binary
 with your own host as in the page example.
 
@@ -170,15 +169,12 @@ uses that link path for LLVM-generated Wasm. Install LLD and put it on
 supports the chosen memory and table width. Mismatched signatures fail the
 link. Undefined functions become host imports.
 
-To link the C interoperability test in a checkout, use
+To link a C object that calls `check_abi`, a function the program exports, use
 
 ```sh
-clang --target=wasm32-unknown-unknown -ffreestanding -O2 -c tests/wasm/abi.c -o caller.o
-coil build tests/wasm/abi.coil --backend wasm --link-flag caller.o \
-  --link-flag=--export=check_abi -o abi.wasm
-wasm-tools validate abi.wasm
-node -e 'const m = new WebAssembly.Module(require("fs").readFileSync("abi.wasm"))
-         process.exit(new WebAssembly.Instance(m).exports.check_abi())'
+clang --target=wasm32-unknown-unknown -ffreestanding -O2 -c caller.c -o caller.o
+coil build program.coil --backend wasm --link-flag caller.o \
+  --link-flag=--export=check_abi -o program.wasm
 ```
 
 Use `coil build FILE --target wasm64 --emit obj -o file.o` to link by hand.
@@ -268,5 +264,4 @@ also fold expressions, eliminate dead computations and keep single-use
 expressions on the operand stack. The emitter uses structured branches for
 reducible control flow and a dispatcher for multi-entry loops. A request
 for raw LLVM IR, an incompatible inline machine operation or an unsupported
-feature is diagnosed. See [Compiler tests](COMPILER_TESTS.md) for the
-end-to-end checks and performance comparison.
+feature is diagnosed.

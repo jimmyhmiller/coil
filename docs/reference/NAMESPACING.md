@@ -153,8 +153,6 @@ goes through the same `use-refers` predicate as every other import, consulted by
 
 Four mirrors of one rule is what would make this a hack: an `:exclude [<]` that hid the
 name from the resolver but left the operator callable would be worse than no feature.
-For exactly that reason the diagnostic golden `tests/diag/compile/names.coil` excludes
-the `<` trait method from `coil.core` and requires its use to be rejected.
 
 Trait methods need one extra distinction. A method whose declaring trait is unique is
 callable today with **no import at all**, so the mere absence of an import cannot suppress
@@ -231,15 +229,3 @@ Coil's two separate passes are the coarse-grained version. If meta-generated cod
 ever needed to contain *more* metas, the two passes would become a fixpoint loop
 (as in Racket).
 
-## How this is gated
-
-- **FAST's `projects` step** (`scripts/tests/fast/projects.sh`): a module placed deep
-  in the tree is imported by its namespace, a path-style import is rejected, and a
-  workspace's members import each other with no dependency declaration.
-- **FAST's `diag/compile` step**: `tests/diag/compile/names.coil` pins the located
-  name-resolution errors (undefined and unbound names, a name not imported, an
-  `:exclude`d trait method, ambiguous `:use`, a private re-export) in one run.
-- **COMPREHENSIVE's `installed/allns` step**: every advertised `coil.*` namespace
-  resolves from an install, outside the checkout.
-- `scripts/tests/pipeline-differential.py` (manual): a change to resolution that is
-  meant to preserve meaning must leave `dump-checked` and `dump-mono` byte-identical.

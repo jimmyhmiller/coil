@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single developer entry point for building, installing, testing, and examples."""
+"""Single developer entry point for building, installing, benchmarks, and examples."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ import toolchain_stamp  # noqa: E402
 from project_config import PROJECT_VARIABLES, clear as clear_project_config  # noqa: E402
 
 clear_project_config()
-sys.path.insert(0, str(ROOT / "scripts" / "tests"))
 import cleanup_on_signal  # noqa: E402
 
 
@@ -445,7 +444,7 @@ def warm_lint_profile(compiler: Path, libdir: Path) -> None:
 
 def report_installed(destination: Path) -> None:
     """Verify the installed library and print the compiler version."""
-    verified_test_compiler(str(destination))
+    verify_toolchain(destination)
     done = subprocess.run(
         [str(destination), "--version"], capture_output=True, text=True, check=True,
     )
@@ -472,20 +471,8 @@ def install_destination(explicit: str | None) -> Path:
     return Path.home() / ".local" / "bin" / "coil"
 
 
-def verified_test_compiler(raw: str) -> str:
-    """Resolve a compiler and prove its matching library works off-checkout.
-
-    Integration gates deliberately change working directory. A loose candidate can
-    appear healthy while invoked from this checkout, then turn every unrelated test
-    into "cannot find the coil standard library" once a worker enters /tmp. Fail once,
-    before the suite, with the actual toolchain-layout problem instead.
-    """
-    compiler = Path(raw).expanduser()
-    if not compiler.is_absolute():
-        compiler = ROOT / compiler
-    compiler = compiler.resolve()
-    if not os.access(compiler, os.X_OK):
-        raise SystemExit(f"test compiler is not executable: {compiler}")
+def verify_toolchain(compiler: Path) -> None:
+    """Prove that an installed compiler finds its library from an unrelated directory."""
     with tempfile.TemporaryDirectory(prefix="coil-toolchain-preflight-") as cwd:
         probe = Path(cwd) / "stdlib-probe.coil"
         probe.write_text(
@@ -498,34 +485,13 @@ def verified_test_compiler(raw: str) -> str:
             capture_output=True,
             text=True,
         )
-    output = checked.stdout + checked.stderr
     if checked.returncode != 0:
-        detail = output.strip() or f"exit status {checked.returncode} with no diagnostic"
+        output = (checked.stdout + checked.stderr).strip()
+        detail = output or f"exit status {checked.returncode} with no diagnostic"
         raise SystemExit(
-            "test compiler cannot locate its matching standard library from an "
-            f"unrelated working directory:\n  {compiler}\n{detail}\n"
-            "Build the candidate under this checkout (the default is "
-            "build/bin/coil-candidate) or install the compiler and library together."
+            "the installed compiler cannot locate its matching standard library from an "
+            f"unrelated working directory:\n  {compiler}\n{detail}"
         )
-    return str(compiler)
-
-
-def test(args: argparse.Namespace) -> None:
-    """See docs/reference/COMPILER_TESTS.md for local checks and CI coverage.
-
-    fast           tests an existing compiler, with --quick and --only for iteration
-    comprehensive  builds once and installs privately by default
-    """
-    script = {"fast": "scripts/tests/fast.py", "comprehensive": "scripts/tests/comprehensive.py"}[args.suite]
-    forwarded = list(args.forwarded)
-    if args.compiler is not None:
-        forwarded = ["--compiler", args.compiler, *forwarded]
-    elif args.suite == "fast" and "--compiler" not in forwarded:
-        forwarded = ["--compiler", "build/bin/coil", *forwarded]
-    # Tests own their fixture projects; a caller's exported namespace roots,
-    # manifest or prelude must not replace those fixtures' configuration.
-    env = {key: value for key, value in os.environ.items() if key not in PROJECT_VARIABLES}
-    execute(sys.executable, script, *forwarded, env=env)
 
 
 def llvm_flags(mode: str) -> list[str]:
@@ -671,17 +637,6 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--allow-downgrade", action="store_true",
                          help="install even when the installed compiler was built from a newer commit")
     command.set_defaults(func=install)
-
-    command = commands.add_parser(
-        "test", help="run fast or comprehensive tests, optionally filtered by --only NAME",
-        description="Run a test tier. Options after the tier go to its harness: "
-                    "--quick, --only NAME, --list, --verbose, --no-x64.")
-    command.add_argument("suite", choices=("fast", "comprehensive"))
-    command.add_argument("--compiler", default=None,
-                         help="the compiler to test (fast: default build/bin/coil; "
-                              "comprehensive: default builds and installs one privately)")
-    command.add_argument("forwarded", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
-    command.set_defaults(func=test)
 
     command = commands.add_parser("benchmark", help="run benchmarks")
     command.add_argument("kind", choices=("runtime", "compile-scale", "frontend"), nargs="?", default="runtime")

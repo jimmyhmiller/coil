@@ -703,7 +703,6 @@ build the text itself from `meta/declaration`, `meta/definition-source`,
 `meta/module-header`, `meta/module-impls` and `meta/source`, and `meta/source`
 renders any form as text, so what it learns can be written to a file with `coil.fs`
 and read in a later build, or handed on in any form it likes.
-`tests/jit/host_environment.coil` is a complete host, and
 `src/examples/jit_expose/` is a small demo you can run
 (`COIL_NAMESPACE_ROOTS=src/examples coil run src/examples/jit_expose/demo.coil`): a
 metaprogram hands an application to a session, which type checks new code against
@@ -789,8 +788,6 @@ What to know:
   on `PATH`.
 - `--emit-state` applies to a native executable. It is refused with `--lib`,
   `--shared`, a wasm target, and a program read by a reader provider.
-
-`tests/jit/adopted_state.coil` is a complete program that adopts its own state.
 
 ## Discovering a program's sources
 

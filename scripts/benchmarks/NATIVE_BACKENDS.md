@@ -38,11 +38,7 @@ best run. Increase iterations if runtime is too close to process-startup cost.
 
 The header records compiler version, executable/source SHA-256, host, flags and
 inputs. This small mixed kernel is an initial comparison, not a representative
-language workload suite. Run the native backend's full corpus manually:
-
-```sh
-python3 scripts/oracle.py corpus native --all --compiler build/bin/coil-candidate
-```
+language workload suite.
 
 ## Optimization-sensitive stencil
 

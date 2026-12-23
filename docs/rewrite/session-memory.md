@@ -151,9 +151,6 @@ program laid a struct out anew. They go with it now (`loose_dropped`).
 
 ## How it is checked
 
-- **`compiler-tests/ownership`** has no compiler over it. `cells` is of counts,
-  `rings` of trials: each step makes a ring in some way, and says what is given
-  back and what is not.
 - **`LOOM_ARC_VERIFY=1`** compares every count with what refers to each cell and
   block each time nothing is in the compiler. `LOOM_ARC_VERIFY=N` does it each
   Nth time, for a program with a state's image. It looks for missed rings by a

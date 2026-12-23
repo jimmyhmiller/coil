@@ -32,9 +32,7 @@ atom/string/number are kept **verbatim**. Blank lines inside forms are preserved
 To check that over the tree: `coil fmt --check` on every `.coil` file must be clean
 after a `coil fmt` pass (idempotence), and `coil dev dump read` of a file must match
 `coil dev dump read` of its formatted form once spans are stripped (token-equivalence —
-the compiler's own reader, not `fmt`, is the judge). The `cli/fmt` step of
-`dev.py test fast` (`scripts/tests/fast/cli.sh fmt`) gates the `fmt` CLI contract
-itself: stdin, `--write`, `--width`, multi-file `--check`, and two layout goldens.
+the compiler's own reader, not `fmt`, is the judge).
 
 ## Reflow policy (hybrid)
 
@@ -164,13 +162,6 @@ doesn't silently reset the statistics keyed on it: `derived` and `plausible` for
 repairs (historical logs may contain `typed-boundary` and `no-typecheck`);
 `surplus-ambiguous`, `mismatch`, `move-required`, `inside-line`, `no-place`,
 `over-fire`, `underflow`, `indent-disagree`, `unterminated-string` for refusals.
-
-## Testing
-
-`coil balance` has few automated tests. The scripts that exercised it
-(`scripts/tests/balance_fuzz.py` and `balance_cases.py`) were run by no gate, and were deleted with the test-suite
-restructure on 2026-10-12; `git log --diff-filter=D -- scripts/tests/balance_fuzz.py`
-finds them. Restore and run them when changing these tools.
 
 ## Known limitations (v1)
 

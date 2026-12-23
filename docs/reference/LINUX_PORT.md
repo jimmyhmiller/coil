@@ -50,19 +50,7 @@ except where noted):
 
 ## Verification on Linux
 
-`dev.py build full` proves the fixpoint and runs no tests. The tests that run on
-Linux:
-
-- COMPREHENSIVE's `x64/host` step (`scripts/tests/x64-host.py`, run from a Mac over
-  ssh) bootstraps on the Linux host, runs the runtime corpus on the LLVM backend
-  (`python3 scripts/oracle.py corpus llvm`), then self-hosts through the native
-  backend, runs its gates (see `NATIVE_BACKEND.md`), and bootstraps the
-  LLVM-free Linux compiler.
-- CI's `linux` job builds with `dev.py build full` and runs the SIMD slice of
-  COMPREHENSIVE.
-- `python3 scripts/dev.py test fast --compiler build/bin/coil` runs on Linux too;
-  its Mach-O-only checks (`-g` with dsymutil and lldb, Mach-O cross-links) are
-  macOS-host checks.
+`dev.py build full` proves the fixpoint, and CI's `linux` job runs it.
 
 ## Known gaps (by design or deferred)
 
@@ -76,6 +64,3 @@ Linux:
 - Forced LLVM tail calls require scalar-only signatures. Recursive calls carrying
   aggregate values, pointers, or references remain ordinary calls to preserve
   borrowed stack temporaries; their stack use depends on LLVM optimization.
-
-- The link-diagnostic goldens (`tests/diag/link`) record macOS linker wording and
-  the arm64-register diagnostic, so `oracle.py diag gate link` is a macOS check.

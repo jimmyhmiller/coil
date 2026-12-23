@@ -196,27 +196,3 @@ The stable surface intentionally leaves these staged rather than underspecified:
 These are extensions of the organization above, not reasons for applications to own
 C adapters for environment, cwd, time, readiness, or ordinary child lifecycle.
 
-## Verification and handoff
-
-The behaviour is tested by `tests/stdlib/system_test.coil` (FAST's `stdlib/system`
-step): owned environment lookup and mutation, cwd change and restore, monotonic
-time, readable pipes and selectors (`hosted-env-cwd-time-pipes-and-selectors`),
-`run` with bounded capture, deadlines and cancellation (including after the child
-closes its output), each stdio policy, a child's descriptors and signal mask,
-`wait-until`, close-on-exec files, cancellation wakeups, signal subscriptions and
-TCP and Unix sockets, and subscribed signals. The private re-export rejection is a golden in
-`tests/diag/compile/names.coil`. Earlier focused files for exact argv bytes,
-hosted line I/O, the facade's qualified re-exports and the Result-flow lint were
-run by no gate and were deleted in the test restructure of 2026-10-12.
-
-For iteration, build one candidate compiler and run FAST (`--quick` while iterating):
-
-```text
-python3 scripts/dev.py build candidate
-python3 scripts/dev.py test fast --compiler build/bin/coil-candidate --only stdlib/system
-python3 scripts/dev.py test fast --compiler build/bin/coil-candidate
-```
-
-FAST runs the suite on the machine it runs on. CI's Linux job builds the compiler but
-does not run this suite, so the Linux-only paths (pidfd, `pipe2`, `closefrom`) are
-exercised only where FAST runs on Linux.

@@ -538,7 +538,7 @@ with, `coil.langkit`: PEG grammars, a parser, source locations, and a
 formatter made from a grammar. A grammar is a `.syntax`
 file, which `coil.langkit.syntax/ReadSyntax` reads as a module defining
 `(grammar alc)`, the parser; a reader parses with it and walks the tree it
-gives. This is the whole of `tests/readers/langkit_project`, a language of
+gives. This is a whole project, a language of
 `NAME = NUMBER;` lines:
 
 ```toml

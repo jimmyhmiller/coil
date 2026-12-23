@@ -6,8 +6,7 @@ allocators, and a macro system that is ordinary Coil run at compile time. The
 compiler is written in Coil.
 
 Each section opens with a program you can run with `coil run FILE.coil`, followed
-by the output it prints. `scripts/docs/check-guide-examples.py` compiles and runs
-every complete program here; run it after you change an example.
+by the output it prints.
 
 ⚠ marks a trap. [Gotchas](#gotchas) collects them all.
 
