@@ -581,6 +581,9 @@ def one_round(args: argparse.Namespace, seed: int, cc: str, c_level: str, fixed:
         cases = [([t], t) for t in [*VECTORS, *(f"S{n}" for n in every)]] + cases
     elif extra:
         cases = [([f"S{n}"], f"S{n}") for n in every[fixed:]] + cases
+    if wide and extra:
+        # A struct on the stack, where the arguments of a call made last would go.
+        cases = [(["u64"] * 8 + [f"S{fixed + k}"] * n, "u64") for k in range(3) for n in (1, 3)] + cases
     c, coil, want, said = program(rng, cases, wide, guarded, args.cross)
     with tempfile.TemporaryDirectory(prefix="coil-abi-shapes-") as tmp:
         work = Path(args.keep or tmp).resolve()
