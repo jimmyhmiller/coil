@@ -621,6 +621,32 @@ case "$(cat "$UNITS"/*/unit.key)" in
   *'align functions 32 loops 32'*) ok "its unit is aligned the same way" ;;
   *) bad "its unit is aligned the same way" "$(cat "$UNITS"/*/unit.key)" ;;
 esac
+# A unit says how its frames are built as the program it is linked into does.
+tables() { # tables WITH|WITHOUT: the folders of the -O0 units built so, their code not aligned
+  local key
+  for key in "$UNITS"/*/unit.key; do
+    grep -q '^-O0' "$key" && ! grep -q '^align' "$key" || continue
+    if grep -q '^no unwind tables' "$key"; then [ "$1" = without ]; else [ "$1" = with ]; fi && dirname "$key"
+  done
+}
+WITH=$(tables with)
+[ -d "$WITH" ] && [ -z "$(tables without)" ] && ok "one unit, with unwind tables" || bad "one unit, with unwind tables" "$(cat "$UNITS"/*/unit.key)"
+run "$P/app" "$COIL" build --no-unwind-tables
+expect 0 "Built" "the app without unwind tables"
+WITHOUT=$(tables without)
+[ -d "$WITHOUT" ] && [ "$(tables with)" = "$WITH" ] && ok "its unit is built again without them, and the other kept" \
+  || bad "its unit is built again without them, and the other kept" "$(cat "$UNITS"/*/unit.key)"
+answers 4223 "the app with them again"
+if [ "$(uname -s)" = Linux ]; then
+  # Read whole before it is searched: a grep that stops early would end readelf.
+  with=$(readelf -SW "$WITH/unit.o"); without=$(readelf -SW "$WITHOUT/unit.o")
+  case "$with" in *" .eh_frame "*) ok "a unit has its .eh_frame" ;; *) bad "a unit has its .eh_frame" "$with" ;; esac
+  case "$without" in
+    *" .eh_frame "*) bad "a unit built without unwind tables has no .eh_frame" "$without" ;;
+    *" .text"*) ok "a unit built without unwind tables has no .eh_frame" ;;
+    *) bad "a unit built without unwind tables has code" "$without" ;;
+  esac
+fi
 # What compile-time code opens itself is known only when it is declared.
 printf 'abc' > "$P/made/src/data.txt"
 cat > "$P/made/src/made.coil" <<EOF
