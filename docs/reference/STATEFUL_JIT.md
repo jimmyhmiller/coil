@@ -194,6 +194,13 @@ An exit handler that loaded code registers with `atexit` or `__cxa_atexit` runs
 when the session releases that code (a reclaim, `jit-reset!` or
 `jit-session-free!`), on either backend, as `dlclose` runs a library's.
 
+Compile-time code can go on after `jit-reset!` or `jit-session-free!`: a thread that a
+macro or a reader started, or a function it registered to run at exit. If such code
+has the address of anything the session published, a static the two share for one, then
+the session's code and data stay in the process for good, since nothing says when that
+code is done with them. They are not the session's any more. Otherwise all of it is
+released.
+
 A submission sees everything accepted before it. Never resubmit accepted
 source, because definitions are not overwritten (see below). A `(module NAME)`
 form selects the namespace for later submissions; it starts as `jit.session`.
