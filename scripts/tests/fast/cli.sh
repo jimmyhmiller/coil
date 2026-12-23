@@ -1658,6 +1658,8 @@ EOF
       python3 "$ROOT/scripts/tests/stogir-runtime-bulk.py" "$COIL"
     expect_rc 0 "a cached unit is keyed on the native backend's settings" \
       python3 "$ROOT/scripts/tests/native-backend-unit-settings.py" "$COIL"
+    expect_rc 0 "debugging information leaves optimized code as it is" \
+      python3 "$ROOT/scripts/tests/native-backend-debug-code.py" "$COIL"
     expect_rc 0 "loops calling memcmp reload only what a store can change (Stogir O3)" \
       "$COIL" run "$ROOT/tests/backend/stogir-readonly-library-calls.coil" --backend native -O3 --no-debug --debug-checks
     expect_rc 0 "a returned aggregate piece used on one path only is computed on every path (Stogir O3)" \
@@ -2595,6 +2597,58 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# The bytes of an object's code.
+code_of() {
+  if [ "$HOST_OS" = Darwin ]; then otool -t "$1" | tail -n +3; else objdump -s "$1" | awk '/^Contents of section /{code = $4 ~ /^\.text[.:]/} code'; fi
+}
+
+# From -O2, debugging information describes the code there is without it: calls put in
+# place are frames, with the variables each has.
+debuginfo_optimized() {
+  printf '%s\n' '(module dbgi)' \
+    '(defn stop :inline (Never) [(v i64)] (-> i64) (println "{}" v) v)' \
+    '(defn square [(n i64)] (-> i64)' \
+    '  (let [r (* n n)]' \
+    '    (+ r (stop r))))' \
+    '(defn both [(a i64) (b i64)] (-> i64)' \
+    '  (let [p (square a)' \
+    '        q (square b)]' \
+    '    (- (stop (+ p q)) q)))' \
+    '(defn walk :inline (Never) [(k i64) (w i64)] (-> i64)' \
+    '  (let [(mut total) 0]' \
+    '    (for [i (range 0 k)] (set! total (+ total (both i w))))' \
+    '    (+ total w)))' \
+    '(defn main [] (-> i64) (println "{}" (walk 3 7)) 0)' > "$T/dbgi.coil"
+  local level code
+  for level in -O2 -O3; do
+    "$COIL" emit-obj "$T/dbgi.coil" --backend native "$level" -g -o "$T/dbgi-g.o" >/dev/null 2>&1
+    "$COIL" emit-obj "$T/dbgi.coil" --backend native "$level" --no-debug -o "$T/dbgi-n.o" >/dev/null 2>&1
+    code=$(code_of "$T/dbgi-g.o")
+    if [ -n "$code" ] && [ "$code" = "$(code_of "$T/dbgi-n.o")" ]; then ok "$level makes the same code with debugging information"
+    else bad "$level makes the same code with debugging information" "$(ls -l "$T"/dbgi-?.o 2>&1)"; fi
+  done
+  "$COIL" build "$T/dbgi.coil" --backend native -O2 -g -o "$T/dbgi" >/dev/null 2>&1
+  local out debugger=$1
+  if [ "$debugger" = gdb ]; then
+    out=$(timeout -k 5 60 gdb -q -batch -ex "break dbgi.stop" -ex run -ex continue -ex bt -ex up -ex "p r" -ex "p n" \
+          -ex up -ex "p a" -ex "p b" -ex up -ex "p k" -ex "p w" -ex kill "$T/dbgi" 2>&1)
+    case "$out" in
+      *"dbgi.square (n=7)"*"dbgi.coil:5"*"dbgi.both (a=0, b=7)"*"dbgi.coil:8"*"dbgi.walk (k=3, w=7)"*"dbgi.coil:12"*"main ()"*'$1 = 49'*'$2 = 7'*'$3 = 0'*'$4 = 7'*'$5 = 3'*'$6 = 7'*)
+        ok "gdb shows calls put in place at -O2, and their variables" ;;
+      *) bad "gdb shows calls put in place at -O2, and their variables" "$(tail -20 <<<"$out")" ;;
+    esac
+  else
+    out=$(timeout -k 5 60 "$debugger" -b "$T/dbgi" -o "b dbgi.stop" -o run -o continue -o bt -o up -o "frame variable r n" \
+          -o up -o "frame variable a b" -o up -o "frame variable k w" -o kill 2>&1)
+    case "$out" in
+      *"square"*"dbgi.coil:5"*"both"*"dbgi.coil:8"*"walk"*"dbgi.coil:12"*"main"*"r = 49"*"n = 7"*"a = 0"*"b = 7"*"k = 3"*"w = 7"*)
+        ok "lldb shows calls put in place at -O2, and their variables" ;;
+      *) bad "lldb shows calls put in place at -O2, and their variables" "$(tail -30 <<<"$out")" ;;
+    esac
+    pkill -f "$T/dbgi" 2>/dev/null
+  fi
+}
+
 section_debuginfo() {
   # On Linux, with gdb: a mutable local the native backend keeps in a register,
   # read in a caller's frame while a function it calls runs. The callee may have
@@ -2619,6 +2673,7 @@ section_debuginfo() {
       *'"total" is a variable in $'*'= 18'*'= 4'*) ok "gdb reads a caller's local kept in a register, from .debug_frame" ;;
       *) bad "gdb reads a caller's local kept in a register, from .debug_frame" "$(tail -8 <<<"$gout")" ;;
     esac
+    debuginfo_optimized gdb
   fi
   if [ "$HOST_OS" != Darwin ] || ! command -v dsymutil >/dev/null 2>&1; then
     echo "  (skip: -g with dsymutil and lldb is checked on the macOS host)"; return
@@ -2673,6 +2728,7 @@ section_debuginfo() {
     *"sum = 42"*"value = 41"*|*"value = 41"*"sum = 42"*) ok "lldb shows a parameter and a local after its initializer" ;;
     *) bad "lldb shows a parameter and a local after its initializer" "$(tail -8 <<<"$after")" ;;
   esac
+  debuginfo_optimized "$lldb"
   # Every macOS backend describes the same program the same way (the shared
   # model, src/compiler/backend/debuginfo.coil): native by default, LLVM with
   # -g. Lines, parameters, locals, a struct behind a pointer, a sum.

@@ -7,11 +7,13 @@ optimized build, and `-g0` (or `--no-debug`) turns it off.
 
 | Backend | How a variable is found |
 |---|---|
-| native (`--backend native`, a debug build's default) | parameters and mutable variables: a shadow slot, or below `-O2` the register the backend keeps one in; immutable `let`s: location lists, below `-O2` |
+| native (`--backend native`, a debug build's default) | parameters and mutable variables: a shadow slot, or below `-O2` the register the backend keeps one in; immutable `let`s: location lists. From `-O2`, all of them location lists |
 | LLVM (`--backend llvm`) | `llvm.dbg.declare` on its storage |
 
-A debug build keeps every function's debug frame, so a parameter stays visible
-after its last use.
+Below `-O2` a debug build keeps every function's debug frame, so a parameter stays
+visible after its last use. From `-O2` the native backend's code is the same with and
+without debugging information, so a variable is there while the code still has it
+([Optimized code](#the-native-backend-optimized-code)).
 
     coil build src/examples/fib.coil -o /tmp/fib
     lldb /tmp/fib
@@ -49,20 +51,19 @@ Read `tag`, then the payload member it names.
 
 ## The native backend: variables in registers
 
-The native backend keeps values in registers that change, so a variable needs a
+Below `-O2` the native backend keeps values in registers that change, so a variable needs a
 location the debugger can read without slowing the program:
 
 - **Parameters and mutable variables** have a shadow slot in a per-function
   debug frame: binding stores the value there, and every assignment to a
   mutable variable stores again. They are visible with their current value for
   the whole scope.
-- **Immutable `let`s** cost no code: below `-O2`, as each instruction is
+- **Immutable `let`s** cost no code: as each instruction is
   written, the compiler notes where the value is (a register, its spill slot,
   or nowhere) when that changes, and the variable gets a location list. A value
   a debugger follows is always computed (never folded into what reads it) and
-  kept until the end of its region. From `-O2`, a value only in registers has no
-  location.
-- **A variable kept in a register for the whole function**: below `-O2` the
+  kept until the end of its region.
+- **A variable kept in a register for the whole function**: the
   backend gives the scalar locals used most a register of their own, and says
   so (`object-place` in its `direct/walk.pass`); such a variable is described as
   that register. The `frame` section (`.debug_frame`, from the backend's
@@ -70,6 +71,31 @@ location the debugger can read without slowing the program:
   the registers it uses, so a debugger finds the variable in every caller's
   frame too, as the caller had it.
 - **Constants** are described as their value.
+
+## The native backend: optimized code
+
+From `-O2` the program is compiled as a whole, exactly as without debugging
+information: the same calls are put in place and the code is the same, byte for byte.
+What a debugger needs is only told to the optimizer, which keeps it true:
+
+- **Where code is from.** Lowering gives each piece of a function's code an origin
+  (`lower.loom`: `Trail`): its place in the source, the innermost local whose scope it
+  is in, and the body it is of where lowering itself put one in place of a call. The
+  backend carries the origin's number to the instructions, and says which call each
+  body it put in place came from.
+- **What a variable is.** As a local is bound, CIR's `SAID` says that it is a value, or
+  is in memory. It is no use of the value, so it changes nothing in the code; the
+  backend's passes carry it along and `backend/locate.pass` turns it into where the
+  variable is, from which byte of the code to which.
+- **Frames.** `.debug_frame` describes each function's frame as it is (the assembler's
+  `frame-rows`), also one without a frame record, so that what a caller has in a
+  register is found from inside a call.
+
+`debuginfo.loom` makes a tree of each function's code (`write_traced`): calls put in
+place are `DW_TAG_inlined_subroutine`s with their own parameters, locals and place of the
+call, and code that ended up in several places has ranges. A variable the code no longer
+has is described without a place, which a debugger shows as `<optimized out>`. A local of
+more than 8 bytes that nothing assigns is told of by its storage, not as a value.
 Compile time: debug info is encoded on its own thread.
 
 ## Relocations (the part that makes `dsymutil` work)
