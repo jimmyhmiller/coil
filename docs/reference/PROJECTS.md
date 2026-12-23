@@ -500,8 +500,8 @@ With that, an import of `src/data/people.json`, the module
   that says so.
 - Reading a file, a reader is given an `Input` of the whole text: its `path`,
   its `text`, `at` 0, and its `context`, `(read-context PATH TEXT ROLE
-  (read-inputs …) (reader-args …) (read-package MANIFEST))`, which also gives
-  names the reader makes for the file (`(primitive/datum->syntax (.context
+  (read-inputs …) (reader-args …) (read-package MANIFEST) (read-build N))`,
+  which also gives names the reader makes for the file (`(primitive/datum->syntax (.context
   input) "main")`). It answers `Done` with the form the file reads as and where
   its text ended, which must be the end of the file (`readers/read-all`), or
   `Failed` with the bytes it could not read and why, which is said there.
@@ -515,7 +515,12 @@ With that, an import of `src/data/people.json`, the module
   editing one rebuilds the unit; a missing file is a load error. `include-str`
   files key units the same way.
 - A reader's code is compiled at `-O2` (`--meta-opt` says otherwise), whatever
-  the program's own `-O`, and the library is kept in `~/.cache/coil`.
+  the program's own `-O`, and the library is kept in `~/.cache/coil`. It is
+  loaded once a compile, so its statics last from file to file. A reader whose
+  files all read some other file keeps what it made of it there, instead of
+  reading it once for each: while `(meta/read-context-build (.context input))`
+  is the same, it is one compile and the files are the same. Not under
+  another number, and never when it is 0.
 - Different suffixes can use different readers, and one program may import
   several guest languages. A compilation compiles its readers once, together,
   so readers that share modules share that work, and each reader's helpers
