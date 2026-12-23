@@ -142,16 +142,22 @@ def events_program():
     return '\n'.join(lines) + '\n'
 
 
+def two_storages(symbol):
+    """A body that cannot be lowered, whichever thread has it: it defines SYMBOL
+    twice, beginning otherwise."""
+    return (f'(+ x (load (primitive/alloc-static i64 :as "{symbol}"))\n'
+            f'     (load (primitive/alloc-static i64 5 :as "{symbol}")))')
+
+
 def failing_program():
-    """Many functions that lower, and three that store a value of a struct as
-    it is written, which passes the checker and no backend lowers. Lowering
-    stops at the first of them in lowering order, whichever thread meets one first."""
+    """Many functions that lower, and three that each give one C symbol two
+    storages laid out differently, which passes the checker and cannot be
+    lowered. Lowering stops at the first of them in lowering order, whichever
+    thread meets one first."""
     lines = ['(module parallel.failure)', '(import "coil.primitive" :as primitive)']
-    lines += [f'(defstruct Pair{i} [(a i64) (b i64)])' for i in (41, 97, 133)]
     for i in range(160):
         if i in (41, 97, 133):
-            body = (f'(let [(mut pair) (Pair{i} :a x :b x)]\n'
-                    f'    (primitive/volatile-store! (mut pair) (Pair{i} :a x :b {i})) x)')
+            body = two_storages(f'parallel_failure_{i}')
         elif i < 2:
             body = f'(+ x {i})'
         else:
@@ -163,21 +169,18 @@ def failing_program():
 
 def failing_static_program():
     """A function (k90, lowered after k37) that names static storage an earlier
-    one already defined, which begins otherwise, and then stores a value of a
-    struct as it is written, which cannot be lowered. Lowered serially it stops
-    at the second definition, which it reaches first; a worker cannot see the
-    first (the module is not its to read) and stops at the store, so the
-    backend thread must still report the two."""
-    lines = ['(module parallel.failure-static)', '(import "coil.primitive" :as primitive)',
-             '(defstruct Pair [(a i64) (b i64)])']
+    one already defined, which begins otherwise, and then defines another twice
+    itself. Lowered serially it stops at the first name, which it reaches first;
+    a worker cannot see k37's (the module is not its to read) and stops at its
+    own two, so the backend thread must still report the first."""
+    lines = ['(module parallel.failure-static)', '(import "coil.primitive" :as primitive)']
     for i in range(120):
         if i == 37:
             body = ('(let [cell (primitive/alloc-static i64 :as "parallel_failure_cell")]\n'
                     f'    (+ (load cell) (k{i - 1} x)))')
         elif i == 90:
-            body = ('(let [cell (primitive/alloc-static i64 5 :as "parallel_failure_cell")\n'
-                    '        (mut pair) (Pair :a (load cell) :b x)]\n'
-                    '    (primitive/volatile-store! (mut pair) (Pair :a x :b 90)) x)')
+            body = ('(let [cell (primitive/alloc-static i64 5 :as "parallel_failure_cell")]\n'
+                    f'    (+ (load cell) {two_storages("parallel_failure_own")}))')
         elif i < 2:
             body = f'(+ x {i})'
         else:
@@ -289,7 +292,7 @@ with tempfile.TemporaryDirectory(prefix='native-backend-threads-') as temporary:
         assert told({}, 'DECLARATIVE_SHOW', 'parallel.emission.f3') == shown, f'{target}: what is shown differs'
     # A function that cannot be lowered: the failure reported is the first in
     # lowering order, on every path and in every run.
-    for name, text, marker in [('failing', failing_program(), 'volatile-store! of parallel.failure.Pair'),
+    for name, text, marker in [('failing', failing_program(), 'two statics are named parallel_failure_'),
                                ('failing-static', failing_static_program(),
                                 'two statics are named parallel_failure_cell, laid out differently'),
                                ('failing-named', failing_named_program(),
