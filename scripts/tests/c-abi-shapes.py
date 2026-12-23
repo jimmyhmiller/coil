@@ -680,6 +680,10 @@ def one_round(args: argparse.Namespace, seed: int, cc: str, c_level: str, fixed:
     if wide and extra:
         # A struct on the stack, where the arguments of a call made last would go.
         cases = [(["u64"] * 8 + [f"S{fixed + k}"] * n, "u64") for k in range(3) for n in (1, 3)] + cases
+        # A struct of one word aligned to 16 takes 16 bytes of the stack, once the registers are gone.
+        for t, left in (("u64", 6), ("f64", 8)):
+            one = f"S{SHAPES.index(([t], 16, ''))}"
+            cases = [([t] * n + [one] * many + [t, "u8"], "u64") for n in (left - 1, left, left + 1) for many in (1, 2)] + cases
     c, coil, want, said = program(rng, cases, wide, guarded, args.cross)
     with tempfile.TemporaryDirectory(prefix="coil-abi-shapes-") as tmp:
         work = Path(args.keep or tmp).resolve()
