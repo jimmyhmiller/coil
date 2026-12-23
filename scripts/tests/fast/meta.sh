@@ -195,6 +195,8 @@ fi
 # ---- transforms and checkers --------------------------------------------------
 expect "transform: macros in macro bodies; one transform adds a definition beside the identity transform" \
   42 '' "$COIL" run $M/transforms_test.coil
+expect "after a transform that runs once: a function named as a value, types per expansion" \
+  42 '' "$COIL" run $M/settled.coil
 # A checked or mono dump runs the program's `--use` metaprograms, as a build does: the
 # `(gen-answer)` marker checks only once mt_addforms has defined `the-answer`.
 printf '(module dump-use)\n(defn main [] (-> i64) (gen-answer))\n' > "$WORK/dump-use.coil"
