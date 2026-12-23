@@ -1,0 +1,437 @@
+// What lowering emits in sequence around the forms: a call's arguments passed and the call
+// made, a call under a defcc convention, the scopes a form opens and closes, the parameters
+// an entry receives, the trampoline into a pinned convention's body, the entries a
+// function's address may be, and the storage of statics and thread-locals. The rules say
+// which sequence applies; the steps are the sequence, in the order lower.loom made it,
+// symbols numbered in the order they are asked for.
+use rewrite.model *;
+use rewrite.types *;
+use rewrite.abi *;
+use rewrite.lower *;
+use rewrite.lower as lw;
+use rewrite.memory *;
+use rewrite.calling *;
+use rewrite.dropping *;
+use rewrite.load (library_module?, Compiler);
+use rewrite.call-values as calls;
+use rewrite.ownership as ownership;
+use rewrite.naming as naming;
+use rewrite.constants as constants;
+use rewrite.target as targets;
+use rewrite.abi as abi;
+use rewrite.llvmir-rules as llrules;
+
+// ---- calls ------------------------------------------------------------------------------
+
+// A call. COIL: the callee is a Coil function, which takes a struct, sum or array by its
+// address (abi.logic: coil_param); otherwise C's convention. The call is a tail call where
+// the form is in tail position, but for a C adapter that has to pack or unpack a returned
+// aggregate; its convention is the one the call was said to be under. An argument that
+// never produced a value left the call unreachable, and then it is never made.
+lowering emit_call(lx: Lx, goes_to: u32, callee: u32, values: List[u32], types: List[Type], fixed: i64, result: Type) of coil: bool by coil -> u32 {
+  rule diverged : _ when diverged_among?(lx, values, types) => do call_begun(); no_value();
+  rule made : _ when tail = lx.tail_now and not (targets::wasm_target?(lx.u.triple) and abi::wasm_result_entry?(result) and not coil),
+                     convention = followed_convention(lx.u, lx.convention_now), ellipsis = lx.variadic_now,
+                     rclass = result_class(lx.u, result, coil), flags = call_result_flags(lx.u, result, coil) =>
+    do call_begun();
+    let sret = result_slot()[result, rclass];
+    let passing = passing_begun();
+    do result_passed()[passing, sret];
+    each i in 0..len(values): do argument_passed()[passing, values[i], types[i], coil, i < fixed];
+    do stack_aligned()[passing.most];
+    let call = call_made()[goes_to, callee, passing, rclass, result, tail];
+    do nonnull_noted()[call, passing.nonnull];
+    do convention_noted()[call, ellipsis, convention];
+    do unkept_noted()[call, convention, passing];
+    do result_flags_noted()[call, flags];
+    call_given(call, sret)[rclass, tail, result];
+}
+
+// Where a result in memory is written: a slot of the caller's; none for one in registers.
+lowering result_slot(lx: Lx, result: Type) of rclass: AbiClass by rclass -> u32 {
+  rule memory : Indirect | Memory => new_slot()[result];
+  rule registers : _ => no_value();
+}
+
+// The address a result in memory is written to, passed before the arguments, takes the
+// first word register.
+lowering result_passed(lx: Lx, call: Passing) of sret: u32 by sret != none() -> void {
+  rule memory : true => sret_passed()[call, sret];
+  rule registers : false => ;
+}
+
+// Argument V, of type T, passed as its class says: a Coil callee takes a struct, sum or
+// array it NAMEs by its address; an unnamed one is passed as C passes a variadic argument.
+// Its class is by the registers those before it took.
+lowering argument_passed(lx: Lx, call: Passing, v: u32, t: Type, coil: bool) of named: bool by named -> void {
+  rule coil : true when coil, how = argument_class(lx.u, coil_class(lx.u, t), t, call.taken, false) =>
+    do argument_taken()[call, how, true];
+    calls::pass(v)[call, t, true, how];
+  rule named : true when how = argument_class(lx.u, classify(lx.u, t), t, call.taken, false) =>
+    do argument_taken()[call, how, true];
+    calls::pass(v)[call, t, true, how];
+  rule unnamed : false when how = argument_class(lx.u, classify(lx.u, t), t, call.taken, true) =>
+    do argument_taken()[call, how, false];
+    calls::pass(v)[call, t, false, how];
+}
+
+// The stack aligned for a call that passes bytes aligned to more than 16 on it; LLVM sees
+// to the stack pointer itself.
+lowering stack_aligned(lx: Lx) of most: i64 by most > 16 and not lx.u.vector_ir -> void {
+  rule aligned : true => align_stack()[most];
+  rule plain : false => ;
+}
+
+// Which arguments of CALL are never null, when any are.
+lowering nonnull_noted(lx: Lx, call: u32) of nonnull: List[i64] by len(nonnull) > 0 -> void {
+  rule some : true => nonnull_calls_put()[call, nonnull];
+  rule none : false => ;
+}
+
+// The convention CALL is under, when it is not C's or is variadic: the variadic boundary
+// must survive even when no trailing values were supplied, as WebAssembly still needs the
+// final argument area's pointer.
+lowering convention_noted(lx: Lx, call: u32, ellipsis: bool) of convention: Text by convention != "C" or ellipsis -> void {
+  rule other : true => convention_put()[call, convention, ellipsis];
+  rule c : false => ;
+}
+
+// CALL keeps no registers, when its convention says so for what it passes.
+lowering unkept_noted(lx: Lx, call: u32, convention: Text) of passing: Passing by unkept_call?(lx.u, convention, lx.f, passing.args, passing.flags) -> void {
+  rule unkept : true => calls_unkept()[call];
+  rule kept : false => ;
+}
+
+// How CALL's result is had, when it is said: C's as C has it (a narrow integer, an
+// address), a Coil function's as LLVM has it (coil_result_flags).
+lowering result_flags_noted(lx: Lx, call: u32) of flags: i64 by flags != 0 -> void {
+  rule flagged : true => c_results_put()[call, flags];
+  rule plain : false => ;
+}
+
+// A call under a defcc convention: each argument in the register it pins, the result from
+// its :ret register, and its :clobber changed. A machine-code callee its callers inline is
+// its bytes in place of the call. An argument that never produced a value left it
+// unreachable.
+lowering shim_call(lx: Lx, func: Func, conv: Convention, values: List[u32], types: List[Type]) of result: Type by result -> u32 {
+  rule diverged : _ when diverged_among?(lx, values, types) => no_value();
+  rule inlined : _ when Some(code) = func.machine, func.inline == "Always" =>
+    let call = shim_made()[none(), values, conv, result, bytes_text(code.bytes)];
+    shim_given(call)[result];
+  rule called : _ =>
+    let callee = symbol_named()[func.symbol];
+    let call = shim_made()[callee, values, conv, result, ""];
+    shim_given(call)[result];
+}
+
+// A call's arguments, in order (lower_operands), each as the callee gets it: an aggregate
+// by its address, the storage it is in unless COPYING, when the callee may write what it is
+// given (C's convention) and gets a copy. None when one of them never gives a value, and
+// then the call is never made.
+lowering lower_args(lx: Lx, args: List[Expr]) of copying: bool by copying -> Option[List[u32]] {
+  rule lowered : _ => let values = lower_operands()[args]; arguments_given()[args, copying, values];
+}
+
+lowering arguments_given(lx: Lx, args: List[Expr], copying: bool) of values: Option[List[u32]] by values -> Option[List[u32]] {
+  rule given : Some(vs) =>
+    let out = fresh_words();
+    each i in 0..len(args): do pushed(call_argument()[vs[i], copying, args[i]])[out];
+    some_words()[out];
+  rule unmade : None => no_arguments();
+}
+
+// ---- scopes -----------------------------------------------------------------------------
+
+// What a form opens, to close as control leaves it: a cleanup, run however control leaves;
+// a local that owns what it holds, HOLDING it already or not; a temporary, whose slot holds
+// nothing until the temporary is made (ESet).
+lowering deferred(lx: Lx) of cleanup: Expr by cleanup -> lw::Scope {
+  rule pushed : _ => do cleanup_pushed()[cleanup]; cleanup_scope();
+}
+
+lowering owned(lx: Lx, l: Local) of holding: bool by holding -> lw::Scope {
+  rule holding : true => do own()[l, 1]; cleanup_scope();
+  rule empty : false => do own()[l, 0]; cleanup_scope();
+}
+
+lowering temporary(lx: Lx) of l: Local by l -> lw::Scope {
+  rule made : _ => let at = new_slot()[l.ty]; do slot_kept()[l, at]; owned()[l, false];
+}
+
+// V, the T the form around SCOPE gives, once SCOPE is closed: kept past its cleanup, which
+// runs then unless it only marks that what is there goes, or control has left already; the
+// room of a let of storage alone left for another; the debugger's word on a local ended.
+lowering close_scope(lx: Lx, scope: lw::Scope, v: u32) of t: Type by scope.cleanup -> u32 {
+  rule cleaned : true =>
+    let out = kept_past(v)[t, len(lx.cleanups) - 1];
+    do cleanup_closed()[scope.runs and not cir_terminated?(lx)];
+    do room_left()[scope.room];
+    do note_ended()[scope.note];
+    out;
+  rule plain : false =>
+    do room_left()[scope.room];
+    do note_ended()[scope.note];
+    v;
+}
+
+lowering cleanup_closed(lx: Lx) of runs: bool by runs -> void {
+  rule run : true => do run_cleanup()[len(lx.cleanups) - 1]; cleanup_popped();
+  rule kept : false => cleanup_popped();
+}
+
+lowering room_left(lx: Lx) of room: Option[Local] by room -> void {
+  rule left : Some(l) => room_freed()[l];
+  rule none : None => ;
+}
+
+lowering note_ended(lx: Lx) of note: i64 by note >= 0 -> void {
+  rule noted : true => note_closed()[note];
+  rule unnoted : false => ;
+}
+
+// ---- receiving parameters ---------------------------------------------------------------
+
+// How a parameter arrives, as its class says, by the registers those before it took.
+// COIL: the function is a Coil function, which takes a struct, sum or array by its address.
+lowering receive_param(lx: Lx, p: Local) of coil: bool by coil -> void {
+  rule coil : true when how = argument_class(lx.u, coil_class(lx.u, p.ty), p.ty, lx.taken, false) =>
+    do took()[how];
+    calls::receive()[p, how];
+  rule c : false when how = argument_class(lx.u, classify(lx.u, p.ty), p.ty, lx.taken, false) =>
+    do took()[how];
+    calls::receive()[p, how];
+}
+
+// A function's body begins: where its result goes and its parameters received (COIL: as a
+// Coil function takes them); a parameter that owns its value drops it as the function
+// returns, unless it moved out, but forget keeps what it is given; what a (mut T)
+// parameter refers to is all there, but for what an (out T) one refers to; and
+// compile-time code a recursion can come round to reads the cancel word.
+lowering function_entered(lx: Lx, coil: bool) of func: Func by func -> void {
+  rule entered : _ =>
+    do receive_result()[lx.result_abi];
+    each p in func.params: do receive_param()[p, coil];
+    do params_owned()[func];
+    each p in func.params: do param_held()[p];
+    each q in ownership::unfilled(func): do set_flag()[q, 0];
+    entry_polled()[func];
+}
+
+lowering params_owned(lx: Lx) of func: Func by ownership::keeps_params(func) -> void {
+  rule kept : Some(_) => ;
+  rule owned : None => each p in func.params: do param_owned()[p];
+}
+
+lowering param_owned(lx: Lx) of p: Local by owner?(lx, p.ty) -> void {
+  rule owner : true => own()[p, 1];
+  rule other : false => ;
+}
+
+lowering param_held(lx: Lx) of p: Local by p.ty -> void {
+  rule mutable : TRef(true, _) => hold_parts()[p];
+  rule other : _ => ;
+}
+
+lowering entry_polled(lx: Lx) of func: Func by lx.u.entry_polls.has?(func.symbol) -> void {
+  rule polled : true => cancel_poll()[func.form];
+  rule unpolled : false => ;
+}
+
+// A function as a typed table holds its address: its parameters received as its
+// definition receives them, after where a result it gives goes.
+lowering prototype_received(lx: Lx) of func: Func by is_void(func.result) or is_never(func.result) -> void {
+  rule valueless : true => each p in func.params: do receive_param()[p, coil_callee?(func)];
+  rule valued : false =>
+    do receive_result()[result_class(lx.u, func.result, coil_callee?(func))];
+    each p in func.params: do receive_param()[p, coil_callee?(func)];
+}
+
+// The parameters of FUNC an entry receives as types PS (as Coil passes them, COIL), into
+// VALUES and TYPES, what the function is called with.
+lowering entry_received(lx: Lx, ps: List[Type], coil: bool, values: List[u32], types: List[Type]) of func: Func by func -> void {
+  rule received : _ =>
+    do receive_result()[lx.result_abi];
+    each i in 0..len(func.params): do entry_param()[ps, i, coil, values, types, func.params[i]];
+}
+
+// Parameter P, the Ith, received as the entry's type: an aggregate in its storage, which
+// the function is given the address of; a reference, which is that address.
+lowering entry_param(lx: Lx, ps: List[Type], i: i64, coil: bool, values: List[u32], types: List[Type]) of p: Local by i < len(ps) and not same_type(ps[i], p.ty) -> void {
+  rule passed : true when r = received_as(p, ps[i]) =>
+    do receive_param()[r, coil];
+    entry_value()[p.ty, values, types, r];
+  rule own : false =>
+    do receive_param()[p, coil];
+    entry_value()[p.ty, values, types, p];
+}
+
+lowering entry_value(lx: Lx, ty: Type, values: List[u32], types: List[Type]) of r: Local by coil_by_address?(r.ty) -> void {
+  rule address : true => do type_pushed()[types, ty]; pushed(entry_slot()[r])[values];
+  rule value : false => do type_pushed()[types, ty]; pushed(read_local()[r])[values];
+}
+
+// ---- trampolines and entries -------------------------------------------------------------
+
+// A Coil body under a pinned convention: the body is compiled for C as OWN_SYMBOL
+// (SYMBOL__impl), and OUT is the trampoline into it.
+lowering trampoline(u: Unit, c: Compiler, func: Func, out: Text, own_symbol: Text) of pinned: Option[Convention] by pinned -> void {
+  rule pinned : Some(conv) =>
+    let body_id = symbol_id()[own_symbol];
+    let tramp = symbol_id()[out];
+    trampoline_laid()[c, func, conv, out, body_id, tramp];
+  rule direct : None => ;
+}
+
+// What a function pointer passing PS to FUNC is: the function itself when it needs no
+// entry; one a JIT session's code has already, whose address the program has; else the
+// entry that receives what PS passes by value, made once.
+lowering entry_held(u: Unit, func: Func) of ps: List[Type] by entry_needed?(func, lifted_params(func, ps), targets::wasm_target?(u.triple)) -> u32 {
+  rule own : false => symbol_id()[func.symbol];
+  rule outside : true when name = entry_name(func, lifted_params(func, ps)), not u.compile_time, u.outside.has?(name) => symbol_id()[name];
+  rule queued : true when name = entry_name(func, lifted_params(func, ps)) =>
+    do entry_queued()[func, ps, false, name];
+    symbol_id()[name];
+}
+
+// What a caller that holds FUNC's address and is told no convention (a trait object's
+// table) is given: the function, unless it is under one that is not C's (llvmir.logic:
+// called_as_c?), when it is an entry under C's that calls it.
+lowering unnamed_entry(u: Unit) of func: Func by llrules::called_as_c?(followed_convention(u, func.cc)) -> u32 {
+  rule c : true => symbol_id()[func.symbol];
+  rule outside : false when name = c_entry_name(func), u.outside.has?(name) => symbol_id()[name];
+  rule queued : false when name = c_entry_name(func) =>
+    do entry_queued()[func, own_param_types(func), true, name];
+    symbol_id()[name];
+}
+
+lowering entry_queued(u: Unit, func: Func, ps: List[Type], coil: bool) of name: Text by u.entry_symbols.has?(name) -> void {
+  rule queued : true => ;
+  rule new : false => entry_added()[func, name, ps, coil];
+}
+
+// ---- statics ------------------------------------------------------------------------------
+
+// Storage laid out with the program, holding INIT's value or zeroes, under its own name or
+// one of the function's.
+lowering static_address(lx: Lx, storage: StaticStorage) of init: Option[Expr] by init -> u32 {
+  rule laid : _ =>
+    let image = zeroed_image()[size_of(storage.ty)];
+    do image_filled()[image, "a static's", init];
+    let bytes = image_bytes()[image];
+    let name = static_name()[storage.symbol, storage.ty, bytes];
+    let id = symbol_named()[name];
+    do plain_cell_noted()[id, storage.ty];
+    static_cell()[storage, name, bytes, image, id];
+}
+
+// IMAGE holding INIT's value: checking refused one that is not a constant
+// (check.loom: laid_out_initializer).
+lowering image_filled(lx: Lx, image: StaticImage, what: Text) of init: Option[Expr] by init -> void {
+  rule given : Some(value) => constant_laid()[image, value, what];
+  rule zeros : None => ;
+}
+
+// A cell compile-time code holds no address in, when its type has none it could keep.
+lowering plain_cell_noted(lx: Lx, id: u32) of t: Type by lx.u.compile_time and constants::no_address?(t, library_module?(lx.c, lx.module)) -> void {
+  rule plain : true => plain_cell_put()[id];
+  rule addressed : false => ;
+}
+
+// A static ID laid out now: a cell of the function's when it has no SYMBOL of its own, a
+// library's or an instance's as the function is; else storage exported under SYMBOL.
+lowering static_laid(lx: Lx, id: u32, t: Type, bytes: Text, image: StaticImage) of symbol: Text by symbol -> void {
+  rule cell : "" =>
+    do laid_here()[id];
+    do cell_pushed()[id];
+    do library_marked()[id, lx.library];
+    do instance_marked()[id, lx.instance];
+    datum_pushed()[id, bytes, storage_align(t), true, image, false, false];
+  rule named : _ =>
+    do laid_here()[id];
+    datum_pushed()[id, bytes, storage_align(t), true, image, true, false];
+}
+
+lowering library_marked(lx: Lx, id: u32) of library: bool by library -> void {
+  rule library : true => library_cell_put()[id];
+  rule other : false => ;
+}
+
+lowering instance_marked(lx: Lx, id: u32) of instance: bool by instance -> void {
+  rule instance : true => instance_static_put()[id];
+  rule other : false => ;
+}
+
+// ---- thread-local storage -------------------------------------------------------------------
+
+// This thread's storage of type T, beginning as INIT, by a call of its access function
+// (naming.logic: thread_local_access_name).
+lowering thread_local_address(lx: Lx, t: Type) of init: Option[Expr] by init -> u32 {
+  rule laid : _ =>
+    let image = zeroed_image()[size_of(t)];
+    do image_filled()[image, "a thread-local's", init];
+    let bytes = image_bytes()[image];
+    let name = thread_local_name()[t, bytes];
+    let id = symbol_named()[naming::thread_local_access_name(name)];
+    thread_local_cell()[t, name, bytes, image, id];
+}
+
+// The access function ID MADE: the unit's, a library's or an instance's as the function
+// is.
+lowering access_made(lx: Lx, id: u32) of made: Lowered by made -> void {
+  rule made : _ =>
+    do laid_here()[id];
+    do thread_local_pushed()[id];
+    do library_marked()[id, lx.library];
+    do instance_marked()[id, lx.instance];
+    function_pushed()[made];
+}
+
+// The access function of NAME in an object: the datum, in the object's thread-local data,
+// and a function that is the target's code for it.
+lowering object_access(lx: Lx, name: Text, t: Type, bytes: Text) of image: StaticImage by image -> Lowered {
+  rule object : _ =>
+    let datum = symbol_named()[name];
+    do laid_here()[datum];
+    do instance_marked()[datum, lx.instance];
+    do datum_pushed()[datum, bytes, storage_align(t), true, image, false, true];
+    let ax = access_lx()[TPtr(t, false)];
+    do accessor_laid()[ax, datum];
+    object_access_lowered()[name, t, datum, ax];
+}
+
+// An object's access function's code: a non-shared Wasm instance owns its entire linear
+// memory, so its accessors give the address of the instance's own data; elsewhere the
+// object format's code takes its place.
+lowering accessor_body(ax: Lx, datum: u32) of gives: bool by gives -> void {
+  rule address : true => let at = symbol_at()[datum]; returns_one(at);
+  rule replaced : false => made_unreachable();
+}
+
+// The access function of NAME in code this process loads: the template; the descriptor
+// rt_thread_local_address reads (the routine, the storage's number, 0 until a thread first
+// asks, the template, its size and alignment); and a function that calls the routine with
+// the descriptor.
+lowering in_process_access(lx: Lx, name: Text, t: Type, bytes: Text) of image: StaticImage by image -> Lowered {
+  rule described : _ =>
+    let template = symbol_named()[naming::thread_local_template_name(name)];
+    do laid_here()[template];
+    do datum_pushed()[template, bytes, storage_align(t), false, image, false, false];
+    let descriptor = symbol_named()[name];
+    do laid_here()[descriptor];
+    let routine = symbol_named()[naming::thread_local_routine()];
+    do descriptor_pushed()[descriptor, routine, template, t];
+    do thread_local_data_put()[name, descriptor, template];
+    let ax = access_lx()[TPtr(t, false)];
+    do routine_laid()[ax, descriptor, TPtr(t, false)];
+    in_process_lowered()[name, ax];
+}
+
+// The call of the routine the descriptor names, with the descriptor, which gives the
+// storage's address.
+lowering routine_called(ax: Lx, result: Type) of descriptor: u32 by descriptor -> void {
+  rule called : _ =>
+    let d = symbol_at()[descriptor];
+    let get = load_bits(d)[0, 8];
+    let v = emit_call()[none(), get, one_word(d), routine_types(), 1, result, false];
+    return_value(v);
+}
