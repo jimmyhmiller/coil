@@ -283,4 +283,4 @@ with the diagnostic that says so (`interp-refused=` in `tests/corpus/corpus.txt`
 The corpus programs do not read `argv[0]`, so an interpreted run and a compiled
 binary see the same program behaviour wherever the binary lives. The
 `src/examples` demos, which the old 56-entry gate also interpreted, are now run
-compiled only, by COMPREHENSIVE's `guide-demos` step.
+compiled only, by `scripts/tests/guide-demos.py`.

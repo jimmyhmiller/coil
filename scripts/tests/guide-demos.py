@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""COMPREHENSIVE: the language guide's demo programs build and run on arm64.
+"""The language guide's demo programs build and run on arm64.
 
 tests/demos.txt lists each src/examples program with the exit status it must end
 with (its argv after `--`), or `test` for a file of deftests run by `coil test`.
