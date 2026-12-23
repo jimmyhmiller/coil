@@ -1,0 +1,191 @@
+// Values in memory, by their type: what a load gives and a store writes, a sum's variant
+// read, where a local is read and written, and a match arm's binding. An aggregate is the
+// address of its bytes, so it is read as an address and stored by copying them.
+use rewrite.model *;
+use rewrite.types *;
+use rewrite.lower *;
+use rewrite.dropping *;
+use rewrite.matching as matching;
+use native.cir as cir;
+use native.cir-ops as cop;
+
+// The address OFFSET bytes past P.
+lowering offset_address(lx: Lx, p: u32) of offset: i64 by offset -> value {
+  rule here : 0 => p;
+  rule past : _ => ADDI(p)[offset];
+}
+
+// The address of FUNC as a value of T: the entry its pointers call, or, for a host
+// operation compile-time code calls, the host's, through its slot where the unit has
+// them.
+lowering function_address(lx: Lx, func: Func) of t: Type by substitute_op(lx.u, func) -> value {
+  rule own : "" => symbol_at()[pointer_symbol(lx.u, func, t)];
+  rule slot : _ when lx.u.host_slots => host_callee()[substitute_op(lx.u, func)];
+  rule host : _ => symbol_at()[host_symbol(lx, substitute_op(lx.u, func))];
+}
+
+// The T at P + OFFSET: an aggregate's address, a scalar loaded, extended from its width
+// as its sign says.
+lowering load_value(lx: Lx, p: u32, offset: i64) of t: Type by t -> value {
+  rule aggregate : _ when aggregate?(t) => offset_address(p)[offset];
+  rule scalar : _ => load_word(p)[cir_type(t), offset, size_of(t), signed_narrow?(t)];
+}
+
+// What a read the program makes, (load P) or a field, gives: a (nonnull T) it loads is
+// never 0.
+lowering read_value(lx: Lx, p: u32, offset: i64) of t: Type by t -> value {
+  rule nonnull : _ when nonnull_pointer?(t) => let v = load_value(p)[offset, t]; do not_null(v)[t]; v;
+  rule other : _ => load_value(p)[offset, t];
+}
+
+// V, a T, stored at P + OFFSET: an aggregate's bytes copied there; nothing of no value,
+// of a void or of what never returns.
+lowering store_value(lx: Lx, p: u32, v: u32, offset: i64) of t: Type by t -> value {
+  rule nothing : _ when v == none() or p == none() => no_value();
+  rule aggregate : _ when aggregate?(t) => do copy_bytes(offset_address(p)[offset], v)[size_of(t)]; no_value();
+  rule empty : _ when is_void(t) or is_never(t) => no_value();
+  rule scalar : _ => do store_as(p, v)[offset, size_of(t)]; no_value();
+}
+
+// V, X's value, stored at AT: an aggregate loaded from memory is moved, as memmove moves it.
+lowering put(lx: Lx, at: u32, v: u32) of x: Expr by x -> value {
+  rule loaded : _ when aggregate?(x.ty), loaded?(x) => do store_loaded(at, v)[x.ty]; no_value();
+  rule other : _ => store_value(at, v)[0, x.ty];
+}
+
+// Which variant the sum of type T (or that a borrow of or pointer to one reaches) at S is,
+// as its index: for a sum with a niche, whether the word the empty variant holds 0 in is 0
+// (layout.logic: sum_niche); else its tag, the 32-bit integer at its start, whose word's
+// rest is padding C and the reference compiler leave undefined.
+lowering variant_index(lx: Lx, s: u32) of t: Type by t -> value {
+  rule niche : _ when Some(TSum(d, args)) = sum_reached(t), sum_niche(d, args) -> n =>
+    ICMP(load_bits(s)[n.offset, pointer_bytes()], 0)[if n.empty == 1 { cir::P_EQ } else { cir::P_NE }];
+  rule tag : _ => load_bits(s)[0, 4];
+}
+
+// Local L's value: from its slot, its variable, or the value it is.
+lowering read_local(lx: Lx) of l: Local by l -> value {
+  rule slot : _ when Some(at) = lx.slots.find(l.id) => load_value(made_before()[at])[0, l.ty];
+  rule variable : _ when Some(cell) = lx.vars.find(l.id) => use_var()[cell];
+  rule value : _ when Some(v) = lx.values.find(l.id) => made_before()[v];
+  rule none : _ => no_storage()[l, "lowering a local"];
+}
+
+// V written to local L: to its slot, or its variable and the copy a debugger reads.
+lowering write_local(lx: Lx, v: u32) of l: Local by l -> value {
+  rule nothing : _ when v == none() => no_value();
+  rule slot : _ when Some(at) = lx.slots.find(l.id) => store_value(made_before()[at], v)[0, l.ty];
+  rule shadowed : _ when Some(cell) = lx.vars.find(l.id), Some(shadow) = lx.shadows.find(l.id) =>
+    do def_var(v)[cell];
+    store_value(made_before()[shadow], v)[0, l.ty];
+  rule variable : _ when Some(cell) = lx.vars.find(l.id) => do def_var(v)[cell]; no_value();
+  rule none : _ => no_storage()[l, "assigning a local"];
+}
+
+// The part of the T at S that an arm binds, in B's local: its address where it is lent,
+// else its value; kept in a slot of its own where the local lives in memory.
+lowering bind_part(lx: Lx, s: u32, t: Type) of b: Bind by in_memory?(lx, b.local) -> value {
+  rule memory : true =>
+    let v = bound_part(s)[t, b];
+    let at = new_slot()[b.local.ty];
+    do store_value(at, v)[0, b.local.ty];
+    do slot_is(at)[b.local];
+    no_value();
+  rule scalar : false => let v = bound_part(s)[t, b]; do bind_scalar()[b.local, v, false]; no_value();
+}
+
+// What B binds of the T at S: the part's address where it is lent, else its value.
+lowering bound_part(lx: Lx, s: u32, t: Type) of b: Bind by b.lent -> value {
+  rule lent : true => offset_address(s)[path_offset(matching::reached_type(t), b.path)];
+  rule value : false => load_value(s)[path_offset(matching::reached_type(t), b.path), b.local.ty];
+}
+
+// A fresh value of SIZE bytes at SLOT made of PARTS (lower.loom: packing): each word
+// packed, zeroed or left to its parts, then each part no word was made of stored where it
+// is.
+lowering store_parts(lx: Lx, slot: u32, parts: List[Piece]) of size: i64 by packing(parts, size) -> value {
+  rule words : Packed(words, alone) =>
+    each w in words: do store_word_plan(slot)[parts, w];
+    each p in alone: do store_value(slot, p.value)[p.offset, p.ty];
+    no_value();
+}
+
+lowering store_word_plan(lx: Lx, slot: u32, parts: List[Piece]) of w: WordPlan by w -> value {
+  rule packed : _ when w.packed => do store_as(slot, packed_from()[parts, w, none(), 0])[w.lo, 8]; no_value();
+  rule zeroed : _ when w.zeroed => do store_as(slot, 0)[w.lo, 8]; no_value();
+  rule other : _ => no_value();
+}
+
+// The word packed of W's parts from the Kth on, each masked and shifted into place and
+// or'd into ACC, those before it; zero of none.
+lowering packed_from(lx: Lx, parts: List[Piece], w: WordPlan, acc: u32) of k: i64 by k -> value {
+  rule empty : _ when k >= len(w.parts), acc == none() => word()[0];
+  rule done : _ when k >= len(w.parts) => acc;
+  rule first : _ when acc == none() =>
+    let v = placed(parts[w.parts[k]].value)[w.lo, parts[w.parts[k]]];
+    packed_from()[parts, w, v, k + 1];
+  rule more : _ =>
+    let v = OR(acc, placed(parts[w.parts[k]].value)[w.lo, parts[w.parts[k]]]);
+    packed_from()[parts, w, v, k + 1];
+}
+
+// V, part P of the word at LO, masked to its bytes and shifted to where it is.
+lowering placed(lx: Lx, v: u32, lo: i64) of p: Piece by p -> value {
+  rule whole : _ when p.offset == lo, size_of(p.ty) >= 8 => v;
+  rule low : _ when p.offset == lo => AND(v, word()[byte_mask(size_of(p.ty))]);
+  rule whole-shifted : _ when size_of(p.ty) >= 8 => SHL(v, word()[(p.offset - lo) * 8]);
+  rule shifted : _ => SHL(AND(v, word()[byte_mask(size_of(p.ty))]), word()[(p.offset - lo) * 8]);
+}
+
+// BYTES bytes at P + OFFSET as the low bytes of a word: by one load of a width a load has,
+// else piece by piece, the widest first.
+lowering load_bytes(lx: Lx, p: u32, offset: i64) of bytes: i64 by bytes -> value {
+  rule whole : _ when bytes == 8 or bytes == 4 or bytes == 2 or bytes == 1 => load_bits(p)[offset, bytes];
+  rule pieces : _ => gathered(p, word()[0])[offset, bytes, 0];
+}
+
+lowering gathered(lx: Lx, p: u32, acc: u32, offset: i64, bytes: i64) of done: i64 by done -> value {
+  rule done : _ when done >= bytes => acc;
+  rule more : _ =>
+    gathered(p, OR(acc, SHL(load_bits(p)[offset + done, piece_bytes(bytes - done, 4)], word()[done * 8])))
+      [offset, bytes, done + piece_bytes(bytes - done, 4)];
+}
+
+// The low BYTES bytes of the word W, stored at P + OFFSET, the widest piece first.
+lowering store_bytes(lx: Lx, p: u32, w: u32, offset: i64) of bytes: i64 by bytes -> value {
+  rule pieces : _ => scattered(p, w)[offset, bytes, 0];
+}
+
+lowering scattered(lx: Lx, p: u32, w: u32, offset: i64, bytes: i64) of done: i64 by done -> value {
+  rule done : _ when done >= bytes => no_value();
+  rule more : _ =>
+    do store_as(p, w)[offset + done, piece_bytes(bytes - done, 8)];
+    scattered(p, LSHR(w, word()[piece_bytes(bytes - done, 8) * 8]))[offset, bytes, done + piece_bytes(bytes - done, 8)];
+}
+
+// A scalar L holding V. A debugger is told of a parameter (TOLD), whose copy in its frame
+// object is made here; a local a match binds is not told of, as the reference's lowering
+// describes only parameters and lets.
+lowering bind_scalar(lx: Lx, l: Local, v: u32) of told: bool by in_memory?(lx, l) -> value {
+  rule memory : true =>
+    let at = new_slot()[l.ty];
+    do store_value(at, v)[0, l.ty];
+    do slot_is(at)[l];
+    no_value();
+  rule shadowed : false when told, shown?(lx, l) =>
+    let at = new_slot()[l.ty];
+    do store_value(at, v)[0, l.ty];
+    do shadow_is(at)[l];
+    do hold_scalar()[l, v];
+    no_value();
+  rule register : false => do hold_scalar()[l, v]; no_value();
+}
+
+// The scalar local L, kept in a register, holding V: a (mut x) local in a variable, which
+// each assignment defines again; any other is V itself, as the reference's native lowering
+// binds a let's name to its value. A variable that no path changes is still carried around
+// each loop it is live in, as many register moves at each turn.
+lowering hold_scalar(lx: Lx, l: Local) of v: u32 by l.mutable -> value {
+  rule value : false => do value_is(v)[l]; no_value();
+  rule variable : true => do new_variable(v)[l]; no_value();
+}

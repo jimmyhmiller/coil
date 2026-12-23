@@ -41,6 +41,7 @@ use rewrite.llvmir-rules as llrules;
 use rewrite.expressions as expressions;
 use rewrite.call-values as calls;
 use rewrite.dropping *;
+use rewrite.memory *;
 use rewrite.constants as constants;
 use rewrite.constants (Laid);
 use rewrite.tail-calls as tail_calls;
@@ -730,42 +731,19 @@ fn debug_address(lx: Lx, p: Local, v: u32) {
   if not shown?(lx, p) { return; }
   let pointer = TPtr(p.ty, false);
   let slot = new_slot(lx, pointer);
-  store_value(lx, slot, 0, v, pointer);
+  store_value(lx, slot, v, 0, pointer);
   note_var(lx, p, pointer, slot as i64, -1, true);
 }
 
-// A scalar L holding V. A debugger is told of a parameter (TOLD), whose
-// copy in its frame object is made here; a local a match binds is not told
-// of, as the reference's lowering describes only parameters and lets.
-fn bind_scalar(lx: Lx, l: Local, v: u32, told: bool) {
-  if in_memory?(lx, l) {
-    let slot = new_slot(lx, l.ty);
-    store_value(lx, slot, 0, v, l.ty);
-    lx.slots.put(l.id, slot as i64);
-  } else {
-    if told and shown?(lx, l) {
-      let shadow = new_slot(lx, l.ty);
-      store_value(lx, shadow, 0, v, l.ty);
-      lx.shadows.put(l.id, shadow as i64);
-    }
-    hold_scalar(lx, l, v);
-  }
+// A (mut x) local kept in a variable from here, holding V if there is one (memory.lowering:
+// hold_scalar).
+fn new_variable(lx: Lx, v: u32, l: Local) {
+  let cell = cir::new_var!(lx.f, cir_type(l.ty));
+  if v != none() { cir::def_var!(lx.f, cell, v); }
+  lx.vars.put(l.id, cell as i64);
 }
-
-// The scalar local L, kept in a register, holding V: a (mut x) local in a
-// variable, which each assignment defines again; any other is V itself, as
-// the reference's native lowering binds a let's name to its value. A
-// variable that no path changes is still carried around each loop it is
-// live in, as many register moves at each turn.
-fn hold_scalar(lx: Lx, l: Local, v: u32) {
-  if not l.mutable {
-    lx.values.put(l.id, v as i64);
-    return;
-  }
-  let slot = cir::new_var!(lx.f, cir_type(l.ty));
-  if v != none() { cir::def_var!(lx.f, slot, v); }
-  lx.vars.put(l.id, slot as i64);
-}
+fn value_is(lx: Lx, v: u32, l: Local) { lx.values.put(l.id, v as i64); }
+fn shadow_is(lx: Lx, at: u32, l: Local) { lx.shadows.put(l.id, at as i64); }
 
 // What C says about a narrow integer parameter: its size, and that it
 // arrives extended from that width, by its sign when signed, else by zeros.
@@ -865,15 +843,17 @@ fn float_slot(lx: Lx, t: Type, bits: i64) -> u32 {
 // A piece of a value being built: VALUE, of type TY, at OFFSET.
 record Piece { offset: i64, value: u32, ty: Type }
 
-// A fresh value of SIZE bytes at SLOT made of PARTS, word by word, as the
-// reference's lowering builds a sum (tl-construct, pack-sum-field!): a word
-// holding only whole integers (a bool, a pointer) is made in a register,
-// each part masked and shifted into place, and stored once, zeroes where no
-// part is; another is zeroed where no part covers it, and its parts stored
-// as they are. No byte is left as the slot held it, so values that are
-// equal are equal byte for byte (a map hashes and compares keys so).
-fn store_parts(lx: Lx, slot: u32, parts: List[Piece], size: i64) {
-  let f = lx.f;
+// How a fresh value of SIZE bytes made of PARTS is stored, word by word, as the
+// reference's lowering builds a sum (tl-construct, pack-sum-field!): a word holding only
+// whole integers (a bool, a pointer) is PACKED, made in a register of its PARTS (those
+// with a value) and stored once, zeroes where no part is; another is ZEROED where no part
+// covers all of it, and its parts stored as they are, ALONE (memory.lowering:
+// store_parts). No byte is left as the slot held it, so values that are equal are equal
+// byte for byte (a map hashes and compares keys so).
+record WordPlan { lo: i64, packed: bool, zeroed: bool, parts: List[i64] }
+data Packing { Packed(words: List[WordPlan], alone: List[Piece]) }
+
+fn packing(parts: List[Piece], size: i64) -> Packing {
   let words = round_up(size, 8) / 8;
   // Each part's size, and the parts each word holds some of, in order:
   // a word looks only at its own, so a value of many parts (a large array
@@ -889,41 +869,40 @@ fn store_parts(lx: Lx, slot: u32, parts: List[Piece], size: i64) {
       for w in parts[i].offset / 8..last + 1 { if w < words { in_word[w].push(i); } }
     }
   }
-  let packed = List[bool]();
+  let plans = List[WordPlan]();
   for w in 0..words {
     let lo = w * 8;
     let hi = lo + 8;
     var packable = true;
     var covered = 0;
+    let made = List[i64]();
     for i in in_word[w] {
       let p = parts[i];
       let n = sizes[i];
-      if not (word_part?(p.ty) and p.offset >= lo and p.offset + n <= hi) { packable = false; }
+      let within = p.offset >= lo and p.offset + n <= hi;
+      if not (word_part?(p.ty) and within) { packable = false; }
+      if within and p.value != none() { made.push(i); }
       covered += (if p.offset + n < hi { p.offset + n } else { hi }) - (if p.offset > lo { p.offset } else { lo });
     }
-    packed.push(packable);
-    if packable {
-      var word = none();
-      for i in in_word[w] {
-        let p = parts[i];
-        let n = sizes[i];
-        if p.offset >= lo and p.offset + n <= hi and p.value != none() {
-          let masked = if n < 8 { cir::op2!(f, cop::OP_AND, cop::T_I64, p.value, int_const(lx, (1 << (n * 8)) - 1), 0, 0) } else { p.value };
-          let placed = if p.offset == lo { masked } else { cir::op2!(f, cop::OP_SHL, cop::T_I64, masked, int_const(lx, (p.offset - lo) * 8), 0, 0) };
-          word = if word == none() { placed } else { cir::op2!(f, cop::OP_OR, cop::T_I64, word, placed, 0, 0) };
-        }
-      }
-      cir::store_mem!(f, slot, if word == none() { int_const(lx, 0) } else { word }, lo, 8);
-    } else if covered < 8 {
-      cir::store_mem!(f, slot, int_const(lx, 0), lo, 8);
-    }
+    plans.push(WordPlan { lo: lo, packed: packable, zeroed: not packable and covered < 8, parts: made });
   }
   // What no word was made of, where it is.
+  let alone = List[Piece]();
   for p in parts {
     var in_packed = false;
-    if word_part?(p.ty) { in_packed = packed[p.offset / 8]; }
-    if not in_packed { store_value(lx, slot, p.offset, p.value, p.ty); }
+    if word_part?(p.ty) { in_packed = plans[p.offset / 8].packed; }
+    if not in_packed { alone.push(p); }
   }
+  Packed(plans, alone)
+}
+
+// The low BYTES bytes of a word, all ones.
+fn byte_mask(bytes: i64) -> i64 { (1 << (bytes * 8)) - 1 }
+
+// The widest of 8, 4, 2 and 1 bytes no wider than N or MOST.
+fn piece_bytes(n: i64, most: i64) -> i64 {
+  let m = if n < most { n } else { most };
+  if m >= 8 { 8 } else if m >= 4 { 4 } else if m >= 2 { 2 } else { 1 }
 }
 
 // Whether a value of type T is an integer one word holds (a bool, a
@@ -938,62 +917,6 @@ fn zero_fill(f: cir::Func, slot: u32, bytes: i64) {
 
 fn copy_bytes(lx: Lx, dst: u32, src: u32, bytes: i64) {
   if bytes > 0 { cir::op2!(lx.f, cop::OP_MEMCPY, cop::T_VOID, dst, src, bytes, 0); }
-}
-
-// The low BYTES bytes of a word, stored at P + OFFSET.
-fn store_bytes(lx: Lx, p: u32, word: u32, offset: i64, bytes: i64) {
-  var done = 0;
-  var w = word;
-  while done < bytes {
-    let n = if bytes - done >= 8 { 8 } else if bytes - done >= 4 { 4 } else if bytes - done >= 2 { 2 } else { 1 };
-    cir::store_mem!(lx.f, p, w, offset + done, n);
-    w = cir::op2!(lx.f, cop::OP_LSHR, cop::T_I64, w, cir::iconst!(lx.f, n * 8), 0, 0);
-    done += n;
-  }
-}
-
-// BYTES bytes at P + OFFSET as the low bytes of a word.
-fn load_bytes(lx: Lx, p: u32, offset: i64, bytes: i64) -> u32 {
-  if bytes == 8 or bytes == 4 or bytes == 2 or bytes == 1 {
-    return cir::load_mem!(lx.f, cop::T_I64, p, offset, bytes, false);
-  }
-  var acc = cir::iconst!(lx.f, 0);
-  var done = 0;
-  while done < bytes {
-    let n = if bytes - done >= 4 { 4 } else if bytes - done >= 2 { 2 } else { 1 };
-    let part = cir::load_mem!(lx.f, cop::T_I64, p, offset + done, n, false);
-    let shifted = cir::op2!(lx.f, cop::OP_SHL, cop::T_I64, part, cir::iconst!(lx.f, done * 8), 0, 0);
-    acc = cir::op2!(lx.f, cop::OP_OR, cop::T_I64, acc, shifted, 0, 0);
-    done += n;
-  }
-  acc
-}
-
-// What a read the program makes, (load P) or a field, gives: a (nonnull T)
-// it loads is never 0.
-fn read_value(lx: Lx, p: u32, offset: i64, t: Type) -> u32 {
-  let v = load_value(lx, p, offset, t);
-  if nonnull_pointer?(t) and v != none() { lx.nonnull.put(v as i64, true); }
-  v
-}
-
-fn load_value(lx: Lx, p: u32, offset: i64, t: Type) -> u32 {
-  if aggregate?(t) {
-    if offset == 0 { p } else { cir::op1_inst!(lx.f, cop::OP_ADDI, cop::T_I64, p, offset, 0) }
-  } else {
-    let signed = match t { TInt(bits, s) => s and bits < 64, _ => false };
-    cir::load_mem!(lx.f, cir_type(t), p, offset, size_of(t), signed)
-  }
-}
-
-fn store_value(lx: Lx, p: u32, offset: i64, v: u32, t: Type) {
-  if v == none() or p == none() { return; }
-  if aggregate?(t) {
-    let dst = if offset == 0 { p } else { cir::op1_inst!(lx.f, cop::OP_ADDI, cop::T_I64, p, offset, 0) };
-    copy_bytes(lx, dst, v, size_of(t));
-  } else if not is_void(t) and not is_never(t) {
-    cir::store_mem!(lx.f, p, v, offset, size_of(t));
-  }
 }
 
 // ---- expressions ---------------------------------------------------------------
@@ -1143,15 +1066,8 @@ fn type_address(lx: Lx, t: Type) -> u32 { int_const(lx, type_cell(lx.u, t)) }
 fn text_address(lx: Lx, text: Text, terminated: bool) -> u32 { cir::sym!(lx.f, string_symbol(lx.u, text, terminated), 0) }
 fn global_address(lx: Lx, g: Global) -> u32 { cir::sym!(lx.f, global_symbol(lx.u, g), 0) }
 fn vtable_address(lx: Lx, def: TraitDef, methods: List[Func]) -> u32 { cir::sym!(lx.f, vtable_symbol(lx.u, def, methods), 0) }
-fn function_address(lx: Lx, func: Func, t: Type) -> u32 {
-  let op = substitute_op(lx.u, func);
-  if op == "" { cir::sym!(lx.f, pointer_symbol(lx.u, func, t), 0) }
-  else if lx.u.host_slots { host_callee(lx, op) }
-  else { cir::sym!(lx.f, host_symbol(lx, op), 0) }
-}
 
 fn store_word(lx: Lx, p: u32, v: u32, offset: i64) { cir::store_mem!(lx.f, p, v, offset, 8); }
-fn store(lx: Lx, p: u32, v: u32, t: Type) { store_value(lx, p, 0, v, t); }
 fn load_bits(lx: Lx, p: u32, offset: i64, bytes: i64) -> u32 { cir::load_mem!(lx.f, cop::T_I64, p, offset, bytes, false) }
 
 fn symbol_address(lx: Lx, name: Text) -> u32 { cir::sym!(lx.f, symbol_id(lx.u, name), 0) }
@@ -1161,6 +1077,18 @@ fn slot_of(lx: Lx, l: Local) -> u32 {
 }
 
 fn never_lowered(lx: Lx, what: Text) -> u32 { fail "lowering {what}" }
+
+// What the rules of memory.lowering are written with: a load of BYTES at P + OFFSET as
+// CIR type TY, extended by its sign when SIGNED; a variable's value used and defined; a
+// local's slot; and a local that is nowhere.
+fn load_word(lx: Lx, p: u32, ty: i64, offset: i64, bytes: i64, signed: bool) -> u32 { cir::load_mem!(lx.f, ty, p, offset, bytes, signed) }
+fn signed_narrow?(t: Type) -> bool { match t { TInt(bits, s) => s and bits < 64, _ => false } }
+fn use_var(lx: Lx, cell: i64) -> u32 { cir::use_var!(lx.f, cell as u32) }
+fn def_var(lx: Lx, v: u32, cell: i64) { cir::def_var!(lx.f, cell as u32, v); }
+fn slot_is(lx: Lx, at: u32, l: Local) { lx.slots.put(l.id, at as i64); }
+fn no_storage(lx: Lx, l: Local, what: Text) -> u32 { fail "{what} {l.name} that has no storage" }
+fn no_flag(lx: Lx, l: Local) -> u32 { fail "{l.name} has no flag" }
+fn symbol_at(lx: Lx, id: u32) -> u32 { cir::sym!(lx.f, id, 0) }
 
 // The aggregate E in storage of its own: its FIELDS, of the variant TAG (-1: of no sum).
 fn built(lx: Lx, e: Expr, tag: i64, fields: List[FieldInit]) -> u32 {
@@ -1236,7 +1164,7 @@ fn bound(lx: Lx, e: Expr, l: Local, v: u32, zeros: bool, shared: bool) -> Scope 
   var slot = -1;
   if memory or (shows and not follows) {
     let at = if shared { room(lx, l.ty) } else { new_slot(lx, l.ty) };
-    if zeros { zero_fill(lx.f, at, round_up(size_of(l.ty), 8)); } else { store_value(lx, at, 0, v, l.ty); }
+    if zeros { zero_fill(lx.f, at, round_up(size_of(l.ty), 8)); } else { store_value(lx, at, v, 0, l.ty); }
     slot = at as i64;
     if memory { lx.slots.put(l.id, slot); } else { lx.shadows.put(l.id, slot); }
   }
@@ -1248,8 +1176,6 @@ fn bound(lx: Lx, e: Expr, l: Local, v: u32, zeros: bool, shared: bool) -> Scope 
   if lx.u.debug { lx.let_at = e.at; }
   Scope { cleanup: shared, runs: false, room: if shared { Some(l) } else { None }, note: note }
 }
-
-fn assign(lx: Lx, v: u32, l: Local) { write_local(lx, l, v); }
 
 // Where the parts of PLACE that have moved out are followed, if any have.
 fn parted(place: Expr) -> Option[ownership::PartPlace] {
@@ -1263,29 +1189,6 @@ fn parted(place: Expr) -> Option[ownership::PartPlace] {
 // a value, dropped as the new one replaces it.
 fn holds_value?(place: Expr) -> bool {
   match place.kind { ELoad(ptr) => match ptr.ty { TPtr(_, _) => false, _ => true }, _ => true }
-}
-fn drop_replaced(lx: Lx, at: u32, place: Expr, t: Type) { if owner?(lx, t) and holds_value?(place) { drop_at(lx, at, t); } }
-fn drop_rest(lx: Lx, at: u32, place: Expr, t: Type, pp: ownership::PartPlace) {
-  if owner?(lx, t) and holds_value?(place) { drop_left(lx, at, t, pp.whole, pp.path); }
-}
-fn drop_made(lx: Lx, v: u32, t: Type) { if v != none() and not cir::terminated?(lx.f) { drop_at(lx, v, t); } }
-
-// V, X's value, stored at AT.
-fn put(lx: Lx, at: u32, v: u32, x: Expr) {
-  if aggregate?(x.ty) and loaded?(x) { store_loaded(lx, at, v, x.ty); } else { store_value(lx, at, 0, v, x.ty); }
-}
-
-// The part of the T at S that an arm binds, in B's local: its address, where it is lent.
-fn bind_part(lx: Lx, s: u32, t: Type, b: Bind) {
-  let at = path_offset(matching::reached_type(t), b.path);
-  let v = if b.lent { offset_address(lx, s, at) } else { load_value(lx, s, at, b.local.ty) };
-  if in_memory?(lx, b.local) {
-    let slot = new_slot(lx, b.local.ty);
-    store_value(lx, slot, 0, v, b.local.ty);
-    lx.slots.put(b.local.id, slot as i64);
-  } else {
-    bind_scalar(lx, b.local, v, false);
-  }
 }
 
 // Compile-time code reads the cancel word as each round of a loop begins.
@@ -1424,33 +1327,6 @@ fn static_address(lx: Lx, storage: StaticStorage, init: Option[Expr]) -> u32 {
   lx.u.data.push(Datum { symbol: id as i64, bytes: bytes, align: storage_align(t),
                          writable: true, pointers: image.pointers, pointees: image.pointees, exported: symbol != "", thread_local: false });
   cir::sym!(lx.f, id, 0)
-}
-
-fn read_local(lx: Lx, l: Local) -> u32 {
-  match lx.slots.find(l.id) {
-    Some(slot) => load_value(lx, slot as u32, 0, l.ty),
-    None => match lx.vars.find(l.id) {
-      Some(slot) => cir::use_var!(lx.f, slot as u32),
-      None => match lx.values.find(l.id) {
-        Some(v) => v as u32,
-        None => fail "lowering a local {l.name} that has no storage",
-      },
-    },
-  }
-}
-
-fn write_local(lx: Lx, l: Local, v: u32) {
-  if v == none() { return; }
-  match lx.slots.find(l.id) {
-    Some(slot) => store_value(lx, slot as u32, 0, v, l.ty),
-    None => match lx.vars.find(l.id) {
-      Some(slot) => {
-        cir::def_var!(lx.f, slot as u32, v);
-        match lx.shadows.find(l.id) { Some(shadow) => store_value(lx, shadow as u32, 0, v, l.ty), None => {} }
-      }
-      None => fail "assigning a local {l.name} that has no storage",
-    },
-  }
 }
 
 // Arguments are evaluated in order; an aggregate argument is copied as it is
@@ -1618,23 +1494,6 @@ fn emit_call(lx: Lx, target: u32, callee: u32, values: List[u32], types: List[Ty
   if is_never(result) { never_returned(lx); return none(); }
   if not returns { return none(); }
   calls::got_back(lx, call, sret, result, rclass)
-}
-
-// Which variant the sum of type T (or that a borrow of or pointer to one
-// reaches) at S is, as its index: its tag, the 32-bit integer at its start,
-// whose word's rest is padding C and the reference compiler leave undefined;
-// or, for a sum with a niche, whether the word the empty variant holds 0 in
-// is 0 (layout.logic: sum_niche).
-fn variant_index(lx: Lx, s: u32, t: Type) -> u32 {
-  let f = lx.f;
-  let niche = match sum_reached(t) { Some(TSum(d, args)) => sum_niche(d, args), _ => None };
-  match niche {
-    Some(n) => {
-      let word = cir::load_mem!(f, cop::T_I64, s, n.offset, pointer_bytes(), false);
-      cir::op2!(f, cop::OP_ICMP, cop::T_I64, word, int_const(lx, 0), if n.empty == 1 { cir::P_EQ } else { cir::P_NE }, 0)
-    }
-    None => cir::load_mem!(f, cop::T_I64, s, 0, 4, false),
-  }
 }
 
 // Whether a value of the sum type T says its variant with a tag, as one
@@ -1975,12 +1834,6 @@ fn global_symbol(u: Unit, g: Global) -> u32 {
 // aggregate's value is where its bytes are, which a cleanup may change or
 // drop (a temporary's field, a local a defer assigns), so they are copied
 // out first.
-fn kept_past(lx: Lx, v: u32, t: Type, depth: i64) -> u32 {
-  if v == none() or depth >= len(lx.cleanups) or not aggregate?(t) or cir::terminated?(lx.f) { return v; }
-  let slot = new_slot(lx, t);
-  copy_bytes(lx, slot, v, size_of(t));
-  slot
-}
 
 // Whether the function is left from here with no cleanup but a shared let's
 // (lower_let_body): a call here that is all that's left to do may be a tail call,
@@ -2059,22 +1912,10 @@ fn now_filled(lx: Lx, e: Expr) {
   }
 }
 
-fn set_flag(lx: Lx, l: Local, on: i64) {
-  match lx.flags.find(l.id) {
-    Some(v) => cir::def_var!(lx.f, v as u32, int_const(lx, on)),
-    None => {}
-  }
-}
-
-// L's flag, the variable that is 1 while it holds a value, if it has one; and its value now.
+// L's flag, the variable that is 1 while it holds a value, if it has one (dropping.lowering:
+// flag_value, its value now; set_flag).
 fn flag_of(lx: Lx, l: Local) -> Option[i64] { lx.flags.find(l.id) }
-fn flag_value(lx: Lx, l: Local) -> u32 {
-  match lx.flags.find(l.id) { Some(v) => cir::use_var!(lx.f, v as u32), None => fail "{l.name} has no flag" }
-}
 
-fn offset_address(lx: Lx, p: u32, offset: i64) -> u32 {
-  if offset == 0 { p } else { cir::op1_inst!(lx.f, cop::OP_ADDI, cop::T_I64, p, offset, 0) }
-}
 
 fn field_values(fields: List[FieldInit]) -> List[Expr] {
   let out = List[Expr]();
