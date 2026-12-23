@@ -1,0 +1,1707 @@
+// What engine.loom's whole-program drivers do, as rules: a constant run while
+// compiling, the checkers and transforms and what they give back, the
+// checker's model of the program, the program's bodies checked, staged
+// increments, and the program composed for a metaprogram. Each judgment is
+// one driver; its rules are tried in order, and a rule's effects come after
+// what decides that it applies, so a later rule never runs them again. The
+// premises of a rule run in the order they are written, which is the order
+// the driver's effects ran in.
+//
+// Each judgment is given the compiler it works on (C): a session copies
+// compilers, so the Fx a judgment is called with (engine.loom: check_fx)
+// only carries the rules, never the compiler they act on.
+use rewrite.model *;
+use rewrite.diag *;
+use rewrite.load *;
+use rewrite.check *;
+use rewrite.engine as engine;
+use rewrite.engine (BodyCursor, Applied, PassRun, RoundRun);
+use rewrite.engine-programs as programs;
+use rewrite.meta (meta_state, pass_begin, pass_end, pass_kept_all, pass_suspend, pass_resume, meta_callbacks, scratch_begin, scratch_end);
+use rewrite.dispatch (ensure_impls, target_mistake);
+use rewrite.types (reads_itself, reads_on, ensure_struct, ensure_sum);
+use rewrite.type-text (type_text);
+use rewrite.transform-rules as transform_rules;
+use rewrite.jit-rules as jit_rules;
+use rewrite.jit-said as jit_said;
+use rewrite.compile-time as ctime;
+use rewrite.stages as stages;
+use rewrite.exports as exports;
+use rewrite.scope as scopes;
+use rewrite.facts as facts;
+use rewrite.style as style;
+use rewrite.expanding as expanding;
+use rewrite.check-facts (declared_value, written_body, counted_from, compile_time_signature?);
+use rewrite.load-facts (submitted_as_read);
+use rewrite.host (env);
+use rewrite.types-facts (diag_key);
+use rewrite.setup as setup;
+use rewrite.check-program (no_mistake, convention_mistake, distinct_errors, compile_time_function?);
+
+// ---- constants a type needs ------------------------------------------------------
+
+// The value of the (const NAME VALUE), the form, where a type needs it:
+// VALUE checked in MODULE, compiled into a function of no arguments, and
+// run; each once.
+judgment constant_value(c: Compiler, module: Text) -> ConstValue;
+
+rule constant_value _ : T = known {
+  Some(known) = c.const_values.find(loom::syntax_id(form));
+}
+
+// A keyword is its name.
+rule constant_value _ : T = k {
+  let key = loom::syntax_id(form);
+  when loom::syntax_keyword?(declared_value(form));
+  require not match c.consts_active.find(key) { Some(b) => b, None => false } else ctime::constant_needs_itself() at form;
+  let m = try require_module(c, module, form);
+  let k = CKeyword(loom::syntax_keyword_name(declared_value(form)));
+  c.const_values.put(key, k);
+}
+
+rule constant_value _ : T = result {
+  let key = loom::syntax_id(form);
+  require not match c.consts_active.find(key) { Some(b) => b, None => false } else ctime::constant_needs_itself() at form;
+  let m = try require_module(c, module, form);
+  c.consts_active.put(key, true);
+  let reading = reads_itself(c);
+  let checked = check(module_fx(c, m, form), declared_value(form), None);
+  reads_on(c, reading);
+  c.consts_active.put(key, false);
+  let value = try checked;
+  require ctime::constant_typed?(value.ty) else ctime::constant_type_mistake(type_text(value.ty)) at form;
+  let raw = try engine::run_scalar(c, value, module, form, "coil.const.{key}");
+  let result = programs::constant_from(value.ty, raw);
+  c.const_values.put(key, result);
+}
+
+// A checked scalar expression VALUE of MODULE, run while compiling, made at
+// the form as SYMBOL: its value's bits. It is run this once, and its value
+// is a word: nothing of it is called again.
+judgment scalar_run(c: Compiler, value: Expr, module: Text, symbol: Text) -> i64;
+
+rule scalar_run _ : T = ran {
+  let thunk = programs::constant_thunk(module, form, List[Local](), value.ty, symbol, value);
+  let loaded = try engine::load_functions(c, try engine::compile_time_reachable(c, loom::list_of(thunk)));
+  let address = match c.jitted.find(thunk.symbol) { Some(a) => a, None => fail "the constant was not loaded" };
+  let words = programs::call_words(List[i64]());
+  // A constant's value outlives the run that computes it.
+  scratch_begin(false);
+  let ran = engine::invoke_compile_time(address, words);
+  scratch_end(loom::null_syntax());
+  let_go_compiled(c, thunk.symbol);
+}
+
+// A checked expression VALUE of MODULE run while compiling, its value
+// stored at the address INTO: for a value no register gives back whole.
+judgment storing_run(c: Compiler, value: Expr, module: Text, into: i64) -> bool;
+
+rule storing_run _ : bool = true {
+  let out = Local { id: fresh_id(c), name: "out", mark: 0, ty: TPtr(value.ty, false), mutable: false, addressed: false,
+                    positional: false, pattern: false, fills: false, empty: false, init: None, binder: value.at, at: value.at, parts: List[Local](), whole: None, path: "" };
+  let store = expr(EStore(expr(ELocal(out), TPtr(value.ty, false), value.at), value), TVoid, value.at);
+  let thunk = programs::constant_thunk(module, value.at, loom::list_of(out), TVoid, "coil.fold.{fresh_id(c)}", store);
+  let loaded = try engine::load_functions(c, try engine::compile_time_reachable(c, loom::list_of(thunk)));
+  let address = match c.jitted.find(thunk.symbol) { Some(a) => a, None => fail "the constant was not loaded" };
+  let words = programs::call_words(loom::list_of(into));
+  scratch_begin(false);
+  let ran = engine::invoke_compile_time(address, words);
+  scratch_end(loom::null_syntax());
+  let_go_compiled(c, thunk.symbol);
+}
+
+// A def's value E of MODULE with each part a constant cannot hold as written
+// computed now (ENV: what each temporary the construction binds holds).
+judgment folded(c: Compiler, e: Expr, module: Text, env: Map[i64, Expr]) -> Expr;
+
+rule folded _ : T = e {
+  when match e.kind {
+    EInt(_) => true, ETypeCell(_) => true, EWide(_, _) => true, EBig(_) => true, EBool(_) => true, EFloat(_) => true,
+    EStr(_) => true, ECStr(_) => true, EBytes(_) => true, EUnit => true, EFnAddr(_) => true, _ => false,
+  };
+}
+
+rule folded _ : T = bound {
+  ELocal(l) = e.kind;
+  Some(bound) = env.find(l.id);
+}
+
+rule folded _ : T = body_folded {
+  ELet(l, v, body) = e.kind;
+  let value_folded = form;
+  value_folded : _ by folded(c, v, module, env);
+  env.put(l.id, value_folded);
+  let body_folded = form;
+  body_folded : _ by folded(c, body, module, env);
+}
+
+rule folded _ : T = expr(ERecord(out), e.ty, e.at) {
+  ERecord(fields) = e.kind;
+  let out = List[FieldInit]();
+  each $field in fields {
+    let part = form;
+    part : _ by folded(c, field.value, module, env);
+    out.push(FieldInit { part: field.part, value: part });
+  }
+}
+
+rule folded _ : T = expr(EVariant(tag, out), e.ty, e.at) {
+  EVariant(tag, fields) = e.kind;
+  let out = List[FieldInit]();
+  each $field in fields {
+    let part = form;
+    part : _ by folded(c, field.value, module, env);
+    out.push(FieldInit { part: field.part, value: part });
+  }
+}
+
+rule folded _ : T = expr(EBytesOf(inner), e.ty, e.at) {
+  EBytesOf(v) = e.kind;
+  let inner = form;
+  inner : _ by folded(c, v, module, env);
+}
+
+rule folded _ : T = expr(EStatic(storage, Some(inner)), e.ty, e.at) {
+  EStatic(storage, Some(v)) = e.kind;
+  let inner = form;
+  inner : _ by folded(c, v, module, env);
+}
+
+rule folded _ : T = e {
+  EStatic(_, None) = e.kind;
+}
+
+rule folded _ : T = expr(EThreadLocal(t, Some(inner)), e.ty, e.at) {
+  EThreadLocal(t, Some(v)) = e.kind;
+  let inner = form;
+  inner : _ by folded(c, v, module, env);
+}
+
+rule folded _ : T = e {
+  EThreadLocal(_, None) = e.kind;
+}
+
+rule folded _ : T = scalar {
+  let scalar = form;
+  scalar : _ by scalar_folded(c, e, module);
+}
+
+// An integer or bool part E of MODULE, run now (engine-programs.logic:
+// scalar_fold).
+judgment scalar_folded(c: Compiler, e: Expr, module: Text) -> Expr;
+
+// Wider than the word a call gives back: the value is stored where the run
+// is told, and read from there.
+rule scalar_folded _ : T = expr(value, e.ty, e.at) {
+  when programs::scalar_fold(e.ty) == "wide";
+  let cell = loom::zeroed_words(2);
+  let stored = try engine::run_storing(c, e, module, cell);
+  let value = unsafe { EWide(loom::peek(cell, 0, 8, false), loom::peek(cell, 8, 8, false)) };
+}
+
+rule scalar_folded _ : T = expr(programs::folded_word(e.ty, raw), e.ty, e.at) {
+  when programs::scalar_fold(e.ty) == "word";
+  let raw = try engine::run_scalar(c, e, module, e.at, "coil.fold.{fresh_id(c)}");
+}
+
+// A float comes back in a float register: it is stored where the run is
+// told, and read from there as the double bits EFloat holds.
+rule scalar_folded _ : T = expr(programs::folded_float(bits, raw), e.ty, e.at) {
+  when programs::scalar_fold(e.ty) == "float";
+  let bits = programs::float_bits(e.ty);
+  let cell = loom::zeroed_words(1);
+  let stored = try engine::run_storing(c, e, module, cell);
+  let raw = unsafe { loom::peek(cell, 0, bits / 8, false) };
+}
+
+rule scalar_folded _ : T = e {}
+
+// ---- whole-program checkers -------------------------------------------------------
+
+// Each checker run over the program once it is checked (BEFORE: as read),
+// the compiler set as they read it and set back after, whatever they did.
+judgment checkers_run(c: Compiler, before: bool) -> bool;
+
+rule checkers_run _ : bool = try ran {
+  { c.checkers_running = true; };
+  // The checkers on the expanded program run once it checks: they read a
+  // complete model of it (model-status, code-dyn-trait); those before
+  // expansion, none (transforms.logic: checker_model).
+  let status = c.model_status;
+  { c.model_status = transform_rules::checker_model(before); c.model_hidden = before; };
+  let held = c.program_held;
+  let source = c.source_held;
+  { c.program_held = transform_rules::checker_reads_program?(before); c.source_held = transform_rules::checker_reads_source?(before); };
+  let ran = engine::run_checkers_in(c, before);
+  // The index of the program's source they built (facts.loom: source_index,
+  // which a fix they propose consults) is of the program as written, its
+  // bodies not yet checked and no reference in them resolved: the checkers
+  // after expansion index the program as checked.
+  { if before { c.source_index = None; }
+    c.program_held = held;
+    c.source_held = source;
+    c.model_hidden = false;
+    c.model_status = status;
+    c.checkers_running = false; };
+}
+
+// The checkers of the phase (BEFORE), each found first, then each run in
+// turn. The program is composed once for the checkers that read it alike
+// (the library's modules too, or the program's own alone): what a checker
+// is given is syntax it reads, so they share it.
+judgment checkers_in(c: Compiler, before: bool) -> bool;
+
+rule checkers_in _ : bool = true {
+  let composed = Map[i64, Syntax]();
+  let checkers = List[Func]();
+  let files = Map[Text, bool]();
+  let running = programs::checkers_in_phase(c.checkers, before);
+  each $reg in running {
+    let m = try require_module(c, reg.module, reg.form);
+    { if before { try expand_kept_of(c, m); } };
+    let f = try engine::registered(c, m, reg.name, reg.form, reg.phase_wrong, reg.modules_wrong);
+    checkers.push(f);
+    { match source_of(c.sources, f.form.source) { Some(s) => files.put(s.path, true), None => {} } };
+  }
+  { c.checker_files = files; };
+  each $k in counted_from(0, len(running)) {
+    let reg = running[k];
+    let m = try require_module(c, reg.module, reg.form);
+    let f = checkers[k];
+    let profiled = form;
+    profiled : _ by profiled_checker(c, f);
+    // A checker is called from no place in the program: the modules it is
+    // given are made at none, and what fails in it is said at none, unless
+    // it says where.
+    let args = form;
+    args : _ by checker_arguments(c, reg, f, before, composed);
+    // Each checker's fixes are a group of their own unless it opens more.
+    { c.fix_group += 1; };
+    let checked = try engine::run_checker(c, m, f, args);
+  }
+}
+
+// A checker F the lint profile holds runs as the profile compiled it.
+judgment profiled_checker(c: Compiler, f: Func) -> bool;
+
+rule profiled_checker _ : bool = true {
+  Some(address) = engine::profile_checker(c, f);
+  c.jitted.put(f.symbol, address);
+  c.metaprograms_loaded.put(f.symbol, true);
+}
+
+rule profiled_checker _ : bool = true {}
+
+// What the checker F of REG is given: the program, to one that takes it,
+// composed once for each way of reading it (COMPOSED).
+judgment checker_arguments(c: Compiler, reg: CheckerReg, f: Func, before: bool, composed: Map[i64, Syntax]) -> List[Syntax];
+
+rule checker_arguments _ : T = List[Syntax]() {
+  when len(f.params) == 0;
+}
+
+rule checker_arguments _ : T = loom::list_of(program) {
+  Some(program) = composed.find(programs::composition_key(reg.own));
+}
+
+rule checker_arguments _ : T = loom::list_of(program) {
+  let program = if before { try engine::read_program_code(c, reg.own, loom::null_syntax()) } else { try engine::program_code(c, reg.own, loom::null_syntax()) };
+  composed.put(programs::composition_key(reg.own), program);
+}
+
+// The program's checkers and transforms, before any of them runs: each
+// registration in the order the program writes it (stages.logic:
+// registrations), the first that is wrong said.
+judgment registrations_checked(c: Compiler) -> bool;
+
+rule registrations_checked _ : bool = true {
+  each $name in c.module_order {
+    Some(m) = c.modules.find(name);
+    each $r in stages::registrations(c, name) {
+      let reg = form;
+      reg : _ by registration_checked(c, m, r);
+    }
+  }
+}
+
+judgment registration_checked(c: Compiler, m: Module, r: stages::Registration) -> bool;
+
+rule registration_checked _ : bool = true {
+  stages::Registration::Checker(k) = r;
+  let f = try engine::registered(c, m, k.name, k.form, k.phase_wrong, k.modules_wrong);
+}
+
+rule registration_checked _ : bool = true {
+  stages::Registration::Transform(t) = r;
+  let f = try engine::registered(c, m, t.name, t.form, t.phase_wrong, t.modules_wrong);
+}
+
+// The function the registration, the form, written in M, names as NAME, or
+// what is wrong with the registration, said at no place.
+judgment registered(c: Compiler, m: Module, name: Syntax, phase_wrong: Option[Text], modules_wrong: Option[Text]) -> Func;
+
+rule registered _ : T = f {
+  let found = form;
+  found : _ by deferred_found(c, m, name, engine::function_named(c, m, name, form));
+  let right = try no_mistake(match transform_rules::registration_mistake(form, phase_wrong, loom::some?(found), modules_wrong) {
+    Some(t) => Some(error_in(-1, -1, -1, t)),
+    None => None,
+  });
+  let f = match found {
+    Some(g) => g,
+    None => fail "transforms.logic accepts the registration {loom::syntax_text(form)}, whose function it does not run",
+  };
+}
+
+// One a JIT session's submission registers, when the module M has no such
+// function yet (FIRST), may be defined by a top-level macro call its read
+// deferred (load.loom: index_deferred): it is looked for again once that is
+// read.
+judgment deferred_found(c: Compiler, m: Module, name: Syntax, first: Option[Func]) -> Option[Func];
+
+rule deferred_found _ : T = engine::function_named(c, m, name, form) {
+  Some(sub) = c.submission;
+  when programs::indexes_deferred?(loom::some?(first), sub, m.name);
+  let indexed = try index_deferred(c);
+}
+
+rule deferred_found _ : T = first {}
+
+// The function NAME names in M that the registration, the form, runs: a
+// transform's a function over Code, a checker's one that returns nothing
+// (transforms.logic: registered_function?), whose own definition reads as
+// compile-time code (unread?).
+judgment function_named(c: Compiler, m: Module, name: Syntax) -> Option[Func];
+
+rule function_named _ : T = None {
+  when not loom::syntax_symbol?(name);
+}
+
+rule function_named _ : T = signed {
+  Ok(Some(DFunc(f))) = lookup(c, m, loom::syntax_name(name), name);
+  let signed = form;
+  signed : _ by named_signed(c, f);
+}
+
+rule function_named _ : T = None {}
+
+judgment named_signed(c: Compiler, f: Func) -> Option[Func];
+
+rule named_signed _ : T = reached {
+  Ok(_) = ensure_signature(c, f);
+  when transform_rules::registered_function?(form, f);
+  let reached = form;
+  reached : _ by named_reached(c, f);
+}
+
+rule named_signed _ : T = None {}
+
+// One compiled already, or held compiled by the lint profile, read.
+judgment named_reached(c: Compiler, f: Func) -> Option[Func];
+
+rule named_reached _ : T = Some(f) {
+  when c.metaprograms_loaded.has?(f.symbol) or loom::some?(engine::profile_checker(c, f));
+}
+
+rule named_reached _ : T = answer {
+  let reached = engine::compile_time_reachable(c, loom::list_of(f));
+  let answer = form;
+  answer : _ by reach_answer(f, reached);
+}
+
+judgment reach_answer(f: Func, reached: Result[List[Func]]) -> Option[Func];
+
+rule reach_answer _ : T = Some(f) {
+  Ok(_) = reached;
+}
+
+rule reach_answer _ : T = None {
+  Err(d) = reached;
+  when transform_rules::unread?(d.msg, programs::said_within?(d, f.form));
+}
+
+rule reach_answer _ : T = Some(f) {}
+
+// ---- transforms -------------------------------------------------------------------
+
+// Each transform of the phase (BEFORE), given the program and giving it
+// back changed. Composing the program the transforms are handed makes much
+// that only they read: it is let go when they are done, what they changed
+// of the program kept. Before expansion the syntax it makes is the pass's
+// own too (meta.loom: pass_begin), freed with it.
+judgment transforms_run(c: Compiler, before: bool) -> bool;
+
+rule transforms_run _ : bool = true {
+  { c.before_expansion = before; };
+  let building = if before and len(c.transforms) > 0 { pass_begin() } else { -1 };
+  let ran = region { engine::run_transforms_in(c, before) };
+  { if building >= 0 { pass_end(building); }
+    c.before_expansion = false;
+    c.model_hidden = false; };
+  let done = try ran;
+  let reported = form;
+  reported : _ by transforms_reported(c, before);
+}
+
+// What the transforms over the program as read report ends the compile
+// before the program expands, what they said said first.
+judgment transforms_reported(c: Compiler, before: bool) -> bool;
+
+rule transforms_reported _ : bool = true {
+  when before and c.reported > 0;
+  facts::say_warnings(c);
+  let failed = try no_mistake(Some(error_in(-1, -1, -1, "compilation failed: checker reported error(s) above")));
+}
+
+rule transforms_reported _ : bool = true {}
+
+judgment transforms_in(c: Compiler, before: bool) -> bool;
+
+rule transforms_in _ : bool = true {
+  when len(c.transforms) == 0;
+}
+
+rule transforms_in _ : bool = try passes {
+  { c.handed_mistakes = List[Diag](); };
+  let passes = engine::run_transform_passes(c, before);
+  let ended = form;
+  ended : _ by passes_ended(c, passes);
+}
+
+// What the program the transforms were handed holds, said in place of
+// their failure when there is more than one (transforms.logic:
+// failure_said_as_mistakes?).
+judgment passes_ended(c: Compiler, passes: Result[bool]) -> bool;
+
+rule passes_ended _ : bool = true {
+  Ok(_) = passes;
+  { c.handed_mistakes = List[Diag](); };
+}
+
+rule passes_ended _ : bool = true {
+  Err(_) = passes;
+  when transform_rules::failure_said_as_mistakes?(len(c.handed_mistakes));
+  { c.body_errors = c.handed_mistakes; };
+}
+
+rule passes_ended _ : bool = true {}
+
+// Each pass's transforms in the order they are registered (transforms.logic:
+// passes); a pass to a fixpoint round after round while a round changes the
+// program. A transform after expansion reads the checked program: the model
+// is built before the first, and again after one changes the program. A JIT
+// session's submission given back changed ends the passes (PassRun.stopped):
+// it is checked again from the session's state (session.loom), not here.
+judgment transform_passes(c: Compiler, before: bool) -> bool;
+
+rule transform_passes _ : bool = true {
+  let passes = PassRun { stale: not before, hidden: false, given_back: false, stopped: false };
+  { c.import_failure = None; };
+  each $pass in transform_rules::passes(before) {
+    when not passes.stopped;
+    let rounds = form;
+    rounds : _ by transform_rounds(c, before, pass, transform_rules::fixpoint?(pass), 0, passes);
+    when not passes.stopped;
+    // What the pass's modules failed to import, said once it is over, or
+    // never (transforms.logic: import_failure_said?).
+    let failure = c.import_failure;
+    { c.import_failure = None; };
+    let imported = try no_mistake(match failure {
+      Some(d) => if transform_rules::import_failure_said?(pass) { Some(error_in(-1, -1, -1, d.msg)) } else { None },
+      None => None,
+    });
+  }
+}
+
+// The round ROUND of PASS (FIXPOINT: run to a fixpoint) and those after it,
+// while one changes the program.
+judgment transform_rounds(c: Compiler, before: bool, pass: Text, fixpoint: bool, round: i64, passes: PassRun) -> bool;
+
+rule transform_rounds _ : bool = true {
+  let settled = try no_mistake(if fixpoint {
+    match transform_rules::unsettled(before, round) { Some(t) => Some(error_in(-1, -1, -1, t)), None => None }
+  } else { None });
+  let this_round = RoundRun { changing: false, ran: false };
+  let through = form;
+  through : _ by round_transforms(c, before, pass, fixpoint, 0, passes, this_round);
+  when not passes.stopped;
+  { if programs::first_round_again?(fixpoint, this_round.ran, round, passes.given_back) { this_round.changing = true; }
+    if this_round.ran { passes.given_back = true; }
+    if not fixpoint { this_round.changing = false; } };
+  when this_round.changing;
+  let next = form;
+  next : _ by transform_rounds(c, before, pass, fixpoint, round + 1, passes);
+}
+
+rule transform_rounds _ : bool = true {}
+
+// The transforms of the round from the Ith, as many as there are as each is
+// reached.
+judgment round_transforms(c: Compiler, before: bool, pass: Text, fixpoint: bool, i: i64, passes: PassRun, this_round: RoundRun) -> bool;
+
+rule round_transforms _ : bool = true {
+  when i < len(c.transforms);
+  let reg = c.transforms[i];
+  let one = form;
+  one : _ by transform_step(c, before, pass, fixpoint, reg, passes, this_round);
+  when not passes.stopped;
+  let next = form;
+  next : _ by round_transforms(c, before, pass, fixpoint, i + 1, passes, this_round);
+}
+
+rule round_transforms _ : bool = true {}
+
+// The transform REG, when it runs in PASS: the model built when it reads
+// one that is stale, then the program handed to it, and what it gives back
+// applied.
+judgment transform_step(c: Compiler, before: bool, pass: Text, fixpoint: bool, reg: TransformReg, passes: PassRun, this_round: RoundRun) -> bool;
+
+rule transform_step _ : bool = true {
+  when programs::runs_in_pass?(reg, before, pass, fixpoint);
+  let m = try require_module(c, reg.module, reg.form);
+  let f = match reg.func {
+    Some(g) => g,
+    None => try engine::registered(c, m, reg.name, reg.form, reg.phase_wrong, reg.modules_wrong),
+  };
+  { reg.func = Some(f); };
+  // The program after expansion is what checking expanded; a pass that
+  // reads no model (transforms.logic: modelless?) is told none.
+  let modelless = transform_rules::modelless?(pass);
+  { c.model_hidden = false; };
+  let modelled = form;
+  modelled : _ by transform_model(c, modelless, passes);
+  { if modelless { c.model_status = "NoModel"; passes.hidden = true; }
+    // No model either of a program that does not read or set up
+    // (build_model).
+    c.model_hidden = c.model_status == "NoModel"; };
+  // A transform runs from no place in the program: the modules it is given
+  // are made at none, and what fails in it without saying where is said
+  // with its name.
+  let program = if before { try engine::read_program_code(c, reg.own, loom::null_syntax()) } else { try engine::program_code(c, reg.own, loom::null_syntax()) };
+  let args = loom::list_of(program);
+  let held = c.program_held;
+  let accepted = match c.submission { Some(sub) => sub.accepted, None => false };
+  { c.program_held = transform_rules::reads_program?(pass, loom::some?(c.submission), accepted, c.model_status != "NoModel"); };
+  let ran_transform = engine::transform_run(c, m, f, args);
+  { c.program_held = held; };
+  let out = try ran_transform;
+  // The run's own expansion: what its templates made is its.
+  let mark = meta_state().last_mark;
+  let result = if before { try engine::staged(c, out, reg.form) } else { out };
+  { reg.done = true;
+    this_round.ran = true;
+    c.deferring_imports = true; };
+  let applying = engine::apply_program(c, program, result, before, pass, mark, reg.form);
+  { c.deferring_imports = false; };
+  let applied = try applying;
+  let changed = form;
+  changed : _ by transform_changed(c, before, applied, passes, this_round);
+}
+
+rule transform_step _ : bool = true {}
+
+// The model a transform reads, built again when it is stale or hidden from
+// the pass that ran last. What the model's check found is said if the
+// transforms fail; a pass that reads no model is handed none, and a model
+// that checks holds none (its program's mistakes are looked for only when
+// it does not: a check of the whole program again).
+judgment transform_model(c: Compiler, modelless: bool, passes: PassRun) -> bool;
+
+rule transform_model _ : bool = true {
+  when programs::rebuilds_model?(passes.stale, passes.hidden, modelless);
+  let built = try engine::build_model(c);
+  { c.handed_mistakes = if programs::mistakes_handed?(modelless, c.model_status) { engine::program_mistakes(c) } else { List[Diag]() };
+    passes.stale = false;
+    passes.hidden = false; };
+}
+
+rule transform_model _ : bool = true {}
+
+// What a transform gave back changed (APPLIED): a JIT session's submission
+// is checked again from the session's state; else the round goes on
+// changing, and what was checked of the program before is forgotten as far
+// as the change reaches.
+judgment transform_changed(c: Compiler, before: bool, applied: Applied, passes: PassRun, this_round: RoundRun) -> bool;
+
+rule transform_changed _ : bool = true {
+  when len(applied.changed) > 0;
+  Some(sub) = c.submission;
+  when loom::some?(sub.given_back);
+  { passes.stopped = true; };
+}
+
+rule transform_changed _ : bool = true {
+  when len(applied.changed) > 0;
+  { this_round.changing = true; };
+  engine::forget_changed(c, applied);
+  { passes.stale = not before; };
+}
+
+rule transform_changed _ : bool = true {}
+
+// The transform F of M run on ARGS: what fails in it without a place of its
+// own is said with its name, at none (transforms.logic: unplaced_failure).
+judgment transform_ran(c: Compiler, m: Module, f: Func, args: List[Syntax]) -> Syntax;
+
+rule transform_ran _ : T = out {
+  let prefix = transform_rules::unplaced_failure(transform_rules::transform_name(f));
+  let state = meta_state();
+  let outer = state.reading;
+  { state.reading = prefix; };
+  let ran = engine::run_macro(c, m, f, args, loom::null_syntax());
+  { state.reading = outer; };
+  let out = form;
+  out : _ by transform_said(ran, prefix);
+}
+
+judgment transform_said(ran: Result[Syntax], prefix: Text) -> Syntax;
+
+rule transform_said _ : T = out {
+  Ok(out) = ran;
+}
+
+rule transform_said _ : T = loom::null_syntax() {
+  Err(d) = ran;
+  when d.lo < 0;
+  let failed = try no_mistake(Some(error_in(-1, -1, -1, "{prefix}{d.msg}")));
+}
+
+rule transform_said _ : T = loom::null_syntax() {
+  Err(d) = ran;
+  let failed = try no_mistake(Some(d));
+}
+
+// ---- what a transform gives back ---------------------------------------------------
+
+// The modules RESULT gives back that are not those PROGRAM gave the
+// transform (one that runs BEFORE expansion, or after, in PASS, its run
+// RUN), indexed again: what it changed.
+judgment program_applied(c: Compiler, program: Syntax, result: Syntax, before: bool, pass: Text, run: i64) -> Applied;
+
+rule program_applied _ : T = applied {
+  let given = Map[Text, Syntax]();
+  each $item in loom::syntax_items_from(program, 0) {
+    given.put(loom::syntax_name(loom::syntax_nth(item, 0)), item);
+  }
+  // The module records, each (module-name form...) (transforms.logic:
+  // records); the records that name one module give it their forms.
+  let written = transform_rules::records(result);
+  each $item in written {
+    let right = try no_mistake(match transform_rules::record_mistake(item) { Some(t) => Some(error_in(-1, -1, -1, t)), None => None });
+  }
+  let records = List[Syntax]();
+  each $name in transform_rules::record_modules(written) {
+    let items = List[Syntax]();
+    items.push(loom::make_symbol(name, loom::null_syntax()));
+    each $given_form in transform_rules::module_forms(written, name) { items.push(given_form); }
+    let item = loom::make_sequence(items, false, loom::null_syntax());
+    // What the transform made with no place of its own stands at the
+    // module's first form as it was given (transforms.logic: representative,
+    // unplaced_output?); in a module it made, at none.
+    let nowhere = loom::make_sequence(List[Syntax](), false, loom::null_syntax());
+    let rep = match given.find(name) {
+      Some(was) => match transform_rules::representative(was) { Some(r) => r, None => nowhere },
+      None => nowhere,
+    };
+    each $made in loom::syntax_items_from(item, 1) { engine::place_output(c, made, rep, run); }
+    records.push(item);
+  }
+  { meta_state().likes = Map[i64, i64](); };
+  // What a pass after expansion gives back is never expanded again
+  // (transforms.logic: output_mistake): the first form that is no core form
+  // is said where it stands.
+  each $item in records {
+    each $made in loom::syntax_items_from(item, 1) {
+      forbid Some(t) = transform_rules::output_mistake(pass, made) else t at made;
+    }
+  }
+  let applied = Applied { changed: List[Text](), everywhere: false };
+  let into = form;
+  into : _ by records_applied(c, records, given, before, pass, applied);
+}
+
+// Each module of RECORDS given back changed (one GIVEN had, the same atom
+// for atom whatever expansions marked its names, is unchanged: the
+// reference's fixpoint compares forms so, forms-equal). In a JIT session
+// the program is the submission: the whole of what the transform gave back
+// replaces it, from the first module it changed.
+judgment records_applied(c: Compiler, records: List[Syntax], given: Map[Text, Syntax], before: bool, pass: Text, applied: Applied) -> bool;
+
+rule records_applied _ : bool = true {
+  Some(sub) = c.submission;
+  Some(item) = programs::first_changed(records, given);
+  let back = form;
+  back : _ by submission_applied(c, sub, item, records, given, before, pass, applied);
+}
+
+rule records_applied _ : bool = true {
+  None = c.submission;
+  each $item in records {
+    when programs::changed_record?(item, given);
+    let name = loom::syntax_name(loom::syntax_nth(item, 0));
+    { if c.trace { style::say(jit_said::transform_changed(name)); } };
+    // REWRITE_DUMP_TRANSFORM=MODULE: what a transform made of it, printed.
+    { match env("REWRITE_DUMP_TRANSFORM") { Some(dump) => if dump == name { style::say(loom::syntax_source(item)); }, None => {} } };
+    // The module keeps what of it the transform was not handed: its
+    // declaration, the loader's declarations and, after expansion, its
+    // registrations (unjoined_forms).
+    let kept = match c.modules.find(name) { Some(old) => try engine::unjoined_forms(c, old, old.forms, not before), None => List[Syntax]() };
+    { if transform_rules::reaches_every_module?(name, c.core, scopes::provider_activation(c)) { applied.everywhere = true; }
+      if programs::impl_reaches_from?(c.impls, loom::list_of(name)) { applied.everywhere = true; } };
+    // What it is now kept past the pass, and indexed as outside one.
+    let kept_name = loom::heap_text(name);
+    let forms = pass_kept_all(programs::with_unjoined(kept, loom::syntax_items_from(item, 1)));
+    let building = pass_suspend();
+    let indexed = reindex_module(c, kept_name, forms);
+    pass_resume(building);
+    let reindexed = try indexed;
+    { if not transform_rules::expanded_again?(pass) { c.settled.put(kept_name, true); }
+      applied.changed.push(kept_name); };
+  }
+  // Before expansion nothing is checked yet that a change could leave.
+  { if before { applied.everywhere = true; } };
+}
+
+rule records_applied _ : bool = true {
+  { if before { applied.everywhere = true; } };
+}
+
+// What the transform gave back of a JIT session's submission SUB, from ITEM,
+// the first module it changed: in place when jit.logic says each module it
+// gave back may be (in_place?); else each module as the next round takes
+// it (jit.logic: given_back_as).
+judgment submission_applied(c: Compiler, sub: Submission, item: Syntax, records: List[Syntax], given: Map[Text, Syntax], before: bool, pass: Text, applied: Applied) -> bool;
+
+rule submission_applied _ : bool = true {
+  when try engine::applied_in_place(c, sub, records, given, before, pass, applied);
+}
+
+rule submission_applied _ : bool = true {
+  let back = List[SubmittedModule]();
+  let replaced = List[SubmittedModule]();
+  each $x in records {
+    let one = form;
+    one : _ by given_back_module(c, sub, x, given, before, pass, back, replaced);
+  }
+  // One none of whose forms is a metaprogram's to see stays as it is.
+  each $sm in sub.modules {
+    when not given.has?(sm.name);
+    back.push(sm);
+  }
+  { sub.given_back = Some(GivenBack { modules: back, replaced: replaced, sources: List[Source](), kept: List[Kept](), read_into: Map[i64, List[i64]](), holds: Map[i64, Text](), written: List[Written](),
+                                      pass: loom::heap_text(pass), staged: sub.staged });
+    applied.changed.push(loom::heap_text(loom::syntax_name(loom::syntax_nth(item, 0))));
+    applied.everywhere = true; };
+}
+
+// The module record X as the next round takes it (engine-programs.logic:
+// given_back_take): onto BACK, or onto REPLACED, or left out unchanged.
+judgment given_back_module(c: Compiler, sub: Submission, x: Syntax, given: Map[Text, Syntax], before: bool, pass: Text, back: List[SubmittedModule], replaced: List[SubmittedModule]) -> bool;
+
+rule given_back_module _ : bool = true {
+  when programs::given_back_take(sub, x, given, before) == "unchanged";
+}
+
+rule given_back_module _ : bool = true {
+  when programs::given_back_take(sub, x, given, before) == "as-read";
+  let back_name = programs::record_name(x);
+  let dumped = form;
+  dumped : _ by transform_dumped(back_name, x);
+  let named = programs::submitted_named(sub, back_name);
+  let had = match named { Some(sm) => sm.forms, None => List[Syntax]() };
+  let inert = match named { Some(sm) => sm.inert, None => match programs::earlier_replaced(sub, back_name) { Some(r) => r.inert, None => List[Text]() } };
+  back.push(match named {
+    Some(sm) => SubmittedModule { name: loom::heap_text(back_name), forms: had, read: sm.read, given: sm.given, pass: sm.pass, inert: inert },
+    None => SubmittedModule { name: loom::heap_text(back_name), forms: had, read: None, given: false, pass: "", inert: inert },
+  });
+}
+
+// It keeps what of it the transform was not handed (unjoined_forms): of what
+// was read of it before expansion, of what it is after.
+rule given_back_module _ : bool = true {
+  let back_name = programs::record_name(x);
+  let taken = programs::given_back_take(sub, x, given, before);
+  let dumped = form;
+  dumped : _ by transform_dumped(back_name, x);
+  let submitted = programs::submitted?(sub, back_name);
+  let earlier = programs::earlier_replaced(sub, back_name);
+  let named = programs::submitted_named(sub, back_name);
+  let had = match named { Some(sm) => sm.forms, None => List[Syntax]() };
+  let read = match named { Some(sm) => sm.read, None => None };
+  let as_read = match read { Some(forms) => forms, None => had };
+  // A module the session had, of which the submission wrote nothing, has
+  // all of its own already (jit.logic: keeps_unhanded?).
+  let kept = match c.modules.find(back_name) {
+    Some(m) => if jit_rules::keeps_unhanded?(submitted, sub.known.has?(back_name), taken == "replacement") {
+      try engine::unjoined_forms(c, m, if not submitted { m.forms } else if before { as_read } else { had }, not before)
+    } else { List[Syntax]() },
+    None => List[Syntax](),
+  };
+  // Kept past the pass (meta.loom: pass_kept), its name too.
+  let given_forms = pass_kept_all(programs::with_unjoined(kept, loom::syntax_items_from(x, 1)));
+  let inert = form;
+  inert : _ by inert_imports(pass, given_forms, match named { Some(sm) => sm.inert, None => match earlier { Some(r) => r.inert, None => List[Text]() } });
+  let module = SubmittedModule { name: loom::heap_text(back_name), forms: given_forms, read: None, given: true, pass: loom::heap_text(pass), inert: inert };
+  let placed = form;
+  placed : _ by given_back_placed(taken, before, module, as_read, earlier, back, replaced);
+}
+
+// REWRITE_DUMP_TRANSFORM=MODULE: what a transform made of it, printed.
+judgment transform_dumped(name: Text, x: Syntax) -> bool;
+
+rule transform_dumped _ : bool = true {
+  Some(dump) = env("REWRITE_DUMP_TRANSFORM");
+  when dump == name;
+  style::say(loom::syntax_source(x));
+}
+
+rule transform_dumped _ : bool = true {}
+
+// What a module given back has not loaded (INERT): what its forms import
+// now, unless the pass says no import failure (transforms.logic:
+// import_failure_said?).
+judgment inert_imports(pass: Text, given_forms: List[Syntax], inert: List[Text]) -> List[Text];
+
+rule inert_imports _ : T = out {
+  when not transform_rules::import_failure_said?(pass);
+  let out = List[Text]();
+  each $given_form in given_forms {
+    each $target in transform_rules::imported(given_form) { out.push(loom::heap_text(target)); }
+  }
+}
+
+rule inert_imports _ : T = inert {}
+
+// MODULE where it goes as TAKEN says: one the submission wrote, read as it
+// was, keeps how it was read (AS_READ); a replacement stands for an earlier
+// round's (EARLIER), which a transform before expansion was handed as read.
+judgment given_back_placed(taken: Text, before: bool, module: SubmittedModule, as_read: List[Syntax], earlier: Option[SubmittedModule], back: List[SubmittedModule], replaced: List[SubmittedModule]) -> bool;
+
+rule given_back_placed _ : bool = true {
+  when taken == "submitted, read as it was";
+  back.push(SubmittedModule { name: module.name, forms: module.forms, read: Some(as_read), given: true, pass: module.pass, inert: module.inert });
+}
+
+rule given_back_placed _ : bool = true {
+  when taken == "replacement";
+  replaced.push(match earlier { Some(r) => if before { r } else { module }, None => module });
+}
+
+rule given_back_placed _ : bool = true {
+  back.push(module);
+}
+
+// What the transform gave back of a JIT session's submission (RECORDS, of
+// the program GIVEN), applied in place when jit.logic says each module it
+// gave back may be (in_place?): each the submission writes, changed, has
+// its part of the module replaced (load.loom: replace_submitted), and is
+// not expanded again. False, and nothing done, when one may not.
+judgment in_place(c: Compiler, sub: Submission, records: List[Syntax], given: Map[Text, Syntax], before: bool, applied: Applied) -> bool;
+
+rule in_place _ : bool = false {
+  when not jit_rules::in_place?(before, programs::given_back_takes(sub, records, given, before));
+}
+
+rule in_place _ : bool = true {
+  let takes = programs::given_back_takes(sub, records, given, before);
+  each $i in counted_from(0, len(records)) {
+    let one = form;
+    one : _ by placed_in(c, sub, records[i], takes[i], applied);
+  }
+}
+
+// A module it loads given back changed is given that program whole, as a
+// build's is (its compile-time code was compiled from it as written, in
+// this round, before the transform). What it gives back of a session is
+// expanded where it is checked, as a module given back for the next round
+// was: a pass before checking hands bodies as written.
+judgment placed_in(c: Compiler, sub: Submission, x: Syntax, take: Text, applied: Applied) -> bool;
+
+rule placed_in _ : bool = true {
+  when take == "replacement";
+  let name = loom::heap_text(loom::syntax_name(loom::syntax_nth(x, 0)));
+  let kept = match c.modules.find(name) { Some(m) => try engine::unjoined_forms(c, m, m.forms, true), None => List[Syntax]() };
+  let forms = pass_kept_all(programs::with_unjoined(kept, loom::syntax_items_from(x, 1)));
+  let building = pass_suspend();
+  let indexed = reindex_module(c, name, forms);
+  pass_resume(building);
+  let reindexed = try indexed;
+  applied.changed.push(name);
+}
+
+rule placed_in _ : bool = true {
+  when take == "submitted, read as it was";
+  let name = loom::syntax_name(loom::syntax_nth(x, 0));
+  let had = match programs::submitted_named(sub, name) { Some(sm) => sm.forms, None => List[Syntax]() };
+  let kept = match c.modules.find(name) { Some(m) => try engine::unjoined_forms(c, m, had, true), None => List[Syntax]() };
+  let forms = pass_kept_all(programs::with_unjoined(kept, loom::syntax_items_from(x, 1)));
+  let dumped = form;
+  dumped : _ by transform_dumped(name, x);
+  let building = pass_suspend();
+  let indexed = replace_submitted(c, sub, loom::heap_text(name), forms);
+  pass_resume(building);
+  let replaced = try indexed;
+  // What a later transform of the pass is handed of it is what it is now.
+  each $sm in sub.modules {
+    when sm.name == name;
+    { sm.forms = forms; };
+  }
+  applied.changed.push(loom::heap_text(name));
+}
+
+rule placed_in _ : bool = true {}
+
+// The checking a transform's change (APPLIED) left wrong, forgotten: every
+// function's when the change reaches every module; else that of the
+// changed modules and of every module that imports or names one, directly
+// or through others (transforms.logic: stale_module?), and every instance
+// made for a type of a changed module.
+judgment changed_forgotten(c: Compiler, applied: Applied) -> bool;
+
+rule changed_forgotten _ : bool = true {
+  let reach = form;
+  reach : _ by impls_reach(c, applied);
+  let forgotten = form;
+  forgotten : _ by forgotten_as_far(c, applied);
+}
+
+// What the changed modules implement now, set up as checking will set it up
+// next, reaches as far.
+judgment impls_reach(c: Compiler, applied: Applied) -> bool;
+
+rule impls_reach _ : bool = true {
+  when not applied.everywhere;
+  let impls = ensure_impls(c);
+  let reached = form;
+  reached : _ by impls_reached(c, applied, impls);
+}
+
+rule impls_reach _ : bool = true {}
+
+judgment impls_reached(c: Compiler, applied: Applied, impls: Result[bool]) -> bool;
+
+rule impls_reached _ : bool = true {
+  Ok(_) = impls;
+  when programs::impl_reaches_from?(c.impls, applied.changed);
+  { applied.everywhere = true; };
+}
+
+rule impls_reached _ : bool = true {
+  Err(_) = impls;
+  { applied.everywhere = true; };
+}
+
+rule impls_reached _ : bool = true {}
+
+judgment forgotten_as_far(c: Compiler, applied: Applied) -> bool;
+
+rule forgotten_as_far _ : bool = true {
+  when applied.everywhere;
+  forget_checking(c);
+}
+
+rule forgotten_as_far _ : bool = true {
+  let stale = Map[Text, bool]();
+  each $name in applied.changed { stale.put(name, true); }
+  let grown = form;
+  grown : _ by stale_grown(c, stale);
+  forget_checking_of(c, stale, applied.changed);
+}
+
+// STALE with each module that imports or names one of it, through the
+// program's modules again while that adds one.
+judgment stale_grown(c: Compiler, stale: Map[Text, bool]) -> bool;
+
+rule stale_grown _ : bool = true {
+  let had = len(stale);
+  each $name in c.module_order {
+    when not stale.has?(name);
+    Some(m) = c.modules.find(name);
+    when transform_rules::stale_module?(m, stale);
+    stale.put(name, true);
+  }
+  when len(stale) > had;
+  let again = form;
+  again : _ by stale_grown(c, stale);
+}
+
+rule stale_grown _ : bool = true {}
+
+// ---- the checker's model ------------------------------------------------------------
+
+// The checker's model of the program for its transforms: every function
+// main and the exports reach, and every function of the program's own
+// modules, checked as far as each checks. What does not check is noted
+// where it fails (check-error), and the model is partial (model-status).
+judgment model_built(c: Compiler) -> bool;
+
+rule model_built _ : bool = true {
+  { c.model_status = "ModelComplete";
+    c.model_unread = false;
+    // What an earlier model found is not this one's: a JIT session's state
+    // keeps it, by place, and a submission that sends a function's body
+    // again at a place a check failed at once was said to fail there still,
+    // though it checks now. A function whose check failed is checked again
+    // (check.loom: state 2), and what fails now is noted again.
+    for key in loom::map_keys(c.check_errors) { loom::remove(c.check_errors, key); } };
+  // Each once, by the function itself: a symbol is known only once its
+  // signature is.
+  let seen = Map[i64, bool]();
+  let cursors = List[BodyCursor]();
+  let queue = List[Func]();
+  each $name in c.module_order {
+    Some(m) = c.modules.find(name);
+    when stages::user_module?(c, m);
+    cursors.push(BodyCursor { module: m, next: len(m.order) });
+    each $key in m.order {
+      Some(DFunc(f)) = m.decls.find(key);
+      when f.kind == "defn";
+      { engine::queued!(seen, queue, f); };
+    }
+  }
+  // And the methods of the impls those modules make, which a call through a
+  // trait reaches and no call names: a transform after expansion asks what
+  // each of their nodes is.
+  let impls = ensure_impls(c);
+  let methods = form;
+  methods : _ by model_methods(c, impls, seen, queue);
+  let walked = form;
+  walked : _ by model_queue(c, 0, seen, queue, cursors);
+  // The reference resolves and sets the program up before it checks it,
+  // and has no model of one that does not read or set up
+  // (expander.coil: try-resolve-check); one whose functions do not all
+  // check is partial.
+  { if c.model_unread or engine::unset_up?(c) { c.model_status = "NoModel"; } };
+}
+
+judgment model_methods(c: Compiler, impls: Result[bool], seen: Map[i64, bool], queue: List[Func]) -> bool;
+
+rule model_methods _ : bool = true {
+  Ok(_) = impls;
+  each $imp in c.impls {
+    when programs::own_impl?(c, imp);
+    each $f in imp.methods { { engine::queued!(seen, queue, f); }; }
+  }
+}
+
+rule model_methods _ : bool = true {
+  Err(d) = impls;
+  engine::model_failure(c, d);
+}
+
+// The model's queue from its Ith function, each checked in the order queued
+// (what each queues comes after what was queued before it); once it is
+// through, what checking added to the modules (a reachable call queues a
+// concrete instance), until neither adds a function.
+judgment model_queue(c: Compiler, i: i64, seen: Map[i64, bool], queue: List[Func], cursors: List[BodyCursor]) -> bool;
+
+rule model_queue _ : bool = true {
+  when i < len(queue);
+  let through = len(queue);
+  each $k in counted_from(i, through) {
+    let one = form;
+    one : _ by model_function(c, queue[k], seen, queue);
+  }
+  let next = form;
+  next : _ by model_queue(c, through, seen, queue, cursors);
+}
+
+rule model_queue _ : bool = true {
+  each $f in engine::added_bodies(cursors) {
+    when f.kind == "defn";
+    { engine::queued!(seen, queue, f); };
+  }
+  when i < len(queue);
+  let next = form;
+  next : _ by model_queue(c, i, seen, queue, cursors);
+}
+
+rule model_queue _ : bool = true {}
+
+// The function F of the model, its signature first.
+judgment model_function(c: Compiler, f: Func, seen: Map[i64, bool], queue: List[Func]) -> bool;
+
+rule model_function _ : bool = true {
+  let signed = ensure_signature(c, f);
+  let checked = form;
+  checked : _ by model_signed(c, f, signed, seen, queue);
+}
+
+judgment model_signed(c: Compiler, f: Func, signed: Result[bool], seen: Map[i64, bool], queue: List[Func]) -> bool;
+
+rule model_signed _ : bool = true {
+  Err(d) = signed;
+  engine::model_failure(c, d);
+}
+
+// A transform sees the generic's own syntax, even when no call makes an
+// instance: its types recorded with the parameters standing for
+// themselves, just as the final check does. Only concrete calls add
+// instances to the work queue.
+rule model_signed _ : bool = true {
+  when len(f.tparams) > 0;
+  let generic = check_generic_body(c, f);
+  { match generic { Ok(_) => {}, Err(d) => engine::model_failure(c, d) } };
+}
+
+rule model_signed _ : bool = true {
+  let checked = check_function(c, f);
+  let calls = form;
+  calls : _ by model_checked(c, f, checked, seen, queue);
+}
+
+judgment model_checked(c: Compiler, f: Func, checked: Result[bool], seen: Map[i64, bool], queue: List[Func]) -> bool;
+
+rule model_checked _ : bool = true {
+  Err(d) = checked;
+  engine::model_failure(c, d);
+}
+
+// Nearly every one it calls was seen: asked first, and put when it was not.
+rule model_checked _ : bool = true {
+  Some(body) = f.checked;
+  each $g in engine::calls_of(f, body) {
+    when g.kind == "defn" and not seen.has?(loom::handle(g));
+    { engine::queued!(seen, queue, g); };
+  }
+}
+
+rule model_checked _ : bool = true {}
+
+// Whether the program's declarations do not read or set up: a top-level
+// form that is no declaration, a type declared twice, a declaration read
+// wrong or naming what is not there, or a set-up mistake (check.loom:
+// setup_mistake), its own modules' in the order check_bodies sets them up;
+// or an impl that did not read or resolve (dispatch.loom: ensure_impls).
+judgment unset_up(c: Compiler) -> bool;
+
+rule unset_up _ : bool = true {
+  when loom::some?(setup::stray_mistake(c)) or loom::some?(setup::twice_mistake(c));
+}
+
+rule unset_up _ : bool = false {
+  None = c.modules.find(c.entry);
+}
+
+rule unset_up _ : bool = said {
+  Some(entry) = c.modules.find(c.entry);
+  let order = stages::checked_modules(c, entry);
+  let read = form;
+  read : _ by reading_mistakes(c, order);
+  let said = form;
+  said : _ by set_up_said(c, order, read);
+}
+
+judgment set_up_said(c: Compiler, order: List[Module], read: List[Diag]) -> bool;
+
+rule set_up_said _ : bool = true {
+  when len(read) > 0;
+}
+
+rule set_up_said _ : bool = true {
+  when loom::some?(setup_mistake(c, order));
+}
+
+rule set_up_said _ : bool = programs::impl_unread?(c.impls) {}
+
+// ---- the program's bodies -------------------------------------------------------------
+
+// The program's own functions (M, the entry's), including definitions no
+// call reaches: every mistake kept for the report, and the first said.
+judgment bodies_checked(c: Compiler, m: Module) -> bool;
+
+rule bodies_checked _ : bool = true {
+  // The modules the entry imports first, as they are read before it; then
+  // the entry's own (stages.logic: checked_modules).
+  let order = stages::checked_modules(c, m);
+  // What each export list names that its module does not publish, as the
+  // reference's resolve finds them: every module's :use lists, then every
+  // module's export lists (stages.logic: listed_modules).
+  let listing = stages::listed_modules(order, m);
+  // What does not read as a declaration (diagnostics.logic: stage 2).
+  each $um in order { each $d in um.stray { c.body_errors.push(d); } }
+  each $um in listing {
+    each $d in exports::use_mistakes(c, um) { c.module_mistakes.put(diag_key(d), true); c.body_errors.push(d); }
+  }
+  each $um in listing {
+    each $d in exports::export_mistakes(c, um) { c.module_mistakes.put(diag_key(d), true); c.body_errors.push(d); }
+  }
+  // The declarations set up first; their first mistake is said alone.
+  let set_up = form;
+  set_up : _ by setup_said(c, order, setup_mistake(c, order));
+  // The conventions set up as compile-time code is first staged
+  // (diagnostics.logic: staged_first?), then the macros compiled as they
+  // are defined, before anything expands.
+  let convention = form;
+  convention : _ by convention_said(c, convention_mistake(c, order));
+  each $d in engine::stage_macros(c, order) { c.body_errors.push(d); }
+  let cursors = List[BodyCursor]();
+  each $um in order {
+    cursors.push(BodyCursor { module: um, next: len(um.order) });
+    each $name in um.order {
+      Some(DFunc(f)) = um.decls.find(name);
+      let checked = form;
+      checked : _ by definition_mistakes(c, f);
+    }
+  }
+  // Each impl's methods too, whether anything calls them or not; a generic
+  // impl's once as itself, as a generic function is.
+  let impls = form;
+  impls : _ by impls_said(c, ensure_impls(c));
+  each $um in order {
+    each $imp in c.impls {
+      when imp.module == um.name;
+      each $method in imp.methods {
+        let checked = form;
+        checked : _ by body_mistakes(c, method);
+      }
+      let target = form;
+      target : _ by mistake_kept(c, target_mistake(c, imp));
+    }
+  }
+  let added = form;
+  added : _ by added_checked(c, cursors, engine::added_bodies(cursors));
+  // Keep the diagnostic, not the set of types and calls visited to find it.
+  let crossing = region { engine::crossing_mistake(c, order) };
+  let crossed = form;
+  crossed : _ by mistake_kept(c, crossing);
+  // What the declarations' lengths read, their types resolved by now.
+  each $um in order { note_length_dependencies(c, um); }
+  let first = try no_mistake(if len(c.body_errors) > 0 { Some(c.body_errors[0]) } else { None });
+}
+
+// The set-up's first mistake (FOUND) is said alone. Every declaration is
+// read, and its names resolved, before any is set up, as the reference
+// parses every form and then resolves them: one read wrong, or naming what
+// is not there, is said before the set-up's.
+judgment setup_said(c: Compiler, order: List[Module], found: Option[Diag]) -> bool;
+
+rule setup_said _ : bool = true {
+  Some(d) = found;
+  c.setup_mistakes.put(diag_key(d), true);
+  c.body_errors.push(d);
+  let read = form;
+  read : _ by reading_mistakes(c, order);
+  each $r in read { c.body_errors.push(r); }
+}
+
+rule setup_said _ : bool = true {}
+
+judgment convention_said(c: Compiler, found: Option[Diag]) -> bool;
+
+rule convention_said _ : bool = true {
+  Some(d) = found;
+  c.staging_mistakes.put(diag_key(d), "convention");
+  c.body_errors.push(d);
+}
+
+rule convention_said _ : bool = true {}
+
+judgment impls_said(c: Compiler, impls: Result[bool]) -> bool;
+
+rule impls_said _ : bool = true {
+  Err(d) = impls;
+  c.body_errors.push(d);
+}
+
+rule impls_said _ : bool = true {}
+
+// The mistake FOUND, if any, kept for the report.
+judgment mistake_kept(c: Compiler, found: Option[Diag]) -> bool;
+
+rule mistake_kept _ : bool = true {
+  Some(d) = found;
+  c.body_errors.push(d);
+}
+
+rule mistake_kept _ : bool = true {}
+
+// Checking a body can expand a macro that adds definitions to its module:
+// what was in the module when it was walked is already covered, and only
+// the new entries (ADDED, what CURSORS had not reached) are checked, until
+// checking adds none.
+judgment added_checked(c: Compiler, cursors: List[BodyCursor], added: List[Func]) -> bool;
+
+rule added_checked _ : bool = true {
+  when len(added) > 0;
+  each $f in added {
+    let checked = form;
+    checked : _ by definition_mistakes(c, f);
+  }
+  let more = form;
+  more : _ by added_checked(c, cursors, engine::added_bodies(cursors));
+}
+
+rule added_checked _ : bool = true {}
+
+// What is wrong with how the type declarations of the modules ORDER are
+// written, each read whatever the set-up met first, or with the names they
+// resolve (stages.logic: reading_mistake?).
+judgment reading_mistakes(c: Compiler, order: List[Module]) -> List[Diag];
+
+rule reading_mistakes _ : T = out {
+  let out = List[Diag]();
+  each $um in order {
+    each $i in counted_from(um.accepted, len(um.order)) {
+      let read = form;
+      read : _ by declaration_read(c, um.decls.find(um.order[i]));
+      Err(d) = read;
+      when stages::reading_mistake?(d);
+      out.push(d);
+    }
+  }
+}
+
+// A type declaration (DECL) read: a struct's and a sum's types, each of a
+// trait's method signatures (the last that does not read said).
+judgment declaration_read(c: Compiler, decl: Option[Decl]) -> Result[bool];
+
+rule declaration_read _ : T = ensure_struct(c, def) {
+  Some(DStruct(def)) = decl;
+}
+
+rule declaration_read _ : T = ensure_sum(c, def) {
+  Some(DSum(def)) = decl;
+}
+
+rule declaration_read _ : T = signatures {
+  Some(DTrait(t)) = decl;
+  let signatures = engine::method_signatures_read(c, t);
+}
+
+rule declaration_read _ : T = Ok(true) {}
+
+// Compile-time definitions in a cross build belong to the host.
+judgment definition_mistakes(c: Compiler, f: Func) -> bool;
+
+rule definition_mistakes _ : bool = true {
+  when c.cross;
+  let signed = ensure_signature(c, f);
+  let checked = form;
+  checked : _ by cross_definition(c, f, signed);
+}
+
+rule definition_mistakes _ : bool = true {
+  let checked = form;
+  checked : _ by body_mistakes(c, f);
+}
+
+judgment cross_definition(c: Compiler, f: Func, signed: Result[bool]) -> bool;
+
+rule cross_definition _ : bool = true {
+  Err(d) = signed;
+  c.body_errors.push(d);
+}
+
+rule cross_definition _ : bool = true {
+  when c.jitted.has?(f.symbol) or compile_time_signature?(f);
+}
+
+rule cross_definition _ : bool = true {
+  let checked = form;
+  checked : _ by body_mistakes(c, f);
+}
+
+// What checking F's body finds, kept for the report: its first mistake,
+// those a check that went on past it found (check.loom: recovering_check),
+// and those of the macro uses the check did not reach; then its generic
+// body's, checked as itself.
+judgment body_mistakes(c: Compiler, f: Func) -> bool;
+
+rule body_mistakes _ : bool = true {
+  let checked = check_function(c, f);
+  let said = form;
+  said : _ by body_checked(c, f, checked);
+}
+
+judgment body_checked(c: Compiler, f: Func, checked: Result[bool]) -> bool;
+
+rule body_checked _ : bool = true {
+  Ok(_) = checked;
+  let generic = check_generic_body(c, f);
+  let said = form;
+  said : _ by generic_checked(c, f, generic);
+}
+
+rule body_checked _ : bool = true {
+  Err(d) = checked;
+  c.body_errors.push(d);
+  engine::recovered_mistakes(c, f);
+  each $later in expansion_mistakes_after(c, f) { c.body_errors.push(later); }
+}
+
+judgment generic_checked(c: Compiler, f: Func, generic: Result[Option[Func]]) -> bool;
+
+rule generic_checked _ : bool = true {
+  Err(d) = generic;
+  c.body_errors.push(d);
+  engine::recovered_mistakes(c, f);
+}
+
+rule generic_checked _ : bool = true {}
+
+// The mistakes the program holds as check_bodies finds them, each once,
+// leaving what the compile has found so far as it was. Each body is
+// checked on past its mistakes, as the reference checks the program a
+// transform's model is made of (check.coil: recover_statements).
+judgment program_mistakes(c: Compiler) -> List[Diag];
+
+rule program_mistakes _ : T = found {
+  let kept = c.body_errors;
+  { c.body_errors = List[Diag]();
+    c.recover_bodies = true; };
+  { match c.modules.find(c.entry) { Some(m) => { let _ = engine::check_bodies(c, m); }, None => {} } };
+  { c.recover_bodies = false;
+    c.recovered = List[Diag](); };
+  let found = distinct_errors(c, c.body_errors);
+  { c.body_errors = kept; };
+}
+
+// ---- staged metacompilation -----------------------------------------------------
+
+// What a before-expand transform gave back (RESULT, the form), each
+// (stage MARKER FORM…) in a module record taken out as an increment, then
+// each request answered by its entry (engine.loom: staged).
+judgment staged(c: Compiler) -> Syntax;
+
+rule staged _ : T = form {
+  when not loom::syntax_list?(form);
+}
+
+rule staged _ : T = loom::make_sequence(out, false, form) {
+  let wrapped = programs::do_form?(form);
+  let records = List[Syntax]();
+  each $item in loom::syntax_items_from(form, if wrapped { 1 } else { 0 }) {
+    let taken_item = item;
+    taken_item : _ by staged_record(c);
+    records.push(taken_item);
+  }
+  // The requests, each answered by its entry.
+  let out = List[Syntax]();
+  { if wrapped { out.push(loom::syntax_nth(form, 0)); } };
+  each $r in records { out.push(try engine::requests_answered(c, r)); }
+}
+
+// An item of what a transform gave back, the form: a module record with
+// its increments taken out, or any other as it is.
+judgment staged_record(c: Compiler) -> Syntax;
+
+rule staged_record _ : T = form {
+  when not programs::module_record?(form);
+}
+
+rule staged_record _ : T = if any { loom::make_sequence(kept, false, form) } else { form } {
+  let name = loom::syntax_name(loom::syntax_nth(form, 0));
+  let kept = List[Syntax]();
+  kept.push(loom::syntax_nth(form, 0));
+  let staged_any = List[bool]();
+  each $f in loom::syntax_items_from(form, 1) {
+    let one = f;
+    one : _ by stage_taken(c, name, kept, staged_any);
+  }
+  let any = len(staged_any) > 0;
+}
+
+// A form of MODULE's record: a (stage MARKER FORM…) made an increment, any
+// other KEPT.
+judgment stage_taken(c: Compiler, module: Text, kept: List[Syntax], staged_any: List[bool]) -> bool;
+
+rule stage_taken (stage $marker $body...) : bool = true {
+  let added = try engine::stage_increment(c, module, marker, body);
+  staged_any.push(true);
+}
+
+rule stage_taken _ : bool = true {
+  kept.push(form);
+}
+
+// An increment of MODULE's compile-time program, at MARKER: its forms
+// (BODY) as data (a separate compilation, its names its own), with the
+// earlier increments' definitions in scope.
+judgment stage_increment(c: Compiler, module: Text, marker: Syntax, body: List[Syntax]) -> bool;
+
+rule stage_increment _ : bool = try engine::add_increment(c, made) {
+  require loom::syntax_symbol?(marker) else stages::stage_marker_mistake() at marker;
+  let earlier = match c.stages.find(module) { Some(xs) => xs, None => List[Module]() };
+  let name = programs::increment_name(module, len(earlier));
+  let forms = List[Syntax]();
+  each $e in earlier {
+    let imp = List[Syntax]();
+    imp.push(loom::make_symbol("import", marker));
+    imp.push(loom::make_string(e.name, marker));
+    imp.push(loom::make_keyword("use", marker));
+    imp.push(loom::make_symbol("*", marker));
+    forms.push(loom::make_sequence(imp, false, marker));
+  }
+  each $f in body { forms.push(engine::as_datum(f)); }
+  // Kept past a transform pass that staged it, and by a submission for its
+  // next round.
+  let made = Increment { module: loom::heap_text(module), marker: loom::heap_text(programs::marker_key(marker)), name: name, source: marker.source, forms: pass_kept_all(forms) };
+  { match c.submission { Some(sub) => sub.staged.push(made), None => {} } };
+}
+
+// The increment X in C: its module, indexed as outside a transform pass.
+judgment increment_added(c: Compiler, x: Increment) -> bool;
+
+rule increment_added _ : bool = true {
+  c.stage_markers.put(x.marker, true);
+  let m = new_module(x.name, x.source, "", x.forms);
+  c.modules.put(x.name, m);
+  c.module_order.push(x.name);
+  { match c.stages.find(x.module) { Some(xs) => xs.push(m), None => c.stages.put(x.module, loom::list_of(m)) } };
+  let building = pass_suspend();
+  let indexed = index_module(c, m);
+  pass_resume(building);
+  let done = try indexed;
+}
+
+// ---- the program a whole-program metaprogram is handed ------------------------------------
+
+// The program as a checker sees it: each module as (name form...), the
+// library's too unless OWN, each form with the macro calls in it replaced
+// by what they expanded to.
+judgment program_code(c: Compiler, own: bool) -> Syntax;
+
+rule program_code _ : T = try engine::submission_code(c, sub, own, true, form) {
+  Some(sub) = c.submission;
+}
+
+rule program_code _ : T = try engine::composed_program(c, own, true, form) {
+  let expanded = try engine::expand_handed(c, own);
+}
+
+// The program as read: each module as (name form...), its forms as written.
+judgment read_program_code(c: Compiler, own: bool) -> Syntax;
+
+rule read_program_code _ : T = try engine::submission_code(c, sub, own, false, form) {
+  Some(sub) = c.submission;
+}
+
+rule read_program_code _ : T = try engine::composed_program(c, own, false, form) {}
+
+// Each function and method of the modules a whole-program metaprogram
+// after expansion is handed (the program's own alone when OWN), expanded
+// through as transforms.logic: handed_expansion says. What a checker
+// reaches is compile-time code, checked as such when it is compiled; one
+// the lint profile holds was compiled elsewhere: its closure is checked
+// here, as it would have been to compile it.
+judgment handed_expanded(c: Compiler, own: bool) -> bool;
+
+rule handed_expanded _ : bool = true {
+  let roots = List[Func]();
+  each $reg in c.checkers {
+    let m = try require_module(c, reg.module, reg.form);
+    let f = try engine::registered(c, m, reg.name, reg.form, reg.phase_wrong, reg.modules_wrong);
+    when loom::some?(engine::profile_checker(c, f));
+    roots.push(f);
+  }
+  { if len(roots) > 0 { match engine::compile_time_reachable(c, roots) { Ok(_) => {}, Err(_) => {} } } };
+  each $name in c.module_order {
+    Some(m) = c.modules.find(name);
+    when not own or stages::user_module?(c, m);
+    each $key in m.order {
+      Some(DFunc(f)) = m.decls.find(key);
+      when f.module == m.name;
+      let expanded = form;
+      expanded : _ by handed_body(c, m, f);
+    }
+  }
+  let impls = try ensure_impls(c);
+  each $imp in c.impls {
+    Some(m) = c.modules.find(imp.module);
+    when not own or stages::user_module?(c, m);
+    each $method in imp.methods {
+      let expanded = form;
+      expanded : _ by handed_body(c, m, method);
+    }
+  }
+}
+
+// The body of F, of M, expanded through as handed_expansion says.
+judgment handed_body(c: Compiler, m: Module, f: Func) -> bool;
+
+rule handed_body _ : bool = true {
+  let signed = ensure_signature(c, f);
+  let expanded = form;
+  expanded : _ by handed_signed(c, m, f, signed);
+}
+
+judgment handed_signed(c: Compiler, m: Module, f: Func, signed: Result[bool]) -> bool;
+
+// A body whose signature does not resolve is not expanded: whether it is
+// a metaprogram's, whose calls of functions over Code are calls, only its
+// signature says. Each of its forms is noted (Compiler.hoisted_since):
+// given back by the transform, the signature mended, it is expanded as it
+// is checked, as it would have been had the source written it so
+// (check.loom: as_written?).
+rule handed_signed _ : bool = true {
+  Err(_) = signed;
+  when transform_rules::handed_expansion(f, false, false) != "none";
+  each $written in written_body(f) { c.hoisted_since.put(loom::syntax_id(written), true); }
+}
+
+rule handed_signed _ : bool = true {
+  Err(_) = signed;
+}
+
+rule handed_signed _ : bool = true {
+  when transform_rules::handed_expansion(f, loom::some?(f.checked), compile_time_function?(c, f)) == "check";
+  let checked = form;
+  checked : _ by handed_checked(c, f);
+}
+
+// A generic's is walked as itself, its parameters around what it calls. A
+// use in it expands by the types around it: the body is checked, which
+// expands it as the program's own check would.
+rule handed_signed _ : bool = true {
+  when transform_rules::handed_expansion(f, loom::some?(f.checked), compile_time_function?(c, f)) == "walk";
+  let w = Expanding { mistakes: List[Diag](), calls: List[Syntax](), asked: false };
+  let walking = body_fx(c, m, f);
+  { if len(f.tparams) > 0 { walking.tparams = f.tparams; } };
+  each $body_form in f.body {
+    judged_done(expanding::judge__expanded(walking, body_form, None, w), "expanding.judge has no rule for a form's macro calls");
+  }
+  when w.asked;
+  let checked = form;
+  checked : _ by handed_checked(c, f);
+}
+
+rule handed_signed _ : bool = true {}
+
+judgment handed_checked(c: Compiler, f: Func) -> bool;
+
+rule handed_checked _ : bool = true {
+  Ok(_) = check_function(c, f);
+  let generic = check_generic_body(c, f);
+}
+
+rule handed_checked _ : bool = true {}
+
+// ---- compile-time code's runtime ------------------------------------------------------
+
+// What compile-time code's runtime is started by, once per compilation:
+// coil.meta-runtime's meta-runtime-install!, given the compiler's
+// allocation callbacks; none when the library has no such module.
+judgment meta_runtime_installed(c: Compiler) -> bool;
+
+rule meta_runtime_installed _ : bool = true {
+  when c.meta_runtime_ready;
+}
+
+rule meta_runtime_installed _ : bool = true {
+  { c.meta_runtime_ready = true; };
+  let entry = try engine::meta_runtime_entry(c, form);
+  let started = form;
+  started : _ by meta_runtime_started(c, entry);
+}
+
+judgment meta_runtime_started(c: Compiler, entry: Option[Func]) -> bool;
+
+rule meta_runtime_started _ : bool = true {
+  Some(install) = entry;
+  let loaded = try engine::load_functions(c, try engine::compile_time_reachable(c, loom::list_of(install)));
+  let address = match c.jitted.find(install.symbol) { Some(a) => a, None => fail "meta-runtime-install! was not loaded" };
+  let ran = engine::invoke_compile_time(address, programs::call_words(meta_callbacks()));
+}
+
+rule meta_runtime_started _ : bool = true {}
