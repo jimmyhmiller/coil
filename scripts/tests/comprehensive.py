@@ -142,6 +142,8 @@ def main(argv: list[str] | None = None) -> int:
                 "comprehensive", build_steps(prefix), shutil.which("coil") or "coil",
                 target_seconds=None, memory_gb=HEAVY_LINE_GB, hang_seconds=HANG_SECONDS,
                 refuse_whole_compiler=False, verbose=args.verbose)
+            if status == harness.interrupt.STATUS:
+                return status
             if status:
                 print("comprehensive: the build failed; nothing else ran")
                 return status
@@ -159,6 +161,8 @@ def main(argv: list[str] | None = None) -> int:
             only=args.only, verbose=args.verbose)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    if status == harness.interrupt.STATUS:
+        return status
     wall = time.monotonic() - started
     print(f"== comprehensive: {wall:.1f}s wall in all")
     print("comprehensive: PASS" if status == 0 else "comprehensive: FAILED")

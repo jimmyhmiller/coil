@@ -23,6 +23,7 @@ from project_config import PROJECT_VARIABLES, clear as clear_project_config  # n
 clear_project_config()
 sys.path.insert(0, str(ROOT / "scripts" / "tests"))
 import cleanup_on_signal  # noqa: E402
+import interrupt  # noqa: E402
 
 
 def execute(*command: str, env: dict[str, str] | None = None, cwd: Path = ROOT) -> None:
@@ -525,7 +526,11 @@ def test(args: argparse.Namespace) -> None:
     # Tests own their fixture projects; a caller's exported namespace roots,
     # manifest or prelude must not replace those fixtures' configuration.
     env = {key: value for key, value in os.environ.items() if key not in PROJECT_VARIABLES}
-    execute(sys.executable, script, *forwarded, env=env)
+    command = [sys.executable, script, *forwarded]
+    print("+", shlex.join(command), flush=True)
+    status = interrupt.run_forwarding(command, cwd=ROOT, env=env)
+    if status:
+        raise SystemExit(status)
 
 
 def llvm_flags(mode: str) -> list[str]:

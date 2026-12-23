@@ -12,6 +12,9 @@ whose steps are many small processes, runs `--jobs` of them at a time. Every ste
 - prints one line: `ok   #12 diag/types   4.1s  peak 0.41GB  at  88.3s`,
   `at` being when it ended, from the tier's start.
 
+The first Ctrl-C (or SIGTERM, as `work stop` sends) ends the running steps with
+their children, starts no more, and the tier exits with 130 (interrupt.py).
+
 At the end the tier reports its slowest steps, its largest, their total and
 the wall time, with a warning when the wall time passes the tier's target.
 """
@@ -33,6 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compiler"))
+import interrupt  # noqa: E402
 import project_config  # noqa: E402
 
 project_config.clear()
@@ -204,7 +208,10 @@ def structural_refusals(steps: list[Step]) -> list[str]:
 
 
 def run_step(step: Step, index: int, memory_gb: float, hang_seconds: float, refuse: bool,
-             env: dict[str, str], logs: Path) -> Result:
+             env: dict[str, str], logs: Path) -> Result | None:
+    """What STEP came to; None when the run was interrupted before it ended."""
+    if interrupt.STOP.is_set():
+        return None
     log = logs / f"{index:02d}-{step.name.replace('/', '-')}.log"
     timeout = step.hang_seconds or hang_seconds
     line = (step.memory_gb or memory_gb) * 1e9
@@ -223,6 +230,10 @@ def run_step(step: Step, index: int, memory_gb: float, hang_seconds: float, refu
             waited, status, usage = os.wait4(proc.pid, os.WNOHANG)
             if waited:
                 break
+            if interrupt.STOP.is_set():
+                interrupt.end_tree(proc.pid)
+                waited, status, usage = os.wait4(proc.pid, 0)
+                break
             if time.monotonic() > deadline:
                 timed_out = True
                 kill_group(proc.pid)
@@ -234,6 +245,8 @@ def run_step(step: Step, index: int, memory_gb: float, hang_seconds: float, refu
         kill_group(proc.pid)
         watch.done.set()
         watch.join()
+    if interrupt.STOP.is_set():
+        return None
     seconds = time.monotonic() - started
     # ru_maxrss (bytes on macOS, KiB on Linux) covers every descendant the step's
     # process reaped, including ones too short-lived for the poller to see.
@@ -316,6 +329,7 @@ def run_tier(tier: str, steps: list[Step], compiler: str, *, target_seconds: flo
             print(f"{tier}: FAILED (whole-compiler commands belong to COMPREHENSIVE)")
             return 1
 
+    interrupt.listen()
     with tempfile.TemporaryDirectory(prefix=f"coil-{tier}-") as raw:
         scratch = Path(raw)
         logs = scratch / "logs"
@@ -326,7 +340,9 @@ def run_tier(tier: str, steps: list[Step], compiler: str, *, target_seconds: flo
         results: list[Result] = []
         wall_started = time.monotonic()
 
-        def finished(index: int, result: Result) -> None:
+        def finished(index: int, result: Result | None) -> None:
+            if result is None:
+                return
             step = result.step
             results.append(result)
             mark = "FAIL" if not result.ok else "ok  "
@@ -354,6 +370,9 @@ def run_tier(tier: str, steps: list[Step], compiler: str, *, target_seconds: flo
                 for done in as_completed(running):
                     finished(running[done], done.result())
         wall = time.monotonic() - wall_started
+    if interrupt.STOP.is_set():
+        print(f"{tier}: INTERRUPTED after {wall:.1f}s, {len(results)} of {len(steps)} steps done", flush=True)
+        return interrupt.STATUS
     report(tier, results, sum(r.seconds for r in results), wall, target_seconds if not only else None)
     failed = [r for r in results if not r.ok]
     if failed:
