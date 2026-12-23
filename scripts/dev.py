@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -24,6 +25,7 @@ from project_config import PROJECT_VARIABLES, clear as clear_project_config  # n
 
 clear_project_config()
 import cleanup_on_signal  # noqa: E402
+import interrupt  # noqa: E402
 
 
 def execute(*command: str, env: dict[str, str] | None = None, cwd: Path = ROOT) -> None:
@@ -626,6 +628,7 @@ TEST_RUNS = {
     "language-wasm32": ("--suite", "language", "--target", "wasm32"),
     "language-wasm64": ("--suite", "language", "--target", "wasm64"),
     "library": ("--suite", "library", "--backend", "native"),
+    "library-safety": ("--suite", "library", "--use", "coil.safety"),
     "library-asan": ("--suite", "library", "--sanitize", "address"),
     "library-llvm-O2": ("--suite", "library", "--backend", "llvm", "-O2"),
 }
@@ -650,17 +653,41 @@ def test(args: argparse.Namespace) -> None:
         started = time.monotonic()
         # The metaprograms of one run are interpreted, not compiled.
         env = dict(os.environ, COIL_META_INTERP="1") if name.endswith("-interpreted") else None
-        result = subprocess.run([compiler, "test", *TEST_RUNS[name], "--jobs", "2" if len(names) > 1 else str(2 * at_once)],
-                                cwd=ROOT / "tests", env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        ok = result.returncode == 0
-        summary = next((line for line in result.stdout.splitlines() if line.startswith("test result:")), "")
-        said = "" if ok else "".join(line + "\n" for line in result.stdout.splitlines() if not line.endswith(" ... ok"))
+        if interrupt.STOP.is_set():
+            return False
+        child = subprocess.Popen([compiler, "test", *TEST_RUNS[name], "--jobs", "2" if len(names) > 1 else str(2 * at_once)],
+                                 cwd=ROOT / "tests", env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 start_new_session=True)
+        with running_lock:
+            running.append(child)
+        output, _ = child.communicate()
+        if interrupt.STOP.is_set():
+            return False
+        ok = child.returncode == 0
+        summary = next((line for line in output.splitlines() if line.startswith("test result:")), "")
+        said = "" if ok else "".join(line + "\n" for line in output.splitlines() if not line.endswith(" ... ok"))
         print(f"{said}{name:18} {'ok' if ok else 'FAILED':6} {time.monotonic() - started:6.1f} s  {summary.removeprefix('test result: ')}", flush=True)
         return ok
 
+    # The first Ctrl-C, or `work stop`, ends every run with all it started, and starts no more.
+    interrupt.listen()
+    running: list[subprocess.Popen] = []
+    running_lock = threading.Lock()
+
     with ThreadPoolExecutor(at_once) as pool:
-        if not all(list(pool.map(run, names))):
-            raise SystemExit(1)
+        results = [pool.submit(run, name) for name in names]
+        while not all(each.done() for each in results):
+            if interrupt.STOP.wait(0.1):
+                with running_lock:
+                    under_way = [child for child in running if child.poll() is None]
+                for child in under_way:
+                    interrupt.end_tree(child.pid)
+                # One started since the list was made is found the next time round.
+    if interrupt.STOP.is_set():
+        print("interrupted", flush=True)
+        raise SystemExit(interrupt.STATUS)
+    if not all(each.result() for each in results):
+        raise SystemExit(1)
 
 
 def parser() -> argparse.ArgumentParser:
