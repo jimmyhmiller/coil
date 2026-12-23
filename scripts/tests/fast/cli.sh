@@ -1916,6 +1916,26 @@ EOF
   if "$COIL" build "$T/state-llvm.coil" --backend llvm --emit-state "$T/state-llvm.saved" -o "$T/state-llvm" >"$T/state.log" 2>&1; then
     expect_rc 7 "a build that saves its state is compiled by the backend it names" "$T/state-llvm"
   else bad "a build that saves its state is compiled by the backend it names" "$(cat "$T/state.log")"; fi
+  # (uninit [T]) is storage: nothing is written to it as its let begins.
+  cat > "$T/unwritten.coil" <<'EOF'
+(module unwritten)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(extern strlen :cc (cc/NativeCc::C) [(ptr u64)] (-> u64))
+(defn measured [(n i64)] (-> u64)
+  (let [(mut s) (uninit [(array u64 128)])]
+    (store! (index (primitive/cast (ptr u64) (mut s)) n) (: 0 u64))
+    (strlen (primitive/cast (ptr u64) (mut s)))))
+(export-c measured)
+EOF
+  if "$COIL" emit-obj "$T/unwritten.coil" --release -o "$T/unwritten.o" >/dev/null 2>&1; then
+    out=$(nm -u "$T/unwritten.o" 2>&1)
+    case "$out" in
+      *bzero*|*memset*) bad "(uninit [T]) clears nothing" "$out" ;;
+      *strlen*) ok "(uninit [T]) clears nothing" ;;
+      *) bad "(uninit [T]) clears nothing" "no strlen in the object: $out" ;;
+    esac
+  else bad "(uninit [T]) clears nothing" "emit-obj failed"; fi
 }
 
 # ---------------------------------------------------------------------------
