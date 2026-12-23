@@ -12,7 +12,7 @@ node src/tooling/wasm-host/run-standalone.mjs --file input.json parser.wasm inpu
 
 The last command prints `12`. The compiler uses the same host for `run`
 and `test`. `scripts/dev.py install` copies it and the shared
-[host library](../../../web/hostlib.js) under `lib/coil/wasm`. Building a
+[formatter](../../../web/hostlib.js) and [C functions](../../../web/libc.js) under `lib/coil/wasm`. Building a
 module does not require Node. See the [Wasm reference](../../../docs/reference/WASM.md)
 for the generated ABI and browser use.
 
@@ -30,7 +30,9 @@ missing imports and exits with status 2 before invoking the entry point.
 - The allocator grows memory above `__heap_base`, coalesces free blocks and
   handles `calloc`, `realloc` and aligned allocations. Pointers, size types
   and varargs use the guest width. The host provides standard I/O, memory
-  operations, formatted output, math, clocks and errno. See
+  operations, formatted output, C-locale parsing, math, clocks and errno.
+  `qsort` and `bsearch` call a C comparator in the exported function table.
+  Both operate directly on guest records, including across memory growth. See
   [the import map](run-standalone.mjs) for the exact set.
 - File operations require the **exact path** supplied with `--file`.
   In `coil run` and `coil test` use `--wasm-file PATH`. A path can be

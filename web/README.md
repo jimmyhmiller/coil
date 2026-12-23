@@ -70,8 +70,10 @@ and `pthread_create`, are loud traps. `check` and `interp` never reach them.
 `COIL_NAMESPACE_ROOTS` is pinned to `/work`, so the index covers the user's file and
 nothing else.
 
-The libc pieces that must match C exactly, `printf`'s formatting and a fused `fma`,
-are `hostlib.js`, shared with the Node hosts in `src/tooling/wasm-host`.
+The worker shares formatting and fused multiply-add in `hostlib.js` with
+the Node hosts in `src/tooling/wasm-host`. Their `libc.js` functions read
+C strings as bytes. Numeric parsing returns the address of the first
+unparsed byte, as the Coil reader expects.
 
 ## The two ways to run a program
 

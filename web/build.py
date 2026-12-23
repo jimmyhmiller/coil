@@ -95,19 +95,17 @@ def main() -> int:
 
     (out / "coilc.wasm").write_bytes(wasm.read_bytes())
     (out / "coil-fs.bin").write_bytes(pack(files))
-    for name in ("index.html", "coil-worker.js", "vfs.js", "hostlib.js"):
+    static = ("index.html", "coil-worker.js", "vfs.js", "hostlib.js", "libc.js")
+    for name in static:
         shutil.copy2(WEB / name, out / name)
 
-    for name in ("coilc.wasm", "coil-fs.bin", "coil-worker.js", "vfs.js", "hostlib.js", "index.html"):
-        compress(out / name)
-
+    files_to_serve = ("coilc.wasm", "coil-fs.bin", *static)
     print(f"staged {len(files)} Coil sources into {out}")
-    for name in ("coilc.wasm", "coil-fs.bin", "index.html", "coil-worker.js", "vfs.js", "hostlib.js"):
+    for name in files_to_serve:
+        compress(out / name)
         report(out / name)
 
-    total_br = sum((out / n).with_suffix(Path(n).suffix + ".br").stat().st_size
-                   for n in ("coilc.wasm", "coil-fs.bin", "index.html", "coil-worker.js", "vfs.js", "hostlib.js")
-                   if (out / n).with_suffix(Path(n).suffix + ".br").exists())
+    total_br = sum(file.stat().st_size for file in out.glob("*.br"))
     if total_br:
         print(f"  total over the wire (brotli): {human(total_br)}")
     return 0

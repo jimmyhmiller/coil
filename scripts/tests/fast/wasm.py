@@ -12,6 +12,7 @@
   program importing it: the module exports the program's own `main`, not the
   imported module's (`bootstrap_errno.main`, an ordinary function there).
 - casts between 128-bit integers and floats, against BigInt, with no import.
+- the memory, numeric and FFI programs and the serialization suite, whole.
 - independent C callers at both widths, prebuilt units and package dependencies.
 - the externref misuse files: every way of putting a host reference in linear
   memory is a located checker error, never a compiler abort.
@@ -336,6 +337,20 @@ def wide_casts(coil: str, work: Path) -> None:
                 run(["wasm-tools", "validate", out], name)
                 run(["node", WASM / "float-wide.mjs", out], name)
     print("ok   i128/u128 and f32/f64 casts, saturation and rounding, no runtime imports")
+
+
+def programs(coil: str, work: Path) -> None:
+    """Run whole self-checking programs, including libc called through Coil."""
+    for target in ("wasm32", "wasm64"):
+        for backend in ("wasm", "llvm"):
+            flags = ["--target", target, "--backend", backend, "-O2", "--print-backend"]
+            for src in ("corpus/memory", "corpus/numerics", "corpus/ffi_abi", "stdlib/serde_test"):
+                action = "test" if src.endswith("_test") else "run"
+                name = f"{src} {target} {backend}"
+                out = run([coil, action, ROOT / f"tests/{src}.coil", *flags], name)
+                if f"backend {backend} target " not in out.stdout + out.stderr:
+                    raise Failed(f"{name} failed to report backend")
+    print("ok   wasm32/64 real memory, numeric, FFI and serialization programs")
 
 
 def find_clang() -> Path:
@@ -772,7 +787,7 @@ def main() -> int:
         return 1
     checks = [wasm32_program] if args.quick else [
         wasm32_program, comparisons, target_models, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone, orphans, driver,
-        json_client, recursion, irregular, wide_casts, units, externref_misuse,
+        json_client, recursion, irregular, wide_casts, programs, units, externref_misuse,
     ]
     failures = 0
     with tempfile.TemporaryDirectory(prefix="coil-wasm-", dir=os.environ.get("COIL_TEST_SCRATCH")) as raw:

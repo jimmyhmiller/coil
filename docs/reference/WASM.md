@@ -210,6 +210,11 @@ to the declared type. A C boolean result uses bit zero. Return `0` or
 the return ABI directly to the callee, so hosts must also extend narrow
 results according to their signature.
 
+The declarations in `coil.libc` use `isize` for pointer-width counts.
+Match any declaration that binds the same C symbol. A 64-bit count
+in the middle of a wasm32 argument list changes the function type.
+Use `long long` for a fixed 64-bit C integer.
+
 Both backends implement casts between 128-bit integers and `f32` or `f64`
 in the module. Float to integer discards the fractional part, saturates
 at the signed or unsigned 128-bit limits and maps NaN to zero. A cast to
@@ -233,6 +238,14 @@ uses Darwin numbering at the Wasm interface, independent of the host OS.
 | `open` | `O_RDONLY` 0, `O_WRONLY` 1, `O_RDWR` 2, `O_APPEND` 0x8, `O_NOFOLLOW` 0x100, `O_CREAT` 0x200, `O_TRUNC` 0x400, `O_EXCL` 0x800, `O_DIRECTORY` 0x100000, `O_CLOEXEC` 0x1000000 |
 | `clock_gettime` | 0 for wall time, 6 for monotonic time |
 | `readdir` | Type at byte 20, name at byte 21 |
+
+The [shared C functions](../../web/libc.js) implement C-locale numeric
+conversion. `strtof` and `strtod` accept decimal and hexadecimal input,
+infinities and NaNs. They round directly to the destination precision.
+The `strtol` family supports bases 2–36 and base zero, including the C23
+binary prefix. End pointers refer to the first unconsumed byte. The
+host also provides `qsort` and `bsearch` with guest comparators. Pass a C
+function pointer and export `__indirect_function_table` for the callbacks.
 
 ## Features and memory
 

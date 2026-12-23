@@ -200,6 +200,12 @@ python3 scripts/tests/fast/wasm.py --compiler build/bin/coil
 python3 scripts/tests/wasm-emitter.py --compiler build/bin/coil --measure
 ```
 
+The first command checks the C ABI with independent callers at both widths.
+It also runs the memory, numeric, FFI and serialization programs with each
+backend. The wide conversion tests compare signed and unsigned casts to
+BigInt arithmetic, including single-precision rounding at halfway values.
+They reject unexpected runtime imports.
+
 The second command reports time to build, output bytes and median execution
 time over three processes. It checks the result of 50 parses of 1,800 JSON
 records on each backend at O0 and O2, including process startup. Omit
