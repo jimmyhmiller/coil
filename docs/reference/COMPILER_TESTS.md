@@ -163,6 +163,7 @@ nothing else heavy is running: the build steps peak near 10 GB.
 | `jit/*`, `generated/modules`, `memory/*` | coil.jit sessions, generated units, and their memory bounds at full size |
 | `extern-prototypes`, `aggregates` | whole-compiler checks: C prototypes, no first-class aggregates over 64 bytes in IR |
 | `install-pairing` | install pairing |
+| `build-install` | `build full` installs the tools it built, and with `--no-install` nothing |
 | `wasm/emitter` | builds Stogir’s emitter for both Wasm widths, compares the emitted modules and objects byte for byte with a native emitter, validates them and runs the modules (`scripts/tests/wasm-emitter.py`) |
 | `bootstrap/nollvm` | the LLVM-free compiler (`dev.py build nollvm`) from this host's seed: it links no libLLVM, reproduces itself, passes the native corpus, writes Wasm with no tools on PATH and refuses LLVM object generation |
 | `corpus/*-all`, `corpus/opt3` | every corpus program under `coil.safety`, `-O3` and the interpreted engine |

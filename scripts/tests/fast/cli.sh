@@ -425,6 +425,19 @@ assert re.fullmatch(r"coil [^\s()]+(?: \(commit [0-9a-f]+, \d{4}-\d{2}-\d{2}(?:,
   expect_rc_out 0 '^\+\+\+ b?/?.*fixing.coil' "lint --diff prints a patch" "$COIL" lint "$T/fixing.coil" --diff
   out=$("$COIL" lint "$T/fixing.coil" --rule coil.lint.variant-names 2>&1)
   case "$out" in *warning*) bad "lint --rule runs only that rule" "$out" ;; *) ok "lint --rule runs only that rule" ;; esac
+  # What a static-assert names is used, in a program and in a module with no main.
+  local asserted='(import "coil.primitive" :as p)\n(defstruct Pair [(a i64) (b i64)])\n(static-assert (= (p/sizeof Pair) 16) "Pair size")\n'
+  printf "(module asserting)\n$asserted(defn main [] (-> i64) 0)\n" > "$T/asserting.coil"
+  printf "(module asserting-lib)\n$asserted" > "$T/asserting_lib.coil"
+  for out in asserting asserting_lib; do
+    expect_rc "0" "lint of $out succeeds" "$COIL" lint "$T/$out.coil"
+    case "$("$COIL" lint "$T/$out.coil" 2>&1)" in
+      *"nothing in this module needs"*) bad "an import only a static-assert uses is used ($out)" "lint calls it unused" ;;
+      *) ok "an import only a static-assert uses is used ($out)" ;;
+    esac
+  done
+  printf '(module asserting-badly)\n(static-assert (= 1 "one") "sizes")\n' > "$T/asserting_badly.coil"
+  expect_rc_out 1 "static-assert" "check reads the static-asserts of a module with no main" "$COIL" check "$T/asserting_badly.coil"
   mkdir -p "$T/rulefile/src" "$T/rulefile/lint"
   printf '[package]\nname = "rulefile"\nentry = "src/main.coil"\n\n[lint]\nrules = ["lint/no_todo.coil"]\n' > "$T/rulefile/Coil.toml"
   printf '(module rulefile.main)\n(defn main [] (-> i64) 0)\n' > "$T/rulefile/src/main.coil"
@@ -1436,6 +1449,52 @@ open(sys.argv[1], "w").write(
       expect_rc 50 "the for lint fixes a project that no longer checks" sh -c 'cd "$1" && "$2" run main.coil' _ "$T/old-for" "$COIL" ;;
     *) bad "the for lint fixes a project that no longer checks" "$(cat "$T/old-for/main.coil" "$T/old-for/mac.coil" "$T/old-for/user.coil")" ;;
   esac
+  # What is right already is left alone: a for over a constant, and one whose
+  # pair names a later let binds again. A bound the old for gave a type keeps it.
+  mkdir -p "$T/new-for"
+  printf '[package]\nname = "nf"\nentry = "main.coil"\nsource-roots = ["."]\n' > "$T/new-for/Coil.toml"
+  cat > "$T/new-for/main.coil" <<'EOF'
+(module new-for)
+(const KINDS (: [1 5 7] (slice i64)))
+(defn constant [] (-> i64)
+  (let [(mut t) 0]
+    (for [k KINDS]
+      (when (= k 5) (continue))
+      (set! t (+ t k)))
+    t))
+(defn main [] (-> i64)
+  (let [(mut t) (constant)]
+    (for [key value] [[1 2] [3 4]] (set! t (+ t (* key value))))
+    (for [i (: 0 u64) 4] (set! t (+ t (cast i64 i))))
+    (let [value 5] (+ t value))))
+EOF
+  (cd "$T/new-for" && "$COIL" lint --rule coil.lint.for --fix >/dev/null 2>&1 </dev/null)
+  case "$(cat "$T/new-for/main.coil")" in
+    *'(for [k KINDS]'*'(for [[key value] [[1 2] [3 4]]]'*'(for [i (range (: 0 u64) 4)]'*'(let [value 5] (+ t value))'*)
+      expect_rc 33 "the for lint leaves constants and later names alone, and keeps a bound's type" \
+        sh -c 'cd "$1" && "$2" run main.coil' _ "$T/new-for" "$COIL" ;;
+    *) bad "the for lint leaves constants and later names alone, and keeps a bound's type" "$(cat "$T/new-for/main.coil")" ;;
+  esac
+  # Linting keeps the program's top-level macro calls until the checkers of the
+  # program as written have run. One that makes an import gives a struct's field
+  # its type, and an impl of the struct waits for it.
+  mkdir -p "$T/made-import"
+  printf '[package]\nname = "mi"\nentry = "main.coil"\nsource-roots = ["."]\n' > "$T/made-import/Coil.toml"
+  printf '(module mi.state)\n(defstruct State [(n i64)])\n' > "$T/made-import/state.coil"
+  printf '%s' '(module mi.target)
+(defn machine-import [(name Code) (as Code) (alias Code)] (-> Code)
+  `(import ~name :as ~alias))
+' > "$T/made-import/target.coil"
+  printf '%s' '(module mi.main)
+(import "mi.target" :as target)
+(target/machine-import "mi.state" :as st)
+(defstruct Holder [(state (ptr st/State)) (k i64)])
+(impl Copy Holder
+  (copy-witness [(self (ref Holder))] (-> void) 0))
+(defn k-of [(h (ref Holder))] (-> i64) (.k h))
+(defn main [] (-> i64) 0)
+' > "$T/made-import/main.coil"
+  expect_rc 0 "linting a program whose imports a macro makes finds them" sh -c 'cd "$1" && "$2" lint' _ "$T/made-import" "$COIL"
   # A checker registered by the form the compiler knew by name, returning Code,
   # importing coil.lint by its old name: the metaprograms lint makes it a lint
   # registered by coil.lint's macro, taking nothing and returning void.
@@ -1762,6 +1821,47 @@ EOF
   expect_rc 37 "an llvm-ir operand of a named struct type is that struct" \
     "$COIL" run --backend llvm "$T/named-ir.coil"
 
+  # A vector in llvm-ir text is loaded as it is then, whatever is stored there
+  # before it is used, and moves its lanes' bytes alone: sixteen, or the twelve
+  # no single access holds. A volatile one the same.
+  cat > "$T/vector-memory.coil" <<'EOF'
+(module vector.memory)
+(import "coil.primitive" :as p)
+(defn swap-pairs! :inline (Never) [(a (ptr i64)) (b (ptr i64))] (-> i64)
+  (p/llvm-ir i64 [a b] "%x = load <2 x i64>, ptr $0, align 8
+%y = load <2 x i64>, ptr $1, align 8
+store <2 x i64> %y, ptr $0, align 8
+store <2 x i64> %x, ptr $1, align 8
+ret i64 0"))
+(defn copy-three! :inline (Never) [(to (ptr i32)) (from (ptr i32))] (-> i64)
+  (p/llvm-ir i64 [to from] "%v = load <3 x i32>, ptr $1, align 4
+store <3 x i32> %v, ptr $0, align 4
+ret i64 0"))
+(defn main [] (-> i64)
+  (let [a (p/cast (ptr i64) (p/alloc-stack-bytes (: 16 u64)))
+        b (p/cast (ptr i64) (p/alloc-stack-bytes (: 16 u64)))
+        three (p/cast (ptr i32) (p/alloc-stack-bytes (: 16 u64)))
+        copied (p/cast (ptr i32) (p/alloc-stack-bytes (: 16 u64)))]
+    (for [i (range 0 2)]
+      (store! (index a i) (+ 1 i))
+      (store! (index b i) (+ 11 i)))
+    (swap-pairs! a b)
+    (for [i (range 0 4)]
+      (store! (index three i) (: 7 i32))
+      (store! (index copied i) (: 1 i32)))
+    (copy-three! copied three)
+    (println "{} {} {} {} | {} {} {} {}" (load (index a 0)) (load (index a 1)) (load (index b 0)) (load (index b 1))
+             (load (index copied 0)) (load (index copied 1)) (load (index copied 2)) (load (index copied 3)))
+    0))
+EOF
+  sed -e 's/= load </= load volatile </' -e 's/^store </store volatile </' "$T/vector-memory.coil" > "$T/vector-volatile.coil"
+  for how in "" "--release" "--backend llvm"; do
+    for kind in memory volatile; do
+      # shellcheck disable=SC2086
+      expect_rc_out 0 '11 12 1 2 | 7 7 7 1' "llvm-ir vector loads and stores: $kind ${how:-debug}" "$COIL" run $how "$T/vector-$kind.coil"
+    done
+  done
+
   # A literal wider than i64 keeps its value in a type wider than 128 bits: a
   # positive one is not sign-extended from bit 127, and a negative one below
   # -2^127 is not the 128-bit pattern of its magnitude.
@@ -1854,6 +1954,49 @@ EOF
     expect_rc 87 "a literal wider than 128 bits keeps its value ($opt; 1111 mod 256)" \
       "$COIL" run --backend llvm "$opt" "$T/wide-literal.coil"
   done
+  # A build that saves its state is compiled as the build without it is: its
+  # metaprograms are told the same options, and the same backend compiles it.
+  cat > "$T/state.coil" <<'EOF'
+(module state)
+(import "coil.primitive" :as primitive)
+(defn color [] (-> Code) (if (= (primitive/lint-param "state.color" "none") "blue as=sky") `40 `1))
+(defn main [] (-> i64) (color))
+EOF
+  if "$COIL" build "$T/state.coil" --lint-param "state.color=blue as=sky" --emit-state "$T/state.saved" -o "$T/state" >"$T/state.log" 2>&1; then
+    expect_rc 40 "a build that saves its state tells its metaprograms --lint-param" "$T/state"
+  else bad "a build that saves its state tells its metaprograms --lint-param" "$(cat "$T/state.log")"; fi
+  # LLVM's own operations are LLVM's to compile, with the state or without it.
+  cat > "$T/state-llvm.coil" <<'EOF'
+(module state-llvm)
+(import "coil.primitive" :as primitive)
+(defn likely [(x i64)] (-> i64)
+  (primitive/llvm-ir i64 [x] "%v = call i64 @llvm.expect.i64(i64 $0, i64 99)
+ret i64 %v"))
+(defn main [] (-> i64) (likely 7))
+EOF
+  if "$COIL" build "$T/state-llvm.coil" --backend llvm --emit-state "$T/state-llvm.saved" -o "$T/state-llvm" >"$T/state.log" 2>&1; then
+    expect_rc 7 "a build that saves its state is compiled by the backend it names" "$T/state-llvm"
+  else bad "a build that saves its state is compiled by the backend it names" "$(cat "$T/state.log")"; fi
+  # (uninit [T]) is storage: nothing is written to it as its let begins.
+  cat > "$T/unwritten.coil" <<'EOF'
+(module unwritten)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(extern strlen :cc (cc/NativeCc::C) [(ptr u64)] (-> u64))
+(defn measured [(n i64)] (-> u64)
+  (let [(mut s) (uninit [(array u64 128)])]
+    (store! (index (primitive/cast (ptr u64) (mut s)) n) (: 0 u64))
+    (strlen (primitive/cast (ptr u64) (mut s)))))
+(export-c measured)
+EOF
+  if "$COIL" emit-obj "$T/unwritten.coil" --release -o "$T/unwritten.o" >/dev/null 2>&1; then
+    out=$(nm -u "$T/unwritten.o" 2>&1)
+    case "$out" in
+      *bzero*|*memset*) bad "(uninit [T]) clears nothing" "$out" ;;
+      *strlen*) ok "(uninit [T]) clears nothing" ;;
+      *) bad "(uninit [T]) clears nothing" "no strlen in the object: $out" ;;
+    esac
+  else bad "(uninit [T]) clears nothing" "emit-obj failed"; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -2281,6 +2424,23 @@ EOF
       esac ;;
     *) bad "an inlined CSR operation is its instruction, not a call" "emit-ir failed: $rv_ir" ;;
   esac
+  # A module reached through what another module's bodies name is the program's,
+  # as in a build for the host: its mistakes are said, and its C exports made.
+  mkdir -p "$T/xdeep"
+  printf '[package]\nname = "xdeep"\nentry = "main.coil"\n' > "$T/xdeep/Coil.toml"
+  printf '(module xdeep.main)\n(import "xdeep.ui" :as ui)\n(defn start [] (-> i64) (ui/install))\n(export-c start)\n' > "$T/xdeep/main.coil"
+  printf '(module xdeep.ui)\n(import "xdeep.button" :as button)\n(export install)\n(defn install [] (-> i64) (button/create))\n' > "$T/xdeep/ui.coil"
+  printf '(module xdeep.button)\n(export create)\n(defn create [] (-> i64) 1)\n(defn click [] (-> i64) 2)\n(export-c [click :as "onclick"])\n' > "$T/xdeep/button.coil"
+  local xdeep
+  if xdeep=$(cd "$T/xdeep" && "$COIL" build --emit obj --target x86_64-unknown-linux-gnu -o "$T/xdeep.o" 2>&1); then
+    case "$(LC_ALL=C tr -c '[:alnum:]_.' '\n' < "$T/xdeep.o")" in
+      *onclick*) ok "a cross build makes the C exports of a module its imports import" ;;
+      *) bad "a cross build makes the C exports of a module its imports import" "no onclick in the object" ;;
+    esac
+  else bad "a cross build makes the C exports of a module its imports import" "$xdeep"; fi
+  printf '(defn planted [] (-> u32) (: 1 u64))\n' >> "$T/xdeep/button.coil"
+  expect_rc_out 1 "function 'xdeep.button.planted': body has type u64" "a cross check says the mistakes of a module its imports import" \
+    bash -c 'cd "$1" && "$2" check main.coil --target x86_64-unknown-linux-gnu' _ "$T/xdeep" "$COIL"
 }
 
 # ---------------------------------------------------------------------------
@@ -2472,8 +2632,8 @@ EOF
 (defn clamp0 [(n i64)] (-> i64) (if (< n 0) 0 n))
 (defn make-point [(x i64) (y i64)] (-> Point) (Point :x (clamp0 x) :y (clamp0 y)))
 (defn add3 [(x i64) (y i64) (z i64)] (-> i64) (+ x y z))
-(defn px [(p Point)] (-> i64) (.x p))
-(export-c [make-point :as "shapes_make_point"] [add3 :as "shapes_add3"] [px :as "shapes_px"])
+(defn shapes-px [(p Point)] (-> i64) (.x p))
+(export-c [make-point :as "shapes_make_point"] [add3 :as "shapes_add3"] shapes-px)
 EOF
   cat > "$T/arm.c" <<'EOF'
 #include <stdint.h>
@@ -2499,6 +2659,10 @@ EOF
   else
     echo "  (skip: an arm64 Mach-O object runs only on the macOS arm64 host)"
   fi
+
+  printf '(module unspelled)\n(defn ready? [] (-> i64) 1)\n(export-c ready?)\n(defn main [] (-> i64) 0)\n' > "$T/unspelled.coil"
+  expect_rc_out 1 'unspelled.coil:3:11' "a bare export-c of a name C cannot spell is refused where it is written" \
+    "$COIL" check "$T/unspelled.coil"
 
   # An extern of the symbol a struct-by-value export defines cannot stand in for it.
   cat > "$T/collide.coil" <<'EOF'
@@ -2845,6 +3009,26 @@ EOF
           0)
       (coil.primitive/iadd 9223372036854775807 (cast i64 argc))))
 EOF
+  # coil.integer's operations wrap on purpose and say whether they did.
+  cat > "$T/ubsan-wrap.coil" <<'EOF'
+(module ubsan-wrap)
+(import "coil.integer" :use [overflowing-add overflowing-sub overflowing-mul])
+(defn main [] (-> i64)
+  (let [top (: 9223372036854775807 i64)
+        low (: -9223372036854775808 i64)
+        a (overflowing-add top 1)
+        s (overflowing-sub low 1)
+        m (overflowing-mul top 2)
+        b (overflowing-add (: 127 i8) (: 1 i8))]
+    (println "{} {}, {} {}, {} {}, {} {}"
+             (.value a) (.overflow a) (.value s) (.overflow s)
+             (.value m) (.overflow m) (.value b) (.overflow b))
+    0))
+EOF
+  if build "$T/ubsan-wrap.coil" "$T/ubsan-wrap" --sanitize=undefined -O1; then
+    expect_rc_out 0 '^-9223372036854775808 true, 9223372036854775807 true, -2 true, -128 true$' \
+      "--sanitize=undefined lets the overflowing operations wrap" "$T/ubsan-wrap"
+  fi
   if build "$T/ubsan.coil" "$T/ubsan" --sanitize=undefined -O1; then
     # Only the byte-slice hash is part of a persistent format.
     expect_rc_out 0 '^(-?[0-9]+ ){2}-1792535898324117685( -?[0-9]+){3}$' \
@@ -3213,6 +3397,18 @@ EOF
   else
     bad "coil test in a project runs the tests" "exit $rc: $out"
   fi
+  # A name selects test files by path, whether or not a directory has that name.
+  mkdir -p "$T/proj/lib"
+  out=$(cd "$T/proj" && "$COIL" test lib 2>&1); rc=$?
+  case "$rc:$out" in
+    0:*"1 passed; 0 failed"*) ok "coil test NAME selects test files though a directory has the name" ;;
+    *) bad "coil test NAME selects test files though a directory has the name" "exit $rc: $out" ;;
+  esac
+  out=$(cd "$T/proj" && "$COIL" test lib --list 2>&1); rc=$?
+  [ "$rc:$out" = "0:tests/lib_test.coil" ] && ok "coil test NAME --list lists the files NAME selects" \
+    || bad "coil test NAME --list lists the files NAME selects" "exit $rc: $out"
+  expect_rc_out 1 "no test file path contains 'nowhere'" "coil test NAME --list says when no file matches" \
+    sh -c 'cd "$1" && "$2" test nowhere --list' _ "$T/proj" "$COIL"
   # Two test files that declare one module: the second's tests were dropped.
   mkdir -p "$T/dupmod/tests"
   printf '[package]\nname = "dupmod"\n' > "$T/dupmod/Coil.toml"

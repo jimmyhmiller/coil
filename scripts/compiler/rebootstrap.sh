@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Build the compiler from a stage zero and prove it reproduces itself, then
-# install it.
+# Build the compiler from a stage zero and prove it reproduces itself.
 #
 # The compiler is the package src/compiler (its Coil.toml, src/ and dsls/,
 # with the native backend it pins, scripts/compiler/native_backend.py), a package
@@ -17,11 +16,10 @@
 # Requirements: LLVM (llvm-config on PATH; the compiler links libLLVM, as
 # Coil.toml's [native-dependencies] says) and a C toolchain (cc).
 #
-# Usage: scripts/compiler/rebootstrap.sh [install-dest]      (default dest: build/bin/coil)
+# Usage: scripts/compiler/rebootstrap.sh [dest]      (default dest: build/bin/coil)
 #        STAGE0=/path/to/coil scripts/compiler/rebootstrap.sh
-# A successful fixed-point build installs both install-dest and the user-level `coil`
-# selected by `scripts/dev.py install`. Set COIL_SKIP_INSTALL=1 to keep the verified
-# artifact local to the checkout and leave the user-level toolchain untouched.
+# The verified compiler goes to dest alone. `scripts/dev.py build full` runs this,
+# builds the coil-NAME tools with it, and installs them all for the user.
 set -uo pipefail
 . "$(dirname "$0")/./clear-project-config.sh"
 cd "$(dirname "$0")/../.."
@@ -98,11 +96,4 @@ printf '%s\n' "$TOOLCHAIN_STAMP" > "$DEST.toolchain"
 # Re-sign after copy: macOS invalidates a Mach-O's ad-hoc signature on cp, and the
 # kernel SIGKILLs a mis-signed binary. Re-sign so the installed compiler runs.
 codesign -s - --force "$DEST" >/dev/null 2>&1 || true
-echo "=== VERIFIED compiler installed -> $DEST ==="
-if [ "${COIL_SKIP_INSTALL:-0}" = 1 ]; then
-  echo "=== user-level install skipped (COIL_SKIP_INSTALL=1) ==="
-else
-  python3 scripts/dev.py install --source "$DEST" \
-    || { echo "global install FAILED"; exit 1; }
-  echo "=== VERIFIED compiler installed globally ==="
-fi
+echo "=== VERIFIED compiler -> $DEST ==="

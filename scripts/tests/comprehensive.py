@@ -88,6 +88,7 @@ def steps(x64: bool, emitter_compiler: str = "build/bin/coil-nollvm") -> list[St
           if (sys.platform == "darwin" and os.uname().machine == "arm64")
           or (sys.platform.startswith("linux") and os.uname().machine == "x86_64") else []),
         Step("install-pairing", [PY, "scripts/tests/install-pairing.py"]),
+        Step("build-install", [PY, "scripts/tests/build-install.py"]),
         Step("corpus/safety-all", [*corpus, "safety", "--all"]),
         Step("corpus/opt3", [*corpus, "opt3"]),
         Step("corpus/meta-interp-all", [*corpus, "meta-interp", "--all"]),

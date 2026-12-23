@@ -14,6 +14,8 @@
 #   units/      modules built ahead of time with build-unit (one registers a
 #               checker and a transform, and defines a reader; one re-exports
 #               another's names), and their consumers.
+#   transformed/ a transform that rewrites an imported module, and a checker that
+#               asks what its functions look up.
 #
 # The fixture is copied to a scratch directory first; the tree is never written.
 # The compiler is $COIL (default: `coil` on PATH). Exit status 0 only if every
@@ -197,6 +199,23 @@ cp "$W/Coil.app.toml" "$APP/Coil.toml"
 printf '(module pfpath-import)\n\n(import "app/src/main.coil" :use *)\n\n(defn main [] (-> i64)\n  0)\n' > "$W/path-import.coil"
 run "$W" "$COIL" check path-import.coil
 expect 1 "import paths are not supported" "an import naming a file path is rejected"
+
+echo "== the manifest names the coil.jit a package links"
+MJ="$W/manifest-jit"
+mkdir -p "$MJ/src"
+printf '[package]\nname = "mj"\n\n[build]\njit = "native"\n\n[profile.orc]\ninherits = "debug"\njit = "llvm"\n' > "$MJ/Coil.toml"
+cat > "$MJ/src/main.coil" <<'EOF'
+(module mj)
+(import "coil.primitive" :as primitive)
+(defn linked [] (-> Code) (if (= (primitive/code-sym (primitive/jit-implementation)) "native") `"native" `"llvm"))
+(defn main [] (-> i64) (println "jit {}" (linked)) 0)
+EOF
+run "$MJ" "$COIL" run
+expect 0 "jit native" "[build] jit is the package's"
+run "$MJ" "$COIL" run --profile orc
+expect 0 "jit llvm" "a profile's jit is over [build]'s"
+run "$MJ" "$COIL" run --jit=llvm
+expect 0 "jit llvm" "--jit is over the manifest's"
 
 echo "== run passes program arguments through"
 # A project `run` hands the program exactly the argv after `--`: no second shell
@@ -705,6 +724,48 @@ EOF
 run "$NS/app" "$COIL" build -o "$W/nostdlib-app"
 if [ "$RC" = 0 ]; then "$W/nostdlib-app"; RC=$?; OUT="ran"; fi
 expect 7 "" "a stdlib = false prelude with its own coil.binding builds a program that names (cc/NativeCc::C)"
+
+echo "== readers: each package's own"
+PR="$W/own-readers"
+mkdir -p "$PR/app/src" "$PR/lib/src"
+cp "$ROOT/tests/projects/deps/tools/src/kv.coil" "$PR/lib/src/kv.coil"
+replace "$PR/lib/src/kv.coil" "(module pftools.kv)" "(module lib.kv)"
+cp "$PR/lib/src/kv.coil" "$PR/app/src/kv.coil"
+replace "$PR/app/src/kv.coil" "(module lib.kv)" "(module app.kv)"
+replace "$PR/app/src/kv.coil" "(* value 10)" "(* value 100)"
+printf '[package]\nname = "lib"\n[readers]\n".kv" = "lib.kv/reader"\n[modules]\n"lib.settings" = "src/settings.kv"\n' > "$PR/lib/Coil.toml"
+printf '[package]\nname = "app"\nentry = "src/main.coil"\n[dependencies]\nlib = { path = "../lib" }\n[readers]\n".kv" = "app.kv/reader"\n[modules]\n"app.settings" = "src/settings.kv"\n' > "$PR/app/Coil.toml"
+printf 'width=12\n' > "$PR/lib/src/settings.kv"
+printf 'width=12\n' > "$PR/app/src/settings.kv"
+printf '(module app)\n(import "lib.settings" :as theirs)\n(import "app.settings" :as ours)\n(defn main [] (-> i64) (println "{} {}" theirs/width ours/width) 0)\n' > "$PR/app/src/main.coil"
+run "$PR/app" "$COIL" run
+expect 0 "12 102" "a dependency's files are read with its own reader of their suffix, the program's with the program's"
+
+# A module of the program's that the toolchain's own packages have one of too, met
+# after an import of theirs loaded them.
+echo "== a module named as one of the toolchain's"
+TN="$W/toolchain-name"
+mkdir -p "$TN/src"
+printf '[package]\nname = "object"\nentry = "src/main.coil"\n' > "$TN/Coil.toml"
+printf '(module object.reader)\n(defn seven [] (-> i64) 7)\n' > "$TN/src/reader.coil"
+printf '(module object.mid)\n(import "object.reader" :as r)\n(defn eight [] (-> i64) (+ (r/seven) 1))\n' > "$TN/src/mid.coil"
+printf '(module object.main)\n(import "native-backend.cir.ops" :as ops)\n(import "object.mid" :as mid)\n(defn main [] (-> i64) (println "{}" (mid/eight)) 0)\n' > "$TN/src/main.coil"
+run "$TN" "$COIL" run
+expect 0 "8" "a program's module is its own though the toolchain has one of its name"
+
+# What a checker is told a function looks up is of the program a transform left,
+# whether or not the build keeps its state.
+echo "== transformed: the dependencies of a module a transform gave back"
+TR="$W/transformed"
+run "$TR" "$COIL" build src/main.coil -o main
+expect 0 "(function sample.lib.b body)" "a checker is told what a transformed function calls"
+told=$(printf '%s\n' "$OUT" | grep "sample.lib.b body")
+run "$TR" "$COIL" build src/main.coil -o main-state --emit-state main.state
+if [ "$RC" = 0 ] && [ -n "$told" ] && [ "$(printf '%s\n' "$OUT" | grep "sample.lib.b body")" = "$told" ]; then
+  ok "a build that keeps its state tells it the same"
+else bad "a build that keeps its state tells it the same" "without the state: $told; with it, exit $RC: $OUT"; fi
+run "$TR" ./main-state
+expect 0 "runtime 42" "the program is the one the checker was told of"
 
 [ "$FAIL" = 0 ] && echo "projects: PASS" || echo "projects: FAIL"
 exit "$FAIL"

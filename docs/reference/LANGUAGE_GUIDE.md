@@ -2442,7 +2442,8 @@ and collection written bare, and `coil.lint.metaprograms` the `checker` and
   function reads the struct's contents as an address:
   `(cast (ptr i8) (cast (fnptr (cc/NativeCc::C) [Point] i64) (fnptr-of f)))`. A
   parameter of that `fnptr` type, or an `(export-c f)`, does the same.
-- `(export-c [f :as "name"])` makes a Coil function callable from C.
+- `(export-c [f :as "name"])` makes a Coil function callable from C. `(export-c draw-line)`
+  names the symbol after the function, its hyphens as underscores: `draw_line`.
   It defines that C symbol for the whole program, so every `extern` of the same
   symbol, the standard library's included, binds to your function instead of
   libc's, as when C objects are linked and one defines what another declares. The
@@ -2556,7 +2557,7 @@ true
 | Integer arithmetic, any width | `iadd isub imul idiv irem`, unsigned `udiv urem`, `iand ior ixor ishl ishr` |
 | Comparison | `icmp-eq`… (integers only); `fcmp-eq`… for floats |
 | Bits | `clz ctz popcount bswap rotl rotr mulhi` |
-| Overflow | `iadd-overflow? isub-overflow? imul-overflow?`; `coil.integer` has `overflowing-add` and friends |
+| Overflow | `iadd-overflow? isub-overflow? imul-overflow?`; `iadd-wrapping isub-wrapping imul-wrapping`, which `--sanitize=undefined` lets wrap; `coil.integer` has `overflowing-add` and friends |
 | Places | `load`, `store!`, `field`, `index` (pointer arithmetic) |
 | Uninitialized storage | `alloc-stack` (frame lifetime), `alloc-stack-bytes`, `alloc-static` (a global cell, with an optional initializer, `:as "symbol"`, or sparse `:elements`) |
 | Storage for each thread | `alloc-thread-local` (a cell for each thread, with an optional constant initializer or sparse `:elements`; see below) |
