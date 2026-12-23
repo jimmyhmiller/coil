@@ -245,11 +245,13 @@ def make_reader_project(work: Path) -> Path:
     # What outlives the session that ran it (tests/jit/session_outlived.coil): a thread,
     # started by a reader or by a function a constant calls, that adds to the static the
     # program has, until told to stop; and a function that runs as the process ends, which
-    # ends it with 9 unless the static is still 77.
+    # ends it with 9 unless the static is still 77. The rest leaves no address in truth,
+    # but does what may, as far as the compiler can tell.
     (project / "src/late.coil").write_text('''(module tallies.late)
 (import "coil.primitive" :as primitive)
 (import "coil.alloc" :use [malloc-allocator box!])
 (import "coil.cc" :as cc)
+(import "coil.os" :as os)
 (import "coil.thread" :use [Thread])
 (import "tallies.shared" :as shared)
 (extern usleep :cc (cc/NativeCc::C) [u32] (-> i32))
@@ -262,6 +264,22 @@ def make_reader_project(work: Path) -> Path:
 (defn at-end-of :cc (cc/NativeCc::C) [(nothing (ptr i8))] (-> void) (at-end))
 (defn end-later-as-c++ [] (-> i64)
   (__cxa_atexit (primitive/fnptr-of at-end-of) (primitive/cast (ptr i8) 0) (primitive/cast (ptr i8) 0))
+  7)
+; Where the process keeps an address: its environment, and what a C function returns.
+(extern localeconv :cc (cc/NativeCc::C) [] (-> (ptr (ptr i8))))
+(defn leave-at [(at (ptr (ptr i64)))] (-> i64)
+  (let [was (load at)] (store! at (shared/tally)) (store! at was) 7))
+(defn leave-in-environment [] (-> i64) (leave-at (primitive/cast (ptr (ptr i64)) (os/environment))))
+(defn leave-in-result [] (-> i64) (leave-at (primitive/cast (ptr (ptr i64)) (localeconv))))
+; A C function that is not known is given one in parts for all that its declaration says,
+; or as of another type; and an address is a step from 1.
+(extern dup2 :cc (cc/NativeCc::C) [i32 i32] (-> i32))
+(defn leave-in-parts [] (-> i64) (dup2 -1 -1) (+ 7 (* 0 (load (shared/tally)))))
+(defn leave-as-number [] (-> i64)
+  (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr i8)] i32) (primitive/fnptr-of usleep)) (primitive/cast (ptr i8) 0))
+  (+ 7 (* 0 (load (shared/tally)))))
+(defn leave-by-step [] (-> i64)
+  (primitive/cast i64 (primitive/index (primitive/cast (ptr i8) 1) (load (shared/tally))))
   7)
 (defn add :cc (cc/NativeCc::C) [(nothing (ptr i8))] (-> (ptr i8))
   (do (while (>= (load (shared/tally)) 0)
