@@ -642,6 +642,7 @@ SLOW_RUNS = {
     "elf-sections": ("elf-many-sections.py", "{coil}"),
     "extern-prototypes": ("extern-prototypes.py", "{coil}"),
     "freestanding": ("freestanding.py", "--compiler", "{coil}"),
+    "installed": ("installed.py", "{coil}"),
     "memory-repl": ("repl-growth.py", "{coil}"),
     "memory-scan": ("project-scan-memory.py", "{coil}"),
     "memory-units": ("generated-unit-memory.py", "{coil}"),

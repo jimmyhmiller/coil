@@ -93,6 +93,7 @@ what you changed: CI does not run them.
 | `elf-sections` | an ELF object with more sections than its header counts links (x86-64 Linux) |
 | `extern-prototypes` | the C functions the compiler and library declare agree with the system's headers |
 | `freestanding` | programs with no OS link with nothing undefined, and boot under QEMU |
+| `installed` | an installed toolchain is whole, and works away from the checkout |
 | `memory-repl`, `memory-scan`, `memory-units` | what a session, a project's unimported files and compiled units leave in memory |
 | `wasm-emitter` | the wasm backend, itself compiled to wasm, writes the bytes the native one does |
 
