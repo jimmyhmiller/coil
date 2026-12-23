@@ -195,6 +195,8 @@ fi
 # ---- transforms and checkers --------------------------------------------------
 expect "transform: macros in macro bodies; one transform adds a definition beside the identity transform" \
   42 '' "$COIL" run $M/transforms_test.coil
+expect "hygiene: a name with a dot in it is as hygienic as any other" \
+  42 '' "$COIL" run $M/dotted_names.coil
 expect "after a transform that runs once: a function named as a value, types per expansion" \
   42 '' "$COIL" run $M/settled.coil
 # A checked or mono dump runs the program's `--use` metaprograms, as a build does: the
