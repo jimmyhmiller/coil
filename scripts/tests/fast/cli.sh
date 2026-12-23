@@ -1865,6 +1865,18 @@ EOF
   if "$COIL" build "$T/state.coil" --lint-param "state.color=blue as=sky" --emit-state "$T/state.saved" -o "$T/state" >"$T/state.log" 2>&1; then
     expect_rc 40 "a build that saves its state tells its metaprograms --lint-param" "$T/state"
   else bad "a build that saves its state tells its metaprograms --lint-param" "$(cat "$T/state.log")"; fi
+  # LLVM's own operations are LLVM's to compile, with the state or without it.
+  cat > "$T/state-llvm.coil" <<'EOF'
+(module state-llvm)
+(import "coil.primitive" :as primitive)
+(defn likely [(x i64)] (-> i64)
+  (primitive/llvm-ir i64 [x] "%v = call i64 @llvm.expect.i64(i64 $0, i64 99)
+ret i64 %v"))
+(defn main [] (-> i64) (likely 7))
+EOF
+  if "$COIL" build "$T/state-llvm.coil" --backend llvm --emit-state "$T/state-llvm.saved" -o "$T/state-llvm" >"$T/state.log" 2>&1; then
+    expect_rc 7 "a build that saves its state is compiled by the backend it names" "$T/state-llvm"
+  else bad "a build that saves its state is compiled by the backend it names" "$(cat "$T/state.log")"; fi
 }
 
 # ---------------------------------------------------------------------------
