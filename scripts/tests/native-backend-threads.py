@@ -143,14 +143,15 @@ def events_program():
 
 
 def failing_program():
-    """Many functions that lower, and three whose inline IR the native
-    backends do not lower. Lowering stops at the first of them in lowering
-    order, whichever thread meets one first."""
+    """Many functions that lower, and three that store a value of a struct as
+    it is written, which passes the checker and no backend lowers. Lowering
+    stops at the first of them in lowering order, whichever thread meets one first."""
     lines = ['(module parallel.failure)', '(import "coil.primitive" :as primitive)']
+    lines += [f'(defstruct Pair{i} [(a i64) (b i64)])' for i in (41, 97, 133)]
     for i in range(160):
         if i in (41, 97, 133):
-            body = (f'(primitive/llvm-ir i64 [x] "%r = bogusop{i} $t0 $0, 1\n'
-                    f'ret $ret %r")')
+            body = (f'(let [(mut pair) (Pair{i} :a x :b x)]\n'
+                    f'    (primitive/volatile-store! (mut pair) (Pair{i} :a x :b {i})) x)')
         elif i < 2:
             body = f'(+ x {i})'
         else:
@@ -162,20 +163,21 @@ def failing_program():
 
 def failing_static_program():
     """A function (k90, lowered after k37) that names static storage an earlier
-    one already defined
-    and then meets inline IR that cannot be lowered. Lowered serially it stops
-    at the duplicate definition, which it reaches first; a worker cannot see
-    the duplicate (the module is not its to read) and stops at the inline IR,
-    so the backend thread must still report the duplicate."""
-    lines = ['(module parallel.failure-static)', '(import "coil.primitive" :as primitive)']
+    one already defined, which begins otherwise, and then stores a value of a
+    struct as it is written, which cannot be lowered. Lowered serially it stops
+    at the second definition, which it reaches first; a worker cannot see the
+    first (the module is not its to read) and stops at the store, so the
+    backend thread must still report the two."""
+    lines = ['(module parallel.failure-static)', '(import "coil.primitive" :as primitive)',
+             '(defstruct Pair [(a i64) (b i64)])']
     for i in range(120):
         if i == 37:
             body = ('(let [cell (primitive/alloc-static i64 :as "parallel_failure_cell")]\n'
                     f'    (+ (load cell) (k{i - 1} x)))')
         elif i == 90:
-            body = ('(let [cell (primitive/alloc-static i64 :as "parallel_failure_cell")]\n'
-                    '    (+ (load cell)\n'
-                    '       (primitive/llvm-ir i64 [x] "%r = bogusop $t0 $0, 1\nret $ret %r")))')
+            body = ('(let [cell (primitive/alloc-static i64 5 :as "parallel_failure_cell")\n'
+                    '        (mut pair) (Pair :a (load cell) :b x)]\n'
+                    '    (primitive/volatile-store! (mut pair) (Pair :a x :b 90)) x)')
         elif i < 2:
             body = f'(+ x {i})'
         else:
@@ -208,7 +210,9 @@ with tempfile.TemporaryDirectory(prefix='native-backend-threads-') as temporary:
     for source in [generated, closing, events, ROOT / 'tests/cli/stogir-live-emission.coil',
                    ROOT / 'tests/backend/stogir-shim-calls.coil']:
         serial = directory / 'serial.o'
-        emit(source, serial, {'COIL_NATIVE_SERIAL': '1', 'DECLARATIVE_THREADS': '1'})
+        # The shims are machine code for AArch64: built for it on every host.
+        how = ('-O3', '--no-debug') + (('--target', 'aarch64-apple-darwin') if source.name == 'stogir-shim-calls.coil' else ())
+        emit(source, serial, {'COIL_NATIVE_SERIAL': '1', 'DECLARATIVE_THREADS': '1'}, how=how)
         expected = serial.read_bytes()
         assert expected, 'empty object'
         settings = [{'DECLARATIVE_THREADS': str(n)} for n in (1, 2, 3, 8, 16)]
@@ -218,7 +222,7 @@ with tempfile.TemporaryDirectory(prefix='native-backend-threads-') as temporary:
             # Repetitions give scheduling a chance to differ.
             for attempt in range(1 if setting.get('DECLARATIVE_THREADS') == '1' else 4):
                 output = directory / 'threads.o'
-                emit(source, output, setting)
+                emit(source, output, setting, how=how)
                 assert output.read_bytes() == expected, \
                     f'{source.name}: object differs under {setting} (attempt {attempt})'
     # With debugging information too.
@@ -250,17 +254,19 @@ with tempfile.TemporaryDirectory(prefix='native-backend-threads-') as temporary:
         assert told({}, 'DECLARATIVE_SHOW', 'parallel.emission.f3') == shown, f'{target}: what is shown differs'
     # A function that cannot be lowered: the failure reported is the first in
     # lowering order, on every path and in every run.
-    for name, text, marker in [('failing', failing_program(), 'bogusop'),
+    for name, text, marker in [('failing', failing_program(), 'volatile-store! of parallel.failure.Pair'),
                                ('failing-static', failing_static_program(),
-                                'duplicate static storage symbol')]:
+                                'two statics are named parallel_failure_cell, laid out differently')]:
         failing = directory / f'{name}.coil'
         failing.write_text(text)
-        expected_failure = emit(failing, directory / 'failing.o', {'COIL_NATIVE_SERIAL': '1'},
-                                expect=1)
+        # What failed, without the stack of the thread that says so.
+        def failure(setting):
+            return emit(failing, directory / 'failing.o', setting, expect=1).split('stack trace:')[0]
+        expected_failure = failure({'COIL_NATIVE_SERIAL': '1'})
         assert marker in expected_failure, expected_failure
         for setting in [{'DECLARATIVE_THREADS': str(n)} for n in (2, 3, 8, 16)] + [{}]:
             for attempt in range(6):
-                message = emit(failing, directory / 'failing.o', setting, expect=1)
+                message = failure(setting)
                 assert message == expected_failure, \
                     (f'{name}: failure differs under {setting} (attempt {attempt}):\n'
                      f'{message}\nserial:\n{expected_failure}')
