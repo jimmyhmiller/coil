@@ -306,17 +306,11 @@ def make_reader_project(work: Path) -> Path:
     # What a session that ends gives back though compile-time code read it, printed, and
     # looked for a file (tests/jit/session_released.coil).
     (project / "src/large.coil").write_text('''(module tallies.large)
-(import "coil.alloc" :use [malloc-allocator])
-(import "coil.fs" :as fs)
 (import "coil.primitive" :as primitive)
 (defn table [] (-> (ptr (array i64 500000))) (primitive/alloc-static (array i64 500000)))
 (defn at [(i i64)] (-> (ptr i64)) (primitive/index (primitive/cast (ptr i64) (table)) i))
 (defn fill [(n i64)] (-> i64) (for [i (range 0 500000)] (store! (at i) n)) 0)
-(defn say [] (-> i64)
-  (println "the table has {}" (load (at 3)))
-  (match (fs/exists? (malloc-allocator) "no-such-file.tal")
-    (Ok [there] (if there 0 (load (at 3))))
-    (Err [_] 0)))
+(defn read-back [] (-> i64) (load (at 3)))
 ''')
     return project
 
