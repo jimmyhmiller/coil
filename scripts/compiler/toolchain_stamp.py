@@ -61,7 +61,7 @@ def digest(root: Path = ROOT) -> str:
 def _git(root: Path, *args: str) -> str | None:
     try:
         return subprocess.run(["git", "-C", str(root), *args], capture_output=True,
-                              text=True, check=True).stdout.strip()
+                              text=True, check=True, env=native_backend.git_environment()).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return None
 

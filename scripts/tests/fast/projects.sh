@@ -57,6 +57,12 @@ case "$(uname -s)" in
   *) LINK_FLAG=-Wl,--gc-sections ;;
 esac
 
+# The repositories made here are their own, whatever repository a hook or `git bisect run`
+# that this runs under is of, and whatever the user's git is told to do.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+
 # The git dependency: a repository created now, pinned by its commit.
 GIT="$W/deps/gitlib"
 git -C "$GIT" init -q && git -C "$GIT" add . \
@@ -113,6 +119,20 @@ expect 0 "check exit 0" "a git dependency is fetched under a git hook"
   && ok "and the repository of the hook stays on its branch" \
   || bad "and the repository of the hook stays on its branch" "$(git -C "$HOOKED" status 2>&1)"
 rm "$W/hooked-main/.git/hooks/post-commit"
+# A clone such a fetch left with nothing checked out is checked out now.
+DEP=$(echo "$HOOKED/user/.coil/deps"/*-"$SHA")
+rm -rf "$DEP" && git clone -q --no-checkout "$GIT" "$DEP"
+run "$HOOKED/user" "$COIL" check
+[ "$RC" = 0 ] && [ -z "$(git -C "$DEP" status --porcelain)" ] \
+  && ok "a git dependency that was cloned and not checked out is checked out" \
+  || bad "a git dependency that was cloned and not checked out is checked out" "exit $RC: $OUT"
+# Configuration in variables is the user's to give, as for a mirror.
+sed "s|git = \"[^\"]*\"|git = \"https://example.invalid/gitlib\"|" "$HOOKED/user/Coil.toml" > "$W/mirrored.toml"
+mkdir -p "$W/mirrored/src" && cp "$W/mirrored.toml" "$W/mirrored/Coil.toml" && cp "$HOOKED/user/src/main.coil" "$W/mirrored/src/"
+run "$W/mirrored" env GIT_CONFIG_COUNT=1 "GIT_CONFIG_KEY_0=url.$GIT.insteadOf" GIT_CONFIG_VALUE_0=https://example.invalid/gitlib "$COIL" check
+expect 0 "" "git's configuration in variables is used to fetch a git dependency"
+run "$W/mirrored" env GIT_CONFIG_COUNT=1 "GIT_CONFIG_KEY_0=url.$GIT.insteadOf" GIT_CONFIG_VALUE_0=https://example.invalid/gitlib "$COIL" check
+expect 0 "" "and to know it again"
 for n in two three four; do echo "; $n" >> "$HOOKED/user/src/main.coil"; mine commit -qam "$n"; done
 printf '#!/bin/sh\ncd "%s/user" && rm -rf .coil/deps && "%s" check && ! grep -q three src/main.coil\n' "$HOOKED" "$COIL" > "$W/bisected.sh"
 git -C "$HOOKED" bisect start HEAD "$first" > /dev/null 2>&1
