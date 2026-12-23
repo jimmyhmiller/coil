@@ -30,7 +30,13 @@ typedef struct __attribute__((packed)) { char c; unsigned a : 3, b : 13, d : 16;
 /* Unions, and members C has no name for. */
 typedef union { double d; float v[2]; } Reals;
 typedef union { struct { float x, y; } at; float v[2]; } Point;
+typedef union { float one; float all[3]; } Three;
+typedef struct { double before; union { double d; struct { double x, y; } at; } u; } Apiece;
+typedef union { struct { float x, y; } at; int bits; } Punned;
 typedef struct { int kind; union { double d; int64_t i; struct { short lo, hi; }; }; } Tagged;
+/* Two views of the same bits, as netinet/tcp.h has them. */
+typedef struct { uint16_t port; union { struct { uint16_t off : 4, flags : 12; uint16_t win; } a;
+    struct { uint16_t : 4, fin : 1, syn : 1, rest : 10; uint32_t more : 9, seq : 23; }; }; } Views;
 typedef struct { struct Inside { char c; short s; } in; struct { float x, y; } a, b[1]; } Nested;
 
 typedef float four_floats __attribute__((vector_size(16)));
@@ -39,7 +45,7 @@ typedef struct { int n; char tail[]; } Flex;
 
 #define RECORDS(each) each(Pk) each(Pack2) each(Al16) each(HoldsAl) each(FieldAl) each(TypeAl) \
     each(Bits) each(Apart) each(Between) each(Units) each(TwoWords) each(Mixed) each(Level) \
-    each(HeldBits) each(OwnBits) each(Reals) each(Point) each(Tagged) each(Nested) each(Vec)
+    each(HeldBits) each(OwnBits) each(Reals) each(Point) each(Three) each(Apiece) each(Punned) each(Tagged) each(Views) each(Nested) each(Vec)
 #define EACH(R) R give_##R(long before); int same_##R(long before, R r, long after); long layout_##R(void);
 RECORDS(EACH)
 long flex_total(Flex *f);
