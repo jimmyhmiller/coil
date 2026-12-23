@@ -200,6 +200,23 @@ printf '(module pfpath-import)\n\n(import "app/src/main.coil" :use *)\n\n(defn m
 run "$W" "$COIL" check path-import.coil
 expect 1 "import paths are not supported" "an import naming a file path is rejected"
 
+echo "== the manifest names the coil.jit a package links"
+MJ="$W/manifest-jit"
+mkdir -p "$MJ/src"
+printf '[package]\nname = "mj"\n\n[build]\njit = "native"\n\n[profile.orc]\ninherits = "debug"\njit = "llvm"\n' > "$MJ/Coil.toml"
+cat > "$MJ/src/main.coil" <<'EOF'
+(module mj)
+(import "coil.primitive" :as primitive)
+(defn linked [] (-> Code) (if (= (primitive/code-sym (primitive/jit-implementation)) "native") `"native" `"llvm"))
+(defn main [] (-> i64) (println "jit {}" (linked)) 0)
+EOF
+run "$MJ" "$COIL" run
+expect 0 "jit native" "[build] jit is the package's"
+run "$MJ" "$COIL" run --profile orc
+expect 0 "jit llvm" "a profile's jit is over [build]'s"
+run "$MJ" "$COIL" run --jit=llvm
+expect 0 "jit llvm" "--jit is over the manifest's"
+
 echo "== run passes program arguments through"
 # A project `run` hands the program exactly the argv after `--`: no second shell
 # to split `two words` or run what `;` and `$(…)` name. The plain package runs in
