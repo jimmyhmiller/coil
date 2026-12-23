@@ -219,6 +219,39 @@ expect 0 "jit llvm" "a profile's jit is over [build]'s"
 run "$MJ" "$COIL" run --jit=llvm
 expect 0 "jit llvm" "--jit is over the manifest's"
 
+echo "== a constant that compiles in a JIT session"
+# Compile-time code that uses coil.jit loads a second compiler into the first one's
+# process. Each has what it keeps by type to itself, though a generic's static is one in a
+# process: with the other's, the second put its values in the first's memory. The session
+# compiles code that has compile-time code of its own, so each compiler is at work while
+# the other is, and is used again after the other was.
+CJ="$W/comptime-jit"
+mkdir -p "$CJ"
+cat > "$CJ/main.coil" <<'EOF'
+(module comptime-jit)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.jit" :as jit)
+(defn submit [(session (mut jit/JitSession)) (source String) (entry String)] (-> i64)
+  (if (= (jit/jit-compile-with-entry! (mut session) source entry) 0) 1 0))
+(defn compiled [(times i64)] (-> i64)
+  (let [(mut session) (jit/jit-session-new (malloc-allocator)) (mut done) 0]
+    (set! done (+ done (submit (mut session) "(module inner) (defstruct Pair [A B] [(a A) (b B)]) (defn same [T] [(x T)] (-> T) x) (defn pick [(o (Option i64))] (-> i64) (match o (Some [v] v) (None [] 0))) (const n (comptime (pick (Some (same 42)))))" "(if (= n 42) 0 1)")))
+    (for [_ (range 0 times)]
+      (set! done (+ done (submit (mut session) "" "(if (= (.b (Pair :a true :b n)) 42) 0 1)"))))
+    (jit/jit-session-free! (mut session))
+    done))
+(defstruct Pair [A B] [(a A) (b B)])
+(const before (comptime (compiled 3)))
+(const after (comptime (.b (Pair :a true :b (+ before (compiled 2))))))
+(defn main [] (-> i64) (println "{} {}" before after) 0)
+EOF
+for jit in native llvm; do
+  run "$CJ" "$COIL" build main.coil "--jit=$jit" -o main
+  expect 0 "Built" "a constant compiles in a JIT session (--jit=$jit)"
+  run "$CJ" ./main
+  expect 0 "4 7" "and has what the session made (--jit=$jit)"
+done
+
 echo "== run passes program arguments through"
 # A project `run` hands the program exactly the argv after `--`: no second shell
 # to split `two words` or run what `;` and `$(…)` name. The plain package runs in
