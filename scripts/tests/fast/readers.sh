@@ -830,6 +830,15 @@ while IFS= read -r line; do
 done < tests/readers/loom/refused.txt
 loom_case
 
+# What threads that share a region make in it (loom.region: share!): each byte is
+# checked, so it fails when the region's lock is not taken.
+SHARED=$WORK/shared-region
+mkdir -p "$SHARED"
+sed -e 's/"main.coil"/"shared_region.coil"/' -e '/^"refused\./d' "$LOOM/Coil.toml" > "$SHARED/Coil.toml"
+cp tests/readers/loom/shared_region.coil "$SHARED/"
+shared_run() { (cd "$SHARED" && "$COIL" run); }
+expect "loom: storage of a region threads share" 0 "shared region: 4 rounds of 9 threads" shared_run
+
 # ---- a precompiled reader ---------------------------------------------------------
 if out=$(python3 scripts/tests/provider-artifacts.py "$COIL" 2>&1); then
   printf '%s\n' "$out" | grep '^ok'
