@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""COMPREHENSIVE: compile-error tests (coil.test.compile, TESTING.md).
+"""Compile-error tests (coil.test.compile, TESTING.md).
 
 A compile-error test compiles code while it runs, so it links the in-process
 compiler. Against an installed toolchain that is its warmed coil.jit unit;
 without one it would be a whole-compiler build, which is why FAST leaves these
-out. Runs tests/comprehensive/compile_error_test.coil and the examples that have such tests.
+out. Runs tests/compile-errors/compile_error_test.coil and the examples that have such tests.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ PROVOKED = ("argument 2 to", "undefined function")
 
 def main() -> int:
     failures = 0
-    for argv, cwd in (([COIL, "test", "tests/comprehensive/compile_error_test.coil"], ROOT),
+    for argv, cwd in (([COIL, "test", "tests/compile-errors/compile_error_test.coil"], ROOT),
                       ([COIL, "test"], ROOT / "examples" / "statemachine")):
         result = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=300,
                                 stdin=subprocess.DEVNULL)

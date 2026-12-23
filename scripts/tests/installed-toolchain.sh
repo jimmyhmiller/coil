@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# COMPREHENSIVE: the installed toolchain, as a user meets it.
+# The installed toolchain, as a user meets it.
 #
 #   installed-toolchain.sh layout     the prefix layout, PATH resolution, a lonely compiler
 #   installed-toolchain.sh allns      the library is whole, and every stdlib namespace compiles from an install
@@ -7,8 +7,8 @@
 #   installed-toolchain.sh repl       `coil repl`: state, redefinition, transactions, errors
 #
 # $COIL must be the compiler of an installed prefix (<prefix>/bin/coil beside
-# <prefix>/lib/coil), with the coil.jit unit warmed by `dev.py install`; the
-# comprehensive harness installs one and passes it. Nothing here installs again.
+# <prefix>/lib/coil), with the coil.jit unit warmed by `dev.py install`; CI
+# installs one and passes it. Nothing here installs again.
 set -uo pipefail
 . "$(dirname "$0")/../compiler/clear-project-config.sh"
 cd "$(dirname "$0")/../.."

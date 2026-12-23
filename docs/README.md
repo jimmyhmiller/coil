@@ -5,4 +5,4 @@
 - [`decisions/`](decisions/) — accepted architectural decisions and their outcomes.
 - [`maintenance/`](maintenance/) — operational reports, tool failures, and repair notes.
 - [`archive/`](archive/) — completed plans, shipped designs, and fixed-bug investigations.
-- [`reference/COMPILER_TESTS.md`](reference/COMPILER_TESTS.md) — the compiler's two test tiers, FAST and COMPREHENSIVE.
+- [`reference/COMPILER_TESTS.md`](reference/COMPILER_TESTS.md) — the compiler's tests: FAST, and the checks CI runs.

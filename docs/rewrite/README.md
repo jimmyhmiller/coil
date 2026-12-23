@@ -78,9 +78,9 @@ toolchain.
 
 ## Testing
 
-The compiler is tested by the two tiers every change to Coil is, FAST and
-COMPREHENSIVE: [COMPILER_TESTS.md](../reference/COMPILER_TESTS.md) says what each
-runs and how to run one step of it. To compare two compilers over the same
+The compiler is tested as every change to Coil is, by FAST and by the checks CI
+runs: [COMPILER_TESTS.md](../reference/COMPILER_TESTS.md) says what each is and how
+to run one of them. To compare two compilers over the same
 programs, `scripts/tests/pipeline-differential.py REFERENCE CANDIDATE --jobs 1`.
 
 ## Memory

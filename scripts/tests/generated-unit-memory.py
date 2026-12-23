@@ -6,7 +6,7 @@ program. Its peak RSS may exceed a one-unit build's by at most 32 MiB, and stay
 under 640 MB, which fails when a completed unit's compiler state is retained.
 
 Usage: generated-unit-memory.py [COMPILER] [--units N]
-  COMPILER defaults to $COIL. FAST runs 16 units, COMPREHENSIVE the default 64.
+  COMPILER defaults to $COIL. FAST runs 16 units, CI also the default 64.
 """
 import argparse
 import json
@@ -89,7 +89,7 @@ def main():
     # unit's compiler state costs about 3 MB per unit (643 MB at 64 units) and
     # leaking stage-3 arenas about 13 MB per unit (1.3 GB at 64), so N units may
     # cost no more than 32 MiB over one, and nothing may pass 640 MB. FAST checks
-    # only the cap at 16 units; COMPREHENSIVE compares 64 units against one, where
+    # only the cap at 16 units; the default compares 64 units against one, where
     # a per-unit leak is four times as visible.
     if one is not None:
         growth = many - one
