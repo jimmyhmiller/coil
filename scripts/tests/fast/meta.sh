@@ -311,6 +311,10 @@ if [ -n "$own_n" ] && [ -n "$off_n" ] && [ "$own_n" -lt "$off_n" ]; then
   ok "a transform of the program's own modules runs on the library state"
 else bad "a transform of the program's own modules runs on the library state" "$own (without the state: $off)"; fi
 
+# What a checker asks after a transform changed one definition of a module: a type
+# given back as it was is still defined by its form. And a function's name is one
+# identifier whoever's dependencies give it, a macro's marked caller's included.
+expect "a type a transform left alone keeps its form" 0 "form (defstruct Ticket [(n i64)])" "$COIL" run $M/transformed_facts.coil
 # A library function the state resolved and no compile had checked is checked by
 # the compile that first reaches it, as it would be without the state: here by a
 # macro compiled early, for another macro that needs what it defines.
