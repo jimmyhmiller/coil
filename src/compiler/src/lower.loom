@@ -45,6 +45,9 @@ use rewrite.memory *;
 use rewrite.calling *;
 export use rewrite.data (lay_part, static_cell, thread_local_cell, global_symbol, string_symbol, vtable_symbol, syntax_value,
   host_callee);
+export use rewrite.emission (emit_call, shim_call, lower_args, deferred, owned, temporary, close_scope, receive_param,
+  function_entered, prototype_received, entry_received, trampoline, entry_held, unnamed_entry, static_address, static_laid,
+  thread_local_address, access_made, object_access, in_process_access, accessor_body, routine_called);
 use rewrite.constants as constants;
 use rewrite.constants (Laid);
 use rewrite.tail-calls as tail_calls;
@@ -493,30 +496,7 @@ fn lower_function_in(u: Unit, c: Compiler, func: Func, out: Text, c_entry: bool)
   let reset = reset_entry?(c, func);
   let pinned = trampolined(c, func);
   let own_symbol = body_symbol(out, is_some_conv(pinned));
-  match pinned {
-    Some(conv) => {
-      let impl_id = symbol_id(u, own_symbol);
-      let tramp = symbol_id(u, out);
-      u.external.set_at(tramp as i64, false);
-      let params = List[i64]();
-      for i in 0..len(func.params) {
-        match machine::register_number(c.target_arch, conv.params[i]) { Some(r) => params.push(r), None => fail "a pinned register of {conv.name}" }
-      }
-      let returns = not is_void(func.result) and not is_never(func.result);
-      let ret = if returns { match machine::register_number(c.target_arch, conv.ret) { Some(r) => r, None => fail "the result register of {conv.name}" } } else { -1 };
-      let empty = loom::raw(`cir/Func::new`());
-      let entry = cir::new_block!(empty);
-      cir::set_block!(empty, entry);
-      cir::unreachable!(empty);
-      cir::finish!(empty);
-      u.funcs.push(Lowered { symbol: tramp as i64, body: empty, name: out, results: List[i64](), machine: "", returns: true,
-                             trampoline: Some(Trampoline { impl: impl_id as i64, params: params, ret: ret }), inline: "",
-                             section: "", at: defined_at(func), vars: List[DebugVar](), result_flags: 0, c_results: Map[i64, i64](), nonnull: Map[i64, bool](), nonnull_calls: Map[i64, List[i64]](),
-                             follow: List[i64](), convention: "C", conventions: Map[i64, CallConvention](), thread_local: -1 });
-      u.roots.push(impl_id as i64);
-    }
-    None => {}
-  }
+  trampoline(u, c, func, out, own_symbol, pinned);
   let id = symbol_id(u, own_symbol);
   u.external.set_at(id as i64, false);
   let f = u.scratch;
@@ -547,21 +527,7 @@ fn lower_function_in(u: Unit, c: Compiler, func: Func, out: Text, c_entry: bool)
     None => {}
   }
   let rclass = lx.result_abi;
-  receive_result(lx, rclass);
-  for p in func.params { receive_param(lx, p, coil_callee?(func) and not is_some_conv(pinned)); }
-  // A parameter that owns its value drops it as the function returns, unless
-  // it moved out; forget keeps what it is given.
-  let keeps = match ownership::keeps_params(func) { Some(_) => true, None => false };
-  if not keeps {
-    for p in func.params { if owner?(lx, p.ty) { own(lx, p, 1); } }
-  }
-  // What a (mut T) parameter refers to is all there as the function begins,
-  // but for what an (out T) one refers to.
-  for p in func.params { match p.ty { TRef(true, _) => { hold_parts(lx, p); } _ => {} } }
-  for q in ownership::unfilled(func) { set_flag(lx, q, 0); }
-  // Compile-time code a recursion can come round to reads the cancel word
-  // as each call of it begins.
-  if u.entry_polls.has?(func.symbol) { cancel_poll(lx, func.form); }
+  function_entered(lx, coil_callee?(func) and not is_some_conv(pinned), func);
   match func.checked {
     Some(body) => {
       // With nothing to drop as it returns and its result in registers, the
@@ -618,14 +584,6 @@ fn receive_result_address(lx: Lx) {
   lx.taken = abi::sysv_after(lx.taken, abi::sysv_takes(Scalar));
 }
 
-// How a parameter arrives, as its class says. COIL: the function is a Coil
-// function, which takes a struct, sum or array by its address.
-fn receive_param(lx: Lx, p: Local, coil: bool) {
-  let class = argument_class(lx.u, if coil { coil_class(lx.u, p.ty) } else { classify(lx.u, p.ty) }, p.ty, lx.taken, false);
-  lx.taken = abi::sysv_after(lx.taken, abi::sysv_takes(class));
-  let _ = calls::receive(lx, p, class);
-}
-
 fn arrives(lx: Lx, ty: i64, flags: u32) -> u32 { cir::arg_flagged!(lx.f, ty, false, flags) }
 fn not_null(lx: Lx, v: u32, t: Type) { if nonnull_pointer?(t) { lx.nonnull.put(v as i64, true); } }
 
@@ -669,7 +627,7 @@ fn store_as(lx: Lx, p: u32, v: u32, offset: i64, bytes: i64) { cir::store_mem!(l
 // A call's arguments as they are gathered: each with its flags, whether they are still ones
 // the function NAMES, those that are never null, and what the one copied onto the stack
 // that is most aligned is aligned to.
-record Passing { args: List[u32], flags: List[u32], named: bool, nonnull: List[i64], most: i64 }
+record Passing { args: List[u32], flags: List[u32], named: bool, nonnull: List[i64], most: i64, taken: abi::Taken }
 
 fn gives(lx: Lx, v: u32, call: Passing, flags: u32) {
   call.args.push(v);
@@ -1064,41 +1022,6 @@ fn built_parts(lx: Lx, e: Expr, tag: i64, fields: List[FieldInit], values: List[
 // on; and NOTE, the debugger's word on a local, or -1.
 record Scope { cleanup: bool, runs: bool, room: Option[Local], note: i64 }
 
-// V, the T the form around SCOPE gives, once SCOPE is closed.
-fn close_scope(lx: Lx, scope: Scope, v: u32, t: Type) -> u32 {
-  var out = v;
-  if scope.cleanup {
-    out = kept_past(lx, v, t, len(lx.cleanups) - 1);
-    if scope.runs and not cir::terminated?(lx.f) { run_cleanup(lx, len(lx.cleanups) - 1); }
-    loom::pop(lx.cleanups);
-  }
-  match scope.room {
-    Some(l) => { lx.rooms.push(Room { slot: slot_of(lx, l), size: size_of(l.ty), align: align_of(l.ty) }); }
-    None => {}
-  }
-  if scope.note >= 0 {
-    let noted = lx.debug_vars[scope.note];
-    lx.debug_vars.set_at(scope.note, DebugVar { name: noted.name, ty: noted.ty, slot: noted.slot, at: noted.at, start: noted.start,
-                                                end: cir::value_count(lx.f) as i64, param: false, follow: noted.follow,
-                                                constant: noted.constant });
-  }
-  out
-}
-
-fn deferred(lx: Lx, cleanup: Expr) -> Scope {
-  lx.cleanups.push(cleanup);
-  Scope { cleanup: true, runs: true, room: None, note: -1 }
-}
-fn owned(lx: Lx, l: Local, holding: bool) -> Scope {
-  own(lx, l, if holding { 1 } else { 0 });
-  Scope { cleanup: true, runs: true, room: None, note: -1 }
-}
-// Its slot holds nothing until the temporary is made (ESet).
-fn temporary(lx: Lx, l: Local) -> Scope {
-  lx.slots.put(l.id, new_slot(lx, l.ty) as i64);
-  owned(lx, l, false)
-}
-
 // The let E binds L to V, for BODY.
 fn bind(lx: Lx, e: Expr, l: Local, body: Expr, x: Expr) -> Scope {
   let v = lower(lx, x);
@@ -1270,63 +1193,14 @@ fn no_words() -> List[u32] { List[u32]() }
 fn no_types() -> List[Type] { List[Type]() }
 fn write_types() -> List[Type] { [TInt(32, true), TPtr(TInt(8, true), false), TInt(64, true)] }
 
-// Storage laid out with the program, holding INIT's value or zeroes.
-fn static_address(lx: Lx, storage: StaticStorage, init: Option[Expr]) -> u32 {
-  let t = storage.ty;
-  let symbol = storage.symbol;
-  let image = StaticImage { bytes: List[u8](), pointers: List[i64](), pointees: List[i64]() };
-  for _ in 0..round_up(size_of(t), 8) { image.bytes.push(0 as u8); }
-  match init {
-    Some(value) => {
-      if not constant_bytes(lx.u, value, image, 0) {
-        fail "a static's initializer is not a constant the compiler can lay out";
-      }
-    }
-    None => {}
-  }
-  let b = loom::text_builder();
-  for x in image.bytes { loom::add_byte(b, x); }
-  let bytes = b.finish_text();
-  let name = static_name(lx, symbol, t, bytes);
-  let id = symbol_id(lx.u, name);
-  if lx.u.compile_time and constants::no_address?(t, library_module?(lx.c, lx.module)) { lx.u.plain_cells.put(id as i64, true); }
-  static_cell(lx, storage, name, bytes, image, id)
-}
-
 // What data.lowering's rules of statics are written with: a static ID laid out already,
-// which must be laid out as this one is, one C symbol being one storage; and one laid
-// out now, a cell of the function's when it has no SYMBOL of its own.
+// which must be laid out as this one is, one C symbol being one storage (emission.lowering:
+// static_laid lays out one now).
 fn same_storage(lx: Lx, id: u32, name: Text, bytes: Text, t: Type) {
   for d in lx.u.data {
     if d.symbol == id as i64 and (d.bytes != bytes or d.align != storage_align(t)) {
       fail "two statics are named {name}, laid out differently: one C symbol is one storage";
     }
-  }
-}
-fn static_laid(lx: Lx, id: u32, symbol: Text, t: Type, bytes: Text, image: StaticImage) {
-  lx.u.external.set_at(id as i64, false);
-  if symbol == "" { lx.u.cells.push(id as i64); lx.u.unnamed_cells.put(id as i64, true); }
-  if lx.library and symbol == "" { lx.u.library_cells.put(id as i64, true); }
-  if lx.instance and symbol == "" { lx.u.instance_statics.put(id as i64, true); }
-  lx.u.data.push(Datum { symbol: id as i64, bytes: bytes, align: storage_align(t),
-                         writable: true, pointers: image.pointers, pointees: image.pointees, exported: symbol != "", thread_local: false });
-}
-
-// Arguments are evaluated in order; an aggregate argument is copied as it is
-// evaluated, so a later argument cannot change it.
-// The arguments' values, in order, each aggregate a copy the callee gets;
-// none when one of them never gives a value, and then the call is never made.
-// A call's arguments: an aggregate by its address, the storage it is in
-// unless COPYING, when the callee may write what it is given (C's
-// convention) and gets a copy.
-fn lower_args(lx: Lx, args: List[Expr], copying: bool) -> Option[List[u32]] {
-  match lower_operands(lx, args) {
-    Some(values) => {
-      let out = List[u32]();
-      for i in 0..len(args) { out.push(call_argument(lx, values[i], copying, args[i])); }
-      Some(out)
-    }
-    None => None,
   }
 }
 
@@ -1415,56 +1289,6 @@ fn unkept_call?(u: Unit, cc: Text, f: cir::Func, args: List[u32], flags: List[u3
 // the compiler, which holds its address and no type, so there what is C's in all but a
 // promise of jumps stays and (PreserveNone), which is not, is C's.
 fn followed_convention(u: Unit, cc: Text) -> Text { convention_followed(u.compile_time, cc) }
-
-// A call. COIL: the callee is a Coil function, which takes a struct, sum or
-// array by its address (abi.logic: coil_param); otherwise C's convention.
-fn emit_call(lx: Lx, target: u32, callee: u32, values: List[u32], types: List[Type],
-             fixed: i64, result: Type, coil: bool) -> u32 {
-  let f = lx.f;
-  // A C adapter may have to pack or unpack a returned aggregate.
-  let tail = lx.tail_now and not (targets::wasm_target?(lx.u.triple) and abi::wasm_result_entry?(result) and not coil);
-  lx.tail_now = false;
-  let convention = followed_convention(lx.u, lx.convention_now);
-  let ellipsis = lx.variadic_now;
-  lx.convention_now = "C";
-  lx.variadic_now = false;
-  // An argument that never produced a value left the call unreachable.
-  for i in 0..len(values) { if diverged?(lx, values[i], types[i]) { return none(); } }
-  let rclass = result_class(lx.u, result, coil);
-  let sret = match rclass { Indirect | Memory => new_slot(lx, result), _ => none() };
-  let passing = Passing { args: List[u32](), flags: List[u32](), named: true, nonnull: List[i64](), most: 16 };
-  var taken = abi::Taken { ints: 0, floats: 0 };
-  if sret != none() {
-    gives(lx, sret, passing, cir::AF_SRET as u32);
-    taken = abi::sysv_takes(Scalar);
-  }
-  for i in 0..len(values) {
-    let t = types[i];
-    passing.named = i < fixed;
-    let class = argument_class(lx.u, if coil and passing.named { coil_class(lx.u, t) } else { classify(lx.u, t) }, t, taken, not passing.named);
-    taken = abi::sysv_after(taken, abi::sysv_takes(class));
-    let _ = calls::pass(lx, values[i], passing, t, passing.named, class);
-  }
-  let args = passing.args;
-  let flags = passing.flags;
-  let rtypes = List[u8]();
-  for ty in result_cir_types(rclass, result) { rtypes.push(ty as u8); }
-  // LLVM sees to the stack pointer itself.
-  if passing.most > 16 and not lx.u.vector_ir { align_stack(lx, passing.most); }
-  let call = cir::call!(f, target, callee, loom::lent(args), loom::lent(flags), loom::lent(rtypes), tail);
-  if len(passing.nonnull) > 0 { lx.nonnull_calls.put(call as i64, passing.nonnull); }
-  // The variadic boundary must survive even when no trailing values were
-  // supplied. WebAssembly still needs the final argument area pointer.
-  if convention != "C" or ellipsis {
-    lx.conventions.put(call as i64, CallConvention { name: convention, variadic: ellipsis });
-  }
-  if unkept_call?(lx.u, convention, f, args, flags) { cir::calls_unkept!(f, call); }
-  // C's result as C has it (a narrow integer, an address); a Coil
-  // function's as LLVM has it (coil_result_flags).
-  let c_flags = if coil { coil_result_flags(result) } else { c_result_flags(lx.u, result) };
-  if c_flags != 0 { lx.c_results.put(call as i64, c_flags); }
-  call_given(lx, call, sret, rclass, tail, result)
-}
 
 
 // ---- primitives ----------------------------------------------------------------
@@ -1816,33 +1640,6 @@ fn entry_for(u: Unit, func: Func, ps: List[Type]) -> u32 {
   id
 }
 
-fn entry_held(u: Unit, func: Func, ps: List[Type]) -> u32 {
-  let lifts = lifted_params(func, ps);
-  if not entry_needed?(func, lifts, targets::wasm_target?(u.triple)) { return symbol_id(u, func.symbol); }
-  let name = entry_name(func, lifts);
-  // One a JIT session's code has already is that one: the program has its
-  // address.
-  if not u.compile_time and u.outside.has?(name) { return symbol_id(u, name); }
-  if not u.entry_symbols.has?(name) {
-    u.entry_symbols.put(name, true);
-    u.entries.push(Entry { func: func, name: name, params: ps, coil: false });
-  }
-  symbol_id(u, name)
-}
-
-// What a caller that holds FUNC's address and is told no convention (a trait object's
-// table) is given: the function, unless it is under one that is not C's
-// (llvmir.logic: called_as_c?), when it is an entry under C's that calls it.
-fn unnamed_entry(u: Unit, func: Func) -> u32 {
-  if llrules::called_as_c?(followed_convention(u, func.cc)) { return symbol_id(u, func.symbol); }
-  let name = "{func.symbol}$c";
-  if not u.outside.has?(name) and not u.entry_symbols.has?(name) {
-    u.entry_symbols.put(name, true);
-    u.entries.push(Entry { func: func, name: name, params: own_param_types(func), coil: true });
-  }
-  symbol_id(u, name)
-}
-
 fn own_param_types(func: Func) -> List[Type] {
   let out = List[Type]();
   for p in func.params { out.push(p.ty); }
@@ -1886,10 +1683,7 @@ fn prototype(u: Unit, c: Compiler, func: Func) -> cir::Func {
   let f = loom::raw(`cir/Func::new`());
   let lx = fresh_lx(u, c, f, func.result);
   cir::set_block!(f, cir::new_block!(f));
-  if not is_void(func.result) and not is_never(func.result) {
-    receive_result(lx, result_class(u, func.result, coil_callee?(func)));
-  }
-  for p in func.params { receive_param(lx, p, coil_callee?(func)); }
+  prototype_received(lx, func);
   f
 }
 
@@ -1952,20 +1746,9 @@ fn lower_entry_shaped(u: Unit, c: Compiler, func: Func, name: Text, coil: bool, 
   lx.result_abi = result_class(u, func.result, coil);
   let entry = cir::new_block!(f);
   cir::set_block!(f, entry);
-  receive_result(lx, lx.result_abi);
   let values = List[u32]();
   let types = List[Type]();
-  for i in 0..len(func.params) {
-    let p = func.params[i];
-    // Received as the entry's type: an aggregate in its storage, which the
-    // function is given the address of; a reference, which is that address.
-    let r = if i < len(ps) and not same_type(ps[i], p.ty) { received_as(p, ps[i]) } else { p };
-    receive_param(lx, r, coil);
-    types.push(p.ty);
-    values.push(if coil_by_address?(r.ty) {
-      match lx.slots.find(r.id) { Some(s) => s as u32, None => fail "an entry's parameter without storage" }
-    } else { read_local(lx, r) });
-  }
+  entry_received(lx, ps, coil, values, types, func);
   let v = call_under_own(lx, func, values, types, func.result);
   if not cir::terminated?(f) { return_value(lx, v); }
   cir::finish!(f);
@@ -1998,33 +1781,6 @@ fn register_of(lx: Lx, name: Text) -> i64 {
     Some(n) => n,
     None => fail "lowering: {name} is not a register of {lx.c.target_arch} (the convention was checked)",
   }
-}
-
-// A call under a defcc convention: each argument in the register it pins,
-// the result from its :ret register, and its :clobber changed. A machine-code
-// callee its callers inline is its bytes in place of the call.
-fn shim_call(lx: Lx, func: Func, conv: Convention, values: List[u32], types: List[Type], result: Type) -> u32 {
-  let f = lx.f;
-  for i in 0..len(values) { if diverged?(lx, values[i], types[i]) { return none(); } }
-  let regs = List[u32]();
-  for i in 0..len(values) { regs.push(register_of(lx, conv.params[i]) as u32); }
-  let returns = not is_void(result) and not is_never(result);
-  let ret = if returns { register_of(lx, conv.ret) } else { 255 };
-  // The result register is changed whether or not the call gives a value:
-  // the callee still runs code that may write it.
-  let named = match machine::clobber_mask(conv, lx.c.target_arch) { Some(m) => m, None => 0 };
-  let mask = if conv.ret != "" { named | (1 << register_of(lx, conv.ret)) } else { named };
-  let inlined = match func.machine { Some(code) => if func.inline == "Always" { Some(code) } else { None }, None => None };
-  let call = match inlined {
-    Some(code) => {
-      let bytes = bytes_text(code.bytes);
-      cir::shimcall!(f, none(), loom::lent(values), loom::lent(regs), ret as u32, mask as u64, bytes as Slice[u8],
-                     if returns { cop::T_I64 } else { cop::T_VOID })
-    }
-    None => cir::shimcall!(f, symbol_id(lx.u, func.symbol), loom::lent(values), loom::lent(regs), ret as u32, mask as u64, "" as Slice[u8],
-                           if returns { cop::T_I64 } else { cop::T_VOID }),
-  };
-  shim_given(lx, call, result)
 }
 
 // ---- integers wider than a word -------------------------------------------------
@@ -2135,113 +1891,8 @@ fn static_name(lx: Lx, named: Text, t: Type, bytes: Text) -> Text {
 // rt_thread_local_address), as a library's thread-local storage is found
 // through a descriptor of the system loader's.
 
-// This thread's storage of type T, beginning as INIT.
-fn thread_local_address(lx: Lx, t: Type, init: Option[Expr]) -> u32 {
-  let image = StaticImage { bytes: List[u8](), pointers: List[i64](), pointees: List[i64]() };
-  for _ in 0..round_up(size_of(t), 8) { image.bytes.push(0 as u8); }
-  match init {
-    // Checking refused one that is not (check.loom: laid_out_initializer).
-    Some(value) => if not constant_bytes(lx.u, value, image, 0) { fail "a thread-local's initializer is not a constant the compiler can lay out" },
-    None => {}
-  }
-  let b = loom::text_builder();
-  for x in image.bytes { loom::add_byte(b, x); }
-  let bytes = b.finish_text();
-  let k = lx.thread_locals;
-  lx.thread_locals += 1;
-  let name = naming::thread_local_cell_name(lx.symbol, k, size_of(t), storage_align(t), if lx.at_type { cell_content(t, bytes) } else { "" });
-  let access = naming::thread_local_access_name(name);
-  let id = symbol_id(lx.u, access);
-  thread_local_cell(lx, t, name, bytes, image, id)
-}
-
-// What data.lowering's rules of thread-locals are written with: the access function ID
-// MADE, and a call of it.
-fn access_made(lx: Lx, id: u32, made: Lowered) {
-  lx.u.external.set_at(id as i64, false);
-  lx.u.thread_locals.push(id as i64);
-  if lx.library { lx.u.library_cells.put(id as i64, true); }
-  if lx.instance { lx.u.instance_statics.put(id as i64, true); }
-  lx.u.unnamed_cells.put(id as i64, true);
-  lx.u.funcs.push(made);
-}
+// What data.lowering's rules of thread-locals are written with: a call of the access function ID.
 fn access_called(lx: Lx, id: u32, t: Type) -> u32 { emit_call(lx, id, none(), List[u32](), List[Type](), 0, TPtr(t, false), false) }
-
-// The access function of NAME in an object: the datum, in the object's
-// thread-local data, and a function that is the target's code for it.
-fn object_access(lx: Lx, name: Text, t: Type, bytes: Text, image: StaticImage) -> Lowered {
-  let u = lx.u;
-  let datum = symbol_id(u, name);
-  u.external.set_at(datum as i64, false);
-  if lx.instance { u.instance_statics.put(datum as i64, true); }
-  u.unnamed_cells.put(datum as i64, true);
-  u.data.push(Datum { symbol: datum as i64, bytes: bytes, align: storage_align(t), writable: true,
-                      pointers: image.pointers, pointees: image.pointees, exported: false, thread_local: true });
-  let f = loom::raw(`cir/Func::new`());
-  let entry = cir::new_block!(f);
-  cir::set_block!(f, entry);
-  // A non-shared Wasm instance owns its entire linear memory. Its TLS
-  // accessors take the address of the instance's own data.
-  if accessor_gives_address?(lx.c.backend) { cir::ret1!(f, cir::sym!(f, datum, 0)); }
-  else { cir::unreachable!(f); }
-  cir::finish!(f);
-  Lowered { symbol: symbol_id(u, naming::thread_local_access_name(name)) as i64, body: f, name: naming::thread_local_access_name(name),
-            results: result_cir_types(Scalar, TPtr(t, false)), machine: "", returns: true, trampoline: None, inline: "Always", section: "",
-            at: loom::null_syntax(), vars: List[DebugVar](), result_flags: cir::AF_ADDRESS as i64, c_results: Map[i64, i64](), nonnull: Map[i64, bool](),
-            nonnull_calls: Map[i64, List[i64]](), follow: List[i64](), convention: "C", conventions: Map[i64, CallConvention](), thread_local: datum as i64 }
-}
-
-// The access function of NAME in code this process loads: the descriptor
-// (rt_thread_local_address reads it: the routine, the storage's number,
-// 0 until a thread first asks, the template, its size and alignment), the
-// template, and a function that calls the routine with the descriptor.
-fn in_process_access(lx: Lx, name: Text, t: Type, bytes: Text, image: StaticImage) -> Lowered {
-  let u = lx.u;
-  let template = symbol_id(u, naming::thread_local_template_name(name));
-  u.external.set_at(template as i64, false);
-  u.data.push(Datum { symbol: template as i64, bytes: bytes, align: storage_align(t), writable: false,
-                      pointers: image.pointers, pointees: image.pointees, exported: false, thread_local: false });
-  let descriptor = symbol_id(u, name);
-  u.external.set_at(descriptor as i64, false);
-  let routine = symbol_id(u, naming::thread_local_routine());
-  let words = List[i64]();
-  words.push(0);
-  words.push(0);
-  words.push(0);
-  words.push(size_of(t));
-  words.push(storage_align(t));
-  let pointers = List[i64]();
-  let pointees = List[i64]();
-  pointers.push(0);
-  pointees.push(routine as i64);
-  pointers.push(16);
-  pointees.push(template as i64);
-  u.data.push(Datum { symbol: descriptor as i64, bytes: words_text(words), align: 16, writable: true,
-                      pointers: pointers, pointees: pointees, exported: false, thread_local: false });
-  let laid = List[i64]();
-  laid.push(descriptor as i64);
-  laid.push(template as i64);
-  u.thread_local_data.put(symbol_id(u, naming::thread_local_access_name(name)) as i64, laid);
-  let result = TPtr(t, false);
-  let f = loom::raw(`cir/Func::new`());
-  let ax = fresh_lx(u, lx.c, f, result);
-  let entry = cir::new_block!(f);
-  cir::set_block!(f, entry);
-  let d = cir::sym!(f, descriptor, 0);
-  let get = cir::load_mem!(f, cop::T_I64, d, 0, 8, false);
-  let values = List[u32]();
-  values.push(d);
-  let types = List[Type]();
-  types.push(TPtr(TInt(8, false), false));
-  let v = emit_call(ax, none(), get, values, types, 1, result, false);
-  return_value(ax, v);
-  cir::finish!(f);
-  let access = naming::thread_local_access_name(name);
-  Lowered { symbol: symbol_id(u, access) as i64, body: f, name: access, results: result_cir_types(ax.result_abi, result),
-            machine: "", returns: true, trampoline: None, inline: "", section: "", at: loom::null_syntax(), vars: List[DebugVar](),
-            result_flags: 0, c_results: ax.c_results, nonnull: ax.nonnull, nonnull_calls: ax.nonnull_calls, follow: ax.follow,
-            convention: "C", conventions: ax.conventions, thread_local: -1 }
-}
 
 // WORDS, eight bytes each, low byte first.
 fn words_text(words: List[i64]) -> Text {
@@ -2389,4 +2040,216 @@ fn syntax_slot(lx: Lx, node: Syntax) -> u32 {
   lx.u.data.push(Datum { symbol: s as i64, bytes: b.finish_text(), align: 8, writable: true,
                          pointers: List[i64](), pointees: List[i64](), exported: true, thread_local: false });
   cir::load_mem!(lx.f, cop::T_I64, cir::sym!(lx.f, s, 0), 0, 8, false)
+}
+
+// ---- what emission.lowering's rules are written with ---------------------------------------
+
+// Whether an argument of a call never produced a value (diverged?).
+fn diverged_among?(lx: Lx, values: List[u32], types: List[Type]) -> bool {
+  for i in 0..len(values) { if diverged?(lx, values[i], types[i]) { return true; } }
+  false
+}
+
+// A call takes the tail position, convention and variadic mark said of it; the next is C's
+// and in no tail position until it is said to be.
+fn call_begun(lx: Lx) {
+  lx.tail_now = false;
+  lx.convention_now = "C";
+  lx.variadic_now = false;
+}
+
+// How the result of a call of a Coil function (COIL) or a C one is had.
+fn call_result_flags(u: Unit, result: Type, coil: bool) -> i64 { if coil { coil_result_flags(result) } else { c_result_flags(u, result) } }
+
+fn passing_begun(lx: Lx) -> Passing {
+  Passing { args: List[u32](), flags: List[u32](), named: true, nonnull: List[i64](), most: 16, taken: abi::Taken { ints: 0, floats: 0 } }
+}
+fn sret_passed(lx: Lx, call: Passing, sret: u32) {
+  gives(lx, sret, call, cir::AF_SRET as u32);
+  call.taken = abi::sysv_takes(Scalar);
+}
+fn argument_taken(lx: Lx, call: Passing, class: AbiClass, named: bool) {
+  call.named = named;
+  call.taken = abi::sysv_after(call.taken, abi::sysv_takes(class));
+}
+fn call_made(lx: Lx, target: u32, callee: u32, call: Passing, rclass: AbiClass, result: Type, tail: bool) -> u32 {
+  let rtypes = List[u8]();
+  for ty in result_cir_types(rclass, result) { rtypes.push(ty as u8); }
+  cir::call!(lx.f, target, callee, loom::lent(call.args), loom::lent(call.flags), loom::lent(rtypes), tail)
+}
+fn nonnull_calls_put(lx: Lx, call: u32, nonnull: List[i64]) { lx.nonnull_calls.put(call as i64, nonnull); }
+fn convention_put(lx: Lx, call: u32, name: Text, variadic: bool) {
+  lx.conventions.put(call as i64, CallConvention { name: name, variadic: variadic });
+}
+fn calls_unkept(lx: Lx, call: u32) { cir::calls_unkept!(lx.f, call); }
+fn c_results_put(lx: Lx, call: u32, flags: i64) { lx.c_results.put(call as i64, flags); }
+
+// A call under CONV of CALLEE, or of BYTES in its place: each value in the register CONV
+// pins, the result from its :ret register (changed whether or not the call gives a value:
+// the callee still runs code that may write it), and its :clobber changed.
+fn shim_made(lx: Lx, callee: u32, values: List[u32], conv: Convention, result: Type, bytes: Text) -> u32 {
+  let regs = List[u32]();
+  for i in 0..len(values) { regs.push(register_of(lx, conv.params[i]) as u32); }
+  let returns = not is_void(result) and not is_never(result);
+  let ret = if returns { register_of(lx, conv.ret) } else { 255 };
+  let named = match machine::clobber_mask(conv, lx.c.target_arch) { Some(m) => m, None => 0 };
+  let mask = if conv.ret != "" { named | (1 << register_of(lx, conv.ret)) } else { named };
+  cir::shimcall!(lx.f, callee, loom::lent(values), loom::lent(regs), ret as u32, mask as u64, bytes as Slice[u8],
+                 if returns { cop::T_I64 } else { cop::T_VOID })
+}
+
+fn symbol_named(lx: Lx, name: Text) -> u32 { symbol_id(lx.u, name) }
+fn fresh_words(lx: Lx) -> List[u32] { List[u32]() }
+fn pushed(lx: Lx, v: u32, out: List[u32]) { out.push(v); }
+fn some_words(lx: Lx, out: List[u32]) -> Option[List[u32]] { Some(out) }
+fn no_arguments(lx: Lx) -> Option[List[u32]] { None }
+
+fn cleanup_pushed(lx: Lx, cleanup: Expr) { lx.cleanups.push(cleanup); }
+fn cleanup_popped(lx: Lx) { loom::pop(lx.cleanups); }
+fn cleanup_scope(lx: Lx) -> Scope { Scope { cleanup: true, runs: true, room: None, note: -1 } }
+fn slot_kept(lx: Lx, l: Local, at: u32) { lx.slots.put(l.id, at as i64); }
+fn cir_terminated?(lx: Lx) -> bool { cir::terminated?(lx.f) }
+fn room_freed(lx: Lx, l: Local) { lx.rooms.push(Room { slot: slot_of(lx, l), size: size_of(l.ty), align: align_of(l.ty) }); }
+// The debugger's word on a local, the NOTEth, ends where the code is now.
+fn note_closed(lx: Lx, note: i64) {
+  let noted = lx.debug_vars[note];
+  lx.debug_vars.set_at(note, DebugVar { name: noted.name, ty: noted.ty, slot: noted.slot, at: noted.at, start: noted.start,
+                                        end: cir::value_count(lx.f) as i64, param: false, follow: noted.follow,
+                                        constant: noted.constant });
+}
+
+// A parameter of CLASS takes its registers.
+fn took(lx: Lx, class: AbiClass) { lx.taken = abi::sysv_after(lx.taken, abi::sysv_takes(class)); }
+fn type_pushed(lx: Lx, types: List[Type], t: Type) { types.push(t); }
+fn entry_slot(lx: Lx, r: Local) -> u32 {
+  match lx.slots.find(r.id) { Some(s) => s as u32, None => fail "an entry's parameter without storage" }
+}
+
+// The trampoline TRAMP, under OUT, into BODY, FUNC's body under CONV: each parameter from
+// the register CONV pins, the result in its :ret register; an empty function of its own.
+fn trampoline_laid(u: Unit, c: Compiler, func: Func, conv: Convention, out: Text, body: u32, tramp: u32) {
+  u.external.set_at(tramp as i64, false);
+  let params = List[i64]();
+  for i in 0..len(func.params) {
+    match machine::register_number(c.target_arch, conv.params[i]) { Some(r) => params.push(r), None => fail "a pinned register of {conv.name}" }
+  }
+  let returns = not is_void(func.result) and not is_never(func.result);
+  let ret = if returns { match machine::register_number(c.target_arch, conv.ret) { Some(r) => r, None => fail "the result register of {conv.name}" } } else { -1 };
+  let empty = loom::raw(`cir/Func::new`());
+  let entry = cir::new_block!(empty);
+  cir::set_block!(empty, entry);
+  cir::unreachable!(empty);
+  cir::finish!(empty);
+  u.funcs.push(Lowered { symbol: tramp as i64, body: empty, name: out, results: List[i64](), machine: "", returns: true,
+                         trampoline: Some(Trampoline { impl: body as i64, params: params, ret: ret }), inline: "",
+                         section: "", at: defined_at(func), vars: List[DebugVar](), result_flags: 0, c_results: Map[i64, i64](), nonnull: Map[i64, bool](), nonnull_calls: Map[i64, List[i64]](),
+                         follow: List[i64](), convention: "C", conventions: Map[i64, CallConvention](), thread_local: -1 });
+  u.roots.push(body as i64);
+}
+
+// The name of the entry under C's convention of FUNC, which is under another.
+fn c_entry_name(func: Func) -> Text { "{func.symbol}$c" }
+fn entry_added(u: Unit, func: Func, name: Text, ps: List[Type], coil: bool) {
+  u.entry_symbols.put(name, true);
+  u.entries.push(Entry { func: func, name: name, params: ps, coil: coil });
+}
+
+// An image of SIZE bytes of zeroes, to the word.
+fn zeroed_image(lx: Lx, size: i64) -> StaticImage {
+  let image = StaticImage { bytes: List[u8](), pointers: List[i64](), pointees: List[i64]() };
+  for _ in 0..round_up(size, 8) { image.bytes.push(0 as u8); }
+  image
+}
+fn image_bytes(lx: Lx, image: StaticImage) -> Text {
+  let b = loom::text_builder();
+  for x in image.bytes { loom::add_byte(b, x); }
+  b.finish_text()
+}
+// VALUE laid out in IMAGE, WHAT initializer it is being a constant the compiler can lay out.
+fn constant_laid(lx: Lx, image: StaticImage, value: Expr, what: Text) {
+  if not constant_bytes(lx.u, value, image, 0) { fail "{what} initializer is not a constant the compiler can lay out"; }
+}
+fn plain_cell_put(lx: Lx, id: u32) { lx.u.plain_cells.put(id as i64, true); }
+fn laid_here(lx: Lx, id: u32) { lx.u.external.set_at(id as i64, false); }
+fn cell_pushed(lx: Lx, id: u32) { lx.u.cells.push(id as i64); }
+// Storage no other program's object knows by name (Unit.unnamed_cells).
+fn unnamed_cell_put(lx: Lx, id: u32) { lx.u.unnamed_cells.put(id as i64, true); }
+fn library_cell_put(lx: Lx, id: u32) { lx.u.library_cells.put(id as i64, true); }
+fn instance_static_put(lx: Lx, id: u32) { lx.u.instance_statics.put(id as i64, true); }
+fn datum_pushed(lx: Lx, id: u32, bytes: Text, align: i64, writable: bool, image: StaticImage, exported: bool, thread_local: bool) {
+  lx.u.data.push(Datum { symbol: id as i64, bytes: bytes, align: align, writable: writable,
+                         pointers: image.pointers, pointees: image.pointees, exported: exported, thread_local: thread_local });
+}
+
+// The name of the function's next thread-local storage, of type T holding BYTES.
+fn thread_local_name(lx: Lx, t: Type, bytes: Text) -> Text {
+  let k = lx.thread_locals;
+  lx.thread_locals += 1;
+  naming::thread_local_cell_name(lx.symbol, k, size_of(t), storage_align(t), if lx.at_type { cell_content(t, bytes) } else { "" })
+}
+fn thread_local_pushed(lx: Lx, id: u32) { lx.u.thread_locals.push(id as i64); }
+fn function_pushed(lx: Lx, made: Lowered) { lx.u.funcs.push(made); }
+
+// A function of the compiler's own making that gives RESULT, lowered into from its entry.
+fn access_lx(lx: Lx, result: Type) -> Lx {
+  let f = loom::raw(`cir/Func::new`());
+  let ax = fresh_lx(lx.u, lx.c, f, result);
+  let entry = cir::new_block!(f);
+  cir::set_block!(f, entry);
+  ax
+}
+fn accessor_laid(lx: Lx, ax: Lx, datum: u32) {
+  accessor_body(ax, datum, accessor_gives_address?(lx.c.backend));
+  cir::finish!(ax.f);
+}
+fn made_unreachable(lx: Lx) { cir::unreachable!(lx.f); }
+fn object_access_lowered(lx: Lx, name: Text, t: Type, datum: u32, ax: Lx) -> Lowered {
+  let u = lx.u;
+  Lowered { symbol: symbol_id(u, naming::thread_local_access_name(name)) as i64, body: ax.f, name: naming::thread_local_access_name(name),
+            results: result_cir_types(Scalar, TPtr(t, false)), machine: "", returns: true, trampoline: None, inline: "Always", section: "",
+            at: loom::null_syntax(), vars: List[DebugVar](), result_flags: cir::AF_ADDRESS as i64, c_results: Map[i64, i64](), nonnull: Map[i64, bool](),
+            nonnull_calls: Map[i64, List[i64]](), follow: List[i64](), convention: "C", conventions: Map[i64, CallConvention](), thread_local: datum as i64 }
+}
+// The descriptor DESCRIPTOR of a thread-local storage of type T: the ROUTINE, the storage's
+// number, 0 until a thread first asks, the TEMPLATE, its size and alignment.
+fn descriptor_pushed(lx: Lx, descriptor: u32, routine: u32, template: u32, t: Type) {
+  let words = List[i64]();
+  words.push(0);
+  words.push(0);
+  words.push(0);
+  words.push(size_of(t));
+  words.push(storage_align(t));
+  let pointers = List[i64]();
+  let pointees = List[i64]();
+  pointers.push(0);
+  pointees.push(routine as i64);
+  pointers.push(16);
+  pointees.push(template as i64);
+  lx.u.data.push(Datum { symbol: descriptor as i64, bytes: words_text(words), align: 16, writable: true,
+                         pointers: pointers, pointees: pointees, exported: false, thread_local: false });
+}
+fn thread_local_data_put(lx: Lx, name: Text, descriptor: u32, template: u32) {
+  let laid = List[i64]();
+  laid.push(descriptor as i64);
+  laid.push(template as i64);
+  lx.u.thread_local_data.put(symbol_id(lx.u, naming::thread_local_access_name(name)) as i64, laid);
+}
+fn routine_laid(lx: Lx, ax: Lx, descriptor: u32, result: Type) {
+  routine_called(ax, result, descriptor);
+  cir::finish!(ax.f);
+}
+fn in_process_lowered(lx: Lx, name: Text, ax: Lx) -> Lowered {
+  let access = naming::thread_local_access_name(name);
+  Lowered { symbol: symbol_id(lx.u, access) as i64, body: ax.f, name: access, results: result_cir_types(ax.result_abi, ax.result),
+            machine: "", returns: true, trampoline: None, inline: "", section: "", at: loom::null_syntax(), vars: List[DebugVar](),
+            result_flags: 0, c_results: ax.c_results, nonnull: ax.nonnull, nonnull_calls: ax.nonnull_calls, follow: ax.follow,
+            convention: "C", conventions: ax.conventions, thread_local: -1 }
+}
+fn one_word(v: u32) -> List[u32] { [v] }
+fn routine_types() -> List[Type] { [TPtr(TInt(8, false), false)] }
+// A new slot of type T, its bytes zero to the word.
+fn zeroed_slot(lx: Lx, t: Type) -> u32 {
+  let slot = new_slot(lx, t);
+  zero_fill(lx.f, slot, round_up(size_of(t), 8));
+  slot
 }
