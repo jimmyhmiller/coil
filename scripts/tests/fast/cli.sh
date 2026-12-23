@@ -1092,6 +1092,35 @@ section_lint() {
       expect_rc 7 "lint --fix writes a type spelled as a keyword as its name, and leaves keyword values" "$COIL" run "$T/keyword-types.coil" ;;
     *) bad "lint --fix writes a type spelled as a keyword as its name, and leaves keyword values" "$(cat "$T/keyword-types.coil")" ;;
   esac
+  # A C function given the plain address of one that takes a struct calls the
+  # wrong entry of it; a written type, an export-c, or a parameter that is a
+  # reference already leaves nothing to say.
+  cat > "$T/callback-address.coil" <<'EOF'
+(module callback-address)
+(import "coil.cc" :as cc)
+(defstruct Pair [(a i64) (b i64)])
+(extern given :cc (cc/NativeCc::C) [(ptr i8)] (-> i64))
+(defn first-of [(p Pair)] (-> i64) (.a p))
+(defn exported [(p Pair)] (-> i64) (.a p))
+(export-c [exported :as "callback_exported"])
+(defn borrowed [(p (ref Pair))] (-> i64) (.a p))
+(defn scalar [(p i64)] (-> i64) p)
+(defn own [(p (ptr i8))] (-> i64) (if (= p (cast (ptr i8) 0)) 0 1))
+(defn main [] (-> i64)
+  (given (cast (ptr i8) (fnptr-of first-of)))
+  (given (cast (ptr i8) (cast i64 (cast (ptr i8) (fnptr-of first-of)))))
+  (given (cast (ptr i8) (cast (fnptr (cc/NativeCc::C) [Pair] i64) (fnptr-of first-of))))
+  (given (cast (ptr i8) (fnptr-of exported)))
+  (given (cast (ptr i8) (fnptr-of borrowed)))
+  (given (cast (ptr i8) (fnptr-of scalar)))
+  (own (cast (ptr i8) (fnptr-of first-of))))
+EOF
+  out=$("$COIL" lint "$T/callback-address.coil" 2>&1)
+  if [ "$(grep -c "takes its struct by reference" <<<"$out")" = 2 ] && [[ "$out" == *callback-address.coil:12:* && "$out" == *callback-address.coil:13:* ]]; then
+    ok "lint warns of a plain address given to C of a function that takes a struct, and of no other"
+  else
+    bad "lint warns of a plain address given to C of a function that takes a struct, and of no other" "$out"
+  fi
   # --fix must actually rewrite (two rounds: primitive spellings, then set!).
   python3 -c '
 import sys
