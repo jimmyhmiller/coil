@@ -3,8 +3,10 @@
 threads: functions lowered on workers ("parallel lowering"), copies forwarded
 in phases on workers, functions compiled in waves on DECLARATIVE_THREADS
 threads. A program that cannot be lowered fails with the same first failure
-however many threads there are."""
+however many threads there are. A trace (DECLARATIVE_TRACE) or a function shown
+(DECLARATIVE_SHOW) is whole, with debugging information too."""
 from pathlib import Path
+import json
 import os
 import subprocess
 import sys
@@ -183,9 +185,9 @@ def failing_static_program():
     return '\n'.join(lines) + '\n'
 
 
-def emit(source, output, settings, expect=0):
+def emit(source, output, settings, expect=0, how=('-O3', '--no-debug')):
     result = subprocess.run([str(COMPILER), 'emit-obj', str(source), '--backend', 'native',
-                             '-O3', '--no-debug', '-o', str(output)],
+                             *how, '-o', str(output)],
                             cwd=ROOT, env=dict(BASE, **settings),
                             capture_output=True, text=True, timeout=600)
     if expect == 0:
@@ -219,6 +221,33 @@ with tempfile.TemporaryDirectory(prefix='native-backend-threads-') as temporary:
                 emit(source, output, setting)
                 assert output.read_bytes() == expected, \
                     f'{source.name}: object differs under {setting} (attempt {attempt})'
+    # With debugging information too.
+    for how in [('-O2', '-g'), ('-O3', '-g', '--target', 'x86_64-unknown-linux-gnu')]:
+        emit(generated, serial, {'COIL_NATIVE_SERIAL': '1'}, how=how)
+        for attempt in range(4):
+            emit(generated, directory / 'threads.o', {}, how=how)
+            assert (directory / 'threads.o').read_bytes() == serial.read_bytes(), f'{how}: object differs (attempt {attempt})'
+    # There is one tracer, and what is shown is written as it is made: both keep to one
+    # thread, whether functions are compiled as a module or each on its own.
+    command = [str(COMPILER), 'emit-obj', str(generated), '--backend', 'native', '-O2', '-g']
+    for target in ['aarch64-apple-darwin', 'x86_64-unknown-linux-gnu']:
+        def told(threads, name, value):
+            result = subprocess.run(command + ['--target', target, '-o', str(directory / 'told.o')], cwd=ROOT,
+                                    env=dict(BASE, **threads, **{name: value}), capture_output=True, text=True, timeout=600)
+            assert result.returncode == 0, f'{target} {name}: {result.returncode}: {result.stdout[-2000:]}{result.stderr[-2000:]}'
+            return result.stdout
+        def traced(threads):
+            path = directory / 'trace.json'
+            path.unlink(missing_ok=True)
+            told(threads, 'DECLARATIVE_TRACE', str(path))
+            events = [json.loads(line) for line in path.read_text().splitlines()]
+            return [e['name'] for e in events if e['e'] == 'function'], len(events)
+        serial = traced({'COIL_NATIVE_SERIAL': '1'})
+        assert len(set(serial[0])) >= FUNCTIONS, f'{target}: {len(serial[0])} functions traced'
+        assert traced({}) == serial, f'{target}: the trace differs from one made on one thread'
+        shown = told({'COIL_NATIVE_SERIAL': '1'}, 'DECLARATIVE_SHOW', 'parallel.emission.f3')
+        assert 'parallel.emission.f3 as compiled' in shown, f'{target}: nothing is shown: {shown[-500:]}'
+        assert told({}, 'DECLARATIVE_SHOW', 'parallel.emission.f3') == shown, f'{target}: what is shown differs'
     # A function that cannot be lowered: the failure reported is the first in
     # lowering order, on every path and in every run.
     for name, text, marker in [('failing', failing_program(), 'bogusop'),
