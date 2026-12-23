@@ -2551,8 +2551,8 @@ EOF
 (defn clamp0 [(n i64)] (-> i64) (if (< n 0) 0 n))
 (defn make-point [(x i64) (y i64)] (-> Point) (Point :x (clamp0 x) :y (clamp0 y)))
 (defn add3 [(x i64) (y i64) (z i64)] (-> i64) (+ x y z))
-(defn px [(p Point)] (-> i64) (.x p))
-(export-c [make-point :as "shapes_make_point"] [add3 :as "shapes_add3"] [px :as "shapes_px"])
+(defn shapes-px [(p Point)] (-> i64) (.x p))
+(export-c [make-point :as "shapes_make_point"] [add3 :as "shapes_add3"] shapes-px)
 EOF
   cat > "$T/arm.c" <<'EOF'
 #include <stdint.h>
@@ -2578,6 +2578,10 @@ EOF
   else
     echo "  (skip: an arm64 Mach-O object runs only on the macOS arm64 host)"
   fi
+
+  printf '(module unspelled)\n(defn ready? [] (-> i64) 1)\n(export-c ready?)\n(defn main [] (-> i64) 0)\n' > "$T/unspelled.coil"
+  expect_rc_out 1 'unspelled.coil:3:11' "a bare export-c of a name C cannot spell is refused where it is written" \
+    "$COIL" check "$T/unspelled.coil"
 
   # An extern of the symbol a struct-by-value export defines cannot stand in for it.
   cat > "$T/collide.coil" <<'EOF'
