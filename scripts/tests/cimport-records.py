@@ -99,7 +99,10 @@ FIXED = [
     # To gcc a bitfield in a union is the integer that holds it, which these put out of place.
     ("struct __attribute__((packed)) { short f; union { long long b : 29; }; }", ["f", "b"], "sysv mac"),
     ("struct __attribute__((packed)) { short f; struct { union { int b : 20; } u; } in; }", ["f", "in.u.b"], "sysv wasm"),
-    ("struct { struct __attribute__((packed)) { union { int b : 9; }; signed char c; } two[2]; }", ["two[0].b", "two[1].c"], "sysv"),
+    ("struct { struct __attribute__((packed)) { union { int b : 9; }; signed char c; } two[2]; }", ["two[0].b", "two[1].c"], "sysv mac"),
+    # One that is out of place in a record is so in what holds that, wherever.
+    ("struct { struct __attribute__((packed)) { short f; union { long long b : 29; }; } in; }", ["in.f", "in.b"], "sysv mac"),
+    ("struct { struct __attribute__((packed)) { float f; struct { long long a; }; } in; }", ["in.f", "in.a"], "mac"),
     # AAPCS64 starts a record at an even register for what is in it, not for what it says itself.
     ("struct { float x __attribute__((aligned(16))); }", ["x"], "aapcs"),
     ("struct { long long x __attribute__((aligned(16))); long long y; }", ["x", "y"], "aapcs"),
