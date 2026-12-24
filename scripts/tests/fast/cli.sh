@@ -3003,20 +3003,23 @@ debuginfo_optimized() {
     else bad "$level makes the same code with debugging information" "$(ls -l "$T"/dbgi-?.o 2>&1)"; fi
   done
   "$COIL" build "$T/dbgi.coil" --backend native -O2 -g -o "$T/dbgi" >/dev/null 2>&1
-  local out debugger=$1
+  # Each frame's variables, from where it stops outward: that may be in code put in place
+  # of a call in `stop` itself, so which frame is whose is not counted.
+  local out debugger=$1 frame
+  local asked=()
   if [ "$debugger" = gdb ]; then
-    out=$(timeout -k 5 60 gdb -q -batch -ex "break dbgi.stop" -ex run -ex continue -ex bt -ex up -ex "p r" -ex "p n" \
-          -ex up -ex "p a" -ex "p b" -ex up -ex "p k" -ex "p w" -ex kill "$T/dbgi" 2>&1)
+    for frame in 1 2 3 4 5; do asked+=(-ex up -ex "info args" -ex "info locals"); done
+    out=$(timeout -k 5 60 gdb -q -batch -ex "break dbgi.stop" -ex run -ex continue -ex bt "${asked[@]}" -ex kill "$T/dbgi" 2>&1)
     case "$out" in
-      *"dbgi.square (n=7)"*"dbgi.coil:5"*"dbgi.both (a=0, b=7)"*"dbgi.coil:8"*"dbgi.walk (k=3, w=7)"*"dbgi.coil:12"*"main ()"*'$1 = 49'*'$2 = 7'*'$3 = 0'*'$4 = 7'*'$5 = 3'*'$6 = 7'*)
+      *"dbgi.square (n=7)"*"dbgi.coil:5"*"dbgi.both (a=0, b=7)"*"dbgi.coil:8"*"dbgi.walk (k=3, w=7)"*"dbgi.coil:12"*"main ()"*"n = 7"*"r = 49"*"a = 0"*"b = 7"*"k = 3"*"w = 7"*)
         ok "gdb shows calls put in place at -O2, and their variables" ;;
-      *) bad "gdb shows calls put in place at -O2, and their variables" "$(tail -20 <<<"$out")" ;;
+      *) bad "gdb shows calls put in place at -O2, and their variables" "$(tail -30 <<<"$out")" ;;
     esac
   else
-    out=$(timeout -k 5 60 "$debugger" -b "$T/dbgi" -o "b dbgi.stop" -o run -o continue -o bt -o up -o "frame variable r n" \
-          -o up -o "frame variable a b" -o up -o "frame variable k w" -o kill 2>&1)
+    for frame in 1 2 3 4 5; do asked+=(-o up -o "frame variable"); done
+    out=$(timeout -k 5 60 "$debugger" -b "$T/dbgi" -o "b dbgi.stop" -o run -o continue -o bt "${asked[@]}" -o kill 2>&1)
     case "$out" in
-      *"square"*"dbgi.coil:5"*"both"*"dbgi.coil:8"*"walk"*"dbgi.coil:12"*"main"*"r = 49"*"n = 7"*"a = 0"*"b = 7"*"k = 3"*"w = 7"*)
+      *"square"*"dbgi.coil:5"*"both"*"dbgi.coil:8"*"walk"*"dbgi.coil:12"*"main"*"n = 7"*"r = 49"*"a = 0"*"b = 7"*"k = 3"*"w = 7"*)
         ok "lldb shows calls put in place at -O2, and their variables" ;;
       *) bad "lldb shows calls put in place at -O2, and their variables" "$(tail -30 <<<"$out")" ;;
     esac
