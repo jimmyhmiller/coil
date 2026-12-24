@@ -1232,6 +1232,13 @@ section_lint() {
     (set! f (cast (ptr i8) 0))
     (given f)
     (if (= (own f) 0) (set! f (cast (ptr i8) (fnptr-of first-of))) (do (given f) 0)))
+  (let [ops (Ops :run (cast (ptr i8) (fnptr-of first-of)) :kept (cast (ptr i8) 0))] ; warned
+    (given (.run ops)))
+  (let [c (own (cast (ptr i8) 0)) (mut f) (cast (ptr i8) 0)
+        g (if (= c 0) (cast (ptr i8) (fnptr-of first-of)) (cast (ptr i8) 0))]
+    (if (= c 0) (do (own g) 0) (given g))
+    (when (= c 0) (set! f (cast (ptr i8) (fnptr-of first-of))) (own f) 0)
+    (unless (= c 0) (given f) 0))
   (let [(mut kept) (cast (ptr i8) 0) cell (cast (ptr (ptr i8)) (mut kept))]
     (store! cell (cast (ptr i8) (fnptr-of first-of)))
     (given (cast (ptr i8) cell)))
@@ -2100,6 +2107,8 @@ EOF
 ret i64 %v"))
 (defn main [] (-> i64) (likely 7))
 EOF
+  expect_rc_out 1 "does not apply to a build for another --target" "build --emit-state refuses another target" \
+    "$COIL" build "$T/state-llvm.coil" --target armv4t-none-eabi --emit-state "$T/state-arm.saved" -o "$T/state-arm"
   if "$COIL" build "$T/state-llvm.coil" --backend llvm --emit-state "$T/state-llvm.saved" -o "$T/state-llvm" >"$T/state.log" 2>&1; then
     expect_rc 7 "a build that saves its state is compiled by the backend it names" "$T/state-llvm"
   else bad "a build that saves its state is compiled by the backend it names" "$(cat "$T/state.log")"; fi

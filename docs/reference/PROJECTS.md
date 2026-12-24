@@ -166,8 +166,8 @@ an updated SDK is noticed), and the manifests. A file that a macro or
 `(comptime …)` opens itself is not known: name it in the module with
 `(depends-on "path")`. Nor is an environment variable that such code reads: when
 one changes, remove `.coil/units`. The options are those that change its code,
-the `-O` level among them, always the program's and not those of a profile of the
-dependency's own, and a unit is kept for each; one whose sources changed is
+the `-O` level and the alignments among them, which are the program's whatever a
+profile of the dependency's own says, and a unit is kept for each; one whose sources changed is
 removed when the next is built, once no compile uses it. A unit is moved into
 place whole, so builds may run at the same time, and one that is killed leaves
 no unit. A dependency's own prebuilt dependencies are compiled into its unit.
