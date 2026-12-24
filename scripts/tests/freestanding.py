@@ -151,24 +151,45 @@ def riscv32(coil: str, tools: dict[str, str], work: Path) -> int:
 
 
 def armv4t(coil: str, tools: dict[str, str], work: Path) -> int:
-    """The same program as riscv32's, on an ARM that has all that an ARM7TDMI does, and one of its own conventions."""
+    """The same program as riscv32's, on an ARM that has all that an ARM7TDMI does, and one of its own conventions:
+    in ARM's instructions and in Thumb's, by LLVM and by the native backend, which has no conventions there yet."""
     base, failures = SRC / "armv4t", 0
     # start.s calls riscv32's answer; the other program's takes its place.
-    for source, entry in ((SRC / "riscv32/answer.coil", []),
-                          (base / "convention.coil", ["--defsym=esp32c3_smoke.answer=convention_answer"])):
-        label = f"armv4t/{source.stem}"
-        try:
-            boot_o, obj, elf = work / "arm-start.o", work / "arm.o", work / "arm.elf"
-            run([tools["clang"], "--target=armv4t-none-eabi", "-c", str(base / "start.s"), "-o", str(boot_o)],
-                f"{label}: assemble start.s")
-            run([coil, "emit-obj", str(source), "-o", str(obj), "--target", "armv4t-none-eabi"], f"{label}: emit-obj")
-            link_clean(tools, ["-T", str(base / "versatile.ld"), *entry, str(boot_o), str(obj)], elf, label)
-            boot([tools["qemu-system-arm"], "-M", "versatilepb", "-cpu", "arm926", "-nographic",
-                  "-semihosting", "-kernel", str(elf)], "coil armv4t: ok", label)
-            print(f"ok   {label}")
-        except (Failed, subprocess.TimeoutExpired) as error:
-            print(f"FAIL {error}")
-            failures += 1
+    answer, convention = (SRC / "riscv32/answer.coil", []), (base / "convention.coil", ["--defsym=esp32c3_smoke.answer=convention_answer"])
+    llvm, native = [], [["--backend", "native", f"-O{level}"] for level in (0, 1)]
+    for arch in ("armv4t", "thumbv4t"):
+        target = ["--target", f"{arch}-none-eabi"]
+        for (source, entry), how in ((answer, llvm), (convention, llvm), (answer, native[0]), (answer, native[1])):
+            label = f"{arch}/{' '.join([source.stem, *how[1:]])}"
+            try:
+                boot_o, obj, elf = work / "arm-start.o", work / "arm.o", work / "arm.elf"
+                run([tools["clang"], "--target=armv4t-none-eabi", "-c", str(base / "start.s"), "-o", str(boot_o)],
+                    f"{label}: assemble start.s")
+                run([coil, "build", str(source), "--emit", "obj", "--release", "-o", str(obj), *target, *how, *([] if how else ["-O2"])],
+                    f"{label}: build")
+                link_clean(tools, ["-T", str(base / "versatile.ld"), *entry, str(boot_o), str(obj)], elf, label)
+                boot([tools["qemu-system-arm"], "-M", "versatilepb", "-cpu", "arm926", "-nographic",
+                      "-semihosting", "-kernel", str(elf)], "coil armv4t: ok", label)
+                print(f"ok   {label}")
+            except (Failed, subprocess.TimeoutExpired) as error:
+                print(f"FAIL {error}")
+                failures += 1
+        # What it has not is said.
+        threads = work / "threads.coil"
+        threads.write_text("""(module bare.threads)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(export-c [count :as "count"])
+(defn count :cc (cc/NativeCc::C) [] (-> i32)
+  (let [p (primitive/alloc-thread-local i32 7)] (store! p (primitive/iadd (load p) 1)) (load p)))
+""")
+        for source, how, why in ((convention[0], native[1], "no machine code or pinned convention"), (answer[0], [*native[1], "-g"], "no debug information"),
+                                 (threads, native[1], "no thread-local storage"),
+                                 (answer[0], ["--backend", "native", "-O2"], "at -O0 and -O1")):
+            result = subprocess.run([coil, "build", str(source), "--emit", "obj", "-o", str(work / "none.o"), *target, *how], capture_output=True, text=True)
+            if result.returncode == 0 or why not in result.stdout + result.stderr:
+                print(f"FAIL {arch}/{source.stem} {' '.join(how)}: want a refusal that says {why!r}, got exit {result.returncode}: {result.stderr[-500:]}")
+                failures += 1
     return failures
 
 

@@ -20,7 +20,9 @@ _start:
     blo 1b
 
     mov r0, #6
-    bl esp32c3_smoke.answer
+    ldr r4, =esp32c3_smoke.answer   @ whose last bit says that it is Thumb's
+    mov lr, pc
+    bx r4
     cmp r0, #42
     ldreq r4, =success
     ldrne r4, =failure

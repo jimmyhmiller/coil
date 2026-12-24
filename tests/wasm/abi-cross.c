@@ -36,15 +36,16 @@ int _fltused = 0x9875;
 int entry(void) { return run(); }
 #elif defined(__arm__)
 /* A board of QEMU's, with nothing under the program: its stack is above its code, and
-   semihosting (SYS_EXIT_EXTENDED) gives QEMU the code to exit with. */
-__attribute__((used, noreturn)) static void start(void) {
+   semihosting (SYS_EXIT_EXTENDED) gives QEMU the code to exit with. These two are ARM's
+   instructions in a Thumb program too. */
+__attribute__((used, noreturn, target("arm"))) static void start(void) {
     uint32_t code[2] = {0x20026, (uint32_t)run()};
     register uint32_t op __asm__("r0") = 0x20;
     register uint32_t *block __asm__("r1") = code;
     __asm__ volatile("svc 0x123456" :: "r"(op), "r"(block) : "memory");
     __builtin_unreachable();
 }
-__attribute__((naked, noreturn)) void _start(void) {
+__attribute__((naked, noreturn, target("arm"))) void _start(void) {
     /* An unaligned access faults, where an ARM7TDMI would go on with a wrong value. */
     __asm__ volatile("mrc p15, 0, r0, c1, c0, 0\n orr r0, r0, #2\n mcr p15, 0, r0, c1, c0, 0\n mov sp, #0x4000000\n b start");
 }

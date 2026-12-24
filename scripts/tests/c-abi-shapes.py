@@ -23,7 +23,7 @@ Usage: c-abi-shapes.py [--compiler COIL] [--count N] [--shapes N] [--seed N] [--
 on Apple silicon, under Rosetta). For wasm32 and wasm64 the C side uses Clang's
 SIMD128 ABI and Node runs each linked module through the standalone Coil host.
 On Linux use --cross with --target aarch64-unknown-linux-gnu, riscv32-unknown-none-elf,
-armv4t-none-eabi or x86_64-pc-windows-msvc for freestanding execution. See abi_cross.py. With --target the
+armv4t-none-eabi, thumbv4t-none-eabi or x86_64-pc-windows-msvc for freestanding execution. See abi_cross.py. With --target the
 structs are the fixed ones, unless --shapes asks for random ones.
 """
 from __future__ import annotations
