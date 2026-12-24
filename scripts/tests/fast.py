@@ -36,7 +36,7 @@ TARGET_SECONDS = 300
 QUICK_TARGET_SECONDS = 60
 HANG_SECONDS = 600
 # A step's processes run mostly one after another and stay well under the memory line.
-JOBS = min(6, os.cpu_count() or 1)
+JOBS = min(8, os.cpu_count() or 1)
 
 
 CLI = ("run", "repl", "usage", "reference", "new-project", "check", "fmt", "lint", "objects", "native", "cir-ownership",
