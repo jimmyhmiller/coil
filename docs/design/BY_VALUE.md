@@ -88,8 +88,13 @@ A copy lies in the caller's frame, so two things need care:
 
 - **A copy given to a call that has returned** must not keep the function from ending in a
   tail call. CIR takes a frame whose address was given to a call for one that may still be
-  used. The analysis knows better: when nothing a last call is given, and nothing kept
-  outside, leads to the frame, the lowering says so (`frame-escapes`).
+  used. So a call that is lent an address says that it lets go of it as it returns
+  (`AF-LENT`), where the function called keeps it nowhere. And in a function that comes round
+  to itself by last calls, each call says whether it wants the frame while it runs
+  (`CALL-IN-FRAME`): every one does but those of which the analysis knows that neither what
+  they are given nor anything kept outside leads to the frame. It has to be said of every
+  call, not of those Coil takes for the last: the backend may find another to be last, one in
+  a `match`'s arm, or one after which nothing is left once the code is simplified.
 - **A last call that needs a copy** can't leave the frame the copy is in. Where functions come
   round to themselves by last calls alone, each gets a second body, `SYMBOL$byvalue$words`,
   which receives an aggregate as its words, among its arguments, under the `Tail` convention,
@@ -102,7 +107,15 @@ objects, and what was already no tail call (an owner to drop, a result given in 
 
 ## What it costs
 
-Measured on the compiler compiling itself (macOS, instructions retired): NUMBERS
+Measured in instructions retired, on macOS on Apple silicon (2026-12-24), against the
+compiler before it with the same backend:
+
+- the compiler compiling itself: 2.0% more in all (422.5e9 from 414.2e9). The copies in it are
+  about 0.5% of that, where copying at every call without a proof cost 3.1%; the rest is
+  working out what functions do, and compiling the code that does so. Its code is 0.5% larger
+  and its memory 1% (4.16 GB from 4.11 GB);
+- stogir-c compiling SQLite: 0.2% more at -O2, and the difference between two runs at -O0; it
+  writes the same objects.
 
 ## What this is not
 
