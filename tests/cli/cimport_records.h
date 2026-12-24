@@ -58,4 +58,19 @@ long unbound_by_pointer(Unbound *u);
 int unbound_by_value(Unbound u);
 HoldsUnbound unbound_held(void);
 
+/* A function with a symbol of its own, given it where it is declared again; and one that
+   is not called as C's are. */
+#ifdef __APPLE__
+#define SYMBOL(name) __asm("_" name)
+#else
+#define SYMBOL(name) __asm(name)
+#endif
+int renamed(int);
+int renamed(int) SYMBOL("cimport_other_name");
+#ifdef __x86_64__
+int by_its_own(int a, int b) __attribute__((ms_abi));
+#else
+int by_its_own(int a, int b) __attribute__((preserve_most));
+#endif
+
 #endif

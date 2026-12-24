@@ -2729,6 +2729,8 @@ EOF
   esac
   printf '(module unbound)\n(cimport "%s" :use [unbound_by_value])\n(defn main [] (-> i64) 0)\n' "$PWD/tests/cli/cimport_records.h" > "$T/unbound.coil"
   expect_rc_out 1 "unbound_by_value cannot be bound" "nor does :use bind one" "$COIL" check "$T/unbound.coil"
+  sed 's/unbound_by_value/by_its_own/' "$T/unbound.coil" > "$T/its_own.coil"
+  expect_rc_out 1 "unsupported calling convention '(ms_abi|preserve_most)'" "nor does it bind a function not called as C's are" "$COIL" check "$T/its_own.coil"
 
   # A bitfield of an enum has the sign of the enum's type, where C is told one.
   printf 'enum told : int { TOLD_A = 1 };\nenum small : unsigned char { SMALL_A = 1 };\nenum untold { UNTOLD_A = 1 };\ntypedef struct { enum told a : 3; enum untold b : 29; } Told;\ntypedef struct { enum small a : 3; } Small;\n' > "$T/told.h"
