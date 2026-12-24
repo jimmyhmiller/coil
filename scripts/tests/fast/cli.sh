@@ -2058,7 +2058,7 @@ EOF
       bad "--align-loops=64 starts each loop at a multiple of 64 bytes ($backend)" "emit-obj failed"
     fi
   done
-  expect_out "--align-loops= takes a power of two of bytes, from 1 to 4096" "an alignment that is no power of two is refused" \
+  expect_out "--align-loops= takes a power of two of bytes up to 4096, or 0" "an alignment that is no power of two is refused" \
     "$COIL" build "$T/looping.coil" --align-loops=48 -o "$T/looping"
 
   local opt

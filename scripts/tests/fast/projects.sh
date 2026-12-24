@@ -806,6 +806,9 @@ answers() { # answers WANT NAME: the app, run now, says WANT
   expect 0 "answer $1" "$2"
 }
 answers 3111 "a prebuilt dependency with a reader and a dependency of its own"
+# A profile of the dependency's own decides nothing: a unit is aligned as the program is.
+printf '\n[profile.debug]\nalign-functions = 64\nalign-loops = 64\n' >> "$P/made/Coil.toml"
+answers 3111 "a prebuilt dependency whose own profile aligns code"
 touch -t 202001010000 "$UNITS"/*/unit.o
 answers 3111 "the same again"
 [ -z "$(find "$UNITS"/*/unit.o -newer "$P/app/Coil.toml")" ] && ok "a unit whose files did not change is kept, however old it is" \
