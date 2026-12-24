@@ -21,6 +21,9 @@ extern Point coil_point(Point, Large);
 extern int64_t coil_callbacks(int32_t);
 extern int64_t coil_mix(int8_t, uint16_t, int32_t *, float, Pair);
 extern Wide coil_next128(Wide);
+typedef int32_t *(*Step)(int32_t *);
+extern Step coil_step_fn(void);
+extern int32_t *coil_twice(int32_t *);
 
 Pair c_flip(Pair p) {
     int32_t t = p.x;
@@ -54,6 +57,10 @@ int64_t c_mix(int tag, ...) {
 }
 
 int check_abi(void) {
+    int32_t cells[3] = {11, 22, 33};
+    Step step = coil_step_fn();
+    if (!step || step(0) || coil_twice(0)) return 8;
+    if (step(cells) != cells + 1 || coil_twice(cells) != cells + 2) return 9;
     for (int32_t i = -512; i <= 512; i++) {
         Pair p = {i, i + 7};
         Pair f = coil_flip(p);

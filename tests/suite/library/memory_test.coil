@@ -1,0 +1,250 @@
+;;; Who gives memory back, and when: counts shared by threads, and allocators that free
+;;; what they gave all at once. A debug allocator beneath each says what was left.
+(module suite.library.memory)
+(import "coil.alloc" :use *)
+(import "coil.arc" :use [Arc Weak])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.leased-region" :as leased)
+(import "coil.persist" :use *)
+(import "coil.debug-allocator" :use [DebugAllocator])
+(import "coil.region" :use [Region])
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.mem" :use *)
+(import "coil.thread" :use [Thread])
+
+(defstruct Work [(owner (Arc i64)) (thread Thread) (seen i64)])
+
+;;; Take and drop a share of the count again and again.
+(defn share [(arg (ptr i8))] (-> (ptr i8))
+  (let [w (cast (ptr Work) arg)]
+    (for [_ (range 0 20000)]
+      (let [mine (clone (.owner w))] (set! (.seen w) (+ (.seen w) (load (Arc::borrow mine))))))
+    arg))
+
+(deftest threads-count-their-shares
+  (let [whole (Arc::new! 1)]
+    (let [(mut work) (zeroed (array Work 4))
+          at (cast (ptr Work) (mut work))]
+      (for [i (range 0 4)]
+        (store! (field (index at i) owner) (clone whole))
+        (Thread::spawn (field (index at i) thread) (fnptr-of share) (cast (ptr i8) (index at i))))
+      (for [i (range 0 4)] (Thread::join (field (index at i) thread)))
+      (for [i (range 0 4)] (assert-eq (.seen (index at i)) 20000))
+      (assert-eq (Arc::strong-count whole) 5))
+    ; the workers' shares went with them
+    (assert-eq (Arc::strong-count whole) 1)
+    (let [w (Arc::downgrade whole)]
+      (assert (match (Weak::upgrade w) (Some [_] true) (None [] false)))
+      (assert-eq (match (Arc::into-inner whole) (Some [v] v) (None [] 0)) 1)
+      (assert (match (Weak::upgrade w) (Some [_] false) (None [] true))))))
+
+;;; Lists of N numbers made through A, long and short, each holding what was put in it
+;;; however the others grew beside it; one in three given back.
+(defn fill! [(a (dyn Allocator)) (n i64)] (-> i64)
+  (let [(mut lists) (ArrayList::new [(ArrayList i64)] a)]
+    (for [i (range 0 12)] (push! (mut lists) (ArrayList::new [i64] a)))
+    (for [k (range 0 n) i (range 0 12)]
+      (when (< k (/ n (+ i 1))) (push! (ArrayList::elem (mut lists) i) (+ (* k 100) i))))
+    (for [i (range 0 12)]
+      (let [xs (at lists i)]
+        (assert-eq (len xs) (/ n (+ i 1)))
+        (for [k (range 0 (len xs))] (assert-eq (get xs k) (+ (* k 100) i))))
+      (when (= (% i 3) 0) (free! (ArrayList::elem (mut lists) i))))
+    (forget lists)
+    0))
+
+;;; The allocator beneath checks that a block comes back with the size and alignment it was
+;;; asked for, a small one and one with pages of its own, at once or at the end.
+(deftest a-debug-allocator-gives-back-what-it-took
+  (for [limit [1000 10000000]]
+    (let [under (DebugAllocator::new (malloc-allocator))
+          over (DebugAllocator::new (DebugAllocator::view under))
+          a (DebugAllocator::view over)]
+      (DebugAllocator::set-quarantine-limit! over limit)
+      (for [size [16 100000 200000]]
+        (match (alloc [u8] a size) (Some [block] (free [u8] a block)) (None [] (panic "no memory"))))
+      (assert-eq [(DebugAllocator::deinit! over) (DebugAllocator::deinit! under)] [0 0]))))
+
+(deftest a-region-frees-what-is-left
+  (let [state (DebugAllocator::new (malloc-allocator))
+        (mut region) (zeroed Region)]
+    (Region::init (mut region) (DebugAllocator::view state))
+    (fill! (Region::allocator (mut region)) 3000)
+    (Region::close! (mut region))
+    (assert (Region::closed? (mut region)))
+    (Region::close! (mut region))
+    (assert-eq (DebugAllocator::deinit! state) 0)))
+
+(deftest scratch-goes-back-to-a-mark
+  (let [state (DebugAllocator::new (malloc-allocator))
+        (mut arena) (zeroed ScratchArena)]
+    (ScratchArena::init (mut arena) (DebugAllocator::view state))
+    (let [a (ScratchArena::allocator (mut arena))
+          (mut kept) (ArrayList::new [i64] a)]
+      (for [i (range 0 100)] (push! (mut kept) i))
+      (let [mark (ScratchArena::mark (mut arena))
+            held (ScratchArena::capacity (mut arena))]
+        (for [_ (range 0 3)]
+          (fill! a 3000)
+          (assert (> (ScratchArena::capacity (mut arena)) held))
+          (ScratchArena::reset-to! (mut arena) mark)
+          (assert-eq (ScratchArena::capacity (mut arena)) held)))
+      (for [i (range 0 100)] (assert-eq (get kept i) i))
+      (forget kept))
+    (ScratchArena::close! (mut arena))
+    (assert-eq (DebugAllocator::deinit! state) 0)))
+
+;;; A lease on what STATE gives, which counts nothing.
+(defn no-count [(_ (ptr i8))] (-> i64)
+  0)
+
+(defn lease-on [(state (ptr DebugAllocator))] (-> AllocatorLease)
+  (unsafe-allocator-lease-new (DebugAllocator::view state)
+                              (cast (ptr i8) state)
+                              (fnptr-of no-count)
+                              (fnptr-of no-count)))
+
+(deftest a-leased-region-closes-after-its-last-lease
+  (let [state (DebugAllocator::new (malloc-allocator))]
+    (match (leased/new (lease-on state))
+      (None [] (assert false))
+      (Some [lease]
+            (let [(mut first) lease
+                  (mut second) (clone first)]
+              (fill! (allocator-lease-borrow first) 100)
+              (drop (mut first))
+              ; still open to the other
+              (fill! (allocator-lease-borrow second) 100)
+              (drop (mut second)))))
+    (assert-eq (DebugAllocator::deinit! state) 0)))
+
+; ---- values that outlive the memory they were made in -----------------------------------
+
+(defsum Tree
+  (Leaf [(v i64)])
+  (Node [(l (ptr Tree)) (r (ptr Tree)) (tags (slice i64))]))
+
+(derive Persist Tree)
+
+(defstruct Holding
+  [(name (slice u8))
+   (small i32)
+   (weight f64)
+   (kids (ArrayList Tree))
+   (best (Option (ptr Tree)))
+   (index (HashMap (slice u8) i64))
+   (memo i64)
+   (source i64)])
+
+(derive (Persist (field memo (skip)) (field source (id sources))) Holding)
+
+(defn bytes-in [(a (dyn Allocator)) (text String)] (-> (slice u8))
+  (match (alloc [u8] a (len text))
+    (Some [out]
+          (do (for [i (range 0 (len text))] (set! out i (get text i))) out))
+    (None [] (panic "no memory"))))
+
+(defn tree-in [(a (dyn Allocator)) (depth i64) (base i64)] (-> (ptr Tree))
+  (if (= depth 0)
+      (box! a Tree (Leaf base))
+      (let [tags
+              (match (alloc [i64] a 2)
+                (Some [s] s)
+                (None [] (panic "no memory")))]
+        (set! tags 0 depth)
+        (set! tags 1 base)
+        (box! a
+              Tree
+              (Node (tree-in a (- depth 1) (* base 2))
+                    (tree-in a (- depth 1) (+ (* base 2) 1))
+                    tags)))))
+
+(defn total [(t (ref Tree))] (-> i64)
+  (match (load t)
+    (Leaf [v] v)
+    (Node [l r tags]
+          (+ (+ (total l) (total r)) (* 100 (+ (get tags 0) (get tags 1)))))))
+
+(defn holding-in [(a (dyn Allocator))] (-> Holding)
+  (let [(mut kids) (ArrayList::new [Tree] a)
+        (mut index) (HashMap::new [(slice u8) i64] a)]
+    (push! (mut kids) (Leaf 7))
+    (push! (mut kids) (load (tree-in a 3 1)))
+    (for [i (range 0 50)]
+      (set! (mut index)
+            (bytes-in a (get ["one" "two" "three" "four" "five"] (% i 5)))
+            i))
+    (Holding
+      :name (bytes-in a "record")
+      :small (: 5 i32)
+      :weight 2.5
+      :kids kids
+      :best (Some (tree-in a 1 9))
+      :index index
+      :memo 99
+      :source 12)))
+
+(defn holds-all [(h (ref Holding))] (-> i64)
+  (assert-eq (cast String (.name h)) "record")
+  (assert-eq [(cast i64 (.small h))
+              (len (.kids h))
+              (len (.index h))
+              (.memo h)
+              (.source h)]
+             [5 2 5 0 12])
+  (assert-eq (.weight h) 2.5)
+  (assert-eq (total (at (.kids h) 1)) (total (tree-in (malloc-allocator) 3 1)))
+  (assert-eq (match (.best h) (Some [t] (total t)) (None [] 0))
+             (+ (+ 18 19) 1000))
+  (assert-eq (get (.index h) (cast (slice u8) "three")) (Some 47))
+  0)
+
+(deftest a-copy-outlives-what-it-was-made-from
+  (let [a (malloc-allocator)
+        (mut made) (zeroed Region)]
+    (Region::init (mut made) a)
+    (let [h (holding-in (allocator (mut made)))
+          copy (deep-copy h a)
+          bytes (to-bytes h a)]
+      (set! (.name h) 0 (: 88 u8))
+      (Region::close! (mut made))
+      (holds-all copy)
+      (match (from-bytes [Holding] bytes a)
+        (Some [back] (holds-all back))
+        (None [] (assert false)))
+      ; not one byte fewer or more is a value
+      (for [n [0 1 (/ (len bytes) 2) (- (len bytes) 1)]]
+        (assert (match (from-bytes [Holding] (slice::new (data bytes) n) a)
+                  (None [] true)
+                  (_ false)))))))
+
+(defn within? [(range (ptr i8)) (p (ptr i8))] (-> bool)
+  (let [bounds (cast (ptr (array i64 2)) range)
+        at (cast i64 p)]
+    (and (>= at (get (load bounds) 0)) (< at (get (load bounds) 1)))))
+
+(deftest a-value-says-what-it-owns
+  (let [a (malloc-allocator)
+        h (holding-in a)
+        t (tree-in a 2 1)
+        fp (footprint t a 3)
+        (mut notes) (PersistNotes::new a)
+        ; only the left half is where the copy goes
+        left (match (load t) (Node [l _ _] l) (_ t))
+        (mut bounds) [(cast i64 left) (+ (cast i64 left) 1)]
+        copy (copy-sharing t a (fnptr-of within?) (cast (ptr i8) (mut bounds)))]
+    ; the top is a pointer: seven trees, and two tags in each of three
+    (assert-eq (footprint-total fp) (+ (* 7 (sizeof Tree)) (* 3 16)))
+    (note-positions! h (mut notes))
+    (assert (PersistNotes::noted? (mut notes) "sources" 12))
+    (assert (not (PersistNotes::noted? (mut notes) "sources" 13)))
+    (assert-eq (total copy) (total t))
+    (match (load copy)
+      (Node [l r _]
+            (assert-eq [(= (cast i64 l) (cast i64 left))
+                        (match (load t)
+                          (Node [_ was _] (= (cast i64 r) (cast i64 was)))
+                          (_ true))]
+                       [true false]))
+      (_ (assert false)))))

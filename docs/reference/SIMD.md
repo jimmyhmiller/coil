@@ -140,6 +140,6 @@ Fixed widths are not runtime CPU capability claims. Runtime CPU discovery,
 feature-specific multiversion dispatch, and hardware polynomial instructions
 are not provided by this baseline API yet.
 
-Run `python3 scripts/tests/simd.py full --compiler <candidate>` (CI runs it;
-`simd.py fast` is FAST's) for focused semantics,
+Run `python3 scripts/tests/simd.py full --compiler <candidate>` (both suites run it;
+`simd.py fast` is a shorter form) for focused semantics,
 negative diagnostics, and deterministic scalar-oracle tests across lane widths.

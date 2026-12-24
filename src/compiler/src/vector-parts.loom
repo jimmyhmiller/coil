@@ -1,0 +1,489 @@
+// Vector operations on a machine's own backend, sixteen bytes at a time:
+// what each part of a result is made of is vector-parts.logic's; the parts
+// are read, put together and written here. A vector lives in memory as
+// lanes-lower.loom has it, a mask as one bit for each lane, lane 0 the
+// lowest; between two operations the backend finds the vector, and a
+// comparison's lanes, in a register again. What there is no rule for, or a
+// vector of some odd size, is left to go lane by lane.
+use rewrite.model *;
+use rewrite.types *;
+use rewrite.lower *;
+use rewrite.vector-parts-rules *;
+use rewrite.primitives as primitives;
+use rewrite.memory *;
+use native.cir as cir;
+use native.cir-ops as cop;
+
+record PartCx { lx: Lx, arch: Text }
+
+// OP of vectors.lanes, or none when it is to go lane by lane.
+fn vector_parts(lx: Lx, e: Expr, op: Text, args: List[Expr], values: List[u32]) -> Option[u32] {
+  let cx = PartCx { lx: lx, arch: lx.u.arch };
+  for a in args { if not parted?(a.ty) { return None; } }
+  if not parted?(e.ty) { return None; }
+  match mask_operation(cx, e.ty, op, args, values) { Some(v) => return Some(v), None => {} }
+  let subject = first_vector_type(e, args);
+  let lane = match subject { TVec(TBool, _) => return None, TVec(elem, _) => elem, _ => return None };
+  let w = size_of(lane) * 8;
+  let signed = match lane { TInt(_, s) => s, _ => false };
+  let float = is_float(lane);
+  if op == "zero" { return Some(filled(cx, e.ty, clear(cx))); }
+  if op == "splat" { return Some(filled(cx, e.ty, splat(cx, values[0], lane))); }
+  if op == "iota" { return if float { None } else { Some(iota(cx, e.ty, w)) }; }
+  if op == "load" or op == "load-aligned" or op == "bitcast" {
+    return Some(written(cx, e.ty, parts_of(cx, values[0], size_of(e.ty))));
+  }
+  if op == "store" or op == "store-aligned" {
+    store_parts(cx, values[0], parts_of(cx, values[1], size_of(subject)), size_of(subject));
+    return Some(int_const(lx, 0));
+  }
+  if op == "insert" { return Some(inserted(cx, e.ty, args[1].ty, values)); }
+  if op == "convert" { return converted(cx, e.ty, lane, w, signed, float, values[0], size_of(subject)); }
+  if op == "widen-low" or op == "widen-high" {
+    let all = parts_of(cx, values[0], size_of(subject));
+    let wide = match widened(cx, all, w, signed, float) { Some(xs) => xs, None => return None };
+    return Some(written(cx, e.ty, half_of(cx, wide, size_of(e.ty), op == "widen-high")));
+  }
+  if op == "narrow" or op == "narrow-saturating" {
+    // An operand of half a part: the two are not next to one another.
+    if size_of(subject) < 16 { return None; }
+    let all = parts_of(cx, values[0], size_of(subject));
+    for p in parts_of(cx, values[1], size_of(subject)) { all.push(p); }
+    let rule = if op == "narrow" { lane_narrower(cx.arch, w, float) }
+      else { match e.ty { TVec(TInt(_, to_signed), _) => lane_held(cx.arch, w, signed, to_signed), _ => None } };
+    return match rule { Some(r) => Some(written(cx, e.ty, paired(cx, r, all))), None => None };
+  }
+  if op == "shuffle" { return shuffled(cx, e.ty, w, args, values, 2); }
+  if op == "table" { return shuffled(cx, e.ty, w, args, values, 1); }
+  if starts?(op, "reduce-") { return reduced(cx, loom::slice_text(op, 7, len(op)), lane, w, signed, float, values[0], size_of(subject)); }
+  if starts?(op, "scan-") { return scanned(cx, e.ty, loom::slice_text(op, 5, len(op)), w, signed, float, values[0]); }
+  // Each part of the result from the same part of each operand.
+  let rule = match part(op, cx.arch, w, signed, float) { Some(r) => r, None => return None };
+  let bytes = size_of(subject);
+  let operands = List[List[u32]]();
+  for k in 0..len(args) {
+    match args[k].ty {
+      TVec(TBool, _) => match mask_lanes(cx, mask_word(cx, args[k].ty, values[k]), vector_lanes(args[k].ty), w) {
+        Some(xs) => operands.push(xs),
+        None => return None,
+      },
+      TVec(_, _) => operands.push(parts_of(cx, values[k], bytes)),
+      _ => return None,
+    }
+  }
+  let out = List[u32]();
+  for i in 0..part_count(bytes) {
+    out.push(made(cx, rule, operands[0][i], if len(operands) > 1 { operands[1][i] } else { none() },
+                  if len(operands) > 2 { operands[2][i] } else { none() }));
+  }
+  match e.ty {
+    TVec(TBool, _) => match lane_bits(cx, out, w) {
+      Some(word) => Some(written_mask(cx, e.ty, word)),
+      None => None,
+    },
+    _ => Some(written(cx, e.ty, out)),
+  }
+}
+
+fn starts?(t: Text, lead: Text) -> bool { len(t) > len(lead) and loom::slice_text(t, 0, len(lead)) == lead }
+
+fn first_vector_type(e: Expr, args: List[Expr]) -> Type {
+  for a in args { match a.ty { TVec(TBool, _) => {} TVec(_, _) => return a.ty, _ => {} } }
+  e.ty
+}
+
+// Whether a value can be had in parts: a vector of whole parts, or of half a
+// one; a mask of no more lanes than a word has bits; or a scalar.
+fn parted?(t: Type) -> bool {
+  match t {
+    TVec(TBool, _) => vector_lanes(t) <= 64,
+    TVec(elem, _) => { let n = size_of(elem) * vector_lanes(t); n == 8 or (n % 16 == 0 and n == size_of(t)) },
+    _ => true,
+  }
+}
+fn part_count(bytes: i64) -> i64 { (bytes + 15) / 16 }
+
+// ---- in memory -------------------------------------------------------------------------
+
+fn parts_of(cx: PartCx, at: u32, bytes: i64) -> List[u32] {
+  let f = cx.lx.f;
+  let out = List[u32]();
+  if bytes == 8 {
+    out.push(op2(cx, cop::OP_VPACK64, cir::load_mem!(f, cop::T_F64, at, 0, 8, false), float_word(cx, 0)));
+    return out;
+  }
+  for i in 0..part_count(bytes) { out.push(cir::load_mem!(f, cop::T_V128, at, 16 * i, 16, false)); }
+  out
+}
+
+fn store_parts(cx: PartCx, at: u32, parts: List[u32], bytes: i64) {
+  let f = cx.lx.f;
+  if bytes == 8 { cir::store_mem!(f, at, low_word(cx, parts[0]), 0, 8); return; }
+  for i in 0..part_count(bytes) { cir::store_mem!(f, at, parts[i], 16 * i, 16); }
+}
+
+fn written(cx: PartCx, t: Type, parts: List[u32]) -> u32 {
+  let slot = new_slot(cx.lx, t);
+  store_parts(cx, slot, parts, size_of(t));
+  slot
+}
+
+fn filled(cx: PartCx, t: Type, x: u32) -> u32 {
+  let parts = List[u32]();
+  for _ in 0..part_count(size_of(t)) { parts.push(x); }
+  written(cx, t, parts)
+}
+
+// ---- what a rule says --------------------------------------------------------------------
+
+fn made(cx: PartCx, p: Part, a: u32, b: u32, c: u32) -> u32 {
+  let f = cx.lx.f;
+  match p {
+    First => a,
+    Second => b,
+    Third => c,
+    Bits(k) => bits(cx, k, k),
+    Halves(low, high) => bits(cx, low, high),
+    Cir(op, x, y) => op2(cx, op, made(cx, x, a, b, c), made(cx, y, a, b, c)),
+    CirBy(op, k, x) => cir::op1_inst!(f, op, cop::T_V128, made(cx, x, a, b, c), k, 0),
+    One(code, x) => {
+      let v = made(cx, x, a, b, c);
+      cir::op1_inst!(f, cop::OP_SIMD1, cop::T_V128, v, code, 0)
+    }
+    Two(code, x, y) => {
+      let v = made(cx, x, a, b, c);
+      cir::op2!(f, cop::OP_SIMD2, cop::T_V128, v, made(cx, y, a, b, c), code, 0)
+    }
+    OnOne(code, to, x) => {
+      let v = made(cx, to, a, b, c);
+      cir::op2!(f, cop::OP_SIMD_ON1, cop::T_V128, v, made(cx, x, a, b, c), code, 0)
+    }
+    OnTwo(code, to, x, y) => {
+      let v = made(cx, to, a, b, c);
+      let w = made(cx, x, a, b, c);
+      cir::op3!(f, cop::OP_SIMD_ON2, cop::T_V128, v, w, made(cx, y, a, b, c), code, 0)
+    }
+  }
+}
+
+fn op2(cx: PartCx, op: i64, a: u32, b: u32) -> u32 { cir::op2!(cx.lx.f, op, cop::T_V128, a, b, 0, 0) }
+fn word2(cx: PartCx, op: i64, a: u32, b: u32) -> u32 { cir::op2!(cx.lx.f, op, cop::T_I64, a, b, 0, 0) }
+fn float_word(cx: PartCx, k: i64) -> u32 { cir::const!(cx.lx.f, cop::T_F64, k as u64, 0 as u64) }
+fn clear(cx: PartCx) -> u32 { cir::const!(cx.lx.f, cop::T_V128, 0 as u64, 0 as u64) }
+fn bits(cx: PartCx, low: i64, high: i64) -> u32 {
+  if low == 0 and high == 0 { return clear(cx); }
+  if low == high { return cir::op1_inst!(cx.lx.f, cop::OP_VSPLAT64, cop::T_V128, float_word(cx, low), 0, 0); }
+  op2(cx, cop::OP_VPACK64, float_word(cx, low), float_word(cx, high))
+}
+fn low_word(cx: PartCx, v: u32) -> u32 { cir::op1_inst!(cx.lx.f, cop::OP_VLOW64, cop::T_I64, v, 0, 0) }
+fn high_word(cx: PartCx, v: u32) -> u32 { cir::op1_inst!(cx.lx.f, cop::OP_VHIGH64, cop::T_I64, v, 0, 0) }
+
+// The lowest lane of V as a scalar of type LANE.
+fn lowest(cx: PartCx, v: u32, lane: Type) -> u32 {
+  let word = low_word(cx, v);
+  if is_float(lane) { cir::op1_inst!(cx.lx.f, cop::OP_BITCAST, cir_type(lane), word, 0, 0) } else { primitives::canon(cx.lx, word, lane) }
+}
+
+// X in every lane.
+fn splat(cx: PartCx, x: u32, lane: Type) -> u32 {
+  let f = cx.lx.f;
+  match lane {
+    TFloat(32) => cir::op1_inst!(f, cop::OP_VSPLAT32, cop::T_V128, x, 0, 0),
+    TFloat(_) => cir::op1_inst!(f, cop::OP_VSPLAT64, cop::T_V128, x, 0, 0),
+    _ => {
+      let w = size_of(lane) * 8;
+      let word = if w == 64 { x } else {
+        let narrow = cir::op1_inst!(f, cop::OP_ZEXT, cop::T_I64, x, w, 0);
+        word2(cx, cop::OP_MUL, narrow, int_const(cx.lx, repeated(w, 1)))
+      };
+      cir::op1_inst!(f, cop::OP_VSPLAT64, cop::T_V128, cir::op1_inst!(f, cop::OP_BITCAST, cop::T_F64, word, 0, 0), 0, 0)
+    }
+  }
+}
+
+// Each lane's number in it.
+fn iota(cx: PartCx, t: Type, w: i64) -> u32 {
+  let parts = List[u32]();
+  let lanes = 64 / w;
+  for i in 0..part_count(size_of(t)) { parts.push(bits(cx, counted_up(w, 2 * i * lanes), counted_up(w, (2 * i + 1) * lanes))); }
+  written(cx, t, parts)
+}
+fn counted_up(w: i64, first: i64) -> i64 {
+  if w == 64 { return first; }
+  var word = 0;
+  for k in 0..(64 / w) { word = word | (((first + k) & ((1 << w) - 1)) << (k * w)); }
+  word
+}
+
+// A copy of the vector with one lane written, where there is that lane.
+fn inserted(cx: PartCx, t: Type, index: Type, values: List[u32]) -> u32 {
+  let lx = cx.lx;
+  let f = lx.f;
+  let lane = match t { TVec(elem, _) => elem, _ => t };
+  let slot = written(cx, t, parts_of(cx, values[0], size_of(t)));
+  let k = primitives::cast(lx, values[1], index, TInt(64, false));
+  let there = cir::op2!(f, cop::OP_ICMP, cop::T_I64, k, int_const(lx, vector_lanes(t)), cir::P_ULT, 0);
+  let yes = cir::new_block!(f);
+  let join = cir::new_block!(f);
+  cir::condbr!(f, there, yes, join);
+  cir::set_block!(f, yes);
+  store_value(lx, cir::op2!(f, cop::OP_PTRADD, cop::T_I64, slot, k, size_of(lane), 0), values[2], 0, lane);
+  cir::br!(f, join);
+  cir::set_block!(f, join);
+  slot
+}
+
+// ---- masks -----------------------------------------------------------------------------------
+
+// The bits of a mask as a word, with nothing above its lanes'.
+fn mask_word(cx: PartCx, t: Type, at: u32) -> u32 {
+  let bytes = size_of(t);
+  let word = cir::load_mem!(cx.lx.f, cop::T_I64, at, 0, bytes, false);
+  if vector_lanes(t) == bytes * 8 { word } else { word2(cx, cop::OP_AND, word, int_const(cx.lx, lanes_set(vector_lanes(t)))) }
+}
+fn lanes_set(n: i64) -> i64 { if n >= 64 { -1 } else { (1 << n) - 1 } }
+
+fn written_mask(cx: PartCx, t: Type, word: u32) -> u32 {
+  let slot = new_slot(cx.lx, t);
+  let n = vector_lanes(t);
+  let kept = if n == 8 or n == 16 or n == 32 or n == 64 { word } else { word2(cx, cop::OP_AND, word, int_const(cx.lx, lanes_set(n))) };
+  cir::store_mem!(cx.lx.f, slot, kept, 0, size_of(t));
+  slot
+}
+
+// The lanes of W bits, all ones or all zeros, of a mask of N lanes: sixteen
+// bytes a bit at a time, and the bytes made wider from there.
+fn mask_lanes(cx: PartCx, word: u32, n: i64, w: i64) -> Option[List[u32]] {
+  let f = cx.lx.f;
+  var lanes = List[u32]();
+  for i in 0..((n + 15) / 16) {
+    let chunk = if i == 0 { word } else { word2(cx, cop::OP_LSHR, word, int_const(cx.lx, 16 * i)) };
+    lanes.push(cir::op1_inst!(f, cop::OP_VLANES8, cop::T_V128, chunk, 0, 0));
+  }
+  var of = 8;
+  while of < w {
+    let lower = match mask_wider(cx.arch, of, false) { Some(p) => p, None => return None };
+    let upper = match mask_wider(cx.arch, of, true) { Some(p) => p, None => return None };
+    let next = List[u32]();
+    for x in lanes {
+      next.push(made(cx, lower, x, none(), none()));
+      if len(next) * 128 / (2 * of) < n { next.push(made(cx, upper, x, none(), none())); }
+    }
+    lanes = next;
+    of = of * 2;
+  }
+  Some(lanes)
+}
+
+// And back: the lanes of W bits as bits of a word.
+fn lane_bits(cx: PartCx, parts: List[u32], w: i64) -> Option[u32] {
+  let f = cx.lx.f;
+  var lanes = parts;
+  var of = w;
+  var held = 16 * len(parts) * 8 / w;
+  while of > 8 {
+    let rule = match mask_narrower(cx.arch, of) { Some(p) => p, None => return None };
+    lanes = paired(cx, rule, lanes);
+    of = of / 2;
+  }
+  var word = none();
+  for i in 0..len(lanes) {
+    let signs = cir::op1_inst!(f, cop::OP_VSIGNS8, cop::T_I64, lanes[i], 0, 0);
+    let ours = if held - 16 * i >= 16 { signs } else { word2(cx, cop::OP_AND, signs, int_const(cx.lx, lanes_set(held - 16 * i))) };
+    word = if i == 0 { ours } else { word2(cx, cop::OP_OR, word, word2(cx, cop::OP_SHL, ours, int_const(cx.lx, 16 * i))) };
+  }
+  Some(word)
+}
+
+// Each two parts by RULE as one, one left over with itself.
+fn paired(cx: PartCx, rule: Part, parts: List[u32]) -> List[u32] {
+  let out = List[u32]();
+  var i = 0;
+  while i < len(parts) {
+    out.push(made(cx, rule, parts[i], parts[if i + 1 < len(parts) { i + 1 } else { i }], none()));
+    i += 2;
+  }
+  out
+}
+
+// What is asked of masks alone, whose lanes are a word's bits.
+fn mask_operation(cx: PartCx, result: Type, op: Text, args: List[Expr], values: List[u32]) -> Option[u32] {
+  let lx = cx.lx;
+  let to_mask = match result { TVec(TBool, _) => true, _ => false };
+  if to_mask and op == "zero" { return Some(written_mask(cx, result, int_const(lx, 0))); }
+  if to_mask and op == "splat" {
+    return Some(written_mask(cx, result, word2(cx, cop::OP_AND, word2(cx, cop::OP_SUB, int_const(lx, 0), values[0]),
+                                               int_const(lx, lanes_set(vector_lanes(result))))));
+  }
+  if op == "bits-mask" { return Some(written_mask(cx, result, word2(cx, cop::OP_AND, values[0], int_const(lx, lanes_set(vector_lanes(result)))))); }
+  if op == "mask-low" { return Some(written_mask(cx, result, first_lanes(cx, values[0], vector_lanes(result)))); }
+  if len(args) == 0 { return None; }
+  let words = List[u32]();
+  for k in 0..len(args) {
+    match args[k].ty { TVec(TBool, _) => words.push(mask_word(cx, args[k].ty, values[k])), _ => return None }
+  }
+  let all = int_const(lx, lanes_set(vector_lanes(args[0].ty)));
+  if op == "mask-bits" { return Some(words[0]); }
+  let made = if op == "and" { word2(cx, cop::OP_AND, words[0], words[1]) }
+    else if op == "or" { word2(cx, cop::OP_OR, words[0], words[1]) }
+    else if op == "xor" or op == "ne" { word2(cx, cop::OP_XOR, words[0], words[1]) }
+    else if op == "eq" { word2(cx, cop::OP_XOR, word2(cx, cop::OP_XOR, words[0], words[1]), all) }
+    else if op == "not" { word2(cx, cop::OP_XOR, words[0], all) }
+    else if op == "select" {
+      word2(cx, cop::OP_OR, word2(cx, cop::OP_AND, words[0], words[1]), word2(cx, cop::OP_AND, word2(cx, cop::OP_XOR, words[0], all), words[2]))
+    }
+    else if op == "reduce-and" { return Some(compared(cx, words[0], all, cir::P_EQ)); }
+    else if op == "reduce-or" { return Some(compared(cx, words[0], int_const(lx, 0), cir::P_NE)); }
+    else if op == "reduce-xor" {
+      return Some(word2(cx, cop::OP_AND, cir::op1_inst!(lx.f, cop::OP_POPCNT, cop::T_I64, words[0], 64, 0), int_const(lx, 1)));
+    }
+    else if op == "scan-xor" or op == "scan-or" {
+      var x = words[0];
+      var by = 1;
+      while by < vector_lanes(result) {
+        x = word2(cx, if op == "scan-or" { cop::OP_OR } else { cop::OP_XOR }, x, word2(cx, cop::OP_SHL, x, int_const(lx, by)));
+        by = by * 2;
+      }
+      word2(cx, cop::OP_AND, x, all)
+    }
+    else { return None; };
+  Some(written_mask(cx, result, made))
+}
+
+fn compared(cx: PartCx, a: u32, b: u32, predicate: i64) -> u32 { cir::op2!(cx.lx.f, cop::OP_ICMP, cop::T_I64, a, b, predicate, 0) }
+
+// The first C lanes of N: none for a C below 1, all from N on.
+fn first_lanes(cx: PartCx, c: u32, n: i64) -> u32 {
+  let lx = cx.lx;
+  let f = lx.f;
+  let all = int_const(lx, lanes_set(n));
+  let below = word2(cx, cop::OP_SUB, word2(cx, cop::OP_SHL, int_const(lx, 1), c), int_const(lx, 1));
+  let some = cir::op3!(f, cop::OP_SELECT, cop::T_I64, compared(cx, c, int_const(lx, n), cir::P_SLT), below, all, 0, 0);
+  cir::op3!(f, cop::OP_SELECT, cop::T_I64, compared(cx, c, int_const(lx, 0), cir::P_SGT), some, int_const(lx, 0), 0, 0)
+}
+
+// ---- conversions --------------------------------------------------------------------------------
+
+// Every part as two, of lanes twice as wide.
+fn widened(cx: PartCx, parts: List[u32], w: i64, signed: bool, float: bool) -> Option[List[u32]] {
+  let lower = match lane_wider(cx.arch, w, signed, float, false) { Some(p) => p, None => return None };
+  let upper = match lane_wider(cx.arch, w, signed, float, true) { Some(p) => p, None => return None };
+  let out = List[u32]();
+  for x in parts { out.push(made(cx, lower, x, none(), none())); out.push(made(cx, upper, x, none(), none())); }
+  Some(out)
+}
+
+// BYTES of what a vector's lanes were widened to: the first, or those after as many.
+fn half_of(cx: PartCx, wide: List[u32], bytes: i64, high: bool) -> List[u32] {
+  let out = List[u32]();
+  if bytes == 8 {
+    // One lane of a vector of half a part.
+    out.push(if high { op2(cx, cop::OP_VPACK64, cir::op1_inst!(cx.lx.f, cop::OP_BITCAST, cop::T_F64, high_word(cx, wide[0]), 0, 0), float_word(cx, 0)) }
+             else { wide[0] });
+    return out;
+  }
+  let n = bytes / 16;
+  for i in 0..n { out.push(wide[if high { n + i } else { i }]); }
+  out
+}
+
+fn converted(cx: PartCx, t: Type, lane: Type, w: i64, signed: bool, float: bool, at: u32, bytes: i64) -> Option[u32] {
+  let to = match t { TVec(elem, _) => elem, _ => return None };
+  let to_w = size_of(to) * 8;
+  let to_float = is_float(to);
+  // A float's lanes as wide integers, or an integer's as narrower floats, round twice in parts.
+  if float != to_float and ((float and to_w != w) or (to_float and to_w < w)) { return None; }
+  var parts = parts_of(cx, at, bytes);
+  var of = w;
+  while of < to_w {
+    parts = match widened(cx, parts, of, signed, float) { Some(xs) => xs, None => return None };
+    of = of * 2;
+  }
+  while of > to_w {
+    let rule = match lane_narrower(cx.arch, of, float) { Some(p) => p, None => return None };
+    parts = paired(cx, rule, parts);
+    of = of / 2;
+  }
+  if float != to_float {
+    let found = if float { as_integer(cx.arch, of, signed?(to)) } else { as_float(cx.arch, of, signed) };
+    let rule = match found { Some(p) => p, None => return None };
+    let out = List[u32]();
+    for x in parts { out.push(made(cx, rule, x, none(), none())); }
+    parts = out;
+  }
+  Some(written(cx, t, parts))
+}
+
+// ---- permutations ---------------------------------------------------------------------------------
+
+// The lanes the last operand says of the SOURCES before it, one after the
+// other: each part of them is looked up by the indices as they count from it.
+fn shuffled(cx: PartCx, t: Type, w: i64, args: List[Expr], values: List[u32], sources: i64) -> Option[u32] {
+  let index = match args[sources].ty { TVec(elem, _) => elem, _ => return None };
+  match args[0].ty { TVec(TBool, _) => return None, _ => {} }
+  let bytes = size_of(args[0].ty);
+  if size_of(index) * 8 != w or bytes < 16 or size_of(t) < 8 or bytes * sources > 128 { return None; }
+  let rule = match table_lookup(cx.arch) { Some(p) => p, None => return None };
+  let narrow = match byte_indices(cx.arch, w, sources * vector_lanes(args[0].ty)) { Some(p) => p, None => return None };
+  let from = List[u32]();
+  for k in 0..sources { for x in parts_of(cx, values[k], bytes) { from.push(x); } }
+  let out = List[u32]();
+  for at in parts_of(cx, values[sources], size_of(args[sources].ty)) {
+    let where = made(cx, narrow, at, none(), none());
+    var found = made(cx, rule, from[0], where, none());
+    for i in 1..len(from) {
+      let there = made(cx, rule, from[i], op2(cx, cop::OP_VSUB8, where, bits(cx, repeated(8, 16 * i), repeated(8, 16 * i))), none());
+      found = op2(cx, cop::OP_VOR, found, there);
+    }
+    out.push(found);
+  }
+  Some(written(cx, t, out))
+}
+
+// ---- reductions and scans ---------------------------------------------------------------------------
+
+fn reduced(cx: PartCx, op: Text, lane: Type, w: i64, signed: bool, float: bool, at: u32, bytes: i64) -> Option[u32] {
+  // A float sum is a left fold.
+  if (float and op == "add") or bytes < 16 { return None; }
+  let rule = match part(op, cx.arch, w, signed, float) { Some(p) => p, None => return None };
+  let parts = parts_of(cx, at, bytes);
+  var v = parts[0];
+  for i in 1..len(parts) { v = made(cx, rule, v, parts[i], none()); }
+  match across(op, cx.arch, w, signed, float) {
+    Some(p) => return Some(lowest(cx, made(cx, p, v, none(), none()), lane)),
+    None => {}
+  }
+  if op == "and" or op == "or" or op == "xor" {
+    // A word's bits do not cross lanes.
+    let code = if op == "and" { cop::OP_AND } else if op == "or" { cop::OP_OR } else { cop::OP_XOR };
+    var word = word2(cx, code, low_word(cx, v), high_word(cx, v));
+    var by = 32;
+    while by >= w { word = word2(cx, code, word, word2(cx, cop::OP_LSHR, word, int_const(cx.lx, by))); by = by / 2; }
+    return Some(primitives::canon(cx.lx, word, lane));
+  }
+  var by = 8;
+  while by * 8 >= w {
+    v = made(cx, rule, v, made(cx, down(cx.arch, by, First), v, none(), none()), none());
+    by = by / 2;
+  }
+  Some(lowest(cx, v, lane))
+}
+
+fn scanned(cx: PartCx, t: Type, op: Text, w: i64, signed: bool, float: bool, at: u32) -> Option[u32] {
+  // What a shift brings in, zero, changes nothing in these alone; and only
+  // they come to the same in any order.
+  if float or (op == "max" and signed) or size_of(t) < 16 { return None; }
+  let rule = match part(op, cx.arch, w, signed, float) { Some(p) => p, None => return None };
+  let out = List[u32]();
+  for x in parts_of(cx, at, size_of(t)) {
+    var v = x;
+    var by = w / 8;
+    while by < 16 { v = made(cx, rule, v, made(cx, up(cx.arch, by, First), v, none(), none()), none()); by = by * 2; }
+    if len(out) > 0 {
+      let last = match last_lane(cx.arch, w) { Some(p) => p, None => return None };
+      v = made(cx, rule, v, made(cx, last, out[len(out) - 1], none(), none()), none());
+    }
+    out.push(v);
+  }
+  Some(written(cx, t, out))
+}

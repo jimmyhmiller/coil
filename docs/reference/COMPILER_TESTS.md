@@ -6,8 +6,9 @@ checks. Once you're confident in the change and expect most checks to pass,
 push to main and let [CI](#ci) run its jobs. Nothing here is required locally
 before a push.
 
-There is one suite, FAST. Everything slower is a separate check, a script of its
-own, and [CI](#ci) is the only place that runs them all.
+There are two suites: FAST, the most that five minutes cover, and quick, the part of
+it that covers the most in one. Everything slower is a separate check, a script of
+its own, and [CI](#ci) is the only place that runs them all.
 
 FAST runs several steps at a time (`--jobs`, by default the machine's cores up to
 six). Time and memory warnings do not fail a step.
@@ -44,7 +45,7 @@ Options after the tier go to its harness:
 | Option | Meaning |
 |---|---|
 | `--list` | print the steps |
-| `--only NAME` | run the step NAME, or every step under `NAME/` (repeatable) |
+| `--only NAME` | run the step NAME, or every step under `NAME/` (repeatable): `--only wasm`, `--only suite/compiler` |
 | `--verbose` | print each step's output, not only a failing step's |
 | `--jobs N` | steps to run at a time; `1` for timings to compare |
 
@@ -82,22 +83,51 @@ toolchain), and `$COIL_TEST_SCRATCH`, a directory the harness removes afterwards
 
 | Steps | What they run | Where |
 |---|---|---|
-| `examples/*` | the ten example packages: build, run six on their data, `coil test` each, native-backend tests for two, huffman under `coil.safety`, `fmt --check` | `scripts/tests/fast/examples.py`, `examples/` |
-| `corpus/*` | nine self-checking programs on the native backend, LLVM and the interpreter (which refuses the machine-code one), two under `coil.safety`, three with the interpreted metaprogram engine | `scripts/oracle.py corpus`, `tests/corpus/` |
+| `suite/language*` | what the language means: 160 dense tests, the same on the native backend at `-O0` and `-O2`, LLVM at `-O0` and `-O2`, under AddressSanitizer and `coil.safety`, and with macros interpreted | `tests/suite/language/` |
+| `suite/library*` | the standard library, mostly as properties, on both backends, under AddressSanitizer and `coil.safety` | `tests/suite/library/` |
+| `suite/compiler` | commands, whole projects, REPL sessions, other languages, C both ways, a debugger, metaprograms, and programs refused with their message at their line | `tests/suite/compiler/` |
+| `suite/docs` | every example of the guides, every `src/examples` file and every example package does what it says | `tests/suite/docs/` |
+| `stdlib/*`, `regex`, `prop`, `fuzz` | deftest suites over the library, regex against a reference matcher, the property library, `coil fuzz` on planted bugs | `tests/stdlib/`, `tests/regex/`, `tests/prop/`, `tests/fuzz/regress/` |
+| `corpus/*` | self-checking programs on the native backend, LLVM and the interpreter, under `coil.safety`, and with macros interpreted | `scripts/oracle.py corpus`, `tests/corpus/` |
 | `diag/*` | compile errors (many per file), link errors, compiles that must stop and say so, byte-exact | `scripts/oracle.py diag`, `tests/diag/` |
-| `cli/*` | the command-line contract, one step per area | `scripts/tests/fast/cli.sh`, `tests/cli/` |
-| `projects` | one package using every `Coil.toml` feature, a workspace, a hermetic profile, prebuilt units | `scripts/tests/fast/projects.sh`, `tests/projects/` |
-| `c-abi` | aggregates across the C ABI both ways, five build configurations, extern aliases | `scripts/tests/c-abi.py`, `tests/cabi/` |
-| `wasm` | direct and LLVM wasm32 and wasm64 modules, C calls, host imports, CLI run/test, features, packages, prebuilt units and errors under Node and wasm-tools | `scripts/tests/fast/wasm.py`, `tests/wasm/` |
-| `memory/*` | generated units and the namespace index stay within their memory bounds; the REPL's resident set and time per submission are reported | `scripts/tests/generated-unit-memory.py`, `project-scan-memory.py`, `repl-growth.py` |
-| `readers` | reader projects and provider artifacts | `scripts/tests/fast/readers.sh`, `tests/readers/` |
-| `meta` | code->code programs, hygiene both ways, lint suggestions, staged entries, transforms | `scripts/tests/fast/meta.sh`, `tests/meta/` |
-| `simd` | the SIMD differential on both backends and the vectorized codegen check | `scripts/tests/simd.py fast`, `tests/simd/` |
-| `stdlib/*` | seven deftest suites over the standard library | `tests/stdlib/` |
+| `cli/*` | the command-line contract, one step per area; `cli/native`, `cli/cir-*` are the native backend's | `scripts/tests/fast/cli.sh`, `tests/cli/` |
+| `projects/*` | one package using every `Coil.toml` feature, a workspace, a hermetic profile, prebuilt units | `scripts/tests/fast/projects.sh`, `tests/projects/` |
+| `readers/*`, `meta` | reader projects, languages defined in a file, Loom, provider artifacts; code->code programs, hygiene, lint suggestions, transforms | `scripts/tests/fast/readers.sh`, `meta.sh` |
+| `examples/*`, `demos` | the example packages, built, run on their data and tested; every guide demo | `scripts/tests/fast/examples.py`, `scripts/tests/guide-demos.py` |
+| `c-abi*`, `cimport-records`, `extern-prototypes` | aggregates and random structs across the C ABI both ways, extern aliases, the library's C declarations against the system's headers | `scripts/tests/c-abi.py`, `c-abi-shapes.py`, `cimport-records.py`, `extern-prototypes.py` |
+| `wasm/*` | direct and LLVM wasm32 and wasm64 modules, C calls, host imports, CLI run/test, prebuilt units and whole programs under Node | `scripts/tests/fast/wasm.py`, `tests/wasm/` |
+| `simd` | every lane type and width against scalar code, on both backends | `scripts/tests/simd.py full`, `tests/simd/` |
+| `repl-forms/*`, `memory/*`, `generated-modules` | the REPL's forms through each backend; what generated units, the namespace index and the REPL hold in memory | `scripts/tests/` |
+| `installed/*`, `suite/jit` | programs with the compiler in them: `coil.jit` sessions, `coil.test.compile`, the examples of `STATEFUL_JIT.md` | `scripts/tests/jit-static-session.py`, `tests/suite/jit/` |
 
-The quick tier is the corpus on the native backend and LLVM, the compile diagnostics and the
-compiles that must stop, `coil run` and `coil fmt`, the tests of two example
-packages, the C ABI and one wasm program.
+The last row needs an installed toolchain, whose `coil.jit` unit is built; with a
+candidate, FAST prints that it did not run them, for each would compile the whole
+compiler.
+
+quick is all of these that cover something of their own for their time: the
+language on the native backend and LLVM, the library, `suite/compiler`, the corpus,
+the diagnostics, most of the command line, units and workspaces, readers, macros,
+SIMD, the C ABI and the WebAssembly calls. FAST adds the other ways of running the
+same programs, and the long steps. A step `NAME-core` is quick's short version of FAST's
+`NAME`. `--list --quick` prints quick's.
+
+A step that grows long is split, not left for the others to wait on: `cli.sh`,
+`projects.sh` and `readers.sh` take the name of one part, and `wasm.py --only` one.
+
+### tests/suite
+
+A package of deftests, run by `coil test` with `$COIL_EXE` naming the compiler:
+
+```sh
+cd tests/suite
+COIL_EXE=$COIL $COIL test --suite language --backend native --filter wide
+```
+
+A test here is one behaviour a program relies on, tried many ways in one program: a
+property when the answer can be computed another way, else a table. A mistake the
+compiler must refuse is a line in `compiler/refused/*.coil.in` ending in `;! TEXT`: the
+error there must hold TEXT, and no other line may have one. `language` and `library`
+must pass however they are compiled, so they hold nothing of one backend.
 
 ### The corpus
 
@@ -122,8 +152,8 @@ the native backend (`native-quick`). The `native*` lanes compile with the native
 backend (`NATIVE_BACKEND.md`): `native` at `-O3`, `native-debug` at `-O3` with
 debug information, `native-quick` at `-O0`, and `native-quick-debug` as a debug
 build; `llvm`, `safety` and `opt3` are release builds through LLVM. Its checks in
-FAST are the Stogir rows of
-`scripts/tests/fast/cli.sh objects`, and `scripts/tests/stogir-x86-sweep.py`
+FAST are `cli/native`, the Stogir rows of
+`scripts/tests/fast/cli.sh native`, and `scripts/tests/stogir-x86-sweep.py`
 compares it with LLVM over the corpus, the demos, the stdlib suites and the
 examples at -O1, -O2 and -O3. Its own tests (rewrite rules, random programs
 interpreted against compiled, linking) are `scripts/tests/native-backend.py`, a step of CI.
@@ -167,21 +197,18 @@ build/bin/coil --dest DIR/bin/coil`).
 
 | Check | What it checks | Mac | Linux x86-64 |
 |---|---|---|---|
-| FAST | above | ✓ | its `cli/check` |
+| FAST | above | ✓ | its `suite/*` and `cli/check` |
 | `scripts/tests/c-abi-shapes.py` | C calls with random structs: wasm32 and wasm64 on the Mac, AArch64 under QEMU on Linux | ✓ | ✓ |
 | `scripts/tests/cimport-records.py` | random C records bound by `cimport` and passed both ways, against the C compiler: on the machine itself in FAST, and as above | ✓ | ✓ |
-| `scripts/tests/simd.py full` | SIMD in full | ✓ | ✓ |
+| `scripts/tests/fast/wasm.py --programs` | whole programs as wasm32 and wasm64, from both backends at O2: eight corpus programs with their exact output, nine stdlib suites, SIMD in full and against the end of memory | ✓ | |
+| `scripts/tests/simd.py full` | SIMD in full | in FAST | ✓ |
 | `scripts/tests/installed-toolchain.sh` * | the prefix layout and PATH resolution, every stdlib namespace from the install, coil.jit in a user program, the REPL | ✓ | |
 | `scripts/tests/install-pairing.py` | a compiler is installed only with its own library | ✓ | |
 | `scripts/tests/build-install.py` | `dev.py build full` installs the tools it built, and with `--no-install` nothing | ✓ | |
-| `scripts/tests/jit-single-form.py`, `jit-static-session.py` * | the REPL's forms and coil.jit sessions, through LLVM and the native backend | ✓ | ✓ |
-| `scripts/tests/compile-errors.py` * | `coil.test.compile` suites (they link the in-process compiler) | ✓ | |
-| `scripts/tests/generated-modules.py`, `generated-unit-memory.py`, `project-scan-memory.py --full` | generated units, and memory bounds at full size | ✓ | |
-| `scripts/tests/extern-prototypes.py` | the C functions the compiler and library declare agree with the system's headers | ✓ | |
+| `scripts/tests/jit-single-form.py`, `jit-static-session.py` * | the REPL's forms and coil.jit sessions, through LLVM and the native backend | in FAST | ✓ |
+| `scripts/tests/generated-unit-memory.py`, `project-scan-memory.py --full` | memory bounds of generated units and the namespace index at full size | ✓ | |
 | `scripts/tests/aggregate-ir-scan.py` | no first-class aggregate over 64 bytes in LLVM IR | ✓ | |
-| `scripts/oracle.py corpus` | every corpus program under `coil.safety`, at `-O3` and with macros interpreted; on Linux LLVM and the native backend | ✓ | ✓ |
-| `scripts/tests/guide-demos.py` | every `src/examples` demo builds and exits as `tests/demos.txt` says | ✓ | |
-| `tests/regex/regex_reference_test.coil`, `scripts/tests/prop.sh`, `fuzz_gate.py` | regex against a reference matcher, property tests, the fuzz engine | ✓ | |
+| `scripts/oracle.py corpus` | every corpus program: on the Mac at `-O3`, on Linux with LLVM, the native backend and `coil.safety` | ✓ | ✓ |
 | `scripts/tests/native-backend.py` | the native backend's own tests, its `tools/check.py` from its checkout (`scripts/compiler/native_backend.py`): every rewrite rule and fact against the nodes' meanings, the languages' toy client, objects linked in memory and by the system linker, calls, CIR's interpreter, and 2000 random programs each through the compile from CIR and the whole pipeline | ✓ | ✓ |
 | `scripts/tests/freestanding.py` | every `src/examples/freestanding` program links bare-metal (aarch64, riscv32, ESP32-C3) with `ld.lld --gc-sections` and no undefined symbols, then boots under QEMU; needs `brew install lld qemu` | ✓ | |
 | `dev.py build nollvm` | the LLVM-free compiler from this host's seed: it links no libLLVM, reproduces itself, passes the native corpus, writes Wasm with no tools on PATH and refuses LLVM object generation | ✓ | ✓ |
@@ -201,6 +228,12 @@ python3 scripts/tests/fast/wasm.py --compiler build/bin/coil
 python3 scripts/tests/wasm-emitter.py --compiler build/bin/coil --measure
 ```
 
+The first command checks the C ABI with independent callers at both widths.
+It also runs the memory, numeric, FFI, serialization and trait programs
+with each backend. The wide conversion tests compare signed and unsigned casts to
+BigInt arithmetic, including single-precision rounding at halfway values.
+They reject unexpected runtime imports.
+
 The second command reports time to build, output bytes and median execution
 time over three processes. It checks the result of 50 parses of 1,800 JSON
 records on each backend at O0 and O2, including process startup. Omit
@@ -209,6 +242,23 @@ Stogir's own `tools/check.py --outputs` additionally compares arbitrary CIR
 against the interpreter, including mutated memory. Its `OUTPUTS.md` lists
 the required tools and the cross-target checks.
 
+For the complete portable program matrix run
+
+```sh
+python3 scripts/tests/fast/wasm.py --compiler build/bin/coil --programs --all-levels
+```
+
+This exercises 19 programs or suites at both widths, on each backend,
+at O0 through O3 (304 invocations). The SIMD suites compare 40 generated
+shapes and run masked operations against the end of linear memory.
+Reading or writing an inactive lane would trap. Without `--all-levels`
+this runs the O2 subset that CI runs. Machine code, OS process
+control and native threads have separate host tests.
+
+For a real DOM and streaming compilation check, run
+`node web/browsertest.mjs --compiler build/bin/coil --with-llvm`. The
+[browser tests](../../web/README.md) include an LLVM-free invocation.
+
 To compare generated programs, run the full arithmetic, calling convention,
 memory, recursion, regex and JSON benchmarks from the repository root.
 
@@ -216,12 +266,27 @@ memory, recursion, regex and JSON benchmarks from the repository root.
 python3 scripts/benchmarks/outputs.py --compiler build/bin/coil --levels 0 1 2 3 --json outputs.json
 ```
 
-Every build reports its selected backend. Every launch must return the
+The compiler reports its selected backend. Every launch must return the
 expected full-width checksum. The tool alternates backend order, includes
 linking and process startup, validates each Wasm file and writes individual
 samples to the JSON report. `--programs slicesum json_tape` selects a
 subset. Add `--keep DIR` with a new directory for inspecting the binaries
-with `wasm-tools print` or `llvm-objdump -d`.
+with `wasm-tools print` or `llvm-objdump -d`. Use `--csv outputs.csv` to
+record every timing in a table, or `--wasm-strip` to compare deployment
+sizes with both Wasm link paths stripped.
+
+`--targets host --baseline-host /path/to/old/coil` also builds and runs
+both host backends with a second compiler. Pass
+`--baseline-wasm /path/to/old/coil` to compare its LLVM Wasm backend
+with the LLVM and direct writers of `--compiler`. The script selects the
+backend by name even on versions that predate `--print-backend`, and the
+JSON report records whether each baseline supports the flag. Keep each compiler with its own SDK
+and use the same source files for both. Choose `--builds` and `--runs`
+to control the number of samples. Use `--tape-iterations` to change
+how many times `json_tape` parses its input per process. Under `--keep`,
+each combination gets its own directory, for example
+`wasm32-llvm-O3/slicesum.wasm`. This keeps the linked module name
+independent of the compiler, backend and optimization level.
 
 ## Profiling the compiler
 

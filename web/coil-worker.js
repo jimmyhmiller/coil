@@ -11,6 +11,7 @@
 // an already-compiled Module is cheap; recompiling 3.4 MB is not.
 
 import { Vfs, unpack, normalize } from './vfs.js';
+import { cLibrary, compilerRuntime } from './libc.js';
 import { formatC, fusedMultiplyAdd, vaReader, wasmOpenFlags } from './hostlib.js';
 
 const PAGE = 65536;
@@ -156,6 +157,7 @@ class Run {
 
 function makeEnv(run) {
   const vfs = run.vfs;
+  const mutexes = new Map();
   const trap = (name) => () => {
     throw new Error(`WALL1: env.${name} — native execution (JIT/dlopen/subprocess) is not available in the browser`);
   };
@@ -379,6 +381,15 @@ function makeEnv(run) {
     },
     isatty: () => 0,
     atexit: () => 0,
+    // The browser VFS models Darwin. The archived compiler consults
+    // uname for its native data model even when targeting wasm64.
+    uname: p => {
+      const fields = ['Darwin', 'localhost', '', 'Coil WebAssembly', 'arm64'];
+      const bytes = new Uint8Array(run.mem().buffer, Number(p), fields.length * 256);
+      bytes.fill(0);
+      fields.forEach((s, i) => bytes.set(enc.encode(s), i * 256));
+      return 0;
+    },
     getpid: () => 1,
     __error: () => { if (run.errnoPtr === 0n) run.errnoPtr = run.malloc(4n); return run.errnoPtr; },
     // coil.temp: one user, and no process but this one (pid 1), so kill(pid, 0)
@@ -432,20 +443,8 @@ function makeEnv(run) {
 
     // string / math
     strlen: (p) => { const m = run.u8(); let e = Number(p); while (m[e] !== 0) e++; return BigInt(e - Number(p)); },
-    strcmp: (a, b) => { const sa = run.cstr(a), sb = run.cstr(b); return sa < sb ? -1 : (sa > sb ? 1 : 0); },
-    atoi: (p) => { const v = parseInt(run.cstr(p), 10); return isNaN(v) ? 0 : (v | 0); },
-    strtol: (p, _endptr, base) => { const v = parseInt(run.cstr(p), Number(base) || 10); return BigInt(isNaN(v) ? 0 : Math.trunc(v)); },
-    // strtod MUST set *endptr: the reader takes (*endptr - nptr) as the consumed
-    // length and rejects the token as a symbol if it is not the whole number, so
-    // leaving endptr alone makes every float literal an unbound variable.
-    strtod: (nptr, endptr) => {
-      const s = run.cstr(nptr);
-      const m = s.match(/^[ \t\n\r]*[+-]?(?:\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|inf(?:inity)?|nan)/i);
-      let v = 0, consumed = 0;
-      if (m) { const f = parseFloat(m[0]); if (!isNaN(f)) v = f; consumed = enc.encode(m[0]).length; }
-      if (endptr && Number(endptr) !== 0) run.dv().setBigUint64(Number(endptr), BigInt(Number(nptr) + consumed), true);
-      return v;
-    },
+    ...compilerRuntime(() => run.mem()),
+    ...cLibrary(() => run.mem(), () => run.exports.__indirect_function_table, fail),
     snprintf: (bufPtr, size, fmtPtr, va) => {
       const out = fmtc(fmtPtr, va);
       const n = Number(size);
@@ -495,10 +494,29 @@ function makeEnv(run) {
     abort: () => { throw new Error('env.abort() called'); },
     exit: (c) => { throw new ExitSignal(Number(c)); },
 
-    // threads — single-threaded, so init/lock are no-ops and create is a hard trap
-    pthread_self: () => 1,  // the only thread there is
-    pthread_mutex_init: () => 0, pthread_mutex_lock: () => 0, pthread_mutex_unlock: () => 0,
-    pthread_cond_init: () => 0, pthread_cond_signal: () => 0, pthread_cond_wait: () => 0,
+    // A single worker has no other thread that could release a lock.
+    pthread_self: () => 1,
+    pthread_mutex_init: p => {
+      if (mutexes.has(p)) return 16; // EBUSY
+      mutexes.set(p, false);
+      return 0;
+    },
+    pthread_mutex_lock: p => {
+      if (mutexes.get(p)) return 11; // EDEADLK
+      mutexes.set(p, true); // also accepts a statically initialized mutex
+      return 0;
+    },
+    pthread_mutex_unlock: p => {
+      if (!mutexes.get(p)) return 1; // EPERM
+      mutexes.set(p, false);
+      return 0;
+    },
+    pthread_mutex_destroy: p => {
+      if (mutexes.get(p)) return 16;
+      return mutexes.delete(p) ? 0 : 22; // EINVAL
+    },
+    pthread_cond_init: () => 0, pthread_cond_signal: () => 0,
+    pthread_cond_wait: trap('pthread_cond_wait'),
     pthread_attr_init: () => 0, pthread_attr_destroy: () => 0,
     pthread_attr_setstacksize: () => 0, pthread_attr_setguardsize: () => 0, pthread_join: () => 0,
     // metahost's mh-halt records the metaprogram diagnostic then pthread_exits to end

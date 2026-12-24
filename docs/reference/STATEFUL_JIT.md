@@ -141,6 +141,12 @@ prebuilt unit, so building against it is quick after the first time per
 backend. `jit-session-new` finds the matching toolchain through `coil` on
 `PATH`; `jit-session-new-with-toolchain` takes an explicit compiler command.
 
+A program has the compiler of the `coil` that built it, and its sessions read the
+library of the `coil` they find. When those are two builds of the compiler, code a
+session compiles may not import `coil.jit` itself: the submission is refused with an
+error that names both. Build the program again with the `coil` there, or run it with
+the one that built it.
+
 ### Choosing the implementation: `--jit=llvm|native`
 
 `coil.jit` has two implementations of the same interface, chosen per build:
@@ -275,8 +281,8 @@ A session publishes runtime code through one of two backends:
 
 | Backend | Hosts | Compiles | Generated code |
 |---|---|---|---|
-| `(Native)` | macOS arm64 (the default there), Linux x86-64 (the default in a `--jit=native` build) | fast, about 5 ms for a small submission | the native backend's straight-from-CIR compile; several times faster than LLVM `-O0`'s |
-| `(Llvm)` | macOS arm64, Linux x86-64 (the default there), in a `--jit=llvm` build | slower, and more so as `opt-level` rises | LLVM's `default<ON>` pipeline, like an AOT `-ON` build |
+| `(Native)` | macOS arm64, Linux x86-64; the default on both | fast, about 5 ms for a small submission | the native backend's straight-from-CIR compile; several times faster than LLVM `-O0`'s |
+| `(Llvm)` | macOS arm64, Linux x86-64, in a `--jit=llvm` build | slower, and more so as `opt-level` rises | LLVM's `default<ON>` pipeline, like an AOT `-ON` build |
 
 `jit-session-new` uses the host's default at level 0. To choose, pass a
 `JitOptions` to `jit-session-new-with-options`, which returns a `Result`:
@@ -708,13 +714,9 @@ build.) What the text holds:
   program describes with a `defcc` is an ordinary function in the session: its registers
   are the program's matter. A function that takes any number of arguments (`...`) is
   refused.
-- On x86-64, a function or `Var` whose type has a pointer to a function under
-  `(cc/NativeCc::Tail)` or `(cc/NativeCc::SwiftTail)`, in a field of a struct or a sum
-  too, is refused by name: LLVM's functions under those conventions return differently
-  from the native backend's there, so a call by the pointer from the other side would
-  crash. Hand over one that takes a pointer under C's convention. Only what
-  `embed-environment` hands over is looked at: a program that passes such a pointer
-  another way (`jit-symbol-address`, a cast, memory) has to keep to one backend.
+- A pointer to a function under a convention of `cc/NativeCc` may go between the program
+  and the session, either way, whichever backend compiled each: its type names the
+  convention, and both backends call and return by it alike.
 - A `def` of type `Var` in the list becomes a `Var` over the program's own cell, so
   `(get counter)` and `(set counter v)` in the session reach the program's storage.
   A plain `def` is not a place and cannot change, so a copy of it is the same value.
@@ -836,8 +838,8 @@ it where the toolchain is.
 On macOS arm64 a session uses the native backend unless you choose `Llvm`; Coil
 links the toolchain's libLLVM into a program that imports `coil.jit`
 automatically, unless it is built `--jit=native`. On Linux x86-64 a session
-defaults to LLVM's ORC JIT (`jit-backend` reports `"llvm-orc"`) and `(Native)`
-publishes through the native backend as ELF. A `--jit=native` build has only that
+publishes through the native backend as ELF unless you choose `Llvm`, its ORC JIT
+(`jit-backend` reports `"llvm-orc"`). A `--jit=native` build has only the native one
 (`jit-backend` reports `"x86_64-elf"`) and links no LLVM; otherwise a program
 embedding `coil.jit` there must link LLVM:
 

@@ -51,6 +51,9 @@ WHOLE_COMPILER = re.compile(
     r"|dev\.py\s+(install|build)\b"
     r"|rebootstrap"
 )
+# The same of a running process, which may be one a compiler started for itself: a
+# program that imports coil.jit compiles the compiler when no unit of it is installed.
+COMPILING_COMPILER = re.compile(WHOLE_COMPILER.pattern + r"|jit-api\.loom")
 
 
 @dataclass
@@ -139,7 +142,7 @@ class Watch(threading.Thread):
                     self.peak, self.peak_command = rss, command
                 if self.violation:
                     continue
-                if self.refuse and WHOLE_COMPILER.search(command):
+                if self.refuse and COMPILING_COMPILER.search(command):
                     self.violation = f"whole-compiler command refused in this tier: {command[:200]}"
             if self.violation:
                 kill_group(self.pid)
@@ -269,6 +272,7 @@ def compiler_env(compiler: str, scratch: Path) -> dict[str, str]:
     (bindir / "coil").symlink_to(compiler)
     env = os.environ.copy()
     env["COIL"] = compiler
+    env["COIL_EXE"] = compiler  # what tests/suite calls it
     env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
     env["COIL_TEST_SCRATCH"] = str(scratch)
     env.pop("COIL_META_INTERP", None)

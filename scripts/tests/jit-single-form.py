@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prove single-form compilation and default Var policy through the real REPL.
 
-    jit-single-form.py COMPILER [REPL-ARGS...]   (e.g. --backend native)
+    jit-single-form.py [COMPILER] [REPL-ARGS...]   (e.g. --backend native; $COIL is the default compiler)
 """
 from collections import Counter
 from pathlib import Path
@@ -10,12 +10,12 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-raw_compiler = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("COIL")
+repl_args = sys.argv[1:]
+raw_compiler = repl_args.pop(0) if repl_args and not repl_args[0].startswith("-") else os.environ.get("COIL")
 if not raw_compiler:
     raise SystemExit("usage: jit-single-form.py COMPILER (or set $COIL)")
 compiler = Path(raw_compiler).resolve()
-# Further arguments go to `coil repl`: CI runs this again with the native backend named.
-repl_args = sys.argv[2:]
+# Further arguments go to `coil repl`: FAST runs this again with the native backend named.
 source = """(defn proof-old [] (-> i64) 7)
 (defn proof-new [] (-> i64) (+ (proof-old) 1))
 (proof-new)

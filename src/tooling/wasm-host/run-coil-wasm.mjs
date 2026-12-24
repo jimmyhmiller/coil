@@ -9,6 +9,8 @@
 import fs from 'node:fs';
 import { execSync } from 'node:child_process';
 import { formatC, fusedMultiplyAdd, vaReader, wasmOpenFlags } from '../../../web/hostlib.js';
+import { cLibrary, compilerRuntime } from '../../../web/libc.js';
+import { guestErrno } from './errno.mjs';
 
 const [wasmPath, ...coilArgs] = process.argv.slice(2);
 if (!wasmPath) { console.error('usage: run-coil-wasm.mjs <wasm> <coil-args...>'); process.exit(2); }
@@ -88,11 +90,10 @@ function hostErrno() {
   if (errnoPtr === 0n) errnoPtr = malloc(4n);
   return errnoPtr;
 }
-// Report a failed fs call the way libc does: store errno and return -1. The
-// numbers are the POSIX values shared by Linux and Darwin.
-const ERRNO = { EPERM: 1, ENOENT: 2, ESRCH: 3, EACCES: 13, EEXIST: 17, ENOTDIR: 20, EISDIR: 21, ENOTEMPTY: 39 };
+// Report a failed fs call the way libc does: store errno, in the guest's
+// numbering, and return -1.
 function hostFail(e) {
-  dv().setInt32(Number(hostErrno()), (e && ERRNO[e.code]) || 5, true);   // EIO otherwise
+  dv().setInt32(Number(hostErrno()), guestErrno(e), true);
   return -1;
 }
 function realloc(ptr, size) {
@@ -398,14 +399,7 @@ const env = {
   // allocation
   malloc, realloc, free: (p)=>{ hostFree(p); return 0n; }, memset:(s,c,n)=>{u8().fill(Number(c)&0xff,Number(s),Number(s)+Number(n));return s;},
   posix_memalign:hostPosixMemalign,
-  // compiler-rt: the low 128 bits of A * B through RET;
-  // LLVM calls it for an i128 product and a 64-bit multiply's overflow test.
-  __multi3:(ret,alo,ahi,blo,bhi)=>{
-    const M=(1n<<64n)-1n, w=(lo,hi)=>(BigInt.asUintN(64,hi)<<64n)|BigInt.asUintN(64,lo);
-    const p=BigInt.asUintN(128,w(alo,ahi)*w(blo,bhi));
-    dv().setBigUint64(Number(ret),p&M,true);
-    dv().setBigUint64(Number(ret)+8,p>>64n,true);
-  },
+  ...compilerRuntime(mem),
   memcmp:(a,b,n)=>{const m=u8();a=Number(a);b=Number(b);n=Number(n);for(let i=0;i<n;i++){const d=m[a+i]-m[b+i];if(d)return Math.sign(d);}return 0;},
   // file io
   open: doOpen, read: doRead, write: doWrite, close:(fd)=>{ if(fd>2){try{fs.closeSync(fd);}catch{}} return 0; },
@@ -450,9 +444,6 @@ const env = {
     dv().setBigInt64(Number(out)+8,BigInt(nsec),true);
     return 0;
   },
-  // string
-  atol:(p)=>{ const m=u8(); let e=Number(p), t=''; while(m[e]!==0)t+=String.fromCharCode(m[e++]); return BigInt(parseInt(t,10)||0); },
-  memchr:(p,c,n)=>{ const m=u8(); const b=Number(p), want=Number(c)&255, end=b+Number(n); for(let i=b;i<end;i++) if(m[i]===want) return BigInt(i); return 0n; },
   // uname(2), in the layout of the host's struct utsname,
   // hands it over: five fields of 256 bytes on Darwin and 65 on Linux.
   uname:(p)=>{
@@ -465,18 +456,10 @@ const env = {
   pthread_mutex_destroy:()=>0,
   strlen:(p)=>{ const m=u8(); let e=Number(p); while(m[e]!==0)e++; return BigInt(e-Number(p)); },
   snprintf,
-  // strtod MUST set *endptr = first-unparsed byte: the reader computes the consumed
-  // length as (*endptr - nptr) and rejects the token as a symbol if it isn't the full
-  // number. The old stub left endptr untouched, so every float literal (e.g. 0.0 in
-  // fmt.coil) resolved as an unbound variable.
-  strtod:(nptr,endptr)=>{
-    const s=cstr(nptr);
-    const m=s.match(/^[ \t\n\r]*[+-]?(?:\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|inf(?:inity)?|nan)/i);
-    let v=0, consumed=0;
-    if(m){ const p=parseFloat(m[0]); if(!isNaN(p)) v=p; consumed=Buffer.byteLength(m[0],'utf8'); }
-    if(endptr && Number(endptr)!==0) dv().setBigUint64(Number(endptr), BigInt(Number(nptr)+consumed), true);
-    return v;
-  },
+  ...cLibrary(mem, () => instance.exports.__indirect_function_table, error => {
+    const cell = hostErrno();
+    dv().setInt32(Number(cell), error, true);
+  }),
   // libc used by the in-process bytecode interpreter's FFI table (interp.coil). During
   // a compile these are imported but only called if a metaprogram/comptime thunk uses
   // them (macros build Code, folds compute — so mostly unused); implemented for real so
@@ -490,9 +473,6 @@ const env = {
     else { try { fs.writeSync(fd, out); } catch (e) { return hostFail(e); } }
     return out.length; },
   calloc:(n,sz)=>{ const total=BigInt(n)*BigInt(sz); const p=malloc(total===0n?1n:total); u8().fill(0,Number(p),Number(p)+Number(total)); return p; },
-  atoi:(p)=>{ const v=parseInt(cstr(p),10); return isNaN(v)?0:(v|0); },
-  strcmp:(a,b)=>{ const sa=cstr(a),sb=cstr(b); return sa<sb?-1:(sa>sb?1:0); },
-  strtol:(p,endptr,base)=>{ const v=parseInt(cstr(p),Number(base)||10); if(endptr&&Number(endptr)!==0){} return BigInt(isNaN(v)?0:Math.trunc(v)); },
   sqrt:(x)=>Math.sqrt(x), pow:(x,y)=>Math.pow(x,y),
   sqrtf:(x)=>Math.fround(Math.sqrt(x)), floorf:(x)=>Math.fround(Math.floor(x)),
   ceilf:(x)=>Math.fround(Math.ceil(x)), truncf:(x)=>Math.fround(Math.trunc(x)),

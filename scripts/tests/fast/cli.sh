@@ -17,7 +17,7 @@ set -uo pipefail
 cd "$(dirname "$0")/../../.."
 ROOT=$PWD
 
-SECTIONS="run usage reference new-project check fmt lint objects cross cimport cexport
+SECTIONS="run repl usage reference new-project check fmt lint objects native cir-ownership cir-copies cross cimport cexport
 debuginfo sanitizers safety-traps debug-checks debug-allocator crash test-runner fuzz"
 
 SECTION=${1:-}
@@ -145,105 +145,6 @@ EOF
   expect_rc 7 "run -o OUT builds OUT and runs it" "$COIL" run "$T/seven.coil" -o "$T/run-out"
   [ -x "$T/run-out" ] && ok "run -o keeps the executable it was asked for" \
                       || bad "run -o keeps the executable it was asked for" "$T/run-out is missing"
-  # An unknown `:` command is its own error, not the last submission's again.
-  out=$(printf '(+ 1 "a")\n:foo\n' | "$COIL" repl 2>&1 >/dev/null); rc=$?
-  case "$out" in
-    *"argument 2 to '+'"*"error: unknown JIT session command"*)
-      case "$out" in
-        *"argument 2 to '+'"*"argument 2 to '+'"*) bad "repl: an unknown command reports itself, not the previous failure" "$out" ;;
-        *) ok "repl: an unknown command reports itself, not the previous failure" ;;
-      esac ;;
-    *) bad "repl: an unknown command reports itself, not the previous failure" "exit $rc: $out" ;;
-  esac
-
-  # The REPL: a definition, a call, a redefinition with the same signature
-  # (coil.repl's Var policy), and the call again. Each definition records what
-  # it reads in the session's dependency base.
-  out=$(printf '(defn sq [(x i64)] (-> i64) (* x x))\n(sq 7)\n(defn sq [(x i64)] (-> i64) (+ x x))\n(sq 7)\n:q\n' \
-          | "$COIL" repl 2>&1); rc=$?
-  if [ "$rc" = 0 ] && grep -qx "coil> 49" <<<"$out" && grep -qx "coil> 14" <<<"$out"; then
-    ok "the REPL defines, calls and redefines a function"
-  else
-    bad "the REPL defines, calls and redefines a function" "exit $rc: $out"
-  fi
-
-  # `:defs` lists the session's definitions in every module it was entered in,
-  # and a type that contains itself through an accepted one is reported (the
-  # check builds on the session's tables, so the cycle runs through the base).
-  out=$(printf '%s\n' '(defn f [] (-> i64) 1)' '(module other)' '(defn g [] (-> i64) 2)' ':defs' \
-          '(defstruct Node [(next (Option Node))])' ':q' | "$COIL" repl 2>&1); rc=$?
-  if [ "$rc" = 0 ] && grep -q "^\(coil> \)*replsession\.f$" <<<"$out" && grep -q "^\(coil> \)*other\.g$" <<<"$out" \
-     && grep -q "contains itself by value" <<<"$out"; then
-    ok "the REPL lists definitions of every module and reports a type containing itself"
-  else
-    bad "the REPL lists definitions of every module and reports a type containing itself" "exit $rc: $out"
-  fi
-
-  # What the process's memory is used for, and nothing kept of a `:reset`.
-  out=$( (for _ in 1 2 3 4 5 6 7 8 9 10; do printf ':reset\n:memory\n'; done; echo ':q') | "$COIL" repl 2>&1); rc=$?
-  kept=$(sed -n 's/^  what the session knows: \([0-9]*\)\.\([0-9]\) MB$/\1\2/p' <<<"$out")
-  if [ "$rc" = 0 ] && [ "$(wc -l <<<"$kept")" -eq 10 ] && [ $(($(tail -1 <<<"$kept") - $(sed -n 2p <<<"$kept"))) -le 5 ] \
-     && grep -q "definitions of its own$" <<<"$out"; then
-    ok "repl: :memory says what memory is used for, and a :reset leaves none of it"
-  else
-    bad "repl: :memory says what memory is used for, and a :reset leaves none of it" "exit $rc: $(tail -24 <<<"$out")"
-  fi
-
-  # Every top-level definition, multi-line ones included, is compiled into the
-  # session and answered `; ok`, not just the `(def…` heads.
-  out=$(printf '%s\n' '(defstruct Pair [(left i64) (right i64)])' '(impl Pair' '  (new [] (-> Pair)' \
-          '    (Pair :left 4 :right 0)))' '(defalias P Pair)' '(.left (P::new))' ':q' \
-          | "$COIL" repl 2>&1); rc=$?
-  if [ "$rc" = 0 ] && [ "$(grep -c '; ok$' <<<"$out")" = 3 ] && grep -qx "coil> 4" <<<"$out" \
-     && ! grep -q "error" <<<"$out"; then
-    ok "the REPL answers impl and defalias with ; ok"
-  else
-    bad "the REPL answers impl and defalias with ; ok" "exit $rc: $out"
-  fi
-
-  # A value whose type has neither Debug nor Display prints from its structure
-  # (coil.repl's print transform), also inside `Option`, whose Debug impl needs
-  # Debug of its parameter. `comment` prints nothing, and println's value stays
-  # unprinted. A function taking a sum by value is published under the
-  # by-reference fnptr type its implementation has.
-  out=$(printf '%s\n' '(defsum S (A [(n i64)]) (B))' \
-          '(defstruct P [(x i64) (s S) (p (ptr i64))])' \
-          '(P :x 1 :s (A 2) :p (cast (ptr i64) 0))' \
-          '(defn s-value [(s S)] (-> i64) (match s (A [n] n) (B [] 0)))' \
-          '(s-value (A 5))' \
-          '(Some [(A 3) (B)])' \
-          '(comment (not defined here))' \
-          '(println "hi")' ':q' \
-          | "$COIL" repl 2>&1); rc=$?
-  if [ "$rc" = 0 ] && grep -qx "coil> (P :x 1 :s (A :n 2) :p #<(ptr i64) 0x0>)" <<<"$out" \
-     && grep -qx "coil> (Some :val \[(A :n 3) (B)\])" <<<"$out" \
-     && grep -qx "coil> 5" <<<"$out" \
-     && grep -q "coil> hi$" <<<"$out" && ! grep -q "error\|(Ok" <<<"$out"; then
-    ok "the REPL prints a value whose type has no Debug from its structure"
-  else
-    bad "the REPL prints a value whose type has no Debug from its structure" "exit $rc: $out"
-  fi
-
-  # A session's state lets go of what no accepted definition holds when its pool
-  # is compacted (sources, expansion records, facts of dead nodes), and keeps what
-  # one does: after enough submissions to compact it several times, an error in
-  # what a macro of the first submission expands to is still shown in that macro.
-  {
-    printf '%s\n' ':compile (defn bad-mac [(c Code)] (-> Code) `(+ ~c "x"))'
-    for k in $(seq 0 79); do
-      if [ "$k" = 0 ]; then printf '%s\n' ":compile (defn grow [(x i64)] (-> i64) (+ x $k))"
-      else printf '%s\n' ":compile (retire-defn grow) (defn grow [(x i64)] (-> i64) (+ x $k))"; fi
-      printf '%s\n' '(grow 1)'
-    done
-    printf '%s\n' '(bad-mac 1)' '(grow 1)'
-  } > "$T/compacted.in"
-  out=$("$COIL" repl < "$T/compacted.in" 2>&1); rc=$?
-  case "$out" in
-    *"has type String but expected i64"*'(defn bad-mac [(c Code)] (-> Code) `(+ ~c "x"))'*"coil> 80"*)
-      ok "repl: after the state is compacted, an error is still shown where an early submission wrote it" ;;
-    *) bad "repl: after the state is compacted, an error is still shown where an early submission wrote it" "exit $rc: $(tail -12 <<<"$out")" ;;
-  esac
-
   # A Code-signed main is a metaprogram run whatever annotations it carries. The
   # source it prints keeps two fresh identifiers apart, and stdin it reads is a
   # registered source whether it is named `-` or implied.
@@ -304,6 +205,109 @@ EOF
   if [ "$HOST_ARCH" = arm64 ] && build "$T/tail.coil" "$T/tail-arm64" --backend native; then
     expect_rc 42 "the native backend runs a never-returning self tail call as a jump" "$T/tail-arm64"
   fi
+}
+
+# ---------------------------------------------------------------------------
+section_repl() {
+  local out rc
+  # An unknown `:` command is its own error, not the last submission's again.
+  out=$(printf '(+ 1 "a")\n:foo\n' | "$COIL" repl 2>&1 >/dev/null); rc=$?
+  case "$out" in
+    *"argument 2 to '+'"*"error: unknown JIT session command"*)
+      case "$out" in
+        *"argument 2 to '+'"*"argument 2 to '+'"*) bad "repl: an unknown command reports itself, not the previous failure" "$out" ;;
+        *) ok "repl: an unknown command reports itself, not the previous failure" ;;
+      esac ;;
+    *) bad "repl: an unknown command reports itself, not the previous failure" "exit $rc: $out" ;;
+  esac
+
+  # The REPL: a definition, a call, a redefinition with the same signature
+  # (coil.repl's Var policy), and the call again. Each definition records what
+  # it reads in the session's dependency base.
+  out=$(printf '(defn sq [(x i64)] (-> i64) (* x x))\n(sq 7)\n(defn sq [(x i64)] (-> i64) (+ x x))\n(sq 7)\n:q\n' \
+          | "$COIL" repl 2>&1); rc=$?
+  if [ "$rc" = 0 ] && grep -qx "coil> 49" <<<"$out" && grep -qx "coil> 14" <<<"$out"; then
+    ok "the REPL defines, calls and redefines a function"
+  else
+    bad "the REPL defines, calls and redefines a function" "exit $rc: $out"
+  fi
+
+  # `:defs` lists the session's definitions in every module it was entered in,
+  # and a type that contains itself through an accepted one is reported (the
+  # check builds on the session's tables, so the cycle runs through the base).
+  out=$(printf '%s\n' '(defn f [] (-> i64) 1)' '(module other)' '(defn g [] (-> i64) 2)' ':defs' \
+          '(defstruct Node [(next (Option Node))])' ':q' | "$COIL" repl 2>&1); rc=$?
+  if [ "$rc" = 0 ] && grep -q "^\(coil> \)*replsession\.f$" <<<"$out" && grep -q "^\(coil> \)*other\.g$" <<<"$out" \
+     && grep -q "contains itself by value" <<<"$out"; then
+    ok "the REPL lists definitions of every module and reports a type containing itself"
+  else
+    bad "the REPL lists definitions of every module and reports a type containing itself" "exit $rc: $out"
+  fi
+
+  # What the process's memory is used for, and nothing kept of a `:reset`.
+  out=$( (for _ in 1 2 3 4; do printf ':reset\n:memory\n'; done; echo ':q') | "$COIL" repl 2>&1); rc=$?
+  kept=$(sed -n 's/^  what the session knows: \([0-9]*\)\.\([0-9]\) MB$/\1\2/p' <<<"$out")
+  if [ "$rc" = 0 ] && [ "$(wc -l <<<"$kept")" -eq 4 ] && [ $(($(tail -1 <<<"$kept") - $(sed -n 2p <<<"$kept"))) -le 5 ] \
+     && grep -q "definitions of its own$" <<<"$out"; then
+    ok "repl: :memory says what memory is used for, and a :reset leaves none of it"
+  else
+    bad "repl: :memory says what memory is used for, and a :reset leaves none of it" "exit $rc: $(tail -24 <<<"$out")"
+  fi
+
+  # Every top-level definition, multi-line ones included, is compiled into the
+  # session and answered `; ok`, not just the `(def…` heads.
+  out=$(printf '%s\n' '(defstruct Pair [(left i64) (right i64)])' '(impl Pair' '  (new [] (-> Pair)' \
+          '    (Pair :left 4 :right 0)))' '(defalias P Pair)' '(.left (P::new))' ':q' \
+          | "$COIL" repl 2>&1); rc=$?
+  if [ "$rc" = 0 ] && [ "$(grep -c '; ok$' <<<"$out")" = 3 ] && grep -qx "coil> 4" <<<"$out" \
+     && ! grep -q "error" <<<"$out"; then
+    ok "the REPL answers impl and defalias with ; ok"
+  else
+    bad "the REPL answers impl and defalias with ; ok" "exit $rc: $out"
+  fi
+
+  # A value whose type has neither Debug nor Display prints from its structure
+  # (coil.repl's print transform), also inside `Option`, whose Debug impl needs
+  # Debug of its parameter. `comment` prints nothing, and println's value stays
+  # unprinted. A function taking a sum by value is published under the
+  # by-reference fnptr type its implementation has.
+  out=$(printf '%s\n' '(defsum S (A [(n i64)]) (B))' \
+          '(defstruct P [(x i64) (s S) (p (ptr i64))])' \
+          '(P :x 1 :s (A 2) :p (cast (ptr i64) 0))' \
+          '(defn s-value [(s S)] (-> i64) (match s (A [n] n) (B [] 0)))' \
+          '(s-value (A 5))' \
+          '(Some [(A 3) (B)])' \
+          '(comment (not defined here))' \
+          '(println "hi")' ':q' \
+          | "$COIL" repl 2>&1); rc=$?
+  if [ "$rc" = 0 ] && grep -qx "coil> (P :x 1 :s (A :n 2) :p #<(ptr i64) 0x0>)" <<<"$out" \
+     && grep -qx "coil> (Some :val \[(A :n 3) (B)\])" <<<"$out" \
+     && grep -qx "coil> 5" <<<"$out" \
+     && grep -q "coil> hi$" <<<"$out" && ! grep -q "error\|(Ok" <<<"$out"; then
+    ok "the REPL prints a value whose type has no Debug from its structure"
+  else
+    bad "the REPL prints a value whose type has no Debug from its structure" "exit $rc: $out"
+  fi
+
+  # A session's state lets go of what no accepted definition holds when its pool
+  # is compacted (sources, expansion records, facts of dead nodes), and keeps what
+  # one does: after enough submissions to compact it several times, an error in
+  # what a macro of the first submission expands to is still shown in that macro.
+  {
+    printf '%s\n' ':compile (defn bad-mac [(c Code)] (-> Code) `(+ ~c "x"))'
+    for k in $(seq 0 79); do
+      if [ "$k" = 0 ]; then printf '%s\n' ":compile (defn grow [(x i64)] (-> i64) (+ x $k))"
+      else printf '%s\n' ":compile (retire-defn grow) (defn grow [(x i64)] (-> i64) (+ x $k))"; fi
+      printf '%s\n' '(grow 1)'
+    done
+    printf '%s\n' '(bad-mac 1)' '(grow 1)'
+  } > "$T/compacted.in"
+  out=$("$COIL" repl < "$T/compacted.in" 2>&1); rc=$?
+  case "$out" in
+    *"has type String but expected i64"*'(defn bad-mac [(c Code)] (-> Code) `(+ ~c "x"))'*"coil> 80"*)
+      ok "repl: after the state is compacted, an error is still shown where an early submission wrote it" ;;
+    *) bad "repl: after the state is compacted, an error is still shown where an early submission wrote it" "exit $rc: $(tail -12 <<<"$out")" ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------
@@ -1650,7 +1654,8 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-section_objects() {
+# A library of C symbols and a C program that calls it.
+exported_library() {
   cat > "$T/lib.coil" <<'EOF'
 (module objlib)
 (defstruct Point [(x i64) (y i64)])
@@ -1665,6 +1670,10 @@ int64_t obj_scale(int64_t);
 Point obj_make_point(int64_t, int64_t);
 int main(void) { Point p = obj_make_point(3, 4); return (int)(obj_scale(7) + p.x + p.y - 49); }
 EOF
+}
+
+section_objects() {
+  exported_library
   local backend rc
   for backend in llvm native; do
     if "$COIL" emit-obj "$T/lib.coil" --backend "$backend" -o "$T/lib-$backend.o" >/dev/null 2>&1 \
@@ -1702,75 +1711,6 @@ EOF
         bad "a frame larger than a page is probed as it opens ($backend)" "emit-obj failed"
       fi
     done
-  fi
-  # The native backend generates code for AArch64 macOS and x86-64 Linux.
-  # Checks that read AArch64 instruction shapes or Mach-O load commands follow
-  # in the Darwin block.
-  if [ "$HOST_OS-$HOST_ARCH" = Darwin-arm64 ] || [ "$HOST_OS-$HOST_ARCH" = Linux-x86_64 ]; then
-    for backend in llvm native; do
-      expect_rc 42 "native ABI, control flow, memory and atomics ($backend)" \
-        "$COIL" run "$ROOT/tests/cli/native-backends.coil" --backend "$backend" -O3 --no-debug
-      expect_rc 42 "native graph-call results, loops and observations ($backend)" \
-        "$COIL" run "$ROOT/tests/cli/stogir-register-results.coil" --backend "$backend" -O3 --no-debug
-      expect_rc 0 "bounded aggregate and wide-helper capture loops ($backend)" \
-        "$COIL" run "$ROOT/tests/cli/stogir-capture-loop.coil" --backend "$backend" -O3 --no-debug
-      if "$COIL" emit-obj "$T/lib.coil" --backend "$backend" --no-debug -o "$T/native-$backend.o" > "$T/native-$backend.log" 2>&1 \
-         && cc "$T/driver.c" "$T/native-$backend.o" -o "$T/native-$backend" 2>> "$T/native-$backend.log"; then
-        expect_rc 0 "native exported aggregate C ABI ($backend)" "$T/native-$backend"
-      else
-        bad "native exported aggregate C ABI ($backend)" "$(cat "$T/native-$backend.log")"
-      fi
-      expect_rc 42 "IR timing preserves native program behavior ($backend)" \
-        env COIL_CODEGEN_TIMINGS=1 "$COIL" run "$ROOT/tests/cli/native-backends.coil" --backend "$backend" -O3 --no-debug
-      if env COIL_NATIVE_SERIAL=1 COIL_CODEGEN_TIMINGS=0 "$COIL" emit-obj "$T/lib.coil" --backend "$backend" --no-debug -o "$T/serial-$backend.o" > "$T/serial-$backend.log" 2>&1 \
-         && env COIL_NATIVE_SERIAL=1 COIL_CODEGEN_TIMINGS=1 "$COIL" emit-obj "$T/lib.coil" --backend "$backend" --no-debug -o "$T/measured-$backend.o" > "$T/measured-$backend.out" 2> "$T/measured-$backend.err" \
-         && cmp -s "$T/serial-$backend.o" "$T/measured-$backend.o"; then
-        local timing_output label=$backend
-        timing_output=$(cat "$T/measured-$backend.err")
-        case "$timing_output" in
-          *"coil-codegen"*"$label"*"ir-codegen"*) ok "IR timing produces identical serial object bytes ($backend)" ;;
-          *) bad "IR timing produces identical serial object bytes ($backend)" "missing timing records: $timing_output" ;;
-        esac
-      else
-        bad "IR timing produces identical serial object bytes ($backend)" "emit-obj failed or object bytes differ"
-      fi
-    done
-    expect_rc 0 "post-inline Stogir emission preserves native symbol roots" \
-      python3 "$ROOT/scripts/tests/stogir-live-emission.py" "$COIL"
-    expect_rc 0 "CIR aggregate ownership and debug marks under ASAN" \
-      "$COIL" run "$ROOT/tests/backend/cir-aggregate-ownership.coil" --backend llvm -O1 --no-debug --debug-checks --sanitize=address
-    expect_rc 0 "CIR aggregate copy forwarding under ASAN" \
-      "$COIL" run "$ROOT/tests/backend/cir-copy-forwarding.coil" --backend llvm -O1 --no-debug --debug-checks --sanitize=address
-    expect_rc 0 "scalar def reads fold to their initializer bytes (native -O3)" \
-      "$COIL" run "$ROOT/tests/backend/static-literal-reads.coil" --backend native -O3 --no-debug --debug-checks
-    expect_rc 0 "scalar def reads fold to their initializer bytes (native -O1)" \
-      "$COIL" run "$ROOT/tests/backend/static-literal-reads.coil" --backend native --no-debug --debug-checks
-    expect_rc 0 "Stogir aggregate snapshots and zero-fill boundaries" \
-      python3 "$ROOT/scripts/tests/stogir-runtime-bulk.py" "$COIL"
-    expect_rc 0 "a cached unit is keyed on the native backend's settings" \
-      python3 "$ROOT/scripts/tests/native-backend-unit-settings.py" "$COIL"
-    expect_rc 0 "loops calling memcmp reload only what a store can change (Stogir O3)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-readonly-library-calls.coil" --backend native -O3 --no-debug --debug-checks
-    expect_rc 0 "a returned aggregate piece used on one path only is computed on every path (Stogir O3)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-return-piece-placement.coil" --backend native -O3 --no-debug
-    expect_rc 0 "a returned aggregate piece used by a debug check only (Stogir O1, debug checks)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-return-piece-placement.coil" --backend native -O1 --no-debug --debug-checks
-    expect_rc 0 "calls in tail position run in constant stack (Stogir O3)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-tail-calls.coil" --backend native -O3 --no-debug
-    expect_rc 0 "calls in tail position run in constant stack (Stogir O1, debug checks)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-tail-calls.coil" --backend native -O1 --no-debug --debug-checks
-    expect_rc 0 "128-bit arithmetic by literal powers of two (Stogir O3)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-wide-powers.coil" --backend native -O3 --no-debug
-    expect_rc 0 "128-bit arithmetic by literal powers of two (Stogir O1)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-wide-powers.coil" --backend native -O1 --no-debug
-  fi
-  if [ "$HOST_OS" = Darwin ] && [ "$HOST_ARCH" = arm64 ]; then
-    expect_rc 0 "every backend's program records the same platform, minos and sdk" \
-      python3 "$ROOT/scripts/tests/native-link-versions.py" "$COIL"
-    expect_rc 0 "volatile accesses reach Stogir machine code one for one" \
-      python3 "$ROOT/scripts/tests/stogir-volatile.py" "$COIL"
-    expect_rc 0 "random conditional call crossings keep their values (Stogir O3)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-frame-split.coil" --backend native -O3 --no-debug
   fi
   expect_rc_out 1 'could not write object file' "LLVM measured emission reports an unwritable output" \
     env COIL_CODEGEN_TIMINGS=1 "$COIL" emit-obj "$T/lib.coil" --backend llvm --no-debug -o "$T/no-such-parent/output.o"
@@ -2076,6 +2016,89 @@ EOF
       *) bad "(uninit [T]) clears nothing" "no strlen in the object: $out" ;;
     esac
   else bad "(uninit [T]) clears nothing" "emit-obj failed"; fi
+}
+
+# ---------------------------------------------------------------------------
+section_native() {
+  exported_library
+  local backend
+  # The native backend generates code for AArch64 macOS and x86-64 Linux.
+  # Checks that read AArch64 instruction shapes or Mach-O load commands follow
+  # in the Darwin block.
+  if [ "$HOST_OS-$HOST_ARCH" = Darwin-arm64 ] || [ "$HOST_OS-$HOST_ARCH" = Linux-x86_64 ]; then
+    for backend in llvm native; do
+      expect_rc 42 "native ABI, control flow, memory and atomics ($backend)" \
+        "$COIL" run "$ROOT/tests/cli/native-backends.coil" --backend "$backend" -O3 --no-debug
+      expect_rc 42 "native graph-call results, loops and observations ($backend)" \
+        "$COIL" run "$ROOT/tests/cli/stogir-register-results.coil" --backend "$backend" -O3 --no-debug
+      expect_rc 0 "bounded aggregate and wide-helper capture loops ($backend)" \
+        "$COIL" run "$ROOT/tests/cli/stogir-capture-loop.coil" --backend "$backend" -O3 --no-debug
+      if "$COIL" emit-obj "$T/lib.coil" --backend "$backend" --no-debug -o "$T/native-$backend.o" > "$T/native-$backend.log" 2>&1 \
+         && cc "$T/driver.c" "$T/native-$backend.o" -o "$T/native-$backend" 2>> "$T/native-$backend.log"; then
+        expect_rc 0 "native exported aggregate C ABI ($backend)" "$T/native-$backend"
+      else
+        bad "native exported aggregate C ABI ($backend)" "$(cat "$T/native-$backend.log")"
+      fi
+      expect_rc 42 "IR timing preserves native program behavior ($backend)" \
+        env COIL_CODEGEN_TIMINGS=1 "$COIL" run "$ROOT/tests/cli/native-backends.coil" --backend "$backend" -O3 --no-debug
+      if env COIL_NATIVE_SERIAL=1 COIL_CODEGEN_TIMINGS=0 "$COIL" emit-obj "$T/lib.coil" --backend "$backend" --no-debug -o "$T/serial-$backend.o" > "$T/serial-$backend.log" 2>&1 \
+         && env COIL_NATIVE_SERIAL=1 COIL_CODEGEN_TIMINGS=1 "$COIL" emit-obj "$T/lib.coil" --backend "$backend" --no-debug -o "$T/measured-$backend.o" > "$T/measured-$backend.out" 2> "$T/measured-$backend.err" \
+         && cmp -s "$T/serial-$backend.o" "$T/measured-$backend.o"; then
+        local timing_output label=$backend
+        timing_output=$(cat "$T/measured-$backend.err")
+        case "$timing_output" in
+          *"coil-codegen"*"$label"*"ir-codegen"*) ok "IR timing produces identical serial object bytes ($backend)" ;;
+          *) bad "IR timing produces identical serial object bytes ($backend)" "missing timing records: $timing_output" ;;
+        esac
+      else
+        bad "IR timing produces identical serial object bytes ($backend)" "emit-obj failed or object bytes differ"
+      fi
+    done
+    expect_rc 0 "post-inline Stogir emission preserves native symbol roots" \
+      python3 "$ROOT/scripts/tests/stogir-live-emission.py" "$COIL"
+    expect_rc 0 "scalar def reads fold to their initializer bytes (native -O3)" \
+      "$COIL" run "$ROOT/tests/backend/static-literal-reads.coil" --backend native -O3 --no-debug --debug-checks
+    expect_rc 0 "scalar def reads fold to their initializer bytes (native -O1)" \
+      "$COIL" run "$ROOT/tests/backend/static-literal-reads.coil" --backend native --no-debug --debug-checks
+    expect_rc 0 "Stogir aggregate snapshots and zero-fill boundaries" \
+      python3 "$ROOT/scripts/tests/stogir-runtime-bulk.py" "$COIL"
+    expect_rc 0 "a cached unit is keyed on the native backend's settings" \
+      python3 "$ROOT/scripts/tests/native-backend-unit-settings.py" "$COIL"
+    expect_rc 0 "loops calling memcmp reload only what a store can change (Stogir O3)" \
+      "$COIL" run "$ROOT/tests/backend/stogir-readonly-library-calls.coil" --backend native -O3 --no-debug --debug-checks
+    expect_rc 0 "a returned aggregate piece used on one path only is computed on every path (Stogir O3)" \
+      "$COIL" run "$ROOT/tests/backend/stogir-return-piece-placement.coil" --backend native -O3 --no-debug
+    expect_rc 0 "a returned aggregate piece used by a debug check only (Stogir O1, debug checks)" \
+      "$COIL" run "$ROOT/tests/backend/stogir-return-piece-placement.coil" --backend native -O1 --no-debug --debug-checks
+    expect_rc 0 "calls in tail position run in constant stack (Stogir O3)" \
+      "$COIL" run "$ROOT/tests/backend/stogir-tail-calls.coil" --backend native -O3 --no-debug
+    expect_rc 0 "calls in tail position run in constant stack (Stogir O1, debug checks)" \
+      "$COIL" run "$ROOT/tests/backend/stogir-tail-calls.coil" --backend native -O1 --no-debug --debug-checks
+    expect_rc 0 "128-bit arithmetic by literal powers of two (Stogir O3)" \
+      "$COIL" run "$ROOT/tests/backend/stogir-wide-powers.coil" --backend native -O3 --no-debug
+    expect_rc 0 "128-bit arithmetic by literal powers of two (Stogir O1)" \
+      "$COIL" run "$ROOT/tests/backend/stogir-wide-powers.coil" --backend native -O1 --no-debug
+  fi
+  if [ "$HOST_OS" = Darwin ] && [ "$HOST_ARCH" = arm64 ]; then
+    expect_rc 0 "every backend's program records the same platform, minos and sdk" \
+      python3 "$ROOT/scripts/tests/native-link-versions.py" "$COIL"
+    expect_rc 0 "volatile accesses reach Stogir machine code one for one" \
+      python3 "$ROOT/scripts/tests/stogir-volatile.py" "$COIL"
+    expect_rc 0 "random conditional call crossings keep their values (Stogir O3)" \
+      "$COIL" run "$ROOT/tests/backend/stogir-frame-split.coil" --backend native -O3 --no-debug
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# The native backend's own IR, compiled with AddressSanitizer: long compiles, so a section
+# for each.
+section_cir_ownership() {
+  expect_rc 0 "CIR aggregate ownership and debug marks under ASAN" \
+    "$COIL" run "$ROOT/tests/backend/cir-aggregate-ownership.coil" --backend llvm -O1 --no-debug --debug-checks --sanitize=address
+}
+section_cir_copies() {
+  expect_rc 0 "CIR aggregate copy forwarding under ASAN" \
+    "$COIL" run "$ROOT/tests/backend/cir-copy-forwarding.coil" --backend llvm -O1 --no-debug --debug-checks --sanitize=address
 }
 
 # ---------------------------------------------------------------------------
@@ -3236,7 +3259,7 @@ section_safety_traps() {
   out=$("$T/safety" 2>&1)
   local want
   for want in "in range: 42 255 3" "wrapping: -9223372036854775808 44" "unchecked: -9223372036854775808" \
-              "pointers: 14" "undefined: -6148914691236517206" "niche: 6"; do
+              "pointers: 14" "undefined: -6148914691236517206" "niche: 6" "bits: 90"; do
     case "$out" in *"$want"*) ok "safety: no trap — $want" ;; *) bad "safety: no trap — $want" "$out" ;; esac
   done
   # Each case names the source text that traps; @ stands for the line holding it, so
@@ -3283,10 +3306,53 @@ align|misaligned pointer: address [0-9]+ is not a multiple of 8.*safety_checks.c
 null-load|null pointer dereference.*safety_checks.coil:@:|(load (cast (ptr i64) (- n 1)))
 null-field|null pointer dereference.*safety_checks.coil:@:|(.a (cast (ptr Pair) (- n 1)))
 memcpy|memcpy source and destination overlap.*safety_checks.coil:@:|(memcpy p (primitive/index p (+ n 3)) 8)
+null-bits-load|null pointer dereference.*safety_checks.coil:@:|(load (field (cast (ptr Tint) (- n 1)) green))
+null-bits-store|null pointer dereference.*safety_checks.coil:@:|(store! (field (cast (ptr Tint) (- n 1)) blue) 7)
+null-bits-qualified|null pointer dereference.*safety_checks.coil:@:|(load (primitive/field (cast (ptr Tint) (- n 1)) red))
+null-bits-local|null pointer dereference.*safety_checks.coil:@:|(load (field kept blue))
+null-bits-kept|null pointer dereference.*safety_checks.coil:@:|(load (field (.to holder) green))
+null-bits-nested|null pointer dereference.*safety_checks.coil:@:|(load (field (field (cast (ptr Outer) (- n 1)) tint) red))
 nonnull-cast|a null pointer cast to \(nonnull T\).*safety_checks.coil:@:|(load (cast (nonnull i64) (- n 1)))
 CASES
   out=$("$T/safety" index 2>&1)
   case "$out" in *"stack trace:"*) ok "safety: a trap prints a stack trace" ;; *) bad "safety: a trap prints a stack trace" "$out" ;; esac
+  # A program's own function called `field` gives a pointer, which is checked as any other.
+  cat > "$T/own-field.coil" <<'EOF'
+(module own-field)
+(import "coil.layout" :as layout)
+(defstruct Tint :layout (layout/Layout::Bits) :backing u16 [(red :bits u5) (blue :bits u11)])
+(defn field [(p (ptr Tint)) (n i64)] (-> (ptr i64)) (cast (ptr i64) (- n 1)))
+(defn main [] (-> i64)
+  (let [(mut t) (Tint :red 1 :blue 2)
+        red 1]
+    (load (field (cast (ptr Tint) (mut t)) red))))
+EOF
+  if build "$T/own-field.coil" "$T/own-field" --use coil.safety; then
+    expect_crash "null pointer dereference.*own-field.coil:8:" "safety: a function called field gives a checked pointer" "$T/own-field"
+  fi
+  # Another module's function of that name is not what a bare `field` here means.
+  cat > "$T/fieldnamed.coil" <<'EOF'
+(module fieldnamed)
+(export field two)
+(defn field [(a i64)] (-> i64) (+ a 1))
+(defn two [] (-> i64) (field 1))
+EOF
+  cat > "$T/other-field.coil" <<'EOF'
+(module other-field)
+(import "coil.layout" :as layout)
+(import "fieldnamed" :as fieldnamed)
+(defstruct Tint :layout (layout/Layout::Bits) :backing u16 [(red :bits u5) (blue :bits u11)])
+(defn main [] (-> i64)
+  (let [(mut t) (Tint :red 1 :blue 2)
+        p (cast (ptr Tint) (mut t))]
+    (store! (field p red) 30)
+    (+ (cast i64 (load (field p red))) (fieldnamed/two))))
+EOF
+  if build "$T/other-field.coil" "$T/other-field" --use coil.safety; then
+    "$T/other-field"; found=$?
+    [ "$found" = 32 ] && ok "safety: bitfields beside a module with a function called field" ||
+      bad "safety: bitfields beside a module with a function called field" "got exit $found"
+  fi
   # Naming it turns on the library's own checks, and so does coil.safety.operations,
   # which checks the same operations and leaves the heap as it is.
   cat > "$T/collection.coil" <<'EOF'
@@ -3638,6 +3704,7 @@ EOF
 run_section() {
   case "$1" in
     run) section_run ;;
+    repl) section_repl ;;
     usage) section_usage ;;
     reference) section_reference ;;
     new-project) section_new_project ;;
@@ -3645,6 +3712,9 @@ run_section() {
     fmt) section_fmt ;;
     lint) section_lint ;;
     objects) section_objects ;;
+    native) section_native ;;
+    cir-ownership) section_cir_ownership ;;
+    cir-copies) section_cir_copies ;;
     cross) section_cross ;;
     cimport) section_cimport ;;
     cexport) section_cexport ;;

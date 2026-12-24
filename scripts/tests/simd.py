@@ -2,7 +2,7 @@
 """coil.simd: semantics, a scalar-oracle differential, codegen, and diagnostics.
 
     simd.py fast    one differential program (a few lane types and widths) on the
-                    native backend and LLVM, and the vectorized-codegen check
+                    native backend, plain and optimized, and LLVM, and the vectorized-codegen check
     simd.py full    every lane type and width; tests/simd/semantics.coil (every
                     operation, one module per area) on LLVM at -O0 and -O3 and on
                     the native backend; the codegen check; tests/simd/diagnostics.coil
@@ -113,6 +113,10 @@ def differential_check(lane: str, width: int) -> str:
         (assert-eq (v/mask->bits (v/v< a b)) (load expected-mask))
         (let [selected (v/vselect (v/v< a b) a b)]
           (assert (v/mask-all? (v/v= selected (v/vmin a b)))))
+        ; Answers of several comparisons put together: a wherever they differ, and there it is b too.
+        (let [differ (v/vor (v/v< a b) (v/v> a b)) most (v/vselect (v/vand differ (v/vnot (v/v= a b))) a b)]
+          (assert (v/mask-all? (v/v= most a)))
+          (assert-eq (v/mask-any? differ) (!= (v/mask->bits (v/v!= a b)) 0)))
         (assert (v/mask-all? (v/v= a (v/vreverse (v/vreverse a)))))
         (assert (v/mask-all? (v/v= a (v/vrotate-right (v/vrotate-left a b) b))))))
     0))
@@ -154,13 +158,15 @@ def differential(coil: str, shapes: list[tuple[str, int]], backends: list[list[s
         build_and_run(coil, source, flags, work, f"differential {len(shapes)} shapes {' '.join(flags)}")
 
 
-def codegen(coil: str, work: Path) -> None:
+def codegen(coil: str, work: Path, native: bool = False) -> None:
     """Exported kernels keep their vector instructions: table lookups, a movemask
-    or horizontal add, and a fixed-width scan with no loop or call."""
+    or horizontal add, and a fixed-width scan with no loop or call. NATIVE: by the
+    machine's own backend rather than LLVM."""
     config = os.environ.get("LLVM_CONFIG", "llvm-config")
     bindir = Path(run([config, "--bindir"], "llvm-config --bindir").stdout.strip())
     library = work / ("probe.dylib" if platform.system() == "Darwin" else "probe.so")
-    run([coil, "build", SIMD / "codegen.coil", "--shared", "--release", "-o", library, "--quiet"], "build codegen.coil")
+    run([coil, "build", SIMD / "codegen.coil", "--shared", "--release", *(["--backend", "native"] if native else []),
+         "-o", library, "--quiet"], "build codegen.coil")
     # By the exported names: an export is its function under a second name, and
     # a listing of the whole library labels each address with only one of them.
     names = ("simd_lookup16", "simd_lookup32", "simd_lookup64", "simd_classify16", "simd_scan16")
@@ -177,17 +183,21 @@ def codegen(coil: str, work: Path) -> None:
         for width in (16, 32, 64):
             body = functions[f"simd_lookup{width}"]
             tables = re.findall(r"\btbl(?:\.\w+)?\s+[^\n{]+\{([^}]+)\}", body)
-            if not any(len(re.findall(r"\bv\d+", registers)) == width // 16 for registers in tables):
+            # The native backend looks up each sixteen bytes of a table by itself.
+            found = len(tables) == width // 16 if native else any(
+                len(re.findall(r"\bv\d+", registers)) == width // 16 for registers in tables)
+            if not found:
                 raise Failed(f"codegen: expected a NEON {width}-byte table lookup\n{body}")
         # mask->bits sums the weighted lanes: one addv, or (LLVM 23) a chain of addp.
-        expected = [("simd_classify16", r"\b(?:addv(?:\.|\s)|addp(?:\.16b|\s+v\d+\.16b))"),
+        # The native backend gathers them by shifts.
+        expected = [("simd_classify16", r"\b(?:addv(?:\.|\s)|addp(?:\.16b|\s+v\d+\.16b)" + (r"|usra(?:\.|\s))" if native else ")")),
                     ("simd_scan16", r"\badd(?:\.16b|\s+v\d+\.16b)")]
     else:
         expected = [("simd_classify16", r"\bpmovmskb\b"), ("simd_scan16", r"\bpaddb\b")]
     for name, pattern in expected:
         if not re.search(pattern, functions[name]):
             raise Failed(f"codegen: no vector operation in {name}\n{functions[name]}")
-    print("ok   codegen: exported kernels keep their vector instructions", flush=True)
+    print(f"ok   codegen{', native' if native else ''}: exported kernels keep their vector instructions", flush=True)
 
 
 def diagnostics(coil: str, work: Path) -> None:
@@ -220,18 +230,21 @@ def main() -> int:
     args = parser.parse_args()
     coil = args.compiler
     native = native_backend()
-    # LLVM, named (a build that names no profile is a debug build), and native.
-    backends = [["--release"]] + ([["--backend", native]] if native else [])
+    # LLVM, named (a build that names no profile is a debug build), and native: straight from
+    # CIR and optimized, where masks and vectors stay in registers from one operation to the next.
+    natives = [["--backend", native], ["--release", "--backend", native]] if native else []
+    backends = [["--release"], *natives]
+    own_code = [lambda work: codegen(coil, work, native=True)] if native else []
     if args.mode == "fast":
         steps = [lambda work: differential(coil, FAST_SHAPES, backends, work),
-                 lambda work: codegen(coil, work)]
+                 lambda work: codegen(coil, work), *own_code]
     else:
-        semantic_builds = [["--backend", "llvm", "-O0"], ["--release"]] + ([["--backend", native]] if native else [])
+        semantic_builds = [["--backend", "llvm", "-O0"], ["--release"], *natives]
         steps = [lambda work: differential(coil, ALL_SHAPES, backends, work),
                  *[(lambda work, flags=flags: build_and_run(coil, SIMD / "semantics.coil", flags, work,
                                                             f"semantics {' '.join(flags)}"))
                    for flags in semantic_builds],
-                 lambda work: codegen(coil, work),
+                 lambda work: codegen(coil, work), *own_code,
                  lambda work: diagnostics(coil, work)]
     failures = 0
     with tempfile.TemporaryDirectory(prefix="coil-simd-", dir=os.environ.get("COIL_TEST_SCRATCH")) as raw:

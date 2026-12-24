@@ -212,6 +212,33 @@ at each call, and is in the same place in every call that shows it; one that onl
 calls in cold blocks show is stored there instead. Below `-O2` such a call is an
 error.
 
+## Vectors
+
+A vector operation (`coil.simd`) is lowered sixteen bytes at a time into
+CIR's operations on whole vectors and, where CIR has none, the machine's
+own instructions. `src/compiler/src/vector-parts.logic` says which, for
+AArch64 and for x86-64 with SSE2; `vector-parts.loom` reads, combines and
+writes the parts. An operation without a rule there, and a vector that is
+neither 8 bytes nor a multiple of 16, goes lane by lane by its meaning in
+`vectors.lanes`. On x86-64 that includes shuffles, table lookups and
+ordering 64-bit integers; on both, gathers, scatters, compression and
+ordered float sums.
+
+A mask is a word with a bit for each lane in memory. A comparison's bits
+(`VSIGNS8`) that become lanes again (`VLANES8`) are the comparison's own
+lanes: the backend's `masks.pass` cancels the two, also where masks were
+combined between them.
+
+A vector of 16 bytes, and a mask of up to 64 lanes, that an `if`, `match`,
+`block` or `loop` gives is carried to where the paths meet as a value
+(`brought_type` in `lower.loom`), so `masks.pass` sees through the choice
+too; any other vector is carried by its address. A shuffle by indexes
+written in the program is a table lookup in CIR, which the backend's
+`picked.pass` makes one instruction where the machine has it.
+
+The direct WebAssembly backend carries every vector operation out lane by
+lane.
+
 ## The `llvm-ir` escape hatch
 
 The checker parses `primitive/llvm-ir` with `llvmir.syntax` and
@@ -219,7 +246,7 @@ The checker parses `primitive/llvm-ir` with `llvmir.syntax` and
 `inline-ir.loom` translates the body into CIR once for every backend.
 A branch becomes a CIR edge. Predecessors supply phi values on the way
 out. Each return supplies a value to the join after the expression.
-Aggregates and vectors live in memory, with vector operations lowered
+Aggregates and vectors live in memory, with vector intrinsics lowered
 lane by lane. The translation also handles integer extensions, atomics
 and math intrinsics.
 
