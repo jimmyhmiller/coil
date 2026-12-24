@@ -1204,9 +1204,24 @@ section_lint() {
 (defn borrowed [(p (ref Pair))] (-> i64) (.a p))
 (defn scalar [(p i64)] (-> i64) p)
 (defn own [(p (ptr i8))] (-> i64) (if (= p (cast (ptr i8) 0)) 0 1))
+(defstruct Ops [(run (ptr i8)) (kept (ptr i8))])
+(defn result [] (-> (ptr i8)) (cast (ptr i8) (fnptr-of first-of))) ; warned
+(defn kept-result [] (-> (ptr i8)) (cast (ptr i8) (fnptr-of first-of)))
 (defn main [] (-> i64)
-  (given (cast (ptr i8) (fnptr-of first-of)))
-  (given (cast (ptr i8) (cast i64 (cast (ptr i8) (fnptr-of first-of)))))
+  (given (cast (ptr i8) (fnptr-of first-of))) ; warned
+  (given (cast (ptr i8) (cast i64 (cast (ptr i8) (fnptr-of first-of))))) ; warned
+  (let [f (fnptr-of first-of) g f] (given (cast (ptr i8) g))) ; warned
+  (let [(mut f) (cast (ptr i8) 0)]
+    (set! f (cast (ptr i8) (fnptr-of first-of))) ; warned
+    (given f))
+  (let [f (cast (ptr i8) (fnptr-of first-of))] (own f))
+  (let [f (fnptr-of first-of)] (given (cast (ptr i8) (cast (fnptr (cc/NativeCc::C) [Pair] i64) f))))
+  (let [(mut ops) (Ops :run (cast (ptr i8) (fnptr-of first-of)) ; warned
+                       :kept (cast (ptr i8) (fnptr-of first-of)))]
+    (set! (.run ops) (cast (ptr i8) (fnptr-of first-of))) ; warned
+    (own (.kept ops))
+    (given (.run ops)))
+  (given (if (= (own (kept-result)) 1) (result) (cast (ptr i8) (fnptr-of first-of)))) ; warned
   (given (cast (ptr i8) (cast (fnptr (cc/NativeCc::C) [Pair] i64) (fnptr-of first-of))))
   (given (cast (ptr i8) (fnptr-of exported)))
   (given (cast (ptr i8) (fnptr-of borrowed)))
@@ -1214,7 +1229,7 @@ section_lint() {
   (own (cast (ptr i8) (fnptr-of first-of))))
 EOF
   out=$("$COIL" lint "$T/callback-address.coil" 2>&1)
-  if [ "$(grep -c "takes its struct by reference" <<<"$out")" = 2 ] && [[ "$out" == *callback-address.coil:12:* && "$out" == *callback-address.coil:13:* ]]; then
+  if [ "$(grep -o "callback-address.coil:[0-9]*" <<<"$out" | cut -d: -f2 | sort -n)" = "$(grep -n "; warned" "$T/callback-address.coil" | cut -d: -f1)" ]; then
     ok "lint warns of a plain address given to C of a function that takes a struct, and of no other"
   else
     bad "lint warns of a plain address given to C of a function that takes a struct, and of no other" "$out"
