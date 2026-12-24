@@ -3236,7 +3236,7 @@ section_safety_traps() {
   out=$("$T/safety" 2>&1)
   local want
   for want in "in range: 42 255 3" "wrapping: -9223372036854775808 44" "unchecked: -9223372036854775808" \
-              "pointers: 14" "undefined: -6148914691236517206" "niche: 6"; do
+              "pointers: 14" "undefined: -6148914691236517206" "niche: 6" "bits: 90"; do
     case "$out" in *"$want"*) ok "safety: no trap — $want" ;; *) bad "safety: no trap — $want" "$out" ;; esac
   done
   # Each case names the source text that traps; @ stands for the line holding it, so
@@ -3283,10 +3283,53 @@ align|misaligned pointer: address [0-9]+ is not a multiple of 8.*safety_checks.c
 null-load|null pointer dereference.*safety_checks.coil:@:|(load (cast (ptr i64) (- n 1)))
 null-field|null pointer dereference.*safety_checks.coil:@:|(.a (cast (ptr Pair) (- n 1)))
 memcpy|memcpy source and destination overlap.*safety_checks.coil:@:|(memcpy p (primitive/index p (+ n 3)) 8)
+null-bits-load|null pointer dereference.*safety_checks.coil:@:|(load (field (cast (ptr Tint) (- n 1)) green))
+null-bits-store|null pointer dereference.*safety_checks.coil:@:|(store! (field (cast (ptr Tint) (- n 1)) blue) 7)
+null-bits-qualified|null pointer dereference.*safety_checks.coil:@:|(load (primitive/field (cast (ptr Tint) (- n 1)) red))
+null-bits-local|null pointer dereference.*safety_checks.coil:@:|(load (field kept blue))
+null-bits-kept|null pointer dereference.*safety_checks.coil:@:|(load (field (.to holder) green))
+null-bits-nested|null pointer dereference.*safety_checks.coil:@:|(load (field (field (cast (ptr Outer) (- n 1)) tint) red))
 nonnull-cast|a null pointer cast to \(nonnull T\).*safety_checks.coil:@:|(load (cast (nonnull i64) (- n 1)))
 CASES
   out=$("$T/safety" index 2>&1)
   case "$out" in *"stack trace:"*) ok "safety: a trap prints a stack trace" ;; *) bad "safety: a trap prints a stack trace" "$out" ;; esac
+  # A program's own function called `field` gives a pointer, which is checked as any other.
+  cat > "$T/own-field.coil" <<'EOF'
+(module own-field)
+(import "coil.layout" :as layout)
+(defstruct Tint :layout (layout/Layout::Bits) :backing u16 [(red :bits u5) (blue :bits u11)])
+(defn field [(p (ptr Tint)) (n i64)] (-> (ptr i64)) (cast (ptr i64) (- n 1)))
+(defn main [] (-> i64)
+  (let [(mut t) (Tint :red 1 :blue 2)
+        red 1]
+    (load (field (cast (ptr Tint) (mut t)) red))))
+EOF
+  if build "$T/own-field.coil" "$T/own-field" --use coil.safety; then
+    expect_crash "null pointer dereference.*own-field.coil:8:" "safety: a function called field gives a checked pointer" "$T/own-field"
+  fi
+  # Another module's function of that name is not what a bare `field` here means.
+  cat > "$T/fieldnamed.coil" <<'EOF'
+(module fieldnamed)
+(export field two)
+(defn field [(a i64)] (-> i64) (+ a 1))
+(defn two [] (-> i64) (field 1))
+EOF
+  cat > "$T/other-field.coil" <<'EOF'
+(module other-field)
+(import "coil.layout" :as layout)
+(import "fieldnamed" :as fieldnamed)
+(defstruct Tint :layout (layout/Layout::Bits) :backing u16 [(red :bits u5) (blue :bits u11)])
+(defn main [] (-> i64)
+  (let [(mut t) (Tint :red 1 :blue 2)
+        p (cast (ptr Tint) (mut t))]
+    (store! (field p red) 30)
+    (+ (cast i64 (load (field p red))) (fieldnamed/two))))
+EOF
+  if build "$T/other-field.coil" "$T/other-field" --use coil.safety; then
+    "$T/other-field"; found=$?
+    [ "$found" = 32 ] && ok "safety: bitfields beside a module with a function called field" ||
+      bad "safety: bitfields beside a module with a function called field" "got exit $found"
+  fi
   # Naming it turns on the library's own checks, and so does coil.safety.operations,
   # which checks the same operations and leaves the heap as it is.
   cat > "$T/collection.coil" <<'EOF'
