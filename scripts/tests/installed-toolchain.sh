@@ -151,6 +151,13 @@ EOF
   printf '(module lint-native-jit)\n(import "coil.jit" :as jit)\n(defn main [] (-> i64) 0)\n' > "$T/lint-native-jit/src/main.coil"
   expect_rc 0 "lint reads the SDK backend sources a native-JIT package reaches" \
     bash -c 'cd "$1" && "$2" lint' _ "$T/lint-native-jit" "$COIL"
+  # The compiler's own package, checked by a coil installed elsewhere, is itself the SDK
+  # that coil.jit is.
+  mkdir -p "$T/own-sdk"
+  cp -R "$PREFIX/lib/coil/compiler" "$PREFIX/lib/coil/native-backend" "$T/own-sdk/"
+  printf '(module rewrite.probe)\n(import "coil.jit" :as jit)\n(defn main [] (-> i64) (jit/jit-backend) 0)\n' > "$T/own-sdk/compiler/src/probe.coil"
+  expect_rc 0 "an installed coil checks another copy of the compiler's package" \
+    bash -c 'cd "$1" && "$2" check src/probe.coil' _ "$T/own-sdk/compiler" "$COIL"
   # The in-process JIT never shells out to a C compiler.
   printf '#!/bin/sh\necho "FAIL: an in-process JIT session invoked cc: $*" >&2\nexit 97\n' > "$T/no-cc/cc"
   chmod +x "$T/no-cc/cc"
