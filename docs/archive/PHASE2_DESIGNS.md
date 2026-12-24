@@ -9,6 +9,13 @@ design, the alternatives, and the decisions that need a ruling.
 
 ## #4 — Aggregate reference model
 
+> **CHANGED 2026-12-24, by Jimmy:** "If we are saying value do what c, c++ etc do".
+> A by-value aggregate parameter is a value, not a reference to the caller's place:
+> under the model below, a function that wrote where its argument came from saw its own
+> parameter change, and a program lost the contents of a list that way without a
+> warning. [BY_VALUE.md](../design/BY_VALUE.md) is the design that replaced it; `(ref T)`
+> is the reference, for who wants one. What follows is as it was decided before.
+>
 > **SHIPPED (conservative model, Jimmy's ruling).** Implemented in five commits:
 > #4a rvalue-auto-spill at by-immutable-ref args (`Expr::SpillRef`, reusing the
 > match-scrutinee spill); #4b uniform pass-by-reference for structs == sums ==

@@ -91,6 +91,9 @@ into a normal call of `impls[(Tr, C)].m`. The impl functions are already ordinar
 
 ## Aggregate `Self` by value: codegen ABI reconciliation
 
+(Since 2026-12-24 a parameter given by value is a value everywhere, in a method as in any
+function: [BY_VALUE.md](BY_VALUE.md). What follows is how the first compiler did it.)
+
 `Self` is passed **by value** — `(eq [(a Self) (b Self)] …)`. The subtlety: a
 monomorphized generic holds an aggregate type-arg *by value* (the type param was
 unconstrained at the generic's definition, so the reference model didn't ref it),

@@ -345,7 +345,7 @@ def wide_casts(coil: str, work: Path) -> None:
 def programs(coil: str, work: Path, extended: bool = False, levels=(2,), widths=(32, 64),
              backends=("wasm", "llvm")) -> None:
     """Exercise both CLI commands. Each stdlib file spawns actual test workers."""
-    sources = ["corpus/memory", "corpus/numerics", "corpus/ffi_abi",
+    sources = ["corpus/memory", "corpus/by_value", "corpus/numerics", "corpus/ffi_abi",
                "stdlib/serde_test", "stdlib/traits_test"]
     if extended:
         # The remaining corpus entry embeds native machine instructions.
