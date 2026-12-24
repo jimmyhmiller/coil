@@ -10,9 +10,11 @@ optimized build, and `-g0` (or `--no-debug`) turns it off.
 | native (`--backend native`, a debug build's default) | parameters and mutable variables: a shadow slot, or at `-O0` the register the backend keeps one in; immutable `let`s: location lists. From `-O1`, all of them location lists |
 | LLVM (`--backend llvm`) | `llvm.dbg.declare` on its storage |
 
-At `-O0` a debug build keeps every function's debug frame, so a parameter stays
-visible after its last use. From `-O1` the native backend's code is the same with and
-without debugging information, so a variable is there while the code still has it
+To see every variable everywhere, build with `-O0 -g`: at `-O0` a debug build keeps
+every function's debug frame, so a parameter stays visible after its last use. From
+`-O1` the native backend's code is the same with and without debugging information, so
+a variable is there while the code still has it, or has what it was worked out from;
+otherwise the debugger says that it was optimized out, and never shows a wrong value
 ([Optimized code](#the-native-backend-optimized-code)).
 
     coil build src/examples/fib.coil -o /tmp/fib
