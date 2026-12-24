@@ -68,6 +68,8 @@ GROUPS: dict[str, list[str]] = {
                     "cimport_header_change"],
     # Run with the project below as the working directory.
     "project": ["repl_import_var", "project_context", "project_free", "defalias_imports"],
+    # Run in a project with a prebuilt dependency.
+    "prebuilt-project": ["project_prebuilt"],
     # Run in a project whose reader shares statics with the program.
     "reader-project": ["reader_statics", "session_outlived", "session_released"],
     # Run in a directory whose Coil.toml has an unknown key.
@@ -78,7 +80,7 @@ GROUPS: dict[str, list[str]] = {
     "meta-main": ["meta_main"],
 }
 # Fixtures whose main takes (argc argv): the host passes its own through.
-TAKES_ARGV = {"static_no_replay"}
+TAKES_ARGV = {"static_no_replay", "project_prebuilt"}
 # The import a session in this fixture submits resolves through tests/jit.
 SESSION_ROOTS = {"sessions": str(FIXTURES)}
 
@@ -155,6 +157,19 @@ def make_project(work: Path) -> Path:
     (project / "src/user.coil").write_text(
         '(module project-host.user)\n(import "project-dependency.shapes" :as shapes)\n'
         '(import "project-dependency.shapes" :use [P])\n(defn old [] (-> i64) (shapes/get (P :x 41)))\n')
+    return project
+
+
+def make_prebuilt_project(work: Path) -> Path:
+    project = work / "prebuilt-project"
+    ready = work / "ready"
+    project.mkdir()
+    (ready / "src").mkdir(parents=True)
+    (project / "Coil.toml").write_text(
+        '[package]\nname = "prebuilt-host"\n[dependencies]\nready = { path = "../ready", prebuilt = true }\n')
+    (ready / "Coil.toml").write_text('[package]\nname = "ready"\nentry = "src/values.coil"\n')
+    (ready / "src/values.coil").write_text(
+        '(module ready.values)\n(export answer)\n(defn answer [] (-> i64) 42)\n')
     return project
 
 
@@ -411,6 +426,7 @@ def main() -> None:
         project = make_project(work)
         reader_project = make_reader_project(work)
         broken = make_broken_project(work)
+        prebuilt = make_prebuilt_project(work)
         providers = make_providers(work)
         terminal_repl_checks(project)
         broken_manifest_checks(broken)
@@ -439,6 +455,8 @@ def main() -> None:
                 cwd = project
             if group == "reader-project":
                 cwd = reader_project
+            if group == "prebuilt-project":
+                cwd = prebuilt
             if group == "broken-project":
                 cwd = broken
             if group == "providers":
