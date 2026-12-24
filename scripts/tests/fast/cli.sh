@@ -3179,7 +3179,9 @@ section_debuginfo() {
     '        twice (* sum 2)]' \
     '    (+ sum twice)))' \
     '(defn main [] (-> i64) (checkpoint 41))' > "$T/dbgl.coil"
-  "$COIL" build "$T/dbgl.coil" -g -o "$T/dbgl" >/dev/null 2>&1
+  # Another dsymutil on PATH, such as Homebrew LLVM's, is not the one it runs.
+  mkdir -p "$T/other-dsymutil"; printf '#!/bin/sh\nexit 1\n' > "$T/other-dsymutil/dsymutil"; chmod +x "$T/other-dsymutil/dsymutil"
+  PATH="$T/other-dsymutil:$PATH" "$COIL" build "$T/dbgl.coil" -g -o "$T/dbgl" >/dev/null 2>&1
   [ -d "$T/dbgl.dSYM" ] && ok "build -g gathers a .dSYM" || bad "build -g gathers a .dSYM" "no $T/dbgl.dSYM"
   [ ! -e "$T/dbgl.o" ] && ok "build -g leaves no object beside the executable" \
                         || bad "build -g leaves no object beside the executable" "$T/dbgl.o exists"
@@ -3491,7 +3493,7 @@ memcpy|memcpy source and destination overlap.*safety_checks.coil:@:|(memcpy p (p
 null-mut|null pointer dereference.*safety_checks.coil:@:|(.b p)
 null-in-field|null pointer dereference.*safety_checks.coil:@:|(.b (.to k))
 null-set|null pointer dereference.*safety_checks.coil:@:|(set! (.b q) 5)
-null-second|null pointer dereference.*safety_checks.coil:@:|(load (field r b))
+null-second|null pointer dereference.*safety_checks.coil:@:|b (field r b)
 null-nested|null pointer dereference.*safety_checks.coil:@:|(store! (field (field k pair) b) 3)
 null-behind|null pointer dereference.*safety_checks.coil:@:|(.b to-p)
 null-mut-field|null pointer dereference.*safety_checks.coil:@:|(load (field p b))
