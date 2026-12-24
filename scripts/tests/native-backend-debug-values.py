@@ -190,6 +190,12 @@ def compare(compiler, debugger, directory, source):
         if len(found['stops']) != len(true['stops']):
             wrong.append(f"{len(found['stops'])} stops, not {len(true['stops'])}")
         for k, (ours, theirs) in enumerate(zip(found['stops'], true['stops'])):
+            # gdb stops for a function at its first byte, on the line it is defined at, when what
+            # its prologue is followed by is another file's, put in place there. It has been given
+            # what it is given all the same.
+            if own and ours and ours[0][0] == f'{MODULE}.stop' and ours[0][1] == ours[0][2]['v'][0]:
+                assert ours[0][2]['v'][1] is not None, f'stop {k}: what stop is given is nowhere'
+                ours[0][1] = theirs[0][1]
             if [f[:2] for f in ours] != [f[:2] for f in theirs]:
                 wrong.append(f'stop {k}: in {[f[:2] for f in ours]}, not {[f[:2] for f in theirs]}')
                 continue
