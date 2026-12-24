@@ -942,6 +942,57 @@ for backend in native llvm; do
     done
   done
 done
+# Unless their package says that a unit keeps its own.
+sed 's/^entry/own-statics = true\nentry/' "$P/shared/Coil.toml" > "$W/own.toml"
+cp "$P/shared/Coil.toml" "$W/one.toml"
+cp "$W/own.toml" "$P/shared/Coil.toml"
+printf '[package]\nname = "both"\nentry = "src/main.coil"\n\n[dependencies]\nuses = { path = "../uses", prebuilt = true }\nshared = { path = "../shared" }\n' > "$P/both/Coil.toml"
+for backend in native llvm; do
+  [ "$backend" = native ] && [ "$UNIT_BACKEND" != native ] && continue
+  for level in 0 2; do
+    run "$P/both" "$COIL" run --backend "$backend" "-O$level"
+    expect 0 "shared 2 1 1 1" "a unit has variables of its own where their package says so ($backend, -O$level)"
+  done
+done
+# Wherever that package has its modules; and what it depends on says so for itself, also
+# from inside its directory.
+mkdir -p "$P/outside"
+mv "$P/shared/src/shared.coil" "$P/outside/shared.coil"
+for where in 's|"src"|"../outside"|' 's|$|\n\n[modules]\n"shared" = "../outside/shared.coil"|'; do
+  sed -e 's|src/shared|../outside/shared|' -e "$([ "$where" = 's|"src"|"../outside"|' ] && echo "$where" || echo "\$ $where")" "$W/own.toml" > "$P/shared/Coil.toml"
+  run "$P/both" "$COIL" run
+  expect 0 "shared 2 1 1 1" "a unit has variables of its own of a module outside its package's directory"
+done
+mv "$P/outside/shared.coil" "$P/shared/src/shared.coil"
+cp "$W/one.toml" "$P/shared/Coil.toml"
+mv "$P/shared" "$P/uses/shared"
+sed -e 's/^entry/own-statics = true\nentry/' -e 's|\.\./shared|shared|' "$P/uses/Coil.toml" > "$W/uses.toml"
+cp "$P/uses/Coil.toml" "$W/uses-one.toml"
+cp "$W/uses.toml" "$P/uses/Coil.toml"
+sed -i.bak 's|\.\./shared|../uses/shared|' "$P/both/Coil.toml"
+run "$P/both" "$COIL" run
+expect 0 "shared 2 3 3 3" "a package inside the directory of one whose units keep their variables shares its own"
+mv "$P/both/Coil.toml.bak" "$P/both/Coil.toml"
+cp "$W/uses-one.toml" "$P/uses/Coil.toml"
+mv "$P/uses/shared" "$P/shared"
+sed 's/= true/= yes/' "$W/own.toml" > "$P/shared/Coil.toml"
+run "$P/both" "$COIL" check
+expect 1 "[package] own-statics must be true or false" "own-statics is a truth"
+cp "$W/one.toml" "$P/shared/Coil.toml"
+# And a member of a workspace says so for itself, to the units made before it did too.
+mkdir -p "$P/ws/cells/src" "$P/ws-uses/src" "$P/ws-both/src"
+printf '[workspace]\nname = "ws"\nmembers = ["cells"]\n' > "$P/ws/Coil.toml"
+printf '[package]\nname = "cells"\n' > "$P/ws/cells/Coil.toml"
+sed 's/^(module shared)/(module ws.cells.shared)/' "$P/shared/src/shared.coil" > "$P/ws/cells/src/shared.coil"
+printf '[package]\nname = "uses"\nentry = "src/uses.coil"\nsource-roots = ["src"]\n\n[dependencies]\nws = { path = "../ws" }\n' > "$P/ws-uses/Coil.toml"
+sed 's/"shared"/"ws.cells.shared"/' "$P/uses/src/uses.coil" > "$P/ws-uses/src/uses.coil"
+printf '[package]\nname = "both"\nentry = "src/main.coil"\n\n[dependencies]\nuses = { path = "../ws-uses", prebuilt = true }\nws = { path = "../ws" }\n' > "$P/ws-both/Coil.toml"
+sed 's/"shared" :as/"ws.cells.shared" :as/' "$P/both/src/main.coil" > "$P/ws-both/src/main.coil"
+run "$P/ws-both" "$COIL" run
+expect 0 "shared 2 3 3 3" "a variable of a workspace's member is shared"
+printf 'own-statics = true\n' >> "$P/ws/cells/Coil.toml"
+run "$P/ws-both" "$COIL" run
+expect 0 "shared 2 1 1 1" "until the member says that a unit keeps its own"
 # So it is three deep, and for two units that share a third the program does not name.
 mkdir -p "$P/above/src" "$P/beside/src" "$P/deep/src"
 printf '[package]\nname = "above"\nentry = "src/above.coil"\nsource-roots = ["src"]\n\n[dependencies]\nuses = { path = "../uses", prebuilt = true }\n' > "$P/above/Coil.toml"
@@ -1113,6 +1164,55 @@ printf 'width=12\n' > "$PR/app/src/settings.kv"
 printf '(module app)\n(import "lib.settings" :as theirs)\n(import "app.settings" :as ours)\n(defn main [] (-> i64) (println "{} {}" theirs/width ours/width) 0)\n' > "$PR/app/src/main.coil"
 run "$PR/app" "$COIL" run
 expect 0 "12 102" "a dependency's files are read with its own reader of their suffix, the program's with the program's"
+
+# Reading a file loads the module it is: the reader's own functions are checked
+# first, and with them the impls there are, one of which names that module. Only a
+# build for another system loads it so late, and one of these two is that.
+echo "== readers: a module its own reading brings in"
+RT="$W/read-once"
+mkdir -p "$RT/src"
+printf '[package]\nname = "once"\nentry = "src/main.coil"\n[readers]\n".rec" = "once.rec/reader"\n[modules]\n"once.thing" = "src/thing.rec"\n' > "$RT/Coil.toml"
+printf 'Thing\n' > "$RT/src/thing.rec"
+cat > "$RT/src/rec.coil" <<'EOF'
+(module once.rec)
+(import "coil.readers" :as readers :use [Input Read])
+(import "coil.primitive" :as primitive)
+(defstruct Rec [])
+(defn named [(t String)] (-> String) (let [name (trim t)] (if (= (len name) 0) "Nameless" name)))
+(impl readers/Reader Rec
+  (read [(self Rec) (input Input)] (-> Read)
+    (let [name (primitive/datum->syntax (.context input) (named (.text input)))]
+      (readers/read-all input `(do (defstruct ~name [(x i64)]) (impl ~name (new [] (-> ~name) (~name :x 7))))))))
+(const reader (Rec))
+EOF
+cat > "$RT/src/user.coil" <<'EOF'
+(module once.user)
+(import "once.thing" :as t)
+(deftrait Weigh [Self] (weigh [(self (ref Self))] (-> i64)))
+(impl Weigh t/Thing (weigh [(self (ref t/Thing))] (-> i64) (+ 7 (.x (load self)))))
+(defn seven [] (-> i64) (let [thing (zeroed t/Thing)] (weigh thing)))
+EOF
+printf '(module once.main)\n(import "once.user" :as user)\n(import "once.thing" :as thing)\n(defn main [] (-> i64) (user/seven))\n' > "$RT/src/main.coil"
+for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+  run "$RT" "$COIL" build --backend native --emit obj --target "$target" -o once.o
+  expect 0 "" "a module its own reading brings in is read once, for $target"
+done
+
+# Files a tool is run on are roots of one program, whichever is named first.
+echo "== a tool run on files that import each other"
+printf '(module tool)\n(defn main [(program Code)] (-> Code) program)\n' > "$RT/tool.coil"
+printf '(module once.low)\n(defstruct Low [(x i64)])\n(impl Low (new [] (-> Low) (Low :x 7)))\n' > "$RT/src/low.coil"
+printf '(module once.high)\n(import "once.low" :as low)\n(defn seven [] (-> i64) (.x (low/Low::new)))\n' > "$RT/src/high.coil"
+for files in "high low" "low high"; do
+  set -- $files
+  run "$RT" "$COIL" run tool.coil "src/$1.coil" "src/$2.coil"
+  expect 0 "once.high" "a tool is given the program of $1.coil, then $2.coil"
+done
+mkdir -p "$RT/other"
+printf '(defn one [] (-> i64) 1)\n' > "$RT/src/same.coil"
+printf '(defn two [] (-> i64) 2)\n' > "$RT/other/same.coil"
+run "$RT" "$COIL" run tool.coil src/same.coil other/same.coil
+expect 1 "are both the module 'same'" "two files of one name, which name no module, are refused"
 
 # A module of the program's that the toolchain's own packages have one of too, met
 # after an import of theirs loaded them.
