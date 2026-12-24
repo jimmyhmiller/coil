@@ -17,9 +17,11 @@ for every commit on its main, so Coil's runs what can go wrong here alone:
            which its CI has run or will.
 """
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -51,18 +53,23 @@ def pin() -> None:
 def short(compiler: str) -> None:
     project_config.clear()
     tests = native_backend.checkout() / "tests"
-    with tempfile.TemporaryDirectory(prefix="native-backend-short-") as work:
-        for name, runs in SHORT.items():
-            exe = Path(work) / name
-            subprocess.run([compiler, "build", str(tests / f"{name}.coil"), "--release", "-O1", "-o", str(exe)],
-                           cwd=tests, check=True, timeout=600)
-            for args in runs:
-                ran = subprocess.run([str(exe), *args], cwd=work, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, text=True, timeout=600)
-                if ran.returncode != 0:
-                    raise SystemExit(f"native-backend: FAIL — {name} {' '.join(args)} exited "
-                                     f"{ran.returncode}:\n{ran.stdout[-3000:]}")
-            print(f"ok   {name}", flush=True)
+
+    def check(name: str) -> str:
+        """What is wrong, or nothing."""
+        exe = Path(work) / name
+        for argv in ([compiler, "build", str(tests / f"{name}.coil"), "--release", "-O1", "-o", str(exe)],
+                     *([str(exe), *args] for args in SHORT[name])):
+            ran = subprocess.run(argv, cwd=tests, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600)
+            if ran.returncode != 0:
+                return f"{shlex.join(argv)} exited {ran.returncode}:\n{ran.stdout[-3000:]}"
+        return ""
+
+    with tempfile.TemporaryDirectory(prefix="native-backend-short-") as work, ThreadPoolExecutor() as pool:
+        wrong = list(pool.map(check, SHORT))
+    for name, what in zip(SHORT, wrong):
+        print(f"ok   {name}" if not what else f"FAIL {name}: {what}")
+    if any(wrong):
+        raise SystemExit("native-backend: FAIL")
 
 
 match sys.argv[1:]:

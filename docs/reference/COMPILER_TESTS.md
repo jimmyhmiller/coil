@@ -204,7 +204,7 @@ build/bin/coil --dest DIR/bin/coil`).
 
 | Check | What it checks | Mac | Linux x86-64 |
 |---|---|---|---|
-| FAST | above | ✓ | its `suite/*` and `cli/check` |
+| FAST | above | ✓ | its `suite/*`, `corpus/{native,llvm,safety}`, `simd`, `c-abi` and `cli/check` |
 | `scripts/tests/c-abi-shapes.py` | C calls with random structs: on the machine itself and for WebAssembly in FAST, for AArch64 under QEMU on Linux | in FAST | ✓ |
 | `scripts/tests/cimport-records.py` | random C records bound by `cimport` and passed both ways, against the C compiler: on the machine itself in FAST, and for AArch64 | in FAST | ✓ |
 | `scripts/tests/fast/wasm.py --programs` | whole programs as wasm32 and wasm64, from both backends at O2: eight corpus programs with their exact output, nine stdlib suites, SIMD in full and against the end of memory | by hand | |

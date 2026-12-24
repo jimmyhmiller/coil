@@ -8,7 +8,9 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "scripts" / "compiler"))
+import dev  # noqa: E402
 import toolchain_stamp  # noqa: E402
 
 COMPILER = Path(sys.argv[1] if len(sys.argv) > 1 else os.environ["COIL"]).resolve()
@@ -40,8 +42,10 @@ with tempfile.TemporaryDirectory(prefix="coil-install-pairing-") as raw:
     )
     subprocess.run([str(stage_compiler), "check", "probe.coil"], cwd=work, check=True, timeout=60)
 
+    # With the tools built beside it: an install builds those it does not find.
     source = work / "coil"
-    shutil.copy2(COMPILER, source)
+    for name in ("coil", *(f"coil-{tool}" for tool in dev.TOOLS)):
+        shutil.copy2(COMPILER.with_name(name), work / name)
     dest = work / "prefix" / "bin" / "coil"
 
     missing = install(source, dest)
