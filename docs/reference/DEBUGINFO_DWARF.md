@@ -118,7 +118,7 @@ The unit's own strings (its producer, name and directory) are in place, not in t
 table by number: Apple's linker reads the name for the debug map, and crashes at
 a name in the form `strx`. These objects have been linked, and gathered whole, with
 Apple's ld-1221.4, ld-1230.1, ld-1266.8 and ld-1267 (Xcode 26.0.1 to 26.6) and each
-one's `dsymutil`, and with LLVM 21's `ld64.lld` and `dsymutil` 19 and 21. Newer
+one's `dsymutil`, and with LLVM 20's `ld64.lld` and `dsymutil` 19 and 21. Newer
 linkers of Apple's have not been tried.
 
 On ELF (the native backend for Linux x86-64) the same addresses are
