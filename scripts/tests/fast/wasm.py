@@ -568,7 +568,24 @@ def tail_results(coil: str, work: Path) -> None:
                 run([coil, "build", WASM / "tail-results.coil", "--target", f"wasm{width}",
                      "--backend", backend, f"-O{level}", "-o", out], f"compile {out.name}")
                 check_export(out, "main", 0)
-    print("ok   200,000 indirect tail calls returning a pointer, a reference, a callback and an i32")
+    print("ok   200,000 indirect tail calls returning a pointer, a reference, a callback, an i32 and narrower ones")
+
+
+def outside_results(coil: str, work: Path) -> None:
+    script = """
+const assert = require("node:assert/strict");
+const m = new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]));
+const env = { js_byte: x => Number(x), js_signed: x => Number(x), js_half: x => Number(x) };
+assert.equal(new WebAssembly.Instance(m, { env }).exports.main(), 0n);
+"""
+    for width in (32, 64):
+        for backend in ("wasm", "llvm"):
+            for level in (0, 2):
+                out = work / f"outside-results-{width}-{backend}-O{level}.wasm"
+                run([coil, "build", WASM / "outside-results.coil", "--target", f"wasm{width}",
+                     "--backend", backend, f"-O{level}", "-o", out], f"compile {out.name}")
+                run(["node", "-e", script, out], f"execute {out.name}")
+    print("ok   results of JavaScript wider than their type, by name and through a pointer")
 
 
 def c_abi(coil: str, work: Path) -> None:
@@ -854,7 +871,7 @@ def externref_misuse(coil: str, work: Path) -> None:
 
 # The checks by the part of them that runs alone: `wasm.py --only PART`.
 PARTS = {
-    "abi": [wasm32_program, wasm32_safety, wasm64_errno, c_abi, header_abi, tail_results, irregular, wide_casts],
+    "abi": [wasm32_program, wasm32_safety, wasm64_errno, c_abi, header_abi, tail_results, outside_results, irregular, wide_casts],
     "host": [comparisons, target_models, standalone, orphans, driver, json_client, units, externref_misuse],
     "recursion": [recursion],
 } | {f"programs-wasm{width}-{backend}": [partial(programs, widths=(width,), backends=(backend,))]
