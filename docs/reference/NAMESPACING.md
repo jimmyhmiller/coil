@@ -36,6 +36,8 @@ directory placement do not participate in identity.
   `require` (vs `require … :refer`). It is a behavior change from the old global
   model, where importing a file dumped its macros into the global namespace.
 - `:use *` / `:use [names]` = Clojure's `:refer :all` / `:refer [names]`.
+- A `:use` of a name the module does not have is an error, on every target: a name a
+  module defines only on some platforms is imported only there.
 - `:as alias` enables `alias/name`.
 - `:exclude [names]` subtracts from `:use *`. Pairing it with `:use [names]` is an error
   (that is already a whitelist), reported at the import site.

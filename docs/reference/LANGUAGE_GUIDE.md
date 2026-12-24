@@ -65,7 +65,7 @@ area 10
 ```
 
 - Every form is `(operation argument…)`. The last expression of a body is its value.
-- `main` returns an `i64`, which becomes the process exit status.
+- `main` returns an integer, which becomes the process exit status, or nothing.
 - A type follows the name it describes: `(x i64)`, `(-> i64)`.
 - `len`, `get` and `push!` are trait methods, and `for` walks anything
   `Iterable`, so they work on any collection that implements them.
@@ -2061,6 +2061,9 @@ again
 
 - Macros are hygienic. The template's `tmp` is not the caller's `tmp`: names
   resolve where they were written.
+- A definition a template writes under a name of its own wins, in that template, over
+  one of the same name in the macro's module. So a template that defines `area` and
+  calls `area` in it calls the one it defines.
 - `'x` (quote) is plain data, as in Clojure: a quoted name has no scope of its
   own. Spliced into code it binds by its spelling where it lands, so
   `` `(let [~'it ~v] ~@body) `` binds an `it` the caller's body can use. Use
