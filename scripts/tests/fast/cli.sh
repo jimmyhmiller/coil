@@ -3307,6 +3307,29 @@ EOF
   if build "$T/own-field.coil" "$T/own-field" --use coil.safety; then
     expect_crash "null pointer dereference.*own-field.coil:9:" "safety: a function called field gives a checked pointer" "$T/own-field"
   fi
+  # Another module's function of that name is not what a bare `field` here means.
+  cat > "$T/fieldnamed.coil" <<'EOF'
+(module fieldnamed)
+(export field two)
+(defn field [(a i64)] (-> i64) (+ a 1))
+(defn two [] (-> i64) (field 1))
+EOF
+  cat > "$T/other-field.coil" <<'EOF'
+(module other-field)
+(import "coil.layout" :as layout)
+(import "fieldnamed" :as fieldnamed)
+(defstruct Tint :layout (layout/Layout::Bits) :backing u16 [(red :bits u5) (blue :bits u11)])
+(defn main [] (-> i64)
+  (let [(mut t) (Tint :red 1 :blue 2)
+        p (cast (ptr Tint) (mut t))]
+    (store! (field p red) 30)
+    (+ (cast i64 (load (field p red))) (fieldnamed/two))))
+EOF
+  if build "$T/other-field.coil" "$T/other-field" --use coil.safety; then
+    "$T/other-field"; found=$?
+    [ "$found" = 32 ] && ok "safety: bitfields beside a module with a function called field" ||
+      bad "safety: bitfields beside a module with a function called field" "got exit $found"
+  fi
   # Naming it turns on the library's own checks, and so does coil.safety.operations,
   # which checks the same operations and leaves the heap as it is.
   cat > "$T/collection.coil" <<'EOF'
