@@ -221,18 +221,22 @@ Release compiler (`coil build --release`, build/release/rewrite at 8771996) agai
 
 ## Memory of the converted compiler (2026-12-24)
 
-Peak of the whole process, x86-64 Linux, native backend, `build dsls/entry.coil --emit obj`; before the conversion is aadc98a91. The objects are the same.
+Not validated yet at 366093562 (built; its objects compared only for the compiler's own source and stogir-c): FAST, the debugger checks, both session suites, `memory/repl-growth`, the example objects, and the self-compile and sessions with `LOOM_REGION_DEBUG`. One function of the compiler, `lower.constant_bytes`, differs from the reference's object at `-O0 -g`.
 
-| program | before | converted | over |
+Peak of the whole process, x86-64 Linux, native backend, `--emit obj -O1 -g0`; the reference is the same commit of main (39f6a069d), and the branch 5187aab3f. The objects are the same.
+
+| program | reference | converted | over |
 | --- | --- | --- | --- |
-| the compiler (its source at 370) | 2,425,920 KB, 1106.8e9 instructions | 3,037,460 KB, 1356.0e9 | 25% |
-| stogir-c | 3,035,832 KB, 1339.3e9 | 3,720,268 KB, 1542.9e9 | 22.5% |
+| the compiler (the reference's source) | 2,888,424 KB, 1558.6e9 instructions | 2,891,096 KB, 1836.5e9 | 0.1%, 17.8% |
+| stogir-c | 2,817,888 KB, 1421.3e9 | 2,819,616 KB, 1686.8e9 | 0.1%, 18.7% |
 
-The converted compiler took 4,826,156 KB (1503.7e9) for its own source before c5faeb8a6. The aim was at most 10% over. What is left:
+It was 25.9% over on its own source at 2b6b75594 (3,628,988 KB; ba966d691 of main 2,883,388). A profile of every value in the regions, by its maker and type, found:
 
-- It is made while checking. After loading, the two are at 1380 and 1437 MiB; after checking, 2353 and 2966; lowering adds little to either.
-- The front end is one region, so what a rule makes on its way and does not keep stays to the end of checking. A profile of what takes chunks, stopped part of the way, showed it spread out: types copied out of a body's region (`Type--evacuate`), what is noted of each node (`checking.judge: node_noted`), lists of types, texts and impls that relations give (`type-shapes.parts`, `setup.declared`, `setup.settings_at`), dependencies noted (`dependencies`: entered, noted_at) and the children of a node, a list for each level (`engine-reach: crossing_calls`).
-- None of them is large alone. Not tried: a relation that gives many (`->*`) pushing into its caller's list, in place of a list for each level; and a region around each caller that keeps nothing.
+- What is kept is the same in both compilers all the way: at the end of checking 1410 MB live and 1405, the same copies out of regions and the same equal copies.
+- The surplus was one region at the end of checking, that of `engine.loom: reachable_checked`, which walks all the program calls: 563 MB of dead lists when it was stopped, still growing. `engine-reach.calls_in` made a list of answers for each node and copied it up through every level (294 MB); `check.expr_children` a list of children for each node (226 MB).
+- 6891384e6: a relation of every answer (`->*`) adds to a list it is given, and a clause that only hands on another's answers has it add to its own (`dsls/logic/relations.coil`: handed_on). Its peak alone: 3,212,600 KB.
+- 968596c08: what a function calls is found in a region of its own (`engine.loom: calls_of`). 2,891,248 KB.
+- 60-90 MB more is dead at the end of loading than in the reference, of many small makers (the largest `import_option_places`, 16 MB). It is not at the peak.
 
 ## Where things are
 
