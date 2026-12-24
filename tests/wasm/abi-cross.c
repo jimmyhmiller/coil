@@ -45,7 +45,8 @@ __attribute__((used, noreturn)) static void start(void) {
     __builtin_unreachable();
 }
 __attribute__((naked, noreturn)) void _start(void) {
-    __asm__ volatile("mov sp, #0x4000000\n b start");
+    /* An unaligned access faults, where an ARM7TDMI would go on with a wrong value. */
+    __asm__ volatile("mrc p15, 0, r0, c1, c0, 0\n orr r0, r0, #2\n mcr p15, 0, r0, c1, c0, 0\n mov sp, #0x4000000\n b start");
 }
 #else
 __attribute__((noreturn)) void _start(void) {

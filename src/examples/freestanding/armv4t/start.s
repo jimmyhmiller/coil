@@ -1,10 +1,15 @@
 @ Minimal crt0 for qemu-system-arm -M versatilepb. No libc, OS, or firmware. It runs
 @ riscv32/answer.coil, and ends QEMU by semihosting.
-.arch armv4t
+.arch armv5t
 .arm
 .section .text.boot, "ax"
 .globl _start
 _start:
+    @ An ARM7TDMI reads an unaligned word turned round and says nothing. This one is told
+    @ to fault instead, so the program does not get as far as saying that it is right.
+    mrc p15, 0, r0, c1, c0, 0
+    orr r0, r0, #2
+    mcr p15, 0, r0, c1, c0, 0
     ldr sp, =_stack_top
     ldr r0, =__bss_start
     ldr r1, =__bss_end
