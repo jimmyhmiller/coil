@@ -72,8 +72,22 @@ class as the outside. What is found for each parameter:
 And of the function: whether it writes what it was not given. A function whose body is not at
 hand, a call through a pointer or a trait object, a fence, a volatile access and LLVM IR that
 may touch memory are taken to do everything. What a few C functions do is written in
-`byvalue.logic`. A way that ends in a call that never returns, as a bounds check's does, counts
-for nothing: whoever would notice is never reached.
+`byvalue.logic`.
+
+A way that ends in a call that never returns, as a bounds check's does, writes nothing for
+whoever comes after it, as nobody does; without that, every function that indexes would be one
+that writes. But the way itself is run up to its end, and may read a parameter after it wrote
+(an error's report does). So such a late read is told apart (**place lost**), and a caller then
+copies whatever the function could reach, not only what it is known to write.
+
+Classes follow the types of memory: where a type has an address, its class says what that leads
+to. Memory taken for a type that has its addresses elsewhere (a pointer cast, a load as another
+type, a struct laid out by hand whose fields overlap) may give an address as a number, or a
+number as an address, so all that lies there leads outside from then on. So does an address
+computed from no address, by LLVM IR or the linker.
+
+What a `let` without `mut` holds, and a parameter given by value, is taken not to change;
+writing through a pointer cast from one is undefined, as for a `const` object in C.
 
 ## Function pointers
 

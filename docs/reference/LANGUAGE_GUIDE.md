@@ -586,6 +586,9 @@ parameters of a callable `def`.
   is written; an argument is lent to it as it is, `(area r)`. `(r (mut Rect))` is a
   mutable reference, and the caller passes `(mut place)`. `(r (ptr Rect))` is a raw
   pointer.
+- What a `let` without `mut` holds, or a parameter given by value, does not change.
+  A pointer to it, `(cast (ptr Rect) r)`, is for reading: writing through it is
+  undefined, as writing to a `const` object is in C.
 - `[1 2 3]` is an `(array i64 3)`. Where Coil expects a `(slice T)`, it borrows the
   array as one.
 - `[]` is empty, so it takes its type from where it stands: a parameter, a return
