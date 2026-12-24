@@ -170,6 +170,8 @@ def shown(compiler, debugger, directory, source, level, backend='native'):
     built = subprocess.run([str(compiler), 'build', str(source), '--backend', backend,
                             level, '-g', '-o', str(program)], cwd=HERE.parents[2], capture_output=True, text=True, timeout=600)
     assert built.returncode == 0, built.stdout + built.stderr
+    # lldb could read the object itself; what is looked at is what dsymutil makes of it.
+    assert sys.platform != 'darwin' or Path(f'{program}.dSYM').is_dir(), f'{level}: no dSYM: {built.stdout}{built.stderr}'
     script = directory / 'debug_values.py'
     shutil.copy(HERE, script)
     if 'lldb' in Path(debugger).name:
