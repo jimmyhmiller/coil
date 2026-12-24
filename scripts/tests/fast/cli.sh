@@ -1204,9 +1204,45 @@ section_lint() {
 (defn borrowed [(p (ref Pair))] (-> i64) (.a p))
 (defn scalar [(p i64)] (-> i64) p)
 (defn own [(p (ptr i8))] (-> i64) (if (= p (cast (ptr i8) 0)) 0 1))
+(defstruct Ops [(run (ptr i8)) (kept (ptr i8))])
+(defn result [] (-> (ptr i8)) (cast (ptr i8) (fnptr-of first-of))) ; warned
+(defn kept-result [] (-> (ptr i8)) (cast (ptr i8) (fnptr-of first-of)))
 (defn main [] (-> i64)
-  (given (cast (ptr i8) (fnptr-of first-of)))
-  (given (cast (ptr i8) (cast i64 (cast (ptr i8) (fnptr-of first-of)))))
+  (given (cast (ptr i8) (fnptr-of first-of))) ; warned
+  (given (cast (ptr i8) (cast i64 (cast (ptr i8) (fnptr-of first-of))))) ; warned
+  (let [f (fnptr-of first-of) g f] (given (cast (ptr i8) g))) ; warned
+  (let [(mut f) (cast (ptr i8) 0)]
+    (set! f (cast (ptr i8) (fnptr-of first-of))) ; warned
+    (given f))
+  (let [f (cast (ptr i8) (fnptr-of first-of))] (own f))
+  (let [f (fnptr-of first-of)] (given (cast (ptr i8) (cast (fnptr (cc/NativeCc::C) [Pair] i64) f))))
+  (let [(mut ops) (Ops :run (cast (ptr i8) (fnptr-of first-of))
+                       :kept (cast (ptr i8) (fnptr-of first-of)))]
+    (set! (.run ops) (cast (ptr i8) (fnptr-of first-of))) ; warned
+    (own (.kept ops))
+    (given (.run ops)))
+  (let [(mut ops) (Ops :run (cast (ptr i8) (fnptr-of first-of)) :kept (cast (ptr i8) 0))
+        (mut other) (Ops :run (cast (ptr i8) 0) :kept (cast (ptr i8) 0))]
+    (own (.run ops))
+    (given (.run other))
+    (store! (field ops kept) (cast (ptr i8) (fnptr-of first-of))) ; warned
+    (given (load (field ops kept))))
+  (let [(mut f) (cast (ptr i8) (fnptr-of first-of))]
+    (own f)
+    (set! f (cast (ptr i8) 0))
+    (given f)
+    (if (= (own f) 0) (set! f (cast (ptr i8) (fnptr-of first-of))) (do (given f) 0)))
+  (let [ops (Ops :run (cast (ptr i8) (fnptr-of first-of)) :kept (cast (ptr i8) 0))] ; warned
+    (given (.run ops)))
+  (let [c (own (cast (ptr i8) 0)) (mut f) (cast (ptr i8) 0)
+        g (if (= c 0) (cast (ptr i8) (fnptr-of first-of)) (cast (ptr i8) 0))]
+    (if (= c 0) (do (own g) 0) (given g))
+    (when (= c 0) (set! f (cast (ptr i8) (fnptr-of first-of))) (own f) 0)
+    (unless (= c 0) (given f) 0))
+  (let [(mut kept) (cast (ptr i8) 0) cell (cast (ptr (ptr i8)) (mut kept))]
+    (store! cell (cast (ptr i8) (fnptr-of first-of)))
+    (given (cast (ptr i8) cell)))
+  (given (if (= (own (kept-result)) 1) (result) (cast (ptr i8) (fnptr-of first-of)))) ; warned
   (given (cast (ptr i8) (cast (fnptr (cc/NativeCc::C) [Pair] i64) (fnptr-of first-of))))
   (given (cast (ptr i8) (fnptr-of exported)))
   (given (cast (ptr i8) (fnptr-of borrowed)))
@@ -1214,7 +1250,7 @@ section_lint() {
   (own (cast (ptr i8) (fnptr-of first-of))))
 EOF
   out=$("$COIL" lint "$T/callback-address.coil" 2>&1)
-  if [ "$(grep -c "takes its struct by reference" <<<"$out")" = 2 ] && [[ "$out" == *callback-address.coil:12:* && "$out" == *callback-address.coil:13:* ]]; then
+  if [ "$(grep -A1 "takes its struct by reference" <<<"$out" | grep -o "callback-address.coil:[0-9]*" | cut -d: -f2 | sort -n)" = "$(grep -n "; warned" "$T/callback-address.coil" | cut -d: -f1)" ]; then
     ok "lint warns of a plain address given to C of a function that takes a struct, and of no other"
   else
     bad "lint warns of a plain address given to C of a function that takes a struct, and of no other" "$out"
@@ -2043,7 +2079,7 @@ EOF
       bad "--align-loops=64 starts each loop at a multiple of 64 bytes ($backend)" "emit-obj failed"
     fi
   done
-  expect_out "--align-loops= takes a power of two of bytes, from 1 to 4096" "an alignment that is no power of two is refused" \
+  expect_out "--align-loops= takes a power of two of bytes up to 4096, or 0" "an alignment that is no power of two is refused" \
     "$COIL" build "$T/looping.coil" --align-loops=48 -o "$T/looping"
 
   local opt
@@ -2071,6 +2107,8 @@ EOF
 ret i64 %v"))
 (defn main [] (-> i64) (likely 7))
 EOF
+  expect_rc_out 1 "does not apply to a build for another --target" "build --emit-state refuses another target" \
+    "$COIL" build "$T/state-llvm.coil" --target armv4t-none-eabi --emit-state "$T/state-arm.saved" -o "$T/state-arm"
   if "$COIL" build "$T/state-llvm.coil" --backend llvm --emit-state "$T/state-llvm.saved" -o "$T/state-llvm" >"$T/state.log" 2>&1; then
     expect_rc 7 "a build that saves its state is compiled by the backend it names" "$T/state-llvm"
   else bad "a build that saves its state is compiled by the backend it names" "$(cat "$T/state.log")"; fi
@@ -3450,6 +3488,13 @@ align|misaligned pointer: address [0-9]+ is not a multiple of 8.*safety_checks.c
 null-load|null pointer dereference.*safety_checks.coil:@:|(load (cast (ptr i64) (- n 1)))
 null-field|null pointer dereference.*safety_checks.coil:@:|(.a (cast (ptr Pair) (- n 1)))
 memcpy|memcpy source and destination overlap.*safety_checks.coil:@:|(memcpy p (primitive/index p (+ n 3)) 8)
+null-mut|null pointer dereference.*safety_checks.coil:@:|(.b p)
+null-in-field|null pointer dereference.*safety_checks.coil:@:|(.b (.to k))
+null-set|null pointer dereference.*safety_checks.coil:@:|(set! (.b q) 5)
+null-second|null pointer dereference.*safety_checks.coil:@:|(load (field r b))
+null-nested|null pointer dereference.*safety_checks.coil:@:|(store! (field (field k pair) b) 3)
+null-behind|null pointer dereference.*safety_checks.coil:@:|(.b to-p)
+null-mut-field|null pointer dereference.*safety_checks.coil:@:|(load (field p b))
 null-bits-load|null pointer dereference.*safety_checks.coil:@:|(load (field (cast (ptr Tint) (- n 1)) green))
 null-bits-store|null pointer dereference.*safety_checks.coil:@:|(store! (field (cast (ptr Tint) (- n 1)) blue) 7)
 null-bits-qualified|null pointer dereference.*safety_checks.coil:@:|(load (primitive/field (cast (ptr Tint) (- n 1)) red))

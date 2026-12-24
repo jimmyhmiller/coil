@@ -98,6 +98,34 @@ out=$(cd $R/json_project && "$COIL" check --target wasm32-unknown-unknown 2>&1);
 [ "$rc" = 0 ] && ok "project: a cross build reads with readers compiled for the host" \
   || bad "project: a cross build reads with readers compiled for the host" "exit $rc: $out"
 
+# A reader that calls a module which needs the file it reads goes in a circle, and is
+# told so, whatever the build is for.
+mkdir -p "$WORK/circle/src"
+printf '[package]\nname = "circle"\nentry = "src/main.rec"\n\n[readers]\n".rec" = "circle.rec/reader"\n\n[modules]\n"circle.main" = "src/main.rec"\n' > "$WORK/circle/Coil.toml"
+printf '(defn main [] (-> i64) 0)\n' > "$WORK/circle/src/main.rec"
+cat > "$WORK/circle/src/user.coil" <<'EOF'
+(module circle.user)
+(import "circle.main" :as guest)
+(defn tidy [(n i64)] (-> i64) n)
+EOF
+cat > "$WORK/circle/src/rec.coil" <<'EOF'
+(module circle.rec)
+(import "coil.readers" :as readers)
+(import "circle.user" :as user)
+(defstruct Rec [])
+(impl readers/Reader Rec
+  (read [(self Rec) (input readers/Input)] (-> readers/Read)
+    (do (user/tidy 1) (readers/read-all input `(do)))))
+(const reader (Rec))
+EOF
+for target in "" "--target wasm32-unknown-unknown" "--target x86_64-unknown-linux-gnu"; do
+  out=$(cd "$WORK/circle" && "$COIL" check $target 2>&1); rc=$?
+  case "$rc $out" in
+    "1 "*"circle.user is still being loaded"*) ok "project: a reader that needs what it reads is told so ${target:-for the host}" ;;
+    *) bad "project: a reader that needs what it reads is told so ${target:-for the host}" "exit $rc: $out" ;;
+  esac
+done
+
 # A file [modules] names is not also the module its place names, and a file the
 # package excludes (by a pattern) is none.
 cp -R $R/json_project "$WORK/placed"
