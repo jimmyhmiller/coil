@@ -112,13 +112,16 @@ The compiler files below live in `src/compiler/src/`.
     and storage schemas), `.unit` (which of them make a compiler), `.pipeline` (the order passes run in at each level), `.layout`
     (an object file format), `.ops` (CIR's operations, read from CIR itself),
     `.select` (instructions for each CIR operation, for the compile straight
-    from CIR), `.numbers` (CIR's numbers, from its `.ops` file) and
+    from CIR), `.numbers` (CIR's numbers, from its `.ops` file),
+    `.needs` (what a machine gives to code written once for all) and
     `.instance` (one Coil file as a module for each machine). A
     file whose text is `same OTHER` stands for OTHER.
-  - `backend/` — the node set and the passes both machines share; `a64/` and
-    `x64/` — each machine's instructions, convention, lowering, rules and passes,
-    for the graph route (`-O2`/`-O3`); `direct/`, `a64-direct/`, `x64-direct/` —
-    the compile straight from CIR (`-O0`/`-O1`); `cir/` — CIR's operations;
+  - `backend/` — the node set and the passes all machines share; `targets/a64/`,
+    `targets/x64/` — each machine's instructions, convention, lowering, rules
+    and passes, for the graph route (`-O2`/`-O3`); `direct/` — the compile
+    straight from CIR (`-O0`/`-O1`), written once for any machine that gives
+    what `direct/machine.needs` lists, as `targets/X/direct/X.select` does;
+    `cir/` — CIR's operations;
     `native/` — its storage, SSA builder, copy analysis and assembler library
     passes. Library records declare their field types and initial values;
     `construct` and `release` generate allocation and cleanup of list fields.
