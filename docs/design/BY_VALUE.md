@@ -104,7 +104,7 @@ A copy lies in the caller's frame, so two things need care:
 
 The limits: values of more than 900 words together, recursion by function pointers or trait
 objects, and what was already no tail call (an owner to drop, a result given in memory),
-and through LLVM at -O0 for WebAssembly a last call of a function whose parameters differ).
+and through LLVM at -O0 for WebAssembly a last call of a function whose parameters differ.
 
 ## What it costs
 
