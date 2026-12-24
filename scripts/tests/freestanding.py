@@ -174,8 +174,17 @@ def armv4t(coil: str, tools: dict[str, str], work: Path) -> int:
             except (Failed, subprocess.TimeoutExpired) as error:
                 print(f"FAIL {error}")
                 failures += 1
-        # What it has not is said, by the program's own names.
+        # What it has not is said.
+        threads = work / "threads.coil"
+        threads.write_text("""(module bare.threads)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(export-c [count :as "count"])
+(defn count :cc (cc/NativeCc::C) [] (-> i32)
+  (let [p (primitive/alloc-thread-local i32 7)] (store! p (primitive/iadd (load p) 1)) (load p)))
+""")
         for source, how, why in ((convention[0], native[1], "no machine code or pinned convention"), (answer[0], [*native[1], "-g"], "no debug information"),
+                                 (threads, native[1], "no thread-local storage"),
                                  (answer[0], ["--backend", "native", "-O2"], "at -O0 and -O1")):
             result = subprocess.run([coil, "build", str(source), "--emit", "obj", "-o", str(work / "none.o"), *target, *how], capture_output=True, text=True)
             if result.returncode == 0 or why not in result.stdout + result.stderr:
