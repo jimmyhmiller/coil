@@ -979,6 +979,20 @@ sed 's/= true/= yes/' "$W/own.toml" > "$P/shared/Coil.toml"
 run "$P/both" "$COIL" check
 expect 1 "[package] own-statics must be true or false" "own-statics is a truth"
 cp "$W/one.toml" "$P/shared/Coil.toml"
+# And a member of a workspace says so for itself, to the units made before it did too.
+mkdir -p "$P/ws/cells/src" "$P/ws-uses/src" "$P/ws-both/src"
+printf '[workspace]\nname = "ws"\nmembers = ["cells"]\n' > "$P/ws/Coil.toml"
+printf '[package]\nname = "cells"\n' > "$P/ws/cells/Coil.toml"
+sed 's/^(module shared)/(module ws.cells.shared)/' "$P/shared/src/shared.coil" > "$P/ws/cells/src/shared.coil"
+printf '[package]\nname = "uses"\nentry = "src/uses.coil"\nsource-roots = ["src"]\n\n[dependencies]\nws = { path = "../ws" }\n' > "$P/ws-uses/Coil.toml"
+sed 's/"shared"/"ws.cells.shared"/' "$P/uses/src/uses.coil" > "$P/ws-uses/src/uses.coil"
+printf '[package]\nname = "both"\nentry = "src/main.coil"\n\n[dependencies]\nuses = { path = "../ws-uses", prebuilt = true }\nws = { path = "../ws" }\n' > "$P/ws-both/Coil.toml"
+sed 's/"shared" :as/"ws.cells.shared" :as/' "$P/both/src/main.coil" > "$P/ws-both/src/main.coil"
+run "$P/ws-both" "$COIL" run
+expect 0 "shared 2 3 3 3" "a variable of a workspace's member is shared"
+printf 'own-statics = true\n' >> "$P/ws/cells/Coil.toml"
+run "$P/ws-both" "$COIL" run
+expect 0 "shared 2 1 1 1" "until the member says that a unit keeps its own"
 # So it is three deep, and for two units that share a third the program does not name.
 mkdir -p "$P/above/src" "$P/beside/src" "$P/deep/src"
 printf '[package]\nname = "above"\nentry = "src/above.coil"\nsource-roots = ["src"]\n\n[dependencies]\nuses = { path = "../uses", prebuilt = true }\n' > "$P/above/Coil.toml"
@@ -1194,6 +1208,11 @@ for files in "high low" "low high"; do
   run "$RT" "$COIL" run tool.coil "src/$1.coil" "src/$2.coil"
   expect 0 "once.high" "a tool is given the program of $1.coil, then $2.coil"
 done
+mkdir -p "$RT/other"
+printf '(defn one [] (-> i64) 1)\n' > "$RT/src/same.coil"
+printf '(defn two [] (-> i64) 2)\n' > "$RT/other/same.coil"
+run "$RT" "$COIL" run tool.coil src/same.coil other/same.coil
+expect 1 "are both the module 'same'" "two files of one name, which name no module, are refused"
 
 # A module of the program's that the toolchain's own packages have one of too, met
 # after an import of theirs loaded them.

@@ -579,7 +579,9 @@ package whose variables are about the copy of the code that has them, as an
 arena's current region is, when two copies run in one process: the compiler in a
 program that hosts a JIT session and the one in the library that session's
 compile-time code calls. A generic function's variables are the unit's too, so
-code on both sides that is to share one has it from a function of the unit's.
+code on both sides that is to share one has it from a function of the unit's. It
+says nothing of a generic function of this package that a program compiled
+against its unit makes for itself: that one's variables are shared as usual.
 
 ### A language of your own: coil.langkit
 
