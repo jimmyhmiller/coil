@@ -171,8 +171,8 @@ def make_reader_project(work: Path) -> Path:
         '(export tally mine ask said? say-how begins-at)\n'
         '(defn tally [] (-> (ptr i64)) (primitive/alloc-static i64))\n'
         '(defn mine [] (-> (ptr i64)) (primitive/alloc-thread-local i64))\n'
-        '(defn mine-now :cc (cc/NativeCc::C) [] (-> i64) (load (mine)))\n'
-        '(defn ask [] (-> (ptr (fnptr (cc/NativeCc::C) [] i64))) (primitive/alloc-static (fnptr (cc/NativeCc::C) [] i64)))\n'
+        '(defn mine-now :cc (cc/NativeCc::Tail) [(n i64)] (-> i64) (* n (load (mine))))\n'
+        '(defn ask [] (-> (ptr (fnptr (cc/NativeCc::Tail) [i64] i64))) (primitive/alloc-static (fnptr (cc/NativeCc::Tail) [i64] i64)))\n'
         '(defn said? [] (-> (ptr bool)) (primitive/alloc-static bool))\n'
         '(defn say-how [] (-> i64) (store! (ask) (primitive/fnptr-of mine-now)) (store! (said?) true) 0)\n'
         '(def begins-at i64 1000)\n')
@@ -216,11 +216,14 @@ def make_reader_project(work: Path) -> Path:
 
 ; The thread-local the program has, as the program finds it on this thread, which is not
 ; the program's own, once this has set the one it has itself; 0 before the program says
-; how to ask.
+; how to ask. Asked a thousand times, by a pointer under (Tail): the reader's library and
+; the program agree on what a call leaves on the stack.
 (defn asked [] (-> i64)
   (if (load (shared/said?))
-      (do (store! (shared/mine) 2)
-          (primitive/call-ptr (load (shared/ask))))
+      (let [(mut total) 0 f (load (shared/ask))]
+        (store! (shared/mine) 2)
+        (for [i (range 0 1000)] (set! total (+ total (primitive/call-ptr f i))))
+        (/ total 499500))
       0))
 
 ; What the file defines says the tally it found, which it then adds one to.
