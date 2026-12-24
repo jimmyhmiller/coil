@@ -308,6 +308,75 @@ section_repl() {
       ok "repl: after the state is compacted, an error is still shown where an early submission wrote it" ;;
     *) bad "repl: after the state is compacted, an error is still shown where an early submission wrote it" "exit $rc: $(tail -12 <<<"$out")" ;;
   esac
+
+  # coil repl --app: a project's app in a session of its own. One that shows no window
+  # does what one with a window does: it holds the main thread in its run loop, is
+  # drawn again after each accepted form, and stops when asked.
+  local app="$T/live"
+  mkdir -p "$app/src"
+  printf '[package]\nname = "live"\nsource-roots = ["src"]\n' > "$app/Coil.toml"
+  cat > "$app/src/still.coil" <<'EOF'
+(module live.still)
+(export repl-launch redraw repl-stop size)
+(defn size [] (-> i64) 41)
+(defn repl-launch [] (-> i64) (do (println "launched") 7))
+(defn redraw [] (-> i64) (do (println "drawn") 0))
+(defn repl-stop [] (-> i64) 0)
+EOF
+  out=$(cd "$T" && "$COIL" repl --app live.still </dev/null 2>&1); rc=$?
+  [ "$rc" = 1 ] && [ "$out" = "error: coil repl --app needs a Coil.toml project" ] \
+    && ok "repl --app: outside a project it says so" || bad "repl --app: outside a project it says so" "exit $rc: $out"
+  out=$("$COIL" repl --app 2>&1 </dev/null); rc=$?
+  [ "$rc" = 1 ] && case "$out" in *"usage: coil repl --app MODULE"*) true ;; *) false ;; esac \
+    && ok "repl --app: it needs a module" || bad "repl --app: it needs a module" "exit $rc: $out"
+  out=$(cd "$app" && "$COIL" repl --app live.still --backend native 2>&1 </dev/null); rc=$?
+  [ "$rc" = 2 ] && case "$out" in *"it takes no --backend"*) true ;; *) false ;; esac \
+    && ok "repl --app: it takes no --backend" || bad "repl --app: it takes no --backend" "exit $rc: $out"
+  # Before :run the forms are the terminal's, and nothing is drawn.
+  out=$(cd "$app" && printf '(+ 1 (app/size))\n:reset\n(+ 1 "a")\n:quit\n' | "$COIL" repl --app live.still 2>&1); rc=$?
+  case "$rc:$out" in
+    *drawn*|*launched*) bad "repl --app: forms run before the app does" "exit $rc: $out" ;;
+    0:*"project live.still is loaded. Type :run"*42*"reset would invalidate the loaded app"*"argument 2 to '+'"*)
+      ok "repl --app: forms run before the app does" ;;
+    *) bad "repl --app: forms run before the app does" "exit $rc: $out" ;;
+  esac
+  out=$(cd "$app" && printf ':run\n' | "$COIL" repl --app live.still 2>&1); rc=$?
+  if [ "$(uname)" != Darwin ]; then
+    case "$rc:$out" in
+      *launched*) bad "repl --app: it says the app needs macOS" "exit $rc: $out" ;;
+      1:*"app REPL requires macOS CoreFoundation"*) ok "repl --app: it says the app needs macOS" ;;
+      *) bad "repl --app: it says the app needs macOS" "exit $rc: $out" ;;
+    esac
+    return
+  fi
+  case "$rc:$out" in
+    7:*launched*) ok "repl --app: it ends with what the app's launch gave" ;;
+    *) bad "repl --app: it ends with what the app's launch gave" "exit $rc: $out" ;;
+  esac
+  printf '\n[link]\nframeworks = ["CoreFoundation"]\n' >> "$app/Coil.toml"
+  cat > "$app/src/looping.coil" <<'EOF'
+(module live.looping)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(export repl-launch redraw repl-stop resize!)
+(extern CFRunLoopRun :cc (cc/NativeCc::C) [] (-> void))
+(extern CFRunLoopGetMain :cc (cc/NativeCc::C) [] (-> (ptr i8)))
+(extern CFRunLoopStop :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+(def size (primitive/alloc-static i64 1))
+(defn resize! [(n i64)] (-> i64) (do (store! size n) n))
+(defn repl-launch [] (-> i64) (do (println "launched at {}" (load size)) (CFRunLoopRun) 7))
+(defn redraw [] (-> i64) (do (println "drawn at {}" (load size)) 0))
+(defn repl-stop [] (-> i64) (do (println "stopping at {}" (load size)) (CFRunLoopStop (CFRunLoopGetMain)) 0))
+EOF
+  out=$(cd "$app" && printf '%s\n' '(app/resize! 2)' ':run' '(app/resize!' '  5)' '(defn twice [(n i64)] (-> i64) (* 2 n))' \
+          '(app/resize! (twice 8))' '(+ 1 "a")' ':run' ':reset' ':quit' | "$COIL" repl --app live.looping 2>&1); rc=$?
+  case "$rc:$out" in
+    7:*"launched at 2"*"drawn at 5"*"drawn at 5"*"; ok"*"drawn at 16"*"argument 2 to '+'"*"app is already running"*"reset would invalidate the running app"*"stopping at 16"*)
+      ok "repl --app: a running app is changed and drawn again, form by form, until it is stopped" ;;
+    *) bad "repl --app: a running app is changed and drawn again, form by form, until it is stopped" "exit $rc: $out" ;;
+  esac
+  [ "$(grep -c "drawn at" <<<"$out")" = 3 ] && ok "repl --app: a refused form draws nothing" \
+    || bad "repl --app: a refused form draws nothing" "$out"
 }
 
 # ---------------------------------------------------------------------------
@@ -3003,20 +3072,23 @@ debuginfo_optimized() {
     else bad "$level makes the same code with debugging information" "$(ls -l "$T"/dbgi-?.o 2>&1)"; fi
   done
   "$COIL" build "$T/dbgi.coil" --backend native -O2 -g -o "$T/dbgi" >/dev/null 2>&1
-  local out debugger=$1
+  # Each frame's variables, from where it stops outward: that may be in code put in place
+  # of a call in `stop` itself, so which frame is whose is not counted.
+  local out debugger=$1 frame
+  local asked=()
   if [ "$debugger" = gdb ]; then
-    out=$(timeout -k 5 60 gdb -q -batch -ex "break dbgi.stop" -ex run -ex continue -ex bt -ex up -ex "p r" -ex "p n" \
-          -ex up -ex "p a" -ex "p b" -ex up -ex "p k" -ex "p w" -ex kill "$T/dbgi" 2>&1)
+    for frame in 1 2 3 4 5; do asked+=(-ex up -ex "info args" -ex "info locals"); done
+    out=$(timeout -k 5 60 gdb -q -batch -ex "break dbgi.stop" -ex run -ex continue -ex bt "${asked[@]}" -ex kill "$T/dbgi" 2>&1)
     case "$out" in
-      *"dbgi.square (n=7)"*"dbgi.coil:5"*"dbgi.both (a=0, b=7)"*"dbgi.coil:8"*"dbgi.walk (k=3, w=7)"*"dbgi.coil:12"*"main ()"*'$1 = 49'*'$2 = 7'*'$3 = 0'*'$4 = 7'*'$5 = 3'*'$6 = 7'*)
+      *"dbgi.square (n=7)"*"dbgi.coil:5"*"dbgi.both (a=0, b=7)"*"dbgi.coil:8"*"dbgi.walk (k=3, w=7)"*"dbgi.coil:12"*"main ()"*"n = 7"*"r = 49"*"a = 0"*"b = 7"*"k = 3"*"w = 7"*)
         ok "gdb shows calls put in place at -O2, and their variables" ;;
-      *) bad "gdb shows calls put in place at -O2, and their variables" "$(tail -20 <<<"$out")" ;;
+      *) bad "gdb shows calls put in place at -O2, and their variables" "$(tail -30 <<<"$out")" ;;
     esac
   else
-    out=$(timeout -k 5 60 "$debugger" -b "$T/dbgi" -o "b dbgi.stop" -o run -o continue -o bt -o up -o "frame variable r n" \
-          -o up -o "frame variable a b" -o up -o "frame variable k w" -o kill 2>&1)
+    for frame in 1 2 3 4 5; do asked+=(-o up -o "frame variable"); done
+    out=$(timeout -k 5 60 "$debugger" -b "$T/dbgi" -o "b dbgi.stop" -o run -o continue -o bt "${asked[@]}" -o kill 2>&1)
     case "$out" in
-      *"square"*"dbgi.coil:5"*"both"*"dbgi.coil:8"*"walk"*"dbgi.coil:12"*"main"*"r = 49"*"n = 7"*"a = 0"*"b = 7"*"k = 3"*"w = 7"*)
+      *"square"*"dbgi.coil:5"*"both"*"dbgi.coil:8"*"walk"*"dbgi.coil:12"*"main"*"n = 7"*"r = 49"*"a = 0"*"b = 7"*"k = 3"*"w = 7"*)
         ok "lldb shows calls put in place at -O2, and their variables" ;;
       *) bad "lldb shows calls put in place at -O2, and their variables" "$(tail -30 <<<"$out")" ;;
     esac
