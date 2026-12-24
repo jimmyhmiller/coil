@@ -221,22 +221,40 @@ Release compiler (`coil build --release`, build/release/rewrite at 8771996) agai
 
 ## Memory of the converted compiler (2026-12-24)
 
-Not validated yet at 366093562 (built; its objects compared only for the compiler's own source and stogir-c): FAST, the debugger checks, both session suites, `memory/repl-growth`, the example objects, and the self-compile and sessions with `LOOM_REGION_DEBUG`. One function of the compiler, `lower.constant_bytes`, differs from the reference's object at `-O0 -g`.
+What was checked at 42added48 (366093562 and the last `-O0 -g` difference below), x86-64 Linux only: FAST with an installed toolchain, both debugger checks, `memory/repl-growth` with 1000 submissions (24 KB each, limit 50), what is recorded of dependencies in a session, the self-compile with `LOOM_REGION_DEBUG`, and the compiler's own source at `-O0 -g`, whose object is the reference's: all pass. At 366093562: the fixed point, and the reference's source at the default flags and `-O1 -g0` gives the reference's object. The sessions with `LOOM_REGION_DEBUG` fail `session_released` alone, as they did before either change below (tried at 2b6b75594 with the native JIT): that fixture measures memory, and the switch never uses given-back memory again.
 
-Peak of the whole process, x86-64 Linux, native backend, `--emit obj -O1 -g0`; the reference is the same commit of main (39f6a069d), and the branch 5187aab3f. The objects are the same.
+**Not validated:** both session suites without that switch (stopped on 42added48; they last passed at 2b6b75594), the example objects at six settings (last compared at 2b6b75594), the fixed point of 42added48, and of the time commits after it (3c361ccc7, 3c3e9a083, 49ad81f49) everything but the objects at `-O1 -g0` of the compiler and stogir-c and the recorded dependencies. Nothing was run on macOS, nor CI's other checks.
+
+Peak of the whole process and instructions, x86-64 Linux, native backend, `--emit obj -O1 -g0`. The compiler is the source of ba966d691 of main. The reference is main 39f6a069d, the converted one f5d597b97 (49ad81f49 without its tests). The objects are the same.
 
 | program | reference | converted | over |
 | --- | --- | --- | --- |
-| the compiler (the reference's source) | 2,888,424 KB, 1558.6e9 instructions | 2,891,096 KB, 1836.5e9 | 0.1%, 17.8% |
-| stogir-c | 2,817,888 KB, 1421.3e9 | 2,819,616 KB, 1686.8e9 | 0.1%, 18.7% |
+| the compiler | 2,888,424 KB, 1558.6e9 instructions | 2,891,648 KB, 1735.8e9 | 0.1%, 11.4% |
+| stogir-c | 2,817,888 KB, 1421.3e9 | 2,822,376 KB, 1587.7e9 | 0.2%, 11.7% |
 
-It was 25.9% over on its own source at 2b6b75594 (3,628,988 KB; ba966d691 of main 2,883,388). A profile of every value in the regions, by its maker and type, found:
+### Memory
+
+The peak was 25.9% over on its own source at 2b6b75594 (3,628,988 KB; ba966d691 of main 2,883,388). A profile of every value in the regions, by its maker and type, found:
 
 - What is kept is the same in both compilers all the way: at the end of checking 1410 MB live and 1405, the same copies out of regions and the same equal copies.
 - The surplus was one region at the end of checking, that of `engine.loom: reachable_checked`, which walks all the program calls: 563 MB of dead lists when it was stopped, still growing. `engine-reach.calls_in` made a list of answers for each node and copied it up through every level (294 MB); `check.expr_children` a list of children for each node (226 MB).
-- 6891384e6: a relation of every answer (`->*`) adds to a list it is given, and a clause that only hands on another's answers has it add to its own (`dsls/logic/relations.coil`: handed_on). Its peak alone: 3,212,600 KB.
+- 6891384e6: a relation of every answer (`->*`) adds to a list it is given, and a clause that only hands on another's answers has it add to its own (`dsls/logic/relations.coil`: handed-on?). Its peak alone: 3,212,600 KB.
 - 968596c08: what a function calls is found in a region of its own (`engine.loom: calls_of`). 2,891,248 KB.
 - 60-90 MB more is dead at the end of loading than in the reference, of many small makers (the largest `import_option_places`, 16 MB). It is not at the peak.
+
+### Time
+
+Instructions, each row with those above it (the compiler, stogir-c); 5187aab3f took 1836.5e9 and 1686.8e9:
+
+- 3c361ccc7: an import that renames nothing gives a name as it is; it asked for the name's sum first. 1807.3e9, 1665.2e9 (with 366093562 and 42added48).
+- 3c3e9a083: a function, local's type, struct, field, sum or variant a body names is noted where it is first met, as in the reference. Every use was noted: field uses 176,034 times where the reference notes 46,119. What is recorded is the same (`scripts/tests/recorded-facts/run.sh`). 1779.5e9, 1631.6e9.
+- 49ad81f49: `judgment … asking NAME = e` asks once, before the first rule, what the rules share; `heads.judge: formed` asked four times whether a form's head is a local's. The author says what is shared, so it must only read. 1735.8e9, 1587.7e9.
+
+What is left is spread over checking and expansion; about a third of it is making, leaving and copying out of regions. The largest single piece is still noting dependencies (108e9 against 67e9 with all it calls), then `expr_children` (50 against 25), the tests for compile-time code (23 against 9) and placing what a macro gave (24 against 12).
+
+### The last difference at -O0 -g
+
+`lower.constant_bytes`: a `break` whose value itself leaves (an `if let` whose body returns) is made in code nothing reaches. The reference still branches from there to the block's end, so the end has two ways in and a phi; `lower.loom: go_to` made no such branch (42added48). Ten other functions differed by an unused constant and shift after an 8-byte word is stored (366093562, `call-values.lowering`: keep).
 
 ## Where things are
 
