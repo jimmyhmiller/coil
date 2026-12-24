@@ -840,6 +840,7 @@ exclude = ["$PWD/src/compiler/dsls/*.syntax"]
 "refused.c" = "c.loom"
 EOF
 echo 'extern fn calloc(count: i64, size: i64) -> Ptr[i8];' > "$LOOM/c.loom"
+printf '(module refused.g)\n(defstruct Here [])\n(defstruct Box [M] [(n i64) (of M)])\n(defn boxed [(n i64)] (-> (Box Here)) (Box n (Here)))\n' > "$LOOM/g.coil"
 printf '(module refused.main)\n(import "refused.x" :as x)\n(defn main [] (-> i64) (x/main))\n' > "$LOOM/main.coil"
 loom_run() { (cd "$LOOM" && "$@"); }
 loom_case() {
