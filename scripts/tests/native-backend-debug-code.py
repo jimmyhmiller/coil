@@ -3,7 +3,10 @@
 (-g) as without (--no-debug), byte for byte, for both machines: over the runtime
 corpus, among whose programs are some the compiler makes an entry for, of which
 code is in place of a call that is in no source. And what it says of the code is
-valid DWARF, where there is an llvm-dwarfdump (or dwarfdump) to tell.
+valid DWARF, where there is an llvm-dwarfdump (or dwarfdump) to tell. So it is on
+this machine in a program linked with C whose debugging information is DWARF 4, where
+some functions were dropped by the linker, and gdb, where there is one, shows both
+languages' variables.
     native-backend-debug-code.py COMPILER [FILE.coil ...]"""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -84,7 +87,62 @@ def differs(job):
     return None
 
 
+C = """long c_doubled(long given) { volatile long twice = given * 2; return twice; }
+long c_unused(long given) { volatile long never = given; return never; }
+"""
+COIL = """(module mixed) (import "coil.cc" :as cc)
+(extern c-doubled :as "c_doubled" :cc (cc/NativeCc::C) [i64] (-> i64))
+(defn halved :inline (Never) [(whole i64)] (-> i64) (/ whole 2))
+(defn main [] (-> i64) (if (= (halved (c-doubled 21)) 21) 0 1))
+"""
+
+
+def complaints(program, directory):
+    """The kinds of things llvm-dwarfdump finds wrong with a program."""
+    verified = subprocess.run([DWARFDUMP, '--verify', program], cwd=directory, capture_output=True, text=True, timeout=600)
+    found = {line for line in (verified.stdout + verified.stderr).splitlines()
+             if line.startswith('error') and 'ggregated error counts' not in line and ' occurred ' not in line}
+    return found or ({f'exit {verified.returncode}'} if verified.returncode else set())
+
+
+def linked(level, linker, directory):
+    """What is wrong with a program of both languages, linked by LINKER ('' for the C compiler's), or None."""
+    where = f'a program with C at {level}{linker and " by " + linker}'
+    (directory / 'c.c').write_text(C)
+    (directory / 'mixed.coil').write_text(COIL)
+    subprocess.run(['cc', '-c', '-O0', '-gdwarf-4', '-ffunction-sections', 'c.c', '-o', 'c.o'], cwd=directory, check=True)
+    flags = ['--link-flag', str(directory / 'c.o'), '--link-flag', '-Wl,--gc-sections']
+    if linker:
+        flags += ['--link-flag', f'-fuse-ld={linker}']
+    built = subprocess.run([str(COMPILER), 'build', 'mixed.coil', '--backend', 'native', level, '-g', *flags, '-o', 'mixed'],
+                           cwd=directory, capture_output=True, text=True, timeout=600)
+    assert built.returncode == 0, f'{where}: {built.stdout}{built.stderr}'
+    if DWARFDUMP:
+        # Functions the linker dropped are each at 0, whatever compiler made them, and so over
+        # one another and in no range of their unit's: what is found wrong with C alone is that.
+        (directory / 'main.c').write_text('int main(void) { return 0; }')
+        subprocess.run(['cc', '-O0', '-gdwarf-5', '-ffunction-sections', '-Wl,--gc-sections', 'main.c', 'c.o', '-o', 'c-alone'],
+                       cwd=directory, check=True)
+        wrong = complaints('mixed', directory) - complaints('c-alone', directory)
+        if wrong:
+            return f'{where}: not valid: ' + '; '.join(sorted(wrong)[:5])
+    if shutil.which('gdb'):
+        said = subprocess.run(['gdb', '-batch', '-nx', '-ex', 'break c_doubled', '-ex', 'run', '-ex', 'info args', '-ex', 'up',
+                               '-ex', 'info frame', '-ex', 'break mixed.halved', '-ex', 'continue', '-ex', 'info args', 'mixed'],
+                              cwd=directory, capture_output=True, text=True, timeout=600)
+        for expected in ('given = 21', 'mixed.coil:4', 'whole = 42'):
+            if expected not in said.stdout:
+                return f'{where}: gdb does not say {expected!r}: {said.stdout[-1500:]}{said.stderr[-1500:]}'
+    return None
+
+
 with tempfile.TemporaryDirectory(prefix='native-backend-debug-code-') as temporary:
+    if sys.platform.startswith('linux') and os.uname().machine == 'x86_64':
+        for level in ('-O0', '-O2'):
+            for linker in ['', *(['lld'] if shutil.which('ld.lld') else [])]:
+                mistake = linked(level, linker, Path(temporary))
+                assert not mistake, mistake
+        print('programs of Coil and C, whose DWARF is of two versions: valid, and gdb shows both')
     jobs = [(p, level, target, Path(temporary)) for p in PROGRAMS for level in ('-O2', '-O3') for target in TARGETS]
     with ThreadPoolExecutor(2) as pool:
         wrong = [w for w in pool.map(differs, jobs) if w]
