@@ -11,7 +11,7 @@ it that covers the most in one. Everything slower is a separate check, a script 
 its own, and [CI](#ci) is the only place that runs them all.
 
 FAST runs several steps at a time (`--jobs`, by default the machine's cores up to
-six). Time and memory warnings do not fail a step.
+eight). Time and memory warnings do not fail a step.
 
 The first Ctrl-C, or `work stop`, ends the running steps with everything they
 started, starts no more, and exits with 130.
