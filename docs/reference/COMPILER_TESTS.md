@@ -180,7 +180,7 @@ build/bin/coil --dest DIR/bin/coil`).
 | `scripts/tests/generated-modules.py`, `generated-unit-memory.py`, `project-scan-memory.py --full` | generated units, and memory bounds at full size | ✓ | |
 | `scripts/tests/extern-prototypes.py` | the C functions the compiler and library declare agree with the system's headers | ✓ | |
 | `scripts/tests/aggregate-ir-scan.py` | no first-class aggregate over 64 bytes in LLVM IR | ✓ | |
-| `scripts/oracle.py corpus` | every corpus program under `coil.safety`, at `-O3` and with macros interpreted; on Linux LLVM and the native backend | ✓ | ✓ |
+| `scripts/oracle.py corpus` | every corpus program under `coil.safety`; on the Mac at `-O3` and with macros interpreted, on Linux with LLVM and the native backend | ✓ | ✓ |
 | `scripts/tests/guide-demos.py` | every `src/examples` demo builds and exits as `tests/demos.txt` says | ✓ | |
 | `tests/regex/regex_reference_test.coil`, `scripts/tests/prop.sh`, `fuzz_gate.py` | regex against a reference matcher, property tests, the fuzz engine | ✓ | |
 | `scripts/tests/native-backend.py` | the native backend's own tests, its `tools/check.py` from its checkout (`scripts/compiler/native_backend.py`): every rewrite rule and fact against the nodes' meanings, the languages' toy client, objects linked in memory and by the system linker, calls, CIR's interpreter, and 2000 random programs each through the compile from CIR and the whole pipeline | ✓ | ✓ |
