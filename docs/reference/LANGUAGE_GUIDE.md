@@ -1826,6 +1826,9 @@ v-2
   `(ArrayList (slice u8))` too, but a map keyed by one does not serve as a map
   keyed by the other, nor does what holds such a map: the two types hash
   differently, so no key would be found.
+- While code moves to `String`, `(let [(mut s) "ab"] …)` makes `s` a `(slice u8)`,
+  so that other bytes can replace what it holds. For a `String`, write its type:
+  `[(mut s) (: "ab" String)]`.
 
 ```coil
 (module example.unicode)
