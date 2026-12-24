@@ -619,20 +619,29 @@ section_check() {
   # (the interpreter does not). A SIGINT sent before the comptime starts takes effect
   # when it does, so the sleep only has to outlast startup.
   printf '(module ct-spin)\n(defn spin [] (-> i64) (let [(mut i) 0] (loop (set! i (+ (load i) 1))) 0))\n(const T (comptime (spin)))\n(defn main [] (-> i64) T)\n' > "$T/ct-spin.coil"
+  # Not a subshell that sleeps and kills: bash may run this script's EXIT trap, which
+  # removes $T, in a subshell killed as soon as it starts.
+  python3 - "$COIL" "$T/ct-spin.coil" "$T" <<'EOF'
+import os, pathlib, signal, subprocess, sys, time
+compiler, program, out = sys.argv[1:]
+running = []
+for engine, env in (("compiled", {}), ("interpreted", {"COIL_META_INTERP": "1"})):
+    said = open(f"{out}/ct-spin.{engine}", "wb")
+    running.append((engine, subprocess.Popen([compiler, "check", program], env={**os.environ, **env},
+                                             stdout=said, stderr=subprocess.STDOUT)))
+time.sleep(2)
+for _, process in running:
+    process.send_signal(signal.SIGINT)
+for engine, process in running:
+    try:
+        status = process.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        status = f"none in 60 s: killed, {process.wait()}"
+    pathlib.Path(f"{out}/ct-spin.{engine}.rc").write_text(str(status))
+EOF
   for engine in compiled interpreted; do
-    if [ "$engine" = interpreted ]; then
-      env COIL_META_INTERP=1 "$COIL" check "$T/ct-spin.coil" > "$T/ct-spin.out" 2>&1 &
-    else
-      "$COIL" check "$T/ct-spin.coil" > "$T/ct-spin.out" 2>&1 &
-    fi
-    spin_pid=$!
-    sleep 2
-    kill -INT "$spin_pid"
-    ( sleep 60; kill -KILL "$spin_pid" 2>/dev/null ) &
-    spin_watchdog=$!
-    wait "$spin_pid"; spin_rc=$?
-    kill "$spin_watchdog" 2>/dev/null; wait "$spin_watchdog" 2>/dev/null
-    spin_out=$(cat "$T/ct-spin.out")
+    spin_rc=$(cat "$T/ct-spin.$engine.rc"); spin_out=$(cat "$T/ct-spin.$engine")
     spin_want="compile-time evaluation cancelled"
     [ "$engine" = compiled ] && spin_want="was running here when it was cancelled"
     if [ "$spin_rc" = 1 ] && grep -q -- "compile-time evaluation cancelled" <<<"$spin_out" \

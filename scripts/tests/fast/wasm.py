@@ -420,6 +420,7 @@ def find_clang() -> Path:
 
 
 def standalone(coil: str, work: Path) -> None:
+    run(["node", WASM / "allocator.mjs"], "the host's allocator")
     clang = find_clang()
     linker = next(([tool] for tool in (clang.parent / "wasm-ld", shutil.which("wasm-ld"))
                    if tool and Path(tool).is_file()), [clang.parent / "lld", "-flavor", "wasm"])
