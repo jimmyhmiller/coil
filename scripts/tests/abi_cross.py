@@ -62,8 +62,7 @@ def check(work: Path, target: str, compiler: str, backend: str, descriptions: li
     else:
         runner = [f"qemu-{target.split('-')[0]}", "./test.exe"]
     failures = 0
-    # The native backend compiles for these at the first two levels.
-    for level in (0, 1) if target in BOARD and backend == "native" else (0, 2):
+    for level in (0, 2):
         for src in (TESTS / "abi.coil", Path("shapes.coil")):
             run(work, compiler, "build", src, "--target", target, "--backend", backend, f"-O{level}",
                 "--emit", "obj", "--quiet", "-o", src.name + ".o")
