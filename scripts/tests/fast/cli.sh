@@ -2543,7 +2543,7 @@ macro COIL_HALF — a double expression, not an integer constant
 (callback (fnptr (coil.cc.NativeCc::C) [(ptr i8)] void))
 (chain (fnptr (coil.cc.NativeCc::C) [i8] (fnptr (coil.cc.NativeCc::C) [f64] i32)))
 (extern coil_get_loader :cc (coil.cc.NativeCc::C) [] (-> (fnptr (coil.cc.NativeCc::C) [(ptr i8) (ptr i32)] (ptr u8))))
-(defstruct coil_uninspectable :layout (Explicit)
+(defstruct coil_unnamed_member :layout (Explicit) :size 16 :align 8 [(whole i32 :at 0) (real f32 :at 0) (state i64 :at 8)])
 (const COIL_MOST_NEGATIVE -9223372036854775808)
 (const COIL_INT64_MIN -9223372036854775808)
 (const COIL_ONCE_A_SENTINEL -9999999999)
@@ -2584,8 +2584,7 @@ EOF
 EOF
   expect_rc 7 "SIG_IGN from signal.h ignores a signal" "$COIL" run "$T/ignore.coil"
 
-  # An anonymous record is named by its typedef; one whose fields cannot be spelled
-  # stays opaque at clang's layout.
+  # An anonymous record is named by its typedef; a union has each member at its start.
   cat > "$T/anon.h" <<'EOF'
 typedef struct { int width; int height; } ReproSize;
 ReproSize repro_size_value(int width, int height);
@@ -2598,8 +2597,7 @@ EOF
   local anon
   anon=$(cat "$T/anon.coil" 2>/dev/null)
   case "$anon" in
-    *"(defstruct ReproSize [(width i32) (height i32)])"*"(defstruct ReproState :layout (Explicit) :size 128 :align 8 [])"*|\
-    *"(defstruct ReproState :layout (Explicit) :size 128 :align 8 [])"*"(defstruct ReproSize [(width i32) (height i32)])"*)
+    *"(defstruct ReproSize [(width i32) (height i32)])"*"(defstruct ReproState :layout (Explicit) :size 128 :align 8 [(bytes (array i8 128) :at 0) (wide i64 :at 0)])"*)
       ok "cimport names anonymous records by their typedef" ;;
     *) bad "cimport names anonymous records by their typedef" "$anon" ;;
   esac
@@ -2608,6 +2606,106 @@ EOF
     *) bad "cimport lays a bitfield struct out as :layout (Bits)" "$anon" ;;
   esac
   expect_rc 0 "the generated layout bindings check" "$COIL" check "$T/anon.coil"
+
+  # Records C gives by value and is given back: packed, aligned, of bitfields, unions,
+  # with unnamed members, of vectors.
+  cc -O1 -Wno-psabi -c tests/cli/cimport_records.c -o "$T/records.o"
+  local how
+  for how in "--backend native" "--backend native --release" "--backend llvm --release"; do
+    # shellcheck disable=SC2086
+    expect_rc 0 "cimported records cross to C and back ($how)" "$COIL" run tests/cli/cimport_records.coil $how --link-flag "$T/records.o"
+  done
+  "$COIL" cimport tests/cli/cimport_records.h -o "$T/records.coil" >/dev/null 2>&1
+  expect_rc 0 "the generated bindings of those records check" "$COIL" check "$T/records.coil"
+  case "$(cat "$T/records.coil")" in
+    *"function unbound_by_value — it takes or gives Unbound by value"*"function unbound_held — it takes or gives HoldsUnbound by value"*"(extern unbound_by_pointer "*)
+      ok "cimport leaves out a function that takes a record it cannot bind, and says so" ;;
+    *) bad "cimport leaves out a function that takes a record it cannot bind, and says so" "$(grep -n unbound "$T/records.coil")" ;;
+  esac
+  printf '(module unbound)\n(cimport "%s" :use [unbound_by_value])\n(defn main [] (-> i64) 0)\n' "$PWD/tests/cli/cimport_records.h" > "$T/unbound.coil"
+  expect_rc_out 1 "unbound_by_value cannot be bound" "nor does :use bind one" "$COIL" check "$T/unbound.coil"
+
+  # A bitfield of an enum has the sign of the enum's type, where C is told one.
+  printf 'enum told : int { TOLD_A = 1 };\nenum small : unsigned char { SMALL_A = 1 };\nenum untold { UNTOLD_A = 1 };\ntypedef struct { enum told a : 3; enum untold b : 29; } Told;\ntypedef struct { enum small a : 3; } Small;\n' > "$T/told.h"
+  expect_rc_out 0 '\(defstruct Told :layout \(Bits\) :backing i32 \[\(a :bits i3\) \(b :bits u29\)\]\)' \
+    "cimport reads the type an enum is given" "$COIL" cimport "$T/told.h"
+  expect_rc_out 0 '\(defstruct Small :layout \(Bits\) :backing i8 \[\(a :bits u3\)\]\)' \
+    "cimport reads the unsigned type an enum is given" "$COIL" cimport "$T/told.h"
+
+  # A record C passes by what its fields do not show is bound, and is not passed by value.
+  printf 'typedef struct { union { double d; int : 0; }; } Ends;\nEnds ends_given(void);\nvoid ends_at(Ends *p);\n' > "$T/ends.h"
+  expect_rc_out 0 "function ends_given — it takes or gives Ends by value, which Coil could not do as C does: a bitfield of no bits in it is an integer to gcc" \
+    "cimport says why it leaves out a function whose record C passes by its unnamed bitfields" \
+    "$COIL" cimport "$T/ends.h" --target x86_64-unknown-linux-gnu
+  expect_rc_out 0 '\(extern ends_at ' "one that takes a pointer to it is bound" "$COIL" cimport "$T/ends.h" --target x86_64-unknown-linux-gnu
+
+  # An enum is the integer C takes for it, and its bitfields are read with its sign,
+  # whatever qualifies it, unnamed or declared within a record; to Microsoft's C an int's.
+  cat > "$T/widths.h" <<'EOF'
+enum __attribute__((packed)) tiny { TINY = 200 };
+enum big { BIG = 0x100000000LL };
+enum told : unsigned long long { TOLD = 1 };
+enum plain { PLAIN = 3 };
+enum big widths(enum tiny a, enum told b, enum plain c, enum big *d);
+typedef struct { const enum plain a : 2; enum { INNER = 1 } b : 2; enum within { BELOW = -1 } c : 28; } Signs;
+typedef struct { struct { int x; } at; enum { LATER } kind; } After;
+EOF
+  expect_rc_out 0 'extern widths .*\[u8 u64 i32 \(ptr u64\)\] \(-> u64\)' "cimport takes an enum for the integer C does" "$COIL" cimport "$T/widths.h"
+  expect_rc_out 0 '\(defstruct Signs :layout \(Bits\) :backing i32 \[\(a :bits u2\) \(b :bits u2\) \(c :bits i28\)\]\)' \
+    "cimport reads the sign of any enum's bitfield" "$COIL" cimport "$T/widths.h"
+  expect_rc_out 0 '\(defstruct Signs :layout \(Bits\) :backing i32 \[\(a :bits i2\) \(b :bits i2\) \(c :bits i28\)\]\)' \
+    "an enum's bitfield is signed to Microsoft's C" "$COIL" cimport "$T/widths.h" --target x86_64-pc-windows-msvc
+  expect_rc_out 0 '\(defstruct After \[\(at After_at\) \(kind i32\)\]\)' "a field of an unnamed enum is no record before it" "$COIL" cimport "$T/widths.h"
+
+  # Two types C keeps apart that would have one name in Coil: a name cimport makes gives
+  # way, and the second of two the header gives is refused.
+  cat > "$T/twice.h" <<'EOF'
+struct A_b { float f; };
+struct A { struct { int x; } b; };
+int takes_a(struct A a);
+typedef struct { double x; } S;
+struct S { int a; };
+double takes_typedef(S s);
+int takes_tag(struct S s);
+EOF
+  expect_rc_out 0 '\(defstruct A \[\(b A_b_\)\]\)' "a record cimport names takes no other's name" "$COIL" cimport "$T/twice.h"
+  expect_rc_out 0 'function takes_tag — cimport: the header has two types that would both be S' \
+    "cimport refuses a second type of one name" "$COIL" cimport "$T/twice.h"
+
+  # A field or a record a macro names later is the one the header declared, and a macro's
+  # type may be all that names a record.
+  printf 'struct Named { int inner; };\n#define inner other.inner\n#define Named Renamed\n#define NOWHERE ((struct Apart *)-1)\nstruct Apart { int a; };\n' > "$T/macros.h"
+  expect_rc_out 0 '\(defstruct Named \[\(inner i32\)\]\)' "cimport lays out a record whose names are macros too" "$COIL" cimport "$T/macros.h"
+  printf '(module nowhere)\n(cimport "%s" :use [NOWHERE])\n(defn main [] (-> i64) (if (= (cast i64 (cast (ptr i8) NOWHERE)) -1) (cast i64 (sizeof Apart)) 1))\n' "$T/macros.h" > "$T/nowhere.coil"
+  expect_rc 4 "cimport :use binds a macro and the record it points at" "$COIL" run "$T/nowhere.coil"
+
+  # A type of clang's own is one Coil has none for, and the rest of its header is bound.
+  printf 'typedef __SVInt8_t scalable;\nint scalable_at(scalable *p);\nint beside(int a);\n' > "$T/own.h"
+  expect_rc_out 0 'extern beside ' "cimport leaves out a type of clang's own" "$COIL" cimport "$T/own.h" --target aarch64-unknown-linux-gnu
+
+  # What a call would do otherwise than C is refused wherever it is written: by a second
+  # cimport of the module, through a field's pointer, of a vector, of what is never defined.
+  cat > "$T/refused.h" <<'EOF'
+typedef struct { long double x; } Far;
+double far(Far f);
+typedef struct { double (*call)(Far f); int k; } Calls;
+int takes_calls(Calls c);
+typedef signed char four_bytes __attribute__((vector_size(4)));
+int takes_lanes(four_bytes v);
+struct Never;
+struct Never never(void);
+struct Never *seldom(void);
+EOF
+  printf '(module twice)\n(cimport "%s" :use [Far])\n(cimport "%s" :use [far])\n(defn main [] (-> i64) 0)\n' "$T/refused.h" "$T/refused.h" > "$T/again.coil"
+  expect_rc_out 1 "far cannot be bound: it takes or gives Far by value" "a second cimport refuses what the first would" "$COIL" check "$T/again.coil"
+  expect_rc_out 0 '\(defstruct Calls \[\(call \(ptr i8\)\) \(k i32\)\]\)' "a pointer to a function no call can go through is an address" "$COIL" cimport "$T/refused.h"
+  expect_rc_out 0 'function takes_lanes — cimport: a parameter that is a vector of 4 bytes' "cimport refuses a vector C passes as an integer" "$COIL" cimport "$T/refused.h"
+  expect_rc_out 0 'function never — it takes or gives Never by value, which the header does not define' "cimport refuses a record by value that has no definition" "$COIL" cimport "$T/refused.h"
+  printf 'typedef struct { int a; } Same;\n' > "$T/one.h"
+  printf 'typedef struct { float a; } Same;\nint takes_same(Same s);\n' > "$T/other.h"
+  printf '(module differ)\n(cimport "%s" :use [Same])\n(cimport "%s" :use [takes_same])\n(defn main [] (-> i64) 0)\n' "$T/one.h" "$T/other.h" > "$T/differ.coil"
+  expect_rc_out 1 "takes_same cannot be bound: it takes or gives Same by value, which an earlier cimport bound as another type" \
+    "a record two headers define is not taken for the other's" "$COIL" check "$T/differ.coil"
 
   # :use selects single enumerators and nothing else.
   printf 'enum { COIL_POLL_IN = 1, COIL_POLL_OUT = 4 };\nenum coil_color { COIL_RED, COIL_BLUE = 7 };\n' > "$T/enums.h"

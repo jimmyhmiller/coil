@@ -62,6 +62,10 @@ SHAPES: list[tuple[list[str], int, str]] = [(fields, align, "") for fields, alig
     (["v2u64", "v2u64"], 0), (["v4f32", "u64"], 0),
     (["f64", "f64"], 32), (["u64", "u8"], 32), (["f64", "u64"], 64), (["u64", "u64", "u64", "u64", "u64"], 128),
 ]]
+# Floats with padding between them, inside a struct they hold, are no homogeneous aggregate; one
+# bitfield alone is to wasm a value of its type.
+SHAPES += [(["f32"], 8, ""), ([f"S{len(SHAPES)}", "f32"], 0, ""), ([f"S{len(SHAPES)}*2"], 0, ""), (["f32", f"S{len(SHAPES)}"], 0, ""),
+           (["u32:5"], 0, "bits"), (["u8:3"], 0, "bits"), (["u64:40"], 0, "bits"), (["u32:5", "u32:9"], 0, "bits")]
 # Those of this machine's own C compiler besides: sizes that are no register's, wide integers,
 # fields where their types would not have them, bitfields, and nothing at all.
 NATIVE_SHAPES: list[tuple[list[str], int, str]] = [

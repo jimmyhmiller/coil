@@ -591,7 +591,7 @@ long through_c(CPair pair, CSize size, int slot, int nested) {
         size = pointer_bits // 8
         for expected in (f"(defstruct CPair [(value i{long_bits}) (tag u{long_bits})])",
                          f"(defstruct CSlot :layout (Explicit) :size {size} :align {size} ",
-                         "(defstruct CNested :layout (Explicit) :size 8 :align 8 [])",
+                         "(defstruct CNested :layout (Explicit) :size 8 :align 8 [(parts CNested_parts :at 0) (bits i64 :at 0)])",
                          f"[CPair u{pointer_bits} i32 i32] (-> i{long_bits})"):
             if expected not in bindings:
                 raise Failed(f"{target} cimport missing {expected!r}: {bindings}")
