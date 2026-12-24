@@ -22,8 +22,8 @@ Usage: c-abi-shapes.py [--compiler COIL] [--count N] [--shapes N] [--seed N] [--
 --target builds both sides for another target this machine can run (x86_64-apple-macosx11.0.0
 on Apple silicon, under Rosetta). For wasm32 and wasm64 the C side uses Clang's
 SIMD128 ABI and Node runs each linked module through the standalone Coil host.
-On Linux use --cross with --target aarch64-unknown-linux-gnu, riscv32-unknown-none-elf
-or x86_64-pc-windows-msvc for freestanding execution. See abi_cross.py. With --target the
+On Linux use --cross with --target aarch64-unknown-linux-gnu, riscv32-unknown-none-elf,
+armv4t-none-eabi or x86_64-pc-windows-msvc for freestanding execution. See abi_cross.py. With --target the
 structs are the fixed ones, unless --shapes asks for random ones.
 """
 from __future__ import annotations
@@ -488,6 +488,7 @@ def program(rng: random.Random, cases: list[tuple[list[str], str]], wide: bool, 
     """The C file, the Coil file, what each call must give, and what each call is."""
     c_types, coil_types = declarations(wide)
     c = ["#include <stdint.h>", "#include <stdarg.h>", c_types, GUARD if guarded else UNGUARDED,
+         "#ifdef __arm__\n#define PLACED(t) (sizeof(t) > 64 && _Alignof(t) > 8 ? 8 : _Alignof(t))\n#else\n#define PLACED(t) _Alignof(t)\n#endif",
          # The asm hides from the compiler that the address is of something aligned.
          'static uint64_t misplaced(const void *at, uint64_t align) { __asm__("" : "+r"(at)); return (uintptr_t)at % align; }',
          # A callee's copy of an argument is its own to write over.
@@ -541,8 +542,9 @@ def program(rng: random.Random, cases: list[tuple[list[str], str]], wide: bool, 
         given = folded(result, made(result, total)) if whole else total
         results = scalars(result)
         signature_text = f"{' '.join(types)} -> {result}"
-        # A struct is where its alignment says, wherever it was passed.
-        misplaced = " ".join(f"h += misplaced(&a{i}, _Alignof({t}));" for i, t in enumerate(types) if struct(t) and shape(t)[0])
+        # A struct is where its alignment says, wherever it was passed; but clang for 32-bit ARM
+        # leaves one of more than 64 bytes among the arguments, which are aligned to 8.
+        misplaced = " ".join(f"h += misplaced(&a{i}, PLACED({t}));" for i, t in enumerate(types) if struct(t) and shape(t)[0])
         spoiled = " ".join(f"written_over(&a{i}, sizeof a{i});" for i, t in enumerate(types) if struct(t))
         steps = " ".join(c_steps(t, f"a{i}") for i, t in enumerate(types))
         done = f"return {whole_in_c(result, [made_in_c(s, k) for k, s in enumerate(results)])};" if whole else "return h;"

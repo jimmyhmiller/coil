@@ -146,7 +146,7 @@ using it pays that layout at each level; it is still correct. `code-copy` and
 `(target-arch)` and `(target-os)` answer for the platform being
 **compiled for** — read from the resolved `--target` triple, not probed from the
 machine running the compiler. `target-arch` is a `coil.core` function returning
-the sum `coil.core.Arch` (`X86_64`, `Aarch64`, `Riscv32`, `Wasm32`, `Wasm64`),
+the sum `coil.core.Arch` (`X86_64`, `Aarch64`, `Riscv32`, `Arm`, `Wasm32`, `Wasm64`),
 so a choice is an exhaustive `match` and an architecture it leaves out is an
 error; `arch-name` spells one as a triple does. `target-os` returns the sum
 `coil.core.Os` (`Linux`, `Darwin`, `Wasm`, `BareMetal`; an Apple embedded triple

@@ -2344,6 +2344,7 @@ EOF
     (Aarch64 [] `2)
     (X86_64 [] `3)
     (Riscv32 [] `4)
+    (Arm [] `6)
     (Wasm64 [] `5)))
 (defn os-code [] (-> Code)
   (match (target-os)
@@ -2406,6 +2407,7 @@ aarch64-w64-mingw32 2 50
 aarch64-unknown-darwin 2 20
 aarch64-apple-linux-gnu 2 10
 riscv32-none-elf 4 40
+armv4t-none-eabi 6 40
 EOF
   expect_rc_out 0 'backend llvm target x86_64-pc-windows-msvc' "auto can write a Windows C object" \
     "$COIL" build tests/wasm/abi.coil --emit obj --target x86_64-pc-windows-msvc --backend auto --print-backend -o "$T/abi.obj"

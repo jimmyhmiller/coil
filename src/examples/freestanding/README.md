@@ -2,7 +2,8 @@
 
 These programs run with no OS, no libc and no crt0 from a toolchain. The aarch64
 ones boot under `qemu-system-aarch64 -M virt`, print over the PL011 UART and
-power off through PSCI; `riscv32/` boots under `qemu-system-riscv32 -M virt`, and
+power off through PSCI; `riscv32/` boots under `qemu-system-riscv32 -M virt`, `armv4t/` runs the
+same program under `qemu-system-arm -M versatilepb`, and
 `esp32c3/` is a direct-boot ESP32-C3 image (see `docs/reference/ESP32_C3.md`).
 
 ```
@@ -16,8 +17,8 @@ python3 scripts/dev.py example esp32c3 --build-only
 ```
 
 `python3 scripts/tests/freestanding.py` builds all of them, links each with
-`ld.lld --gc-sections`, requires zero undefined symbols, and boots the aarch64 and
-riscv32 images. CI runs it; it needs
+`ld.lld --gc-sections`, requires zero undefined symbols, and boots the aarch64,
+riscv32 and armv4t images. CI runs it; it needs
 `brew install lld qemu`.
 
 ## The contract
