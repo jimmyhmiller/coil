@@ -115,8 +115,8 @@ the code, and has none either. Without the relocations `dsymutil`
 rejects the object ("No valid relocations found. Skipping.").
 
 The unit's own strings (its producer, name and directory) are in place, not in the
-table by number: Apple's linker reads the name for the debug map, and one of its
-versions (ld-1267) crashes at a name in the form `strx`.
+table by number: Apple's linker reads the name for the debug map, and crashes at
+a name in the form `strx` (ld-1221 to ld-1267, those of Xcode 26.0 to 26.6).
 
 On ELF (the native backend for Linux x86-64) the same addresses are
 `R_X86_64_64` relocations against a symbol at the start of `.text`, and the
