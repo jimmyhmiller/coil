@@ -5,7 +5,7 @@ LLVM IR of the Coil self-hosted compiler (and two smoke-test programs) for
 Linux toolchain: the normal path is the committed ELF seed
 (`bootstrap/seeds/native/coil-seed-linux-x86_64`) via `python3 scripts/dev.py build full`; if that
 seed's libLLVM (21) doesn't match your system, rebuild a stage0 from this IR against
-your installed libLLVM. The current artifact declares 65 LLVM C-API symbols and is
+your installed libLLVM. The current artifact declares 77 LLVM C-API symbols and is
 verified with LLVM 21; check parser and C-API compatibility before using another major.
 
 ## Artifacts (xz-compressed textual IR)
@@ -48,14 +48,13 @@ one: an IR written by LLVM 22 carries `nocreateundeforpoison` on intrinsic
 declarations, which LLVM 21 rejects as an "unterminated attribute group", and that is
 exactly how the Linux CI job's IR fallback broke after the seeds went stale.
 
-Current artifact: emitted at commit `a457187f8` (2026-12-21) by a compiler built
-from that commit and linked against LLVM 21.1.8 (Homebrew `llvm@21` on macOS
-arm64); parsed by LLVM 21 `llvm-as` and compiled by LLVM 21 clang for
+Current artifact: emitted at commit `fa75ec6df` (2026-12-24) by a compiler built
+from that commit and linked against LLVM 21.1.8 (apt's `llvm-21`, on the x86_64 host itself);
+parsed by LLVM 21 `llvm-as` and compiled by LLVM 21 clang for
 x86_64-unknown-linux-gnu. It is the stage0 the Linux ELF seeds were refreshed from
 (`scripts/compiler/build-linux-ir-stage0.sh`, then `STAGE0=…
-scripts/compiler/refresh-seed.sh` on the x86_64 host): from 2e218be29 the
-compiler's own languages place what they make with `primitive/code-at`, which the
-seeds before it do not implement.
+scripts/compiler/refresh-seed.sh` on the x86_64 host): from ba966d691 a package's
+manifest may say `own-statics`, which the seeds before it refuse.
 
 ## Rebuilding a stage0 from this IR
 
@@ -88,16 +87,18 @@ libLLVM (C API) and libc/libm/libpthread/libdl. **No referenced Darwin-only symb
 `sys_icache_invalidate` (now resolved via `dlsym` at runtime in `jit.coil`, null and
 skipped on ELF hosts) are gone from the link surface.
 
-Re-checked on this emission: 172 unique `declare`s, including 65 LLVM C-API symbols
-and 18 LLVM intrinsics.
-The non-LLVM surface is libc/libm/pthread/dl (it declares no curl symbol) — `__clear_cache
-__cxa_atexit _exit abort access backtrace backtrace_symbols_fd calloc clock_gettime close
-closedir dl_iterate_phdr dladdr dlclose dlerror dlopen dlsym dup dup2 execvp exit fclose
-fileno fopen fork fread free getcwd getenv getpagesize getpid getrusage lseek madvise
-mallinfo2 malloc memcmp memcpy memmem memset mkdir mmap mprotect munmap nanosleep open
-opendir pipe poll posix_memalign qsort raise read readdir readlink realloc realpath rename
-rmdir sched_getaffinity sched_yield sigaction sigaltstack sigemptyset signal sigprocmask
-strerror strlen strtod sysconf system uname unlink waitpid write pthread_*`.
+Re-checked on this emission: 211 unique `declare`s, including 77 LLVM C-API symbols
+and 19 LLVM intrinsics.
+The non-LLVM surface is libc/libm/pthread/dl (it declares no curl symbol) —
+`__clear_cache __cxa_atexit _exit abort access backtrace backtrace_symbols_fd calloc
+clock_gettime close closedir dl_iterate_phdr dladdr dlclose dlerror dlopen dlsym dup
+dup2 execvp exit fclose fcntl fileno flock fopen fork fread free getcwd getenv
+getpagesize getpid getrusage isatty kill lseek madvise mallinfo2 malloc memcmp memcpy
+memmem memset mkdir mmap mprotect mremap munmap nanosleep open opendir pipe poll
+posix_memalign posix_spawn* qsort raise read readdir readlink realloc realpath rename
+rmdir sched_getaffinity sched_yield setenv sigaction sigaltstack sigemptyset signal
+sigprocmask strerror strlen strtod syscall sysconf system uname unlink usleep waitpid
+write pthread_*`.
 Worth re-running that scan after any
 cross-emission, since a Darwin-only extern creeping back in is invisible on the emitting
 host and only shows up as a link failure on the target.
