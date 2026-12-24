@@ -427,6 +427,7 @@ def warm_jit_unit(compiler: Path, libdir: Path) -> None:
             print(f"warmed coil.jit unit -> {out}")
         else:
             print(f"note: could not warm the {backend} coil.jit unit; the first such coil.jit build will build it")
+            print("\n".join((result.stdout + result.stderr).strip().splitlines()[:12]))
             shutil.rmtree(out, ignore_errors=True)
 
 

@@ -21,6 +21,12 @@
 # The compiler is $COIL (default: `coil` on PATH). Exit status 0 only if every
 # check passes.
 set -uo pipefail
+# One part runs alone, named as the argument: none needs what another made.
+PARTS="app jit packages units workspace prebuilt"
+PART=${1:-all}
+case " all $PARTS " in *" $PART "*) ;; *) echo "usage: $0 [${PARTS// /|}]"; exit 2 ;; esac
+part() { [ "$PART" = all ] || [ "$PART" = "$1" ]; }
+
 . "$(dirname "$0")/../../compiler/clear-project-config.sh"
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -82,6 +88,7 @@ case "$(uname -s)-$(uname -m)" in
   *) UNIT_BACKEND=llvm ;;
 esac
 
+if part app; then
 echo "== app: build, artifacts and dependencies"
 run "$APP" "$COIL" build
 expect 0 "Built  build/debug/pfapp" "a bare build builds the package and its artifacts (src/banner.coil, a header-less script, declares no module)"
@@ -254,6 +261,8 @@ printf '(module pfpath-import)\n\n(import "app/src/main.coil" :use *)\n\n(defn m
 run "$W" "$COIL" check path-import.coil
 expect 1 "import paths are not supported" "an import naming a file path is rejected"
 
+fi  # app
+if part jit; then
 echo "== the manifest names the coil.jit a package links"
 MJ="$W/manifest-jit"
 mkdir -p "$MJ/src"
@@ -308,6 +317,8 @@ for how in "--jit=llvm" "--jit=llvm --backend llvm"; do
   expect 0 "4 7 2" "and have what the session made ($how)"
 done
 
+fi  # jit
+if part packages; then
 echo "== run passes program arguments through"
 # A project `run` hands the program exactly the argv after `--`: no second shell
 # to split `two words` or run what `;` and `$(…)` name. The plain package runs in
@@ -443,6 +454,8 @@ printf '(module pfptrdep.main)\n(defn main [] (-> i64) 0)\n' > "$W/ptrdep/src/ma
 run "$W/ptrdep" "$COIL" check
 expect 1 "is a [project] pointer, not a package" "a dependency on a pointer is an error naming the package"
 
+fi  # packages
+if part units; then
 echo "== units: build-unit and a consumer"
 run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build-unit mathlib.coil -o "$W/mathlib-unit"
 expect 0 "unit.o" "build-unit writes an interface and an object"
@@ -570,6 +583,8 @@ else
   echo "  (skip: a session with another build of the compiler: $REAL has no installed coil.jit units)"
 fi
 
+fi  # units
+if part packages; then
 echo "== a flat package"
 # No src/ or tests/: the package directory is the source root, so project-wide
 # commands reach a module beside the entry, not only the entry itself.
@@ -605,6 +620,8 @@ case "$RC $(cat "$MULTI/one.coil" "$MULTI/two.coil")" in
   *) bad "lint --fix fixes every file it is given" "exit $RC: $OUT" ;;
 esac
 
+fi  # packages
+if part workspace; then
 echo "== workspace"
 WS="$W/workspace"
 run "$WS" "$COIL" check
@@ -686,6 +703,25 @@ expect 0 "workspace build: 1/1 members ok" "build --release fans out over the me
 [ -x "$WSFIX/light/build/release/light" ] && ok "a member is built with the flags given at the workspace's root" \
   || bad "a member is built with the flags given at the workspace's root" "$(ls -R "$WSFIX/light/build" 2>&1)"
 
+# A unit of a member holds the code of the workspace's prebuilt dependency, so whoever
+# links it needs no other; and that dependency may itself be a member.
+HOLDS="$W/holds"
+mkdir -p "$HOLDS/base/src" "$HOLDS/lib/src" "$HOLDS/app/src" "$W/holds-user"
+printf '[workspace]\nname = "holds"\nmembers = ["base", "lib", "app"]\n\n[dependencies]\nbase = { path = "base", prebuilt = true }\n' > "$HOLDS/Coil.toml"
+printf '[package]\nname = "base"\nentry = "src/api.coil"\n' > "$HOLDS/base/Coil.toml"
+printf '(module holds.base.api)\n(export six)\n(defn six [] (-> i64) 6)\n' > "$HOLDS/base/src/api.coil"
+printf '[package]\nname = "lib"\nentry = "src/api.coil"\n' > "$HOLDS/lib/Coil.toml"
+printf '(module holds.lib.api)\n(import "holds.base.api" :as base)\n(export answer)\n(defn answer [] (-> i64) (* 7 (base/six)))\n' > "$HOLDS/lib/src/api.coil"
+printf '[package]\nname = "app"\nentry = "src/main.coil"\n' > "$HOLDS/app/Coil.toml"
+printf '(module holds.app.main)\n(import "holds.lib.api" :as lib)\n(defn main [] (-> i64) (lib/answer))\n' > "$HOLDS/app/src/main.coil"
+run "$HOLDS/app" "$COIL" run
+expect 42 "" "a workspace's prebuilt dependency may be one of its members"
+run "$HOLDS/lib" "$COIL" build-unit src/api.coil -o "$W/holds-user/unit"
+expect 0 "unit.o" "build-unit builds a member of a workspace with a prebuilt dependency"
+printf '(module user)\n(import "holds.lib.api" :as lib)\n(defn main [] (-> i64) (lib/answer))\n' > "$W/holds-user/user.coil"
+run "$W/holds-user" "$COIL" run user.coil --unit unit
+expect 42 "" "a member's unit holds the code of the workspace's prebuilt dependency"
+
 echo "== hermetic"
 run "$W" "$COIL" run hermetic
 expect 42 "" "run DIR runs a hermetic package whose ambient name comes from a core provider"
@@ -704,6 +740,8 @@ esac
   && ok "the core provider was linked as a unit" \
   || bad "the core provider was linked as a unit" "$(ls -R "$W/hermetic-unit/.coil" 2>&1 | head -20)"
 
+fi  # workspace
+if part prebuilt; then
 echo "== a prebuilt dependency that changed"
 # Its unit is built again when anything it was made from changed: a file a
 # reader read, one a reader says it read, one of include-str, a source of what
@@ -1026,6 +1064,8 @@ case "$RC:$OUT" in
 esac
 cp "$W/hermetic-main.coil" "$W/hermetic/src/main.coil"
 
+fi  # prebuilt
+if part packages; then
 echo "== no stdlib"
 # `stdlib = false` with a platform package supplying its own copies of the
 # binding macros and the modules they need. The macros start the metaprogram
@@ -1097,5 +1137,6 @@ else bad "a build that keeps its state tells it the same" "without the state: $t
 run "$TR" ./main-state
 expect 0 "runtime 42" "the program is the one the checker was told of"
 
+fi  # packages
 [ "$FAIL" = 0 ] && echo "projects: PASS" || echo "projects: FAIL"
 exit "$FAIL"

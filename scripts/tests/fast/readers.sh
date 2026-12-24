@@ -26,6 +26,12 @@
 #
 # Usage: scripts/tests/fast/readers.sh      (compiler from $COIL, else `coil`)
 set -uo pipefail
+# One part runs alone, named as the argument: none needs what another made.
+PARTS="files languages loom"
+PART=${1:-all}
+case " all $PARTS " in *" $PART "*) ;; *) echo "usage: $0 [${PARTS// /|}]"; exit 2 ;; esac
+part() { [ "$PART" = all ] || [ "$PART" = "$1" ]; }
+
 cd "$(dirname "$0")/../../.."
 COIL=${COIL:-$(command -v coil)}
 [ -x "$COIL" ] || { echo "FAIL readers: no compiler (set COIL)"; exit 2; }
@@ -49,6 +55,7 @@ expect() {
   esac
 }
 
+if part files; then
 # ---- a reader for a foreign language --------------------------------------------
 out=$("$COIL" run $R/hello.bf --use rd.brainfuck/reader 2>&1); rc=$?
 [ "$rc|$out" = "0|Hello World!" ] && ok "brainfuck: a foreign program runs" \
@@ -438,6 +445,8 @@ case "$rc|$out" in
   *) bad "located: a diagnostic in generated text is at the guest file's line" "exit $rc, want 1 at $lline:$lcol: $out" ;;
 esac
 
+fi  # files
+if part languages; then
 # ---- readers of a nested form ------------------------------------------------------
 # nested_project imports two readers' modules. `(sql/query …)` reads raw text with
 # its own strings and comments, each holding a `)`, as a call of a function only
@@ -810,6 +819,8 @@ sed 's/chosen\.defs/defs/' $R/using_project/src/defs.coil > "$WORK/lone/defs.coi
 printf '(module lone)\n(import "data.screen.defs" :using defs/Defs :as screen)\n(defn main [] (-> i64) (println "{}" (+ screen/height 0)) 0)\n' > "$WORK/lone/lone.coil"
 expect "using: a program with no Coil.toml" 0 "24" "$COIL" run "$WORK/lone/lone.coil"
 
+fi  # languages
+if part loom; then
 # ---- what Loom refuses outside unsafe -------------------------------------------
 # tests/readers/loom/refused.txt: each case a program and what its refusal says,
 # all of it; or, of one that is allowed, `exit N` or `says TEXT` as it is run.
@@ -875,4 +886,5 @@ else
   bad "provider artifacts" "$out"
 fi
 
+fi  # loom
 if [ "$fail" = 0 ]; then echo "readers: PASS"; else echo "readers: FAILED"; exit 1; fi

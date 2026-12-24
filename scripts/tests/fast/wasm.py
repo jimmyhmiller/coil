@@ -21,7 +21,7 @@
 `--quick` runs only the wasm32 program. node and wasm-tools are required: a
 missing tool fails the step rather than letting it pass having run nothing.
 
-Usage: wasm.py [--quick | --programs [--all-levels]] [--compiler COIL]
+Usage: wasm.py [--quick | --only PART | --programs [--all-levels]] [--compiler COIL]
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -341,7 +342,8 @@ def wide_casts(coil: str, work: Path) -> None:
     print("ok   i128/u128 and f32/f64 casts, saturation and rounding, no runtime imports")
 
 
-def programs(coil: str, work: Path, extended: bool = False, levels=(2,)) -> None:
+def programs(coil: str, work: Path, extended: bool = False, levels=(2,), widths=(32, 64),
+             backends=("wasm", "llvm")) -> None:
     """Exercise both CLI commands. Each stdlib file spawns actual test workers."""
     sources = ["corpus/memory", "corpus/numerics", "corpus/ffi_abi",
                "stdlib/serde_test", "stdlib/traits_test"]
@@ -352,8 +354,8 @@ def programs(coil: str, work: Path, extended: bool = False, levels=(2,)) -> None
                                                   "sums_match", "types_traits")]
         sources += [f"stdlib/{name}_test" for name in ("arena_tables", "hashmap", "parsers", "persist",
                                                        "scratch", "string", "text")]
-    for width in (32, 64):
-        for backend in ("wasm", "llvm"):
+    for width in widths:
+        for backend in backends:
             for level in levels:
                 label = f"wasm{width} {backend} O{level}"
                 flags = ["--target", f"wasm{width}", "--backend", backend, f"-O{level}", "--print-backend"]
@@ -849,11 +851,21 @@ def externref_misuse(coil: str, work: Path) -> None:
     print("ok   externref: every linear-memory position is a located error")
 
 
+# The checks by the part of them that runs alone: `wasm.py --only PART`.
+PARTS = {
+    "abi": [wasm32_program, wasm32_safety, wasm64_errno, c_abi, header_abi, tail_results, irregular, wide_casts],
+    "host": [comparisons, target_models, standalone, orphans, driver, json_client, units, externref_misuse],
+    "recursion": [recursion],
+} | {f"programs-wasm{width}-{backend}": [partial(programs, widths=(width,), backends=(backend,))]
+     for width in (32, 64) for backend in ("wasm", "llvm")}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--quick", action="store_true")
     mode.add_argument("--programs", action="store_true", help="run broad program and SIMD checks")
+    mode.add_argument("--only", choices=PARTS, help="run one part of the checks")
     parser.add_argument("--all-levels", action="store_true", help="check --programs at O0 through O3")
     parser.add_argument("--compiler", default=os.environ.get("COIL") or shutil.which("coil") or "coil")
     args = parser.parse_args()
@@ -863,10 +875,8 @@ def main() -> int:
     if missing:
         print(f"FAIL wasm needs {' and '.join(missing)} on PATH (brew install node wasm-tools)")
         return 1
-    checks = [wasm32_program] if args.quick else [
-        wasm32_program, comparisons, target_models, wasm32_safety, wasm64_errno, c_abi, header_abi, standalone, orphans, driver,
-        json_client, recursion, tail_results, irregular, wide_casts, programs, units, externref_misuse,
-    ]
+    checks = [wasm32_program] if args.quick else PARTS[args.only] if args.only else [
+        check for part in PARTS.values() for check in part]
     if args.programs:
         levels = range(4) if args.all_levels else (2,)
         checks = [lambda coil, work: programs(coil, work, extended=True, levels=levels)]
