@@ -407,7 +407,7 @@ def main() -> None:
             shipped = COMPILER.parent.parent / "lib/coil/compiler"
             sdk = shipped if (shipped / "src/jit-api.loom").exists() else ROOT / "src/compiler"
             run(COMPILER, "build-unit", "src/jit-api.loom", "-o", unit.resolve(),
-                "--backend", "llvm", f"--jit={JIT}", "-O3", "--quiet", cwd=sdk, cpu=1800)
+                "--backend", JIT, f"--jit={JIT}", "-O3", "--quiet", cwd=sdk, cpu=1800)
         # The unit depends on the compiler and library files it read, each recorded
         # by its library-relative name so a copied or moved toolchain keeps the unit.
         sources = (unit / "unit.sources").read_text()
@@ -416,7 +416,7 @@ def main() -> None:
             assert name in recorded, (name, sources)
         # Hosts are a few lines around calls into the -O3 unit, which does all the
         # JIT work, so they are built at -O0.
-        flags = ["--unit", unit, "--backend", "llvm", f"--jit={JIT}", "-O0"]
+        flags = ["--unit", unit, "--backend", JIT, f"--jit={JIT}", "-O0"]
         if sys.platform.startswith("linux") and JIT == "llvm":
             for flag in shlex.split(run(os.environ.get("LLVM_CONFIG", "llvm-config"),
                                        "--ldflags", "--libs", "--system-libs").stdout):

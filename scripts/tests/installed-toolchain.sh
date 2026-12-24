@@ -4,6 +4,7 @@
 #   installed-toolchain.sh layout     the prefix layout, PATH resolution, a lonely compiler
 #   installed-toolchain.sh allns      the library is whole, and every stdlib namespace compiles from an install
 #   installed-toolchain.sh jit-sdk    coil.jit linked into a user program from the install
+#   installed-toolchain.sh jit-units  the coil.jit units a program's own options build, minutes of compiling
 #   installed-toolchain.sh repl       `coil repl`: state, redefinition, transactions, errors
 #
 # $COIL must be the compiler of an installed prefix (<prefix>/bin/coil beside
@@ -12,7 +13,7 @@
 set -uo pipefail
 . "$(dirname "$0")/../compiler/clear-project-config.sh"
 cd "$(dirname "$0")/../.."
-SECTION=${1:?usage: installed-toolchain.sh layout|allns|jit-sdk|repl}
+SECTION=${1:?usage: installed-toolchain.sh layout|allns|jit-sdk|jit-units|repl}
 COIL=${COIL:?COIL must name an installed compiler}
 PREFIX=$(cd "$(dirname "$COIL")/.." && pwd)
 [ -d "$PREFIX/lib/coil/stdlib" ] || { echo "not an installed prefix: $PREFIX"; exit 2; }
@@ -174,54 +175,6 @@ EOF
   else
     bad "a coil.jit application builds from the installed toolchain" "$(tail -20 "$T/sdk.log")"
   fi
-  # --jit=native: the same program, publishing through the native backend alone,
-  # links no LLVM. This check reads Mach-O dependencies, so it runs on macOS.
-  if [ "$HOST_OS" = Darwin ]; then
-    cat > "$T/sdk/native-refuses-llvm.coil" <<'EOF'
-(module jit-native-refuses-llvm)
-(import "coil.alloc" :use [malloc-allocator])
-(import "coil.jit" :as jit)
-(defn main [] (-> i64)
-  (let [defaults (jit/jit-default-options)]
-    (cond (not (jit/jit-supported?)) 1
-          :else
-            (match (jit/jit-session-new-with-options
-                     (malloc-allocator)
-                     (jit/JitOptions :toolchain (.toolchain defaults) :backend (jit/JitBackend::Llvm) :opt-level 0))
-              (Ok [_] 2)
-              (Err [error]
-                   (match error (jit/JitOptionsError::UnsupportedBackend [_] 0) (jit/JitOptionsError::InvalidOptLevel [_] 3)))))))
-EOF
-    if (cd "$T/sdk" && "$COIL" build main.coil -o app-native --jit=native) >"$T/sdk-native.log" 2>&1; then
-      expect_rc 0 "a --jit=native coil.jit application runs" \
-        bash -c 'cd "$1" && PATH="$2:$3:$PATH" ./app-native' _ "$T/sdk" "$T/no-cc" "$PREFIX/bin"
-      local native_deps; native_deps=$(otool -L "$T/sdk/app-native" 2>&1)
-      case "$native_deps" in
-        *libLLVM*) bad "a --jit=native coil.jit application links no LLVM" "$native_deps" ;;
-        *libSystem*) ok "a --jit=native coil.jit application links no LLVM" ;;
-        *) bad "a --jit=native coil.jit application links no LLVM" "otool printed no dependencies: $native_deps" ;;
-      esac
-      # A debug build, so the native backend's units.
-      [ -f "$units/native/jit-native/coil.compiler.jit_api/unit.o" ] \
-        && [ -f "$units/native/jit-llvm/coil.compiler.jit_api/unit.o" ] \
-        && ok "--jit=native builds its own coil.jit unit beside the llvm one" \
-        || bad "--jit=native builds its own coil.jit unit beside the llvm one" "$(ls -R "$units" 2>&1 | head -20)"
-    else
-      bad "a --jit=native coil.jit application builds from the installed toolchain" "$(tail -20 "$T/sdk-native.log")"
-    fi
-    expect_rc 0 "a --jit=native coil.jit refuses the Llvm backend as unsupported" \
-      bash -c 'cd "$1" && "$2" run native-refuses-llvm.coil --jit=native' _ "$T/sdk" "$COIL"
-  fi
-  # A program built with an option its units are built with links a unit of its own, and
-  # leaves the others' in place.
-  local tuned before after
-  before=$(cksum < "$units/llvm/jit-llvm/coil.compiler.jit_api/unit.o")
-  tuned=$(cd "$T/sdk" && "$COIL" build main.coil -o app-tuned --backend llvm --align-loops 32 --no-unwind-tables 2>&1) \
-    || bad "a coil.jit application builds with --align-loops and --no-unwind-tables" "$(tail -20 <<< "$tuned")"
-  after=$(cksum < "$units/llvm/jit-llvm/coil.compiler.jit_api/unit.o")
-  [ -f "$units/llvm/jit-llvm-loops-32-no-unwind-tables/coil.compiler.jit_api/unit.o" ] && [ "$before" = "$after" ] \
-    && ok "a coil.jit application with options of its own links a unit built with them" \
-    || bad "a coil.jit application with options of its own links a unit built with them" "$tuned $(ls "$units/llvm" 2>&1)"
   # A build that imports coil.jit loads the warmed unit, a second copy of the
   # compiler that exports its own metaprogram callbacks. An interpreted macro must
   # still call back into the compiler expanding it.
@@ -290,6 +243,62 @@ EOF
     || bad "a copied toolchain writes nothing into itself" "$written"
 }
 
+jit_units() {
+  local units="$PREFIX/lib/coil/units"
+  mkdir -p "$T/sdk" "$T/no-cc"
+  printf '#!/bin/sh\necho "FAIL: an in-process JIT session invoked cc: $*" >&2\nexit 97\n' > "$T/no-cc/cc"
+  chmod +x "$T/no-cc/cc"
+  cp src/examples/jit_sdk.coil "$T/sdk/main.coil"
+  # --jit=native: the same program, publishing through the native backend alone,
+  # links no LLVM. This check reads Mach-O dependencies, so it runs on macOS.
+  if [ "$HOST_OS" = Darwin ]; then
+    cat > "$T/sdk/native-refuses-llvm.coil" <<'EOF'
+(module jit-native-refuses-llvm)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.jit" :as jit)
+(defn main [] (-> i64)
+  (let [defaults (jit/jit-default-options)]
+    (cond (not (jit/jit-supported?)) 1
+          :else
+            (match (jit/jit-session-new-with-options
+                     (malloc-allocator)
+                     (jit/JitOptions :toolchain (.toolchain defaults) :backend (jit/JitBackend::Llvm) :opt-level 0))
+              (Ok [_] 2)
+              (Err [error]
+                   (match error (jit/JitOptionsError::UnsupportedBackend [_] 0) (jit/JitOptionsError::InvalidOptLevel [_] 3)))))))
+EOF
+    if (cd "$T/sdk" && "$COIL" build main.coil -o app-native --jit=native) >"$T/sdk-native.log" 2>&1; then
+      expect_rc 0 "a --jit=native coil.jit application runs" \
+        bash -c 'cd "$1" && PATH="$2:$3:$PATH" ./app-native' _ "$T/sdk" "$T/no-cc" "$PREFIX/bin"
+      local native_deps; native_deps=$(otool -L "$T/sdk/app-native" 2>&1)
+      case "$native_deps" in
+        *libLLVM*) bad "a --jit=native coil.jit application links no LLVM" "$native_deps" ;;
+        *libSystem*) ok "a --jit=native coil.jit application links no LLVM" ;;
+        *) bad "a --jit=native coil.jit application links no LLVM" "otool printed no dependencies: $native_deps" ;;
+      esac
+      # A debug build, so the native backend's units.
+      [ -f "$units/native/jit-native/coil.compiler.jit_api/unit.o" ] \
+        && [ -f "$units/native/jit-llvm/coil.compiler.jit_api/unit.o" ] \
+        && ok "--jit=native builds its own coil.jit unit beside the llvm one" \
+        || bad "--jit=native builds its own coil.jit unit beside the llvm one" "$(ls -R "$units" 2>&1 | head -20)"
+    else
+      bad "a --jit=native coil.jit application builds from the installed toolchain" "$(tail -20 "$T/sdk-native.log")"
+    fi
+    expect_rc 0 "a --jit=native coil.jit refuses the Llvm backend as unsupported" \
+      bash -c 'cd "$1" && "$2" run native-refuses-llvm.coil --jit=native' _ "$T/sdk" "$COIL"
+  fi
+  # A program built with an option its units are built with links a unit of its own, and
+  # leaves the others' in place.
+  local tuned before after
+  before=$(cksum < "$units/llvm/jit-llvm/coil.compiler.jit_api/unit.o")
+  tuned=$(cd "$T/sdk" && "$COIL" build main.coil -o app-tuned --backend llvm --align-loops 32 --no-unwind-tables 2>&1) \
+    || bad "a coil.jit application builds with --align-loops and --no-unwind-tables" "$(tail -20 <<< "$tuned")"
+  after=$(cksum < "$units/llvm/jit-llvm/coil.compiler.jit_api/unit.o")
+  [ -f "$units/llvm/jit-llvm-loops-32-no-unwind-tables/coil.compiler.jit_api/unit.o" ] && [ "$before" = "$after" ] \
+    && ok "a coil.jit application with options of its own links a unit built with them" \
+    || bad "a coil.jit application with options of its own links a unit built with them" "$tuned $(ls "$units/llvm" 2>&1)"
+}
+
 repl_session() { printf '%s\n' "$@" ':q' | "$COIL" repl 2>&1; }
 
 repl() {
@@ -353,6 +362,7 @@ case "$SECTION" in
   layout) layout ;;
   allns) allns ;;
   jit-sdk) jit_sdk ;;
+  jit-units) jit_units ;;
   repl) repl ;;
   *) echo "unknown section: $SECTION"; exit 2 ;;
 esac

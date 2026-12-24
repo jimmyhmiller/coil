@@ -16,11 +16,17 @@
 # Requirements: LLVM (llvm-config on PATH; the compiler links libLLVM, as
 # Coil.toml's [native-dependencies] says) and a C toolchain (cc).
 #
-# Usage: scripts/compiler/rebootstrap.sh [dest]      (default dest: build/bin/coil)
+# With --short, for CI's Mac, stage 2 is the object stage 1 makes, linked: it makes the
+# same object again, or this fails. That proves as much of the compiler, but the one left
+# at dest is stage 1, which stage zero built. No toolchain is installed from it for a user.
+#
+# Usage: scripts/compiler/rebootstrap.sh [--short] [dest]      (default dest: build/bin/coil)
 #        STAGE0=/path/to/coil scripts/compiler/rebootstrap.sh
-# The verified compiler goes to dest alone. `scripts/dev.py build full` runs this,
-# builds the coil-NAME tools with it, and installs them all for the user.
+# The verified compiler goes to dest, with the coil-NAME tools of the same build
+# beside it. `scripts/dev.py build full` runs this and installs them for the user.
 set -uo pipefail
+SHORT=
+if [ "${1:-}" = --short ]; then SHORT=1; shift; fi
 . "$(dirname "$0")/./clear-project-config.sh"
 cd "$(dirname "$0")/../.."
 # The sources this build starts from; recorded beside the result so an install
@@ -46,16 +52,21 @@ bash scripts/compiler/stage-lib.sh "$RUN_DIR" || exit 1
 # A build of the compiler's package (src/compiler) by COMPILER, optimized, to OUT.
 build_with() {
   local compiler="$1" out="$2" stdlib="$PWD/src/stdlib"
-  (cd src/compiler && COIL_STDLIB="$stdlib" "$compiler" build . --release -o "$out" --quiet)
+  (cd "${3:-src/compiler}" && COIL_STDLIB="$stdlib" "$compiler" build . --release -o "$out" --quiet)
 }
+# The package without its tools (Coil.toml's [artifacts]), which nobody runs from stage 1.
+BARE="$RUN_DIR/package"
+mkdir "$BARE" || exit 1
+for part in src dsls prelude.coil llvm-link.sh; do ln -s "$PWD/src/compiler/$part" "$BARE/$part"; done
+awk '/^\[/ { tools = /^\[artifacts\./ } !tools' src/compiler/Coil.toml > "$BARE/Coil.toml"
 
 echo "=== stage1: stage0 builds the compiler ==="
 STAGE0_SOURCE=
 if [ -n "${STAGE0:-}" ]; then
   STAGE0_SOURCE=explicit
-  build_with "$STAGE0" "$RB1" || { echo "stage1 FAILED (stage0 $STAGE0)"; exit 1; }
+  build_with "$STAGE0" "$RB1" "$BARE" || { echo "stage1 FAILED (stage0 $STAGE0)"; exit 1; }
 else
-  if [ -x "$SEED" ] && build_with "$PWD/$SEED" "$RB1" > "$RUN_DIR/seed.log" 2>&1; then
+  if [ -x "$SEED" ] && build_with "$PWD/$SEED" "$RB1" "$BARE" > "$RUN_DIR/seed.log" 2>&1; then
     STAGE0="$PWD/$SEED"
     STAGE0_SOURCE=seed
   else
@@ -68,30 +79,44 @@ else
     STAGE0=$(command -v coil 2>/dev/null || true)
     [ -n "$STAGE0" ] || { echo "no stage0: no usable seed and no coil on PATH"; exit 1; }
     STAGE0_SOURCE=installed
-    build_with "$STAGE0" "$RB1" || { echo "stage1 FAILED (stage0 $STAGE0)"; exit 1; }
+    build_with "$STAGE0" "$RB1" "$BARE" || { echo "stage1 FAILED (stage0 $STAGE0)"; exit 1; }
   fi
 fi
 echo "stage0 = $STAGE0 ($STAGE0_SOURCE)"
 
-echo "=== stage2: stage1 rebuilds the compiler ==="
-build_with "$RB1" "$RL2" || { echo "stage2 FAILED"; exit 1; }
+# The object of the compiler that COMPILER makes, to OUT. It is of the default
+# optimization level; the languages' compilers are optimized, as a release build has them.
+object_with() {
+  (cd src/compiler && COIL_STDLIB="$PWD/../stdlib" "$1" emit-obj . -o "$2" --backend native --meta-opt=3 --quiet)
+}
 
-echo "=== FIXPOINT: the objects stage1 and stage2 make of the compiler ==="
-# Both emissions can use the optimized reader libraries the release builds
-# above put in the cache. The native object itself still uses the default
-# optimization level. The two emissions are independent; run them at once.
-(cd src/compiler && "$RB1" emit-obj . -o "$RUN_DIR/stage2.o" --backend native --meta-opt=3 --quiet) & stage2_pid=$!
-(cd src/compiler && "$RL2" emit-obj . -o "$RUN_DIR/stage3.o" --backend native --meta-opt=3 --quiet) & stage3_pid=$!
-wait "$stage2_pid" || { wait "$stage3_pid"; echo "stage2 object emission FAILED"; exit 1; }
-wait "$stage3_pid" || { echo "stage3 object emission FAILED"; exit 1; }
+if [ -n "$SHORT" ]; then
+  echo "=== stage2: the object stage1 makes of the compiler, linked ==="
+  object_with "$RB1" "$RUN_DIR/stage2.o" || { echo "stage2 object emission FAILED"; exit 1; }
+  llvm=$(sh src/compiler/llvm-link.sh) || { echo "no flags to link LLVM"; exit 1; }
+  # shellcheck disable=SC2086
+  cc -o "$RL2" "$RUN_DIR/stage2.o" $llvm || { echo "stage2 link FAILED"; exit 1; }
+  echo "=== FIXPOINT: the objects stage1 and stage2 make of the compiler ==="
+  object_with "$RL2" "$RUN_DIR/stage3.o" || { echo "stage3 object emission FAILED"; exit 1; }
+else
+  echo "=== stage2: stage1 rebuilds the compiler ==="
+  build_with "$RB1" "$RL2" || { echo "stage2 FAILED"; exit 1; }
+
+  echo "=== FIXPOINT: the objects stage1 and stage2 make of the compiler ==="
+  # The two emissions are independent; run them at once.
+  object_with "$RB1" "$RUN_DIR/stage2.o" & stage2_pid=$!
+  object_with "$RL2" "$RUN_DIR/stage3.o" & stage3_pid=$!
+  wait "$stage2_pid" || { wait "$stage3_pid"; echo "stage2 object emission FAILED"; exit 1; }
+  wait "$stage3_pid" || { echo "stage3 object emission FAILED"; exit 1; }
+fi
 cmp "$RUN_DIR/stage2.o" "$RUN_DIR/stage3.o" \
   || { echo "FIXPOINT FAIL: the objects differ"; exit 2; }
 echo "  fixed point: PASS ($(wc -c < "$RUN_DIR/stage2.o") bytes)"
 
 DEST="${1:-build/bin/coil}"
-# Install the stage-2 compiler, whose object stage 1's reproduced.
+# The release build whose object was reproduced: stage 2, or stage 1 when --short.
 mkdir -p "$(dirname "$DEST")"
-cp "$RL2" "$DEST"
+if [ -n "$SHORT" ]; then cp "$RB1" "$DEST"; else cp "$RL2" "$DEST"; fi
 printf '%s\n' "$TOOLCHAIN_STAMP" > "$DEST.toolchain"
 # Re-sign after copy: macOS invalidates a Mach-O's ad-hoc signature on cp, and the
 # kernel SIGKILLs a mis-signed binary. Re-sign so the installed compiler runs.

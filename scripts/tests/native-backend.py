@@ -2,24 +2,78 @@
 """The native backend's own tests: its tools/check.py, from its checkout
 (scripts/compiler/native_backend.py), run with the given compiler.
 
-    scripts/tests/native-backend.py <coil> [--count N]
+    scripts/tests/native-backend.py <coil> [--count N] [--part NAME] ...
+    scripts/tests/native-backend.py <coil> --short
+    scripts/tests/native-backend.py --pin
 
 The backend is a repository of its own (coil-stogir-declarative); what its
-tests are and what each checks is in its tools/check.py.
+tests are and what each checks is in its tools/check.py. Its own CI runs them
+for every commit on its main, so Coil's runs what can go wrong here alone:
+
+  --short  whether this Coil compiles the backend rightly: every rewrite rule and
+           fact against the meanings of the nodes, and random CIR programs, the
+           same each time, interpreted and compiled;
+  --pin    whether the commit pinned in Coil.toml is one of the backend's main,
+           which its CI has run or will.
 """
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "compiler"))
 import native_backend  # noqa: E402
+import project_config  # noqa: E402
 
-if len(sys.argv) < 2:
-    raise SystemExit(__doc__)
-compiler = str(Path(sys.argv[1]).resolve())
-check = native_backend.checkout() / "tools" / "check.py"
-if not check.is_file():
-    raise SystemExit(f"native-backend: FAIL — the backend has no tools/check.py: {check}")
-os.execv(sys.executable, [sys.executable, str(check), compiler, *sys.argv[2:]])
+# The tests of --short with the arguments of each run.
+SHORT = {"rules": [[]], "cir-fuzz": [["250", "1"], ["250", "251"]]}
+
+
+def pin() -> None:
+    dep = native_backend.pinned()
+    if "path" in dep:
+        raise SystemExit(f"native-backend: FAIL — pinned to a directory, {dep['path']}, not to a commit of its main")
+    with tempfile.TemporaryDirectory(prefix="native-backend-pin-") as raw:
+        git, env = ["git", "-C", raw], native_backend.git_environment()
+        subprocess.run([*git, "init", "-q"], check=True, env=env)
+        # The commits alone, without their files.
+        subprocess.run([*git, "fetch", "-q", "--filter=tree:0", dep["git"], "refs/heads/main"], check=True, env=env)
+        on_main = subprocess.run([*git, "merge-base", "--is-ancestor", dep["sha"], "FETCH_HEAD"],
+                                 capture_output=True, env=env).returncode == 0
+    if not on_main:
+        raise SystemExit(f"native-backend: FAIL — the pinned commit {dep['sha']} is not on the backend's main: "
+                         "land it there first, and pin that commit")
+    print(f"native-backend: {dep['sha']} is on the backend's main")
+
+
+def short(compiler: str) -> None:
+    project_config.clear()
+    tests = native_backend.checkout() / "tests"
+    with tempfile.TemporaryDirectory(prefix="native-backend-short-") as work:
+        for name, runs in SHORT.items():
+            exe = Path(work) / name
+            subprocess.run([compiler, "build", str(tests / f"{name}.coil"), "--release", "-O1", "-o", str(exe)],
+                           cwd=tests, check=True, timeout=600)
+            for args in runs:
+                ran = subprocess.run([str(exe), *args], cwd=work, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, timeout=600)
+                if ran.returncode != 0:
+                    raise SystemExit(f"native-backend: FAIL — {name} {' '.join(args)} exited "
+                                     f"{ran.returncode}:\n{ran.stdout[-3000:]}")
+            print(f"ok   {name}", flush=True)
+
+
+match sys.argv[1:]:
+    case ["--pin"]:
+        pin()
+    case [coil, "--short"]:
+        short(str(Path(coil).resolve()))
+    case [coil, *options]:
+        check = native_backend.checkout() / "tools" / "check.py"
+        if not check.is_file():
+            raise SystemExit(f"native-backend: FAIL — the backend has no tools/check.py: {check}")
+        os.execv(sys.executable, [sys.executable, str(check), str(Path(coil).resolve()), *options])
+    case _:
+        raise SystemExit(__doc__)

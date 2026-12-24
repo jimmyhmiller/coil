@@ -81,6 +81,11 @@ def build_compiler(compiler: str, output: Path) -> None:
         staged = output.with_name(f".{output.name}.building-{os.getpid()}")
         shutil.copy2(built, staged)
         os.replace(staged, output)
+    place_built_tools(output)
+
+
+def place_built_tools(output: Path) -> None:
+    """The tools that the package's last build made, beside OUTPUT, the compiler it made."""
     for tool in TOOLS:
         tool_built = PACKAGE / "build" / "debug" / f"coil-{tool}"
         if not tool_built.is_file():
@@ -119,17 +124,22 @@ def build(args: argparse.Namespace) -> None:
     # nollvm: the compiler built --jit=native, which links no LLVM, verified and
     # left at build/bin/coil-nollvm (or --output); it is never installed.
     if variant == "nollvm":
-        command = ["scripts/compiler/rebootstrap-nollvm.sh"]
+        command = ["scripts/compiler/rebootstrap-nollvm.sh", *(["--short"] if args.short else [])]
         if args.output:
             command.append(args.output)
         execute(*command)
         return
-    command = ["scripts/compiler/rebootstrap.sh"]
+    short = getattr(args, "short", False)
+    command = ["scripts/compiler/rebootstrap.sh", *(["--short"] if short else [])]
     if args.output:
         command.append(args.output)
     execute(*command)
     built = Path(args.output) if args.output else ROOT / "build" / "bin" / "coil"
-    build_tools(built)
+    if short:
+        # Its stage 2 is linked from an object, so no build of the package made them.
+        build_tools(built)
+    else:
+        place_built_tools(built)
     # After its tools are built: an install takes the ones beside the compiler,
     # which until then are an earlier build's.
     if args.no_install or os.environ.get("COIL_SKIP_INSTALL", "0") == "1":
@@ -657,6 +667,9 @@ def parser() -> argparse.ArgumentParser:
     command = commands.add_parser("build", help="build a compiler candidate or rebuild and verify the compiler")
     command.add_argument("variant", choices=("candidate", "full", "nollvm"), nargs="?", default="full")
     command.add_argument("--output")
+    command.add_argument("--short", action="store_true",
+                         help="CI's: full proves the fixpoint with one release build, whose compiler stage zero "
+                              "made; nollvm leaves out the second stage and the fixpoint")
     command.add_argument(
         "--no-install",
         action="store_true",

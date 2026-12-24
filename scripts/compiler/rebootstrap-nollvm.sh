@@ -18,9 +18,14 @@
 #   * FIXPOINT: the objects stage 1 and stage 2 make of the compiler are the same bytes;
 #   * GATE    : the runtime corpus passes on the native lanes with stage 2.
 #
-# Usage: scripts/compiler/rebootstrap-nollvm.sh [install-dest]   (default: build/bin/coil-nollvm)
+# With --short, for CI, there is no second stage and no fixpoint: what is asked of stage 2
+# is asked of the compiler stage zero makes. `dev.py build full` proves the fixpoint there.
+#
+# Usage: scripts/compiler/rebootstrap-nollvm.sh [--short] [install-dest]   (default: build/bin/coil-nollvm)
 #        STAGE0=/path/to/coil scripts/compiler/rebootstrap-nollvm.sh
 set -uo pipefail
+SHORT=
+if [ "${1:-}" = --short ]; then SHORT=1; shift; fi
 . "$(dirname "$0")/./clear-project-config.sh"
 cd "$(dirname "$0")/../.."
 TOOLCHAIN_STAMP=$(python3 scripts/compiler/toolchain_stamp.py stamp)
@@ -67,8 +72,12 @@ else
 fi
 echo "stage0 = $STAGE0 ($STAGE0_SOURCE)"
 
-echo "=== stage2: stage1 rebuilds the LLVM-free compiler ==="
-build_with "$S1" "$S2" || { echo "stage2 FAILED"; exit 1; }
+if [ -n "$SHORT" ]; then
+  mv "$S1" "$S2"
+else
+  echo "=== stage2: stage1 rebuilds the LLVM-free compiler ==="
+  build_with "$S1" "$S2" || { echo "stage2 FAILED"; exit 1; }
+fi
 
 echo "=== NO-LLVM: stage2 links no libLLVM ==="
 links=$($LINKS "$S2") || { echo "  FAIL: $LINKS could not inspect stage2"; exit 3; }
@@ -77,6 +86,7 @@ case "$links" in
 esac
 echo "  ok: links only$(printf '%s\n' "$links" | tail -n +2 | awk '{printf " %s", $1}')"
 
+if [ -z "$SHORT" ]; then
 echo "=== FIXPOINT: the objects stage1 and stage2 make of the compiler ==="
 (cd src/compiler && "$S1" emit-obj . -o "$RUN_DIR/stage2.o" --backend native --jit=native --quiet) & stage2_pid=$!
 (cd src/compiler && "$S2" emit-obj . -o "$RUN_DIR/stage3.o" --backend native --jit=native --quiet) & stage3_pid=$!
@@ -85,6 +95,7 @@ wait "$stage3_pid" || { echo "stage3 object emission FAILED"; exit 1; }
 cmp "$RUN_DIR/stage2.o" "$RUN_DIR/stage3.o" \
   || { echo "FIXPOINT FAIL: the objects differ"; exit 2; }
 echo "  fixed point: PASS ($(wc -c < "$RUN_DIR/stage2.o") bytes)"
+fi
 
 echo "=== GATE: the runtime corpus with the LLVM-free compiler ==="
 for lane in native native-quick; do

@@ -4,8 +4,8 @@
 
 Run simple checks locally while iterating. Avoid repeated pushes just to run
 those checks in CI. Once you're confident in the change and expect most
-checks to pass, push to main and let CI run its jobs. CI runs every check there
-is; none of them is a step you owe before a push, and work is not unfinished
+checks to pass, push to main and let CI run its jobs. None of its checks is a
+step you owe before a push, and work is not unfinished
 because one has not run locally. Watch the CI run of what you pushed, and fix
 what it finds.
 
@@ -146,9 +146,16 @@ Use this format:
   - **Never run CI's other checks as a routine**: not before a push, not to finish
     a task, not on another machine instead. They are the steps of
     `.github/workflows/ci.yml`, the only list of them: JIT, installed toolchain,
-    LLVM-free build, fuzzing, bare metal, the backend's own tests, memory. When CI
-    fails in one, run that step's command by itself to find the cause. Do not make
+    LLVM-free build, fuzzing, bare metal, memory. When CI fails
+    in one, run that step's command by itself to find the cause. Do not make
     a script or a tier that runs them together.
+  - **CI's jobs end after 30 minutes**, so some checks are not in it: the native
+    backend's own tests (its own CI has them), whole programs and the C ABI as
+    WebAssembly in full, the LLVM-free compiler's fixpoint and on a Mac all of it,
+    and the coil.jit units of a program's own options. They run by hand on a Mac and
+    on Linux **before a toolchain is installed for others**, never otherwise:
+    "Before an install" in `docs/reference/COMPILER_TESTS.md`. A new check in CI
+    takes another's place.
   - **The release**: `python3 scripts/dev.py build full` builds the fixpoint and
     installs. **Do not run it while diagnosing or iterating.**
 - **Adding a test.** Do not add a test per fixed bug. Extend the end-to-end

@@ -156,7 +156,8 @@ FAST are `cli/native`, the Stogir rows of
 `scripts/tests/fast/cli.sh native`, and `scripts/tests/stogir-x86-sweep.py`
 compares it with LLVM over the corpus, the demos, the stdlib suites and the
 examples at -O1, -O2 and -O3. Its own tests (rewrite rules, random programs
-interpreted against compiled, linking) are `scripts/tests/native-backend.py`, a step of CI.
+interpreted against compiled, linking) are `scripts/tests/native-backend.py`, run by the
+backend's own CI.
 
 ### Diagnostics
 
@@ -189,8 +190,14 @@ failure. A newer push does not end the run of the one before it. The Mac job
 sometimes fails with "The job was not acquired by Runner": GitHub had no Mac to
 give, and nothing was tested; run it again (`gh run rerun ID --failed`).
 
-Each job builds the compiler (`dev.py build full`, the self-host fixpoint) and
-installs it into a private prefix, which warms the coil.jit unit. The checks run
+A job ends after 30 minutes, and is meant to take 20 to 25: a slow runner takes 1.6
+times as long. A new check finds room by taking another's place, or is
+[run by hand before an install](#before-an-install).
+
+Each job builds the compiler with the self-host fixpoint and installs it into a
+private prefix, which warms the coil.jit unit. Linux runs `dev.py build full`. The Mac
+adds `--short`: stage 2 is the object that stage 1 makes, linked, and must make the same
+object again, so there is one release build in place of two. The checks run
 against that install. By itself, a check takes a compiler as its argument or from
 `$COIL`; those marked * need an installed one (`dev.py install --source
 build/bin/coil --dest DIR/bin/coil`).
@@ -198,23 +205,45 @@ build/bin/coil --dest DIR/bin/coil`).
 | Check | What it checks | Mac | Linux x86-64 |
 |---|---|---|---|
 | FAST | above | ✓ | its `suite/*` and `cli/check` |
-| `scripts/tests/c-abi-shapes.py` | C calls with random structs: wasm32 and wasm64 on the Mac, AArch64 under QEMU on Linux | ✓ | ✓ |
-| `scripts/tests/cimport-records.py` | random C records bound by `cimport` and passed both ways, against the C compiler: on the machine itself in FAST, and as above | ✓ | ✓ |
-| `scripts/tests/fast/wasm.py --programs` | whole programs as wasm32 and wasm64, from both backends at O2: eight corpus programs with their exact output, nine stdlib suites, SIMD in full and against the end of memory | ✓ | |
+| `scripts/tests/c-abi-shapes.py` | C calls with random structs: on the machine itself and for WebAssembly in FAST, for AArch64 under QEMU on Linux | in FAST | ✓ |
+| `scripts/tests/cimport-records.py` | random C records bound by `cimport` and passed both ways, against the C compiler: on the machine itself in FAST, and for AArch64 | in FAST | ✓ |
+| `scripts/tests/fast/wasm.py --programs` | whole programs as wasm32 and wasm64, from both backends at O2: eight corpus programs with their exact output, nine stdlib suites, SIMD in full and against the end of memory | by hand | |
 | `scripts/tests/simd.py full` | SIMD in full | in FAST | ✓ |
 | `scripts/tests/installed-toolchain.sh` * | the prefix layout and PATH resolution, every stdlib namespace from the install, coil.jit in a user program, the REPL | ✓ | |
-| `scripts/tests/install-pairing.py` | a compiler is installed only with its own library | ✓ | |
-| `scripts/tests/build-install.py` | `dev.py build full` installs the tools it built, and with `--no-install` nothing | ✓ | |
+| `scripts/tests/installed-toolchain.sh jit-units` * | the coil.jit units a program's own options build (`--jit=native`, `--align-loops`) | by hand | |
+| `scripts/tests/install-pairing.py` | a compiler is installed only with its own library | | ✓ |
+| `scripts/tests/build-install.py` | `dev.py build full` installs the compiler and the tools it built; the Mac job gets its toolchain so | ✓ | |
 | `scripts/tests/jit-single-form.py`, `jit-static-session.py` * | the REPL's forms and coil.jit sessions, through LLVM and the native backend | in FAST | ✓ |
 | `scripts/tests/generated-unit-memory.py`, `project-scan-memory.py --full` | memory bounds of generated units and the namespace index at full size | ✓ | |
 | `scripts/tests/aggregate-ir-scan.py` | no first-class aggregate over 64 bytes in LLVM IR | ✓ | |
 | `scripts/oracle.py corpus` | every corpus program: on the Mac at `-O3`, on Linux with LLVM, the native backend and `coil.safety` | ✓ | ✓ |
-| `scripts/tests/native-backend.py` | the native backend's own tests, its `tools/check.py` from its checkout (`scripts/compiler/native_backend.py`): every rewrite rule and fact against the nodes' meanings, the languages' toy client, objects linked in memory and by the system linker, calls, CIR's interpreter, and 2000 random programs each through the compile from CIR and the whole pipeline | ✓ | ✓ |
+| `scripts/tests/native-backend.py --short`, `--pin` | that this Coil compiles the backend rightly: every rewrite rule and fact, and 500 random CIR programs; and that the pinned commit is on the backend's main | | ✓ |
+| `scripts/tests/native-backend.py` | the native backend's own tests, its `tools/check.py` from its checkout (`scripts/compiler/native_backend.py`): every rewrite rule and fact against the nodes' meanings, the languages' toy client, objects linked in memory and by the system linker, calls, CIR's interpreter, and 6000 random programs each through the compile from CIR and the whole pipeline. The backend's own CI runs them on both machines for the commits of its main | by hand | by hand |
 | `scripts/tests/freestanding.py` | every `src/examples/freestanding` program links bare-metal (aarch64, riscv32, armv4t and thumbv4t, by LLVM and natively, ESP32-C3) with `ld.lld --gc-sections` and no undefined symbols, then boots under QEMU; needs `brew install lld qemu` | ✓ | |
-| `dev.py build nollvm` | the LLVM-free compiler from this host's seed: it links no libLLVM, reproduces itself, passes the native corpus, writes Wasm with no tools on PATH and refuses LLVM object generation | ✓ | ✓ |
-| `scripts/tests/wasm-emitter.py` | builds Stogir’s emitter for both Wasm widths, compares the emitted modules and objects byte for byte with a native emitter, validates them and runs the modules | ✓ | |
+| `dev.py build nollvm` | the LLVM-free compiler from this host's seed: it links no libLLVM, passes the native corpus, writes Wasm with no tools on PATH and refuses LLVM object generation; without `--short`, it reproduces itself too | by hand | `--short` |
+| `scripts/tests/wasm-emitter.py` | builds Stogir’s emitter for both Wasm widths, compares the emitted modules and objects byte for byte with a native emitter, validates them and runs the modules | by hand | |
 | `scripts/tests/c-abi.py`, `scripts/compiler/oracle/x64/gate-cabi.sh` | the C ABI, LLVM and native against each other, and the System V rules against gcc | in FAST | ✓ |
 | `scripts/compiler/oracle/x64/gate-elf.sh`, `scripts/tests/elf-many-sections.py` | the ELF writer, and an object with more sections than its header counts | | ✓ |
+
+## Before an install
+
+CI does not show everything about a toolchain. Before one is installed for others to use,
+these run once on it, on a Mac and on Linux x86-64, beside FAST; one at a time where memory
+is short. They are no part of finishing a change or of a push.
+
+```sh
+python3 scripts/dev.py build full --no-install
+python3 scripts/dev.py install --source build/bin/coil --dest DIR/bin/coil; export COIL=DIR/bin/coil
+python3 scripts/tests/native-backend.py "$COIL"             # half an hour; or its own CI, green for the pinned commit
+python3 scripts/dev.py build nollvm
+python3 scripts/tests/wasm-emitter.py --compiler build/bin/coil-nollvm
+python3 scripts/tests/fast/wasm.py --compiler "$COIL" --programs
+for width in 32 64; do
+  python3 scripts/tests/c-abi-shapes.py --compiler "$COIL" --target "wasm$width-unknown-unknown" --count 100
+  python3 scripts/tests/cimport-records.py --compiler "$COIL" --target "wasm$width-unknown-unknown" --rounds 3
+done
+scripts/tests/installed-toolchain.sh jit-units
+```
 
 ## Output backends
 
@@ -252,7 +281,7 @@ This exercises 19 programs or suites at both widths, on each backend,
 at O0 through O3 (304 invocations). The SIMD suites compare 40 generated
 shapes and run masked operations against the end of linear memory.
 Reading or writing an inactive lane would trap. Without `--all-levels`
-this runs the O2 subset that CI runs. Machine code, OS process
+this runs the O2 subset. Machine code, OS process
 control and native threads have separate host tests.
 
 For a real DOM and streaming compilation check, run
