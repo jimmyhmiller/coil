@@ -90,6 +90,11 @@ compiler is left and what nothing holds was given back:
 Counts are exact at that point, so what is left has no reference from outside
 itself.
 
+A state is to be in none: a trial that comes to one goes through all it has. What a state
+keeps that refers back to it is lent it (`Fx.c`; LOOM_MEMORY.md, owners and loans). When the
+load rules' context held its compiler, each state let go of was a trial of the whole
+state, and a compile of a submission cost a session four times the instructions.
+
 ### Where a trial starts
 
 From anything let go of and held still, whatever its type, and from new things

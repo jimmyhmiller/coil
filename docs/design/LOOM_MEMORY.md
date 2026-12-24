@@ -121,6 +121,20 @@ only ever a parameter:
   `loom::value(b)` for one that reads it. Each is an argument and nothing else, and `at`
   is not to be had of what is `lent`.
 
+**A record may be lent what a field refers to**, which is the one loan that is stored:
+
+```
+record Fx { c: lent Compiler, ... }
+```
+
+Whoever the record is for has that record already, and is there for as long as this one
+is. So the compiler may keep its own checking context, which refers back to it. A lent
+field is read as any other. It is given what it refers to as its record is made, and
+nothing after. It moves with what it refers to, out of a region and into an image; it is
+not counted, and is in no ring (`region.coil`: `evacuate-lent`). What it refers to is a
+record, and the field a record's. That the holder outlives it is not checked by any
+build: under `LOOM_ARC_VERIFY` the runtime says each lent field whose record is gone.
+
 A list's or a text's storage (`items`, `lent`, `array_slice`, `x as Slice[u8]`) is such an
 argument too. No argument after it calls anything, since that might grow the list.
 `Slice` is no type of a local, a parameter, a result or a field.
@@ -323,7 +337,8 @@ tree, an LLVM buffer, a mapping). Built: see "What is built" for how it is writt
 
 - **R8.** An owner is moved, not copied; is not used after it moved; and is given
   back when its owner ends. There is no `free`.
-- **R9.** A loan is a parameter. It is never stored or returned.
+- **R9.** A loan is a parameter. It is never returned, and stored only in a field declared
+  `lent`, of a record whose holder has what is lent.
 - **R10.** While a thing is lent it is not moved or given back, and while it is lent
   `mut` no one else uses it. A loan ends with the call.
 - **R11.** A list's storage is lent to a call, and the list does not change before the
