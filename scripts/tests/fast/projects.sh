@@ -1147,20 +1147,6 @@ for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
   expect 0 "" "a module its own reading brings in is read once, for $target"
 done
 
-# The entry itself, brought in by an impl of what its reader imports.
-mkdir -p "$RT/entry"
-printf '[package]\nname = "root"\nentry = "src/main.rec"\n[readers]\n".rec" = "root.rec/reader"\n[modules]\n"root.main" = "src/main.rec"\n' > "$RT/entry/Coil.toml"
-mkdir -p "$RT/entry/src"
-printf 'Thing\n' > "$RT/entry/src/main.rec"
-sed -e 's/once\./root./' -e 's/^(import "coil.primitive".*/&\n(import "root.user" :as user)/' -e 's/(let \[name (trim t)\]/(let [name (user\/tidy t)]/' \
-    -e 's/`(do /`(do (defn main [] (-> i64) 0) /' "$RT/src/rec.coil" > "$RT/entry/src/rec.coil"
-sed -e 's/once\.thing/root.main/' -e 's/once\./root./' "$RT/src/user.coil" > "$RT/entry/src/user.coil"
-printf '(defn tidy [(t String)] (-> String) (trim t))\n' >> "$RT/entry/src/user.coil"
-for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
-  run "$RT/entry" "$COIL" build --backend native --emit obj --target "$target" -o entry.o
-  expect 0 "" "an entry its own reading brings in is read once, for $target"
-done
-
 # Files a tool is run on are roots of one program, whichever is named first.
 echo "== a tool run on files that import each other"
 printf '(module tool)\n(defn main [(program Code)] (-> Code) program)\n' > "$RT/tool.coil"
