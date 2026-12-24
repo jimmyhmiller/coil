@@ -467,6 +467,9 @@ run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build consumer.coil -
 expect 0 "consumer" "a consumer compiles against the unit's interface"
 run "$W" ./consumer
 expect 0 "" "the consumer links the unit; state, a def it shares, generic statics, aggregates and impls behave"
+case "$UNIT_BACKEND" in native) other=llvm ;; *) other=native ;; esac
+run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build consumer.coil --unit "$W/mathlib-unit" --backend "$other" -o "$W/consumer-other"
+expect 1 "was made by the $UNIT_BACKEND backend, and this build is by the $other one" "a unit of another backend is refused"
 # A module that re-exports another's names builds as a unit, and its consumer sees
 # the re-exported names, under the names the import gives them, and nothing more.
 # With no export list, every name the module declares is public through the unit

@@ -59,4 +59,5 @@ RECORDS(EACH)
 long flex_total(Flex *f) { long t = 0; for (int i = 0; i < f->n; i++) t += f->tail[i]; return t; }
 long unbound_by_pointer(Unbound *u) { return sizeof *u; }
 int unbound_by_value(Unbound u) { return u.c; }
+int renamed(int n) { return n + 1; }
 HoldsUnbound unbound_held(void) { return (HoldsUnbound){0}; }
