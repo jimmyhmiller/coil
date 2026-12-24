@@ -52,7 +52,9 @@ def by_lldb(debugger, lldb):
                 if v.GetNumChildren() and not v.GetType().IsPointerType():
                     continue
                 error = lldb.SBError()
-                value = v.GetData().GetDouble(error, 0) if v.GetTypeName() == 'f64' else v.GetValueAsSigned(error)
+                # lldb calls an f64 a double.
+                real = v.GetType().GetBasicType() == lldb.eBasicTypeDouble
+                value = v.GetData().GetDouble(error, 0) if real else v.GetValueAsSigned(error)
                 if v.GetType().IsPointerType():
                     # Where things are is another place in each program.
                     value = 'an address' if value else 0
