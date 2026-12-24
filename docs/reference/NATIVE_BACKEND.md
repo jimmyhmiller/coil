@@ -284,11 +284,12 @@ Behavioral: runtime equality with the LLVM backend, not equality of code.
   `native-backend-threads.py` and `stogir-x86-sweep.py` cover settings, threads and a
   sweep against LLVM.
 - `scripts/tests/native-backend-debug-code.py COIL`: the code of the runtime corpus at
-  `-O2` and `-O3` is the same with `-g` as with `--no-debug`, for both machines.
+  `-O1`, `-O2` and `-O3` is the same with `-g` as with `--no-debug`, for both machines.
 - `scripts/tests/native-backend-debug-values.py COIL`: what LLDB or GDB shows of
-  `tests/backend/debug-values.coil` at `-O2` and `-O3` (each function under way, its
-  line and its variables) is what it shows of LLVM's unoptimized code, or that the
-  variable is nowhere; at least 35% must be somewhere.
+  `tests/backend/debug-values.coil` and the three programs beside it (floating point, narrow
+  integers, memory) from `-O1` (each function under way, its line and its variables) is what it
+  shows of LLVM's unoptimized code, or that the variable is nowhere; of the first at least 35%
+  must be somewhere.
 - `scripts/tests/native-backend.py COIL` (CI, on both hosts): the backend's own `tools/check.py`, from its checkout: every rewrite rule and fact against
   the nodes' meanings, the toy calculator, an object linked in memory and by the
   system linker, calls with several results and every way of passing an
