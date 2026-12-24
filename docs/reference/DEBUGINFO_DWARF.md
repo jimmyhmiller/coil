@@ -7,11 +7,11 @@ optimized build, and `-g0` (or `--no-debug`) turns it off.
 
 | Backend | How a variable is found |
 |---|---|
-| native (`--backend native`, a debug build's default) | parameters and mutable variables: a shadow slot, or below `-O2` the register the backend keeps one in; immutable `let`s: location lists. From `-O2`, all of them location lists |
+| native (`--backend native`, a debug build's default) | parameters and mutable variables: a shadow slot, or at `-O0` the register the backend keeps one in; immutable `let`s: location lists. From `-O1`, all of them location lists |
 | LLVM (`--backend llvm`) | `llvm.dbg.declare` on its storage |
 
-Below `-O2` a debug build keeps every function's debug frame, so a parameter stays
-visible after its last use. From `-O2` the native backend's code is the same with and
+At `-O0` a debug build keeps every function's debug frame, so a parameter stays
+visible after its last use. From `-O1` the native backend's code is the same with and
 without debugging information, so a variable is there while the code still has it
 ([Optimized code](#the-native-backend-optimized-code)).
 
@@ -51,7 +51,7 @@ Read `tag`, then the payload member it names.
 
 ## The native backend: variables in registers
 
-Below `-O2` the native backend keeps values in registers that change, so a variable needs a
+At `-O0` the native backend keeps values in registers that change, so a variable needs a
 location the debugger can read without slowing the program:
 
 - **Parameters and mutable variables** have a shadow slot in a per-function
@@ -74,7 +74,7 @@ location the debugger can read without slowing the program:
 
 ## The native backend: optimized code
 
-From `-O2` the program is compiled as a whole, exactly as without debugging
+From `-O1` the program is compiled as a whole, exactly as without debugging
 information: the same calls are put in place and the code is the same, byte for byte.
 What a debugger needs is only told to the optimizer, which keeps it true:
 
