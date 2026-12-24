@@ -22,6 +22,8 @@ SOURCE = os.environ.get('DEBUG_VALUES_IN', 'debug-values.coil')
 MODULE = Path(SOURCE).stem
 # What is in place of its calls, and how many lines are stepped over in it.
 INLINED, GIVEN, STEPS = 'debug-values.weighed', ('value', 'weight'), 3
+# What is looked at as it is entered, and what it is given.
+FIRST, ENTERED_WITH = 'debug-values.held', {'whole': 4321, 'real': 2.5}
 
 
 def plain(name):
@@ -54,7 +56,8 @@ def by_lldb(debugger, lldb):
                     # Where things are is another place in each program.
                     value = 'an address' if value else 0
                 shown[v.GetName()] = [v.GetDeclaration().GetLine(), None if v.GetError().Fail() or error.Fail() else value]
-            out.append([plain(frame.GetFunctionName()), at.GetLine(), shown])
+            entry = frame.GetSymbol().GetStartAddress().GetLoadAddress(target)
+            out.append([plain(frame.GetFunctionName()), at.GetLine(), shown, frame.GetPC() == entry])
         return out
 
     def run(name, each):
@@ -104,7 +107,8 @@ def by_gdb(gdb):
                 if block.function:
                     break
                 block = block.superblock
-            out.append([plain(frame.name()), at.line, shown])
+            entry = frame.function() and frame.function().value().address
+            out.append([plain(frame.name()), at.line, shown, frame.pc() == int(entry or 0)])
             frame = frame.older()
         return out
 
@@ -140,7 +144,10 @@ def look(run, frames, step, finish):
             if passed[-1] != [f[0] for f in at]:
                 break
         entered.append({'at': at, 'passed': passed})
-    left = []
+    left, first = [], []
+    if FIRST.startswith(MODULE + '.') and sys.platform != 'darwin':
+        # At the function's first byte, not where a debugger would stop for it.
+        run(f"*'{FIRST}'", lambda thread: first.append(frames(thread)[0]))
 
     def leave(thread):
         from_ = [f[0] for f in frames(thread)]
@@ -149,7 +156,7 @@ def look(run, frames, step, finish):
     if INLINED.startswith(MODULE + '.'):
         run(INLINED, walk)
         run(INLINED, leave)
-    Path(os.environ['DEBUG_VALUES_TO']).write_text(json.dumps({'stops': stops, 'entered': entered, 'left': left}))
+    Path(os.environ['DEBUG_VALUES_TO']).write_text(json.dumps({'stops': stops, 'entered': entered, 'left': left, 'first': first}))
 
 
 def __lldb_init_module(debugger, _names):
@@ -193,13 +200,13 @@ def compare(compiler, debugger, directory, source):
             # gdb stops for a function at its first byte, on the line it is defined at, when what
             # its prologue is followed by is another file's, put in place there. It has been given
             # what it is given all the same.
-            if own and ours and ours[0][0] == f'{MODULE}.stop' and ours[0][1] == ours[0][2]['v'][0]:
+            if own and ours and ours[0][0] == f'{MODULE}.stop' and ours[0][3] and ours[0][1] == ours[0][2]['v'][0]:
                 assert ours[0][2]['v'][1] is not None, f'stop {k}: what stop is given is nowhere'
                 ours[0][1] = theirs[0][1]
             if [f[:2] for f in ours] != [f[:2] for f in theirs]:
                 wrong.append(f'stop {k}: in {[f[:2] for f in ours]}, not {[f[:2] for f in theirs]}')
                 continue
-            for (name, line, values), (_, _, real) in zip(ours, theirs):
+            for (name, line, values, _), (_, _, real, _) in zip(ours, theirs):
                 for variable in values.keys() - real.keys():
                     if values[variable][1] is not None:
                         wrong.append(f'stop {k}: {name}:{line} {variable} is {values[variable][1]}, and there is none')
@@ -230,6 +237,10 @@ def compare(compiler, debugger, directory, source):
         for k, (before, after) in enumerate(found['left']):
             if after != before[1:]:
                 wrong.append(f'{INLINED} {k}: finish went from {before} to {after}')
+        if own and sys.platform != 'darwin':
+            given = [{name: value for name, (_, value) in f[2].items()} for f in found['first'] if f[3]]
+            if given != [ENTERED_WITH]:
+                wrong.append(f"{FIRST}: entered with {found['first']}, not {ENTERED_WITH}")
         results.append((level, len(true['stops']), wrong, right, nowhere))
     return results
 

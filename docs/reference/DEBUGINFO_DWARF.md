@@ -95,7 +95,10 @@ What a debugger needs is only told to the optimizer, which keeps it true:
 place are `DW_TAG_inlined_subroutine`s with their own parameters, locals and place of the
 call, and code that ended up in several places has ranges. A variable the code no longer
 has is described without a place, which a debugger shows as `<optimized out>`. A local of
-more than 8 bytes that nothing assigns is told of by its storage, not as a value.
+more than 8 bytes is told of by its storage, not as a value; an `i128` kept in registers
+has none, and is shown as `<optimized out>`. On x86-64 a parameter is also said to be in
+the register it arrives in at the function's first byte, where gdb stops when the code
+after the prologue is another file's.
 Compile time: debug info is encoded on its own thread.
 
 ## Relocations (the part that makes `dsymutil` work)
