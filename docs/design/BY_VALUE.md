@@ -125,7 +125,7 @@ and through LLVM at -O0 for WebAssembly a last call of a function whose paramete
 Measured in instructions retired, on macOS on Apple silicon (2026-12-24), against the
 compiler before it with the same backend:
 
-- the compiler compiling itself: 2.0% more in all (422.5e9 from 414.2e9). The copies in it are
+- the compiler compiling itself: 2.2% more in all (423.2e9 from 413.9e9). The copies in it are
   about 0.5% of that, where copying at every call without a proof cost 3.1%; the rest is
   working out what functions do, and compiling the code that does so. Its code is 0.5% larger
   and its memory 1% (4.16 GB from 4.11 GB);
