@@ -22,6 +22,7 @@
 #   * Loom, the compiler's own language, refuses a raw operation outside
 #     unsafe { }, and what would outlive its region;
 #   * each form of Logic, another of its languages, means what it says;
+#   * what the rules of a judgment share is asked once;
 #   * a lowering whose rules give a typed value gives it, rule by rule;
 #   * an analysis walks a body from its end, its ways meeting, its loops learned;
 #   * a precompiled reader's artifact is reused, invalidated and checked
@@ -892,6 +893,18 @@ if out=$(cd $R/lowering && "$COIL" build -o "$WORK/lowering-typed" --quiet 2>&1)
     || bad "lowering: a typed lowering's rules give their values" "exit $rc: $out"
 else
   bad "lowering: a typed lowering builds" "$out"
+fi
+
+# ---- what a judgment's rules share ----------------------------------------------------
+# tests/readers/judge/asked.judge: what a judgment asks before its rules is asked once,
+# whichever applies, and a rule that changes the answer and then does not apply changes
+# nothing for the rules after it; a judgment that shares nothing asks in each rule.
+if out=$(cd $R/judge && "$COIL" build -o "$WORK/judge-asked" --quiet 2>&1); then
+  out=$("$WORK/judge-asked" 2>&1); rc=$?
+  [ "$rc|$out" = "0|over five 1|over five 1|three, twice 6 1|changed 2|other 1|changed 2|" ] && ok "judge: what a judgment's rules share is asked once, before the first" \
+    || bad "judge: what a judgment's rules share is asked once" "exit $rc: $out"
+else
+  bad "judge: a judgment that asks builds" "$out"
 fi
 
 # What threads that share a region make in it (loom.region: share!): each byte is
