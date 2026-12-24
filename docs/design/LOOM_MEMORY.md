@@ -117,6 +117,8 @@ only ever a parameter:
 - What is read out of an owner is a number, but as an argument of a library's function.
 - An owner is a local, a parameter, a result, or an `Option`'s or a `Result`'s value; no
   field or element, and no region's value. An owner's name has one meaning in a function.
+- It may be of a Coil module's generic type, `own g::Box[val Here]`, whose arguments are
+  no owners. A `List`, a `Map` or another of Loom's own generic types has no one owner.
 - `loom::at(b)` is where an owner's value is, for a library that changes it, and
   `loom::value(b)` for one that reads it. Each is an argument and nothing else, and `at`
   is not to be had of what is `lent`.
