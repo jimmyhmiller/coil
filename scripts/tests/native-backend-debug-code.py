@@ -136,7 +136,34 @@ def linked(level, linker, directory):
     return None
 
 
+def many_in_place(directory):
+    """The most memory, in MB, that a function with many bodies in place of calls takes to compile, by the debugging
+    information asked for: each body's locals are of that body alone, so they are not gone through for every other."""
+    calls = '\n'.join(f'  (set! t (helper (+ t {i}) b))' + ('\n  (set! t (seen t))' if i % 5 == 0 else '') for i in range(2000))
+    (directory / 'many.coil').write_text(f"""(module many)
+(defn seen :inline (Never) [(x i64)] (-> i64) (primitive/bxor x 5))
+(defn helper :inline (Always) [(x i64) (y i64)] (-> i64) (let [z (* x y)] (+ z (>> x 3))))
+(defn all :inline (Never) [(a i64) (b i64)] (-> i64) (let [(mut t) a]
+{calls}
+  t))
+(defn main [] (-> i64) (if (= (all 1 2) 0) 1 0))
+""")
+    peaks = {}
+    for how in ('--no-debug', '-g'):
+        child = subprocess.Popen([str(COMPILER), 'emit-obj', 'many.coil', '--backend', 'native', '-O2', how, '-o', 'many.o'],
+                                 cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        said = child.stdout.read()
+        _, status, used = os.wait4(child.pid, 0)
+        child.returncode = os.waitstatus_to_exitcode(status)
+        assert child.returncode == 0, f'many bodies in place, {how}: {said[-1500:]}'
+        peaks[how] = used.ru_maxrss // (1 << 20 if sys.platform == 'darwin' else 1 << 10)
+    return peaks
+
+
 with tempfile.TemporaryDirectory(prefix='native-backend-debug-code-') as temporary:
+    peaks = many_in_place(Path(temporary))
+    assert peaks['-g'] < 1000, f'a function with 2000 bodies in place takes {peaks} MB to compile'
+    print(f'a function with 2000 bodies in place: {peaks} MB')
     if sys.platform.startswith('linux') and os.uname().machine == 'x86_64':
         for level in ('-O0', '-O2'):
             for linker in ['', *(['lld'] if shutil.which('ld.lld') else [])]:

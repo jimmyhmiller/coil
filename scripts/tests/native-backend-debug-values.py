@@ -209,6 +209,10 @@ def compare(compiler, debugger, directory, source):
                 wrong.append(f'stop {k}: in {[f[:2] for f in ours]}, not {[f[:2] for f in theirs]}')
                 continue
             for (name, line, values, _), (_, _, real, _) in zip(ours, theirs):
+                # What it is given is listed in its order, also where some of it is nowhere by now.
+                listed = [variable for variable in values if variable in GIVEN]
+                if name == INLINED and listed != list(GIVEN):
+                    wrong.append(f'stop {k}: {name}:{line} is shown to be given {listed}, not {list(GIVEN)}')
                 for variable in values.keys() - real.keys():
                     if values[variable][1] is not None:
                         wrong.append(f'stop {k}: {name}:{line} {variable} is {values[variable][1]}, and there is none')
