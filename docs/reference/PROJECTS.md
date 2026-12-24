@@ -58,7 +58,7 @@ inputs and metaprograms as a bare `coil build`, and writes
 
 | Section | Keys | Purpose |
 |---|---|---|
-| `[package]` | `name`, `entry`, `source-roots`, `exclude`, `casefold` | What the package is and where its source lives |
+| `[package]` | `name`, `entry`, `source-roots`, `exclude`, `casefold`, `own-statics` | What the package is and where its source lives |
 | `[workspace]` | `name`, `members` | A root that groups several packages (replaces `[package]`) |
 | `[project]` | `path` | Point this directory at a package or workspace in another one (the only section) |
 | `[dependencies]` | `NAME = { path … }` or `{ git … }` | Other Coil packages |
@@ -571,6 +571,15 @@ With that, an import of `src/data/people.json`, the module
 
 `[package] casefold = "<module>"` marks one module whose import ASCII-folds
 the importing file's identifiers, for case-insensitive guest languages.
+
+`[package] own-statics = true` says that a prebuilt unit keeps this package's
+variables to itself. A variable of a package that a program and its units all
+use is otherwise one variable, whichever of them wrote it. That is wrong for a
+package whose variables are about the copy of the code that has them, as an
+arena's current region is, when two copies run in one process: the compiler in a
+program that hosts a JIT session and the one in the library that session's
+compile-time code calls. A generic function's variables are the unit's too, so
+code on both sides that is to share one has it from a function of the unit's.
 
 ### A language of your own: coil.langkit
 
