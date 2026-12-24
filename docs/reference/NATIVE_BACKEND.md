@@ -230,6 +230,13 @@ A mask is a word with a bit for each lane in memory. A comparison's bits
 lanes: the backend's `masks.pass` cancels the two, also where masks were
 combined between them.
 
+A vector of 16 bytes, and a mask of up to 64 lanes, that an `if`, `match`,
+`block` or `loop` gives is carried to where the paths meet as a value
+(`brought_type` in `lower.loom`), so `masks.pass` sees through the choice
+too; any other vector is carried by its address. A shuffle by indexes
+written in the program is a table lookup in CIR, which the backend's
+`picked.pass` makes one instruction where the machine has it.
+
 The direct WebAssembly backend carries every vector operation out lane by
 lane.
 
