@@ -141,7 +141,7 @@ def many_in_place(directory):
     information asked for: each body's locals are of that body alone, so they are not gone through for every other."""
     calls = '\n'.join(f'  (set! t (helper (+ t {i}) b))' + ('\n  (set! t (seen t))' if i % 5 == 0 else '') for i in range(2000))
     (directory / 'many.coil').write_text(f"""(module many)
-(defn seen :inline (Never) [(x i64)] (-> i64) (primitive/bxor x 5))
+(defn seen :inline (Never) [(x i64)] (-> i64) (- x 5))
 (defn helper :inline (Always) [(x i64) (y i64)] (-> i64) (let [z (* x y)] (+ z (>> x 3))))
 (defn all :inline (Never) [(a i64) (b i64)] (-> i64) (let [(mut t) a]
 {calls}
