@@ -43,7 +43,7 @@ CLI = ("run", "repl", "usage", "reference", "new-project", "check", "fmt", "lint
        "cir-copies", "cross", "cimport", "cexport", "debuginfo", "sanitizers", "safety-traps", "debug-checks",
        "debug-allocator", "crash", "test-runner", "fuzz")
 # The sections the one-minute suite leaves to the other.
-SLOWER_CLI = ("native", "cir-ownership", "cir-copies", "lint")
+SLOWER_CLI = ("repl", "native", "cir-ownership", "cir-copies")
 
 
 def stdlib_suites() -> list[str]:
@@ -58,9 +58,15 @@ def suite(name: str, *flags: str, only: str | None = None, **options) -> Step:
 
 
 def jit_unit(compiler: str) -> Path | None:
-    """The coil.jit unit installed beside COMPILER, which a candidate has not."""
-    unit = Path(compiler).parent.parent / "lib/coil/units/llvm/jit-llvm/coil.compiler.jit_api"
-    return unit if (unit / "unit.o").is_file() else None
+    """The coil.jit unit of COMPILER: what $COIL_TEST_JIT_UNIT names, as CI sets it, or the
+    one installed beside it, which a candidate has not."""
+    named = os.environ.get("COIL_TEST_JIT_UNIT")
+    unit = Path(named or Path(compiler).parent.parent / "lib/coil/units/llvm/jit-llvm/coil.compiler.jit_api")
+    if (unit / "unit.o").is_file():
+        return unit
+    if named:
+        raise SystemExit(f"COIL_TEST_JIT_UNIT names no coil.jit unit: {unit}")
+    return None
 
 
 def installed_steps(unit: Path) -> list[Step]:
@@ -72,6 +78,8 @@ def installed_steps(unit: Path) -> list[Step]:
         # coil.test.compile, code compiled while a test runs.
         # A program with the compiler in it, and the examples of docs/reference/STATEFUL_JIT.md.
         suite("jit"),
+        # A package that names its coil.jit, and a constant that compiles in a session.
+        Step("installed/projects-jit", [f"{FAST}/projects.sh", "jit"]),
         Step("installed/compile-errors", [PY, "scripts/tests/compile-errors.py"]),
     ]
 
@@ -85,8 +93,8 @@ def steps(quick: bool) -> list[Step]:
         # What the language means, the same however it is compiled (tests/suite/language).
         suite("language", "--backend", "native", quick=True),
         suite("language-O2", "--backend", "native", "-O2", quick=True),
-        suite("language-llvm", "--backend", "llvm", "-O0"),
-        suite("language-llvm-O2", "--backend", "llvm", "-O2", quick=True),
+        suite("language-llvm", "--backend", "llvm", "-O0", quick=True),
+        suite("language-llvm-O2", "--backend", "llvm", "-O2"),
         suite("language-asan", "--sanitize", "address"),
         suite("language-interpreted", "--backend", "native", env={"COIL_META_INTERP": "1"}),
         suite("language-safety", "--use", "coil.safety"),
@@ -108,7 +116,7 @@ def steps(quick: bool) -> list[Step]:
         Step("examples/fmt", [PY, f"{FAST}/examples.py", "fmt"], quick=True),
         # The consolidated runtime corpus, one lane per way of running a program.
         Step("corpus/native", [*corpus, "native"], quick=True),
-        Step("corpus/llvm", [*corpus, "llvm"], quick=True),
+        Step("corpus/llvm", [*corpus, "llvm"]),
         Step("corpus/interp", [*corpus, "interp"], quick=True),
         Step("corpus/native-quick-debug", [*corpus, "native-quick-debug"]),
         Step("corpus/safety", [*corpus, "safety", "--all"]),
@@ -121,17 +129,18 @@ def steps(quick: bool) -> list[Step]:
         *[Step(f"cli/{name}", [cli, name], quick=name not in SLOWER_CLI, long=name in ("lint", "check", "cir-ownership", "cir-copies"))
           for name in CLI],
         # One package using every Coil.toml feature, workspaces, prebuilt units.
-        *[Step(f"projects/{part}", [f"{FAST}/projects.sh", part], quick=part in ("units", "workspace"), long=part in ("app", "prebuilt"))
+        *[Step(f"projects/{part}", [f"{FAST}/projects.sh", part], quick=part in ("app", "units", "workspace"), long=part in ("app", "prebuilt"))
           for part in ("app", "packages", "units", "workspace", "prebuilt")],
         # The C ABI in both directions, and extern aliases.
         Step("c-abi", [PY, "scripts/tests/c-abi.py"], quick=True),
-        Step("c-abi-shapes", [PY, "scripts/tests/c-abi-shapes.py", "--count", "140"], quick=True),
+        Step("c-abi-shapes", [PY, "scripts/tests/c-abi-shapes.py", "--count", "140"]),
+        Step("c-abi-shapes-core", [PY, "scripts/tests/c-abi-shapes.py", "--count", "30"], quick=True),
         # What cimport binds of a header's records, passed both ways.
         Step("cimport-records", [PY, "scripts/tests/cimport-records.py"], quick=True),
         # The C functions the compiler and library declare agree with the system's headers.
         Step("extern-prototypes", ["sh", "-c", f'{PY} scripts/tests/extern-prototypes.py "$COIL"']),
         # WebAssembly programs run under node.
-        *[Step(f"wasm/{part}", [*wasm, part], quick=part == "abi", long=True)
+        *[Step(f"wasm/{part}", [*wasm, part], quick=part in ("abi", "programs-wasm32-wasm"), long=True)
           for part in ("abi", "host", "recursion", "programs-wasm32-wasm", "programs-wasm32-llvm",
                        "programs-wasm64-wasm", "programs-wasm64-llvm")],
         # The first Ctrl-C ends a tier and all it started.
@@ -150,7 +159,7 @@ def steps(quick: bool) -> list[Step]:
         *[Step(f"readers/{part}", [f"{FAST}/readers.sh", part], quick=part != "loom") for part in ("files", "languages", "loom")],
         # Macros, transforms, checkers and hygiene.
         Step("meta", [f"{FAST}/meta.sh"], quick=True),
-        Step("simd", [PY, "scripts/tests/simd.py", "full"], quick=True),
+        Step("simd", [PY, "scripts/tests/simd.py", "full"], quick=True, long=True),
         # The property-testing library and coil fuzz.
         Step("prop", ["sh", "scripts/tests/prop.sh"]),
         Step("fuzz", ["sh", "-c", f'{PY} scripts/tests/fuzz_gate.py --compiler "$COIL"'], long=True),
@@ -161,8 +170,8 @@ def steps(quick: bool) -> list[Step]:
                for name in stdlib_suites()]
     if quick:
         return [s for s in result if s.quick]
-    # examples/test-core is the quick tier's cut-down version of examples/test.
-    return [s for s in result if s.name != "examples/test-core"]
+    # A step NAME-core is quick's cut-down version of FAST's NAME.
+    return [s for s in result if not s.name.endswith("-core")]
 
 
 def main(argv: list[str] | None = None) -> int:

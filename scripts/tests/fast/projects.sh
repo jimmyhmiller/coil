@@ -22,7 +22,7 @@
 # check passes.
 set -uo pipefail
 # One part runs alone, named as the argument: none needs what another made.
-PARTS="app packages units workspace prebuilt"
+PARTS="app jit packages units workspace prebuilt"
 PART=${1:-all}
 case " all $PARTS " in *" $PART "*) ;; *) echo "usage: $0 [${PARTS// /|}]"; exit 2 ;; esac
 part() { [ "$PART" = all ] || [ "$PART" = "$1" ]; }
@@ -262,7 +262,7 @@ run "$W" "$COIL" check path-import.coil
 expect 1 "import paths are not supported" "an import naming a file path is rejected"
 
 fi  # app
-if part packages; then
+if part jit; then
 echo "== the manifest names the coil.jit a package links"
 MJ="$W/manifest-jit"
 mkdir -p "$MJ/src"
@@ -317,6 +317,8 @@ for how in "--jit=llvm" "--jit=llvm --backend llvm"; do
   expect 0 "4 7 2" "and have what the session made ($how)"
 done
 
+fi  # jit
+if part packages; then
 echo "== run passes program arguments through"
 # A project `run` hands the program exactly the argv after `--`: no second shell
 # to split `two words` or run what `;` and `$(…)` name. The plain package runs in
