@@ -3048,6 +3048,23 @@ section_debuginfo() {
       *'"total" is a variable in $'*'= 18'*'= 4'*) ok "gdb reads a caller's local kept in a register, from .debug_frame" ;;
       *) bad "gdb reads a caller's local kept in a register, from .debug_frame" "$(tail -8 <<<"$gout")" ;;
     esac
+    # A local of a match's arm, where one switch chooses the arm.
+    printf '%s\n' '(module dbgm)' \
+      '(defsum Held (Both [(a i64) (b i64)]) (One [(a i64)]) (Nothing))' \
+      '(defn leaf :inline (Never) [(x i64)] (-> i64)' \
+      '  (* x 3))' \
+      '(defn weigh :inline (Never) [(h Held)] (-> i64)' \
+      '  (match h' \
+      '    (Both [a b] (let [product (* a b)] (+ product (leaf product))))' \
+      '    (One [a] (leaf a))' \
+      '    (Nothing [] 0)))' \
+      '(defn main [] (-> i64) (- (weigh (Both 6 7)) 168))' > "$T/dbgm.coil"
+    "$COIL" build "$T/dbgm.coil" --backend native -O0 -o "$T/dbgm" >/dev/null 2>&1
+    gout=$(timeout -k 5 60 gdb -q -batch -ex "break dbgm.leaf" -ex run -ex up -ex "p product" -ex kill "$T/dbgm" 2>&1)
+    case "$gout" in
+      *'= 42'*) ok "gdb reads a local of a match's arm" ;;
+      *) bad "gdb reads a local of a match's arm" "$(tail -8 <<<"$gout")" ;;
+    esac
     debuginfo_optimized gdb
   fi
   if [ "$HOST_OS" != Darwin ] || ! command -v dsymutil >/dev/null 2>&1; then
