@@ -32,7 +32,9 @@ translation of Coil types to debug types over the shared `LayoutDb`
 checker's `$` temporaries, not the `x.slot` half of a mutable local).
 `src/compiler/object/dwarf.coil` turns the records (functions, variables, line rows,
 types) into `__debug_info` / `__debug_line` / `__debug_str` / `__debug_abbrev`
-(and `__debug_loc`) for the native backends; the LLVM backend hands the same
+(and `__debug_loc`, `__debug_ranges`) for the native backends (DWARF 4 in Mach-O; in
+ELF, whose linker places each function where it likes, DWARF 5, whose lists and strings
+need no relocation of their own); the LLVM backend hands the same
 records to LLVM's DIBuilder (`codegen.coil`, "debug info").
 
 Types: integers, bools and floats are base types; pointers, references and
