@@ -2436,7 +2436,8 @@ and collection written bare, and `coil.lint.metaprograms` the `checker` and
   to the next, save none. Whatever calls the first of them saves them all, so keep it
   off functions that are called in the ordinary way. A pointer to one has the convention in
   its type, `(fnptr (cc/NativeCc::PreserveNone) [i64] i64)`; C calls one only through
-  `export-c`, and neither `main` nor a function with `...` can be one.
+  `export-c`, and neither `main`, nor a function with `...`, nor one whose body is
+  machine code can be under either. `(cc/NativeCc::SwiftTail)` is as `Tail`.
 - Structs and floats cross the C ABI by value in both directions.
   A C struct of bitfields is a `(layout/Layout::Bits)` struct, also as a field of a
   packed one. Bitfields written directly in a packed C struct are not a struct of

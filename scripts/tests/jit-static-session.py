@@ -354,11 +354,13 @@ def make_providers(work: Path) -> Path:
         f (if (and (p/code-list? read) (= (get read 0) `do)) (get read 1) read)
         name (get f 1)
         version (p/syntax->datum (p/code-symbol name (p/code-str (p/code-symbol `_v digits))))
+        ; A session calls the entry as C does, so one under (Tail) is refused.
+        convention (if (= (p/code-str name) "under-tail") `(:cc (coil.cc.NativeCc::Tail)) `())
         (mut rest) (p/code-list-new)]
     (for [i (range 2 (len f))] (push! (mut rest) (get f i)))
     `(do (defn ~version ~@(p/code-list-done (load rest)))
          (defalias ~name ~version)
-         (defn ~entry [] (-> i64) 0))))
+         (defn ~entry ~@convention [] (-> i64) 0))))
 ''')
     return providers
 
