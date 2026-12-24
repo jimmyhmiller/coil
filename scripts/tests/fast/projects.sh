@@ -951,6 +951,27 @@ for backend in native llvm; do
     expect 0 "shared 2 1 1 1" "a unit has variables of its own where their package says so ($backend, -O$level)"
   done
 done
+# Wherever that package has its modules; and what it depends on says so for itself, also
+# from inside its directory.
+mkdir -p "$P/outside"
+mv "$P/shared/src/shared.coil" "$P/outside/shared.coil"
+for where in 's|"src"|"../outside"|' 's|$|\n\n[modules]\n"shared" = "../outside/shared.coil"|'; do
+  sed -e 's|src/shared|../outside/shared|' -e "$([ "$where" = 's|"src"|"../outside"|' ] && echo "$where" || echo "\$ $where")" "$W/own.toml" > "$P/shared/Coil.toml"
+  run "$P/both" "$COIL" run
+  expect 0 "shared 2 1 1 1" "a unit has variables of its own of a module outside its package's directory"
+done
+mv "$P/outside/shared.coil" "$P/shared/src/shared.coil"
+cp "$W/one.toml" "$P/shared/Coil.toml"
+mv "$P/shared" "$P/uses/shared"
+sed -e 's/^entry/own-statics = true\nentry/' -e 's|\.\./shared|shared|' "$P/uses/Coil.toml" > "$W/uses.toml"
+cp "$P/uses/Coil.toml" "$W/uses-one.toml"
+cp "$W/uses.toml" "$P/uses/Coil.toml"
+sed -i.bak 's|\.\./shared|../uses/shared|' "$P/both/Coil.toml"
+run "$P/both" "$COIL" run
+expect 0 "shared 2 3 3 3" "a package inside the directory of one whose units keep their variables shares its own"
+mv "$P/both/Coil.toml.bak" "$P/both/Coil.toml"
+cp "$W/uses-one.toml" "$P/uses/Coil.toml"
+mv "$P/uses/shared" "$P/shared"
 sed 's/= true/= yes/' "$W/own.toml" > "$P/shared/Coil.toml"
 run "$P/both" "$COIL" check
 expect 1 "[package] own-statics must be true or false" "own-statics is a truth"
