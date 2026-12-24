@@ -91,7 +91,10 @@ The compiler files below live in `src/compiler/src/`.
 - `llvm.loom` adapts compiler data for Stogir's LLVM printer,
   `llvmdebug.loom` supplies debug metadata and `llvm-object.loom` uses
   libLLVM for verification, optimization and object emission.
-- `wasm.loom` adapts the same CIR for Stogir's Wasm module and object writers.
+- `unit-module.loom` makes the same CIR a module of Stogir's own, for `wasm.loom` (its Wasm module
+  and object writers) and `native-arm.loom` (its ARM writer: `--target armv4t-none-eabi` or
+  `thumbv4t-none-eabi` with `--backend native`, at `-O0` and `-O1`, without debug information,
+  machine code or pinned conventions; LLVM is the default there and has them).
 - `inline-ir.loom` translates the [inline LLVM IR](#the-llvm-ir-escape-hatch)
   supported across backends.
 - `native-backend` — the backend, CIR and the assembler: a package the
