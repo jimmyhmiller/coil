@@ -118,6 +118,9 @@ EOF
   expect_rc 0 "run does not hand a project's configuration to its program" bash -c 'cd "$1" && "$2" run' _ "$T/run-env" "$COIL"
   expect_rc 3 "run hands its program what the user set" env COIL_PACKAGE_NAME=mine "$COIL" run "$T/run-env/src/main.coil"
   expect_rc 7 "run passes the program's exit status through" "$COIL" run "$T/seven.coil"
+  printf '%s\n' '(module nothing)' '(defn main [] (-> void) (println "done"))' > "$T/nothing.coil"
+  expect_rc 0 "a main that gives nothing ends with 0, native" "$COIL" run "$T/nothing.coil" --backend native
+  expect_rc 0 "a main that gives nothing ends with 0, LLVM" "$COIL" run "$T/nothing.coil" --backend llvm -O2
   expect_rc_out 134 'signal 6 \(SIGABRT\)' "run reports a signal death as 128+signo and names it" \
     "$COIL" run "$T/abort.coil"
 
