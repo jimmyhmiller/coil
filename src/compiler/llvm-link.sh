@@ -21,7 +21,7 @@ case "${COIL_LLVM_LINK:-dynamic}" in
   static)
     # What the compiler calls: IR, the pass pipeline, the IR parser and the
     # targets it emits for (src/llvm-object.loom).
-    components="core target analysis passes irreader aarch64 x86 riscv webassembly"
+    components="core target analysis passes irreader aarch64 x86 riscv arm webassembly"
     flags="$("$LLVM_CONFIG" --link-static --ldflags --libs $components)"
     case "$(uname -s)" in
       Darwin)

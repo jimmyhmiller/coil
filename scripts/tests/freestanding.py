@@ -4,14 +4,14 @@
 Each program in src/examples/freestanding is compiled for a bare-metal target,
 linked with ld.lld --gc-sections against its own boot stub and linker script, and
 must leave ZERO undefined symbols: no libc, no runtime, nothing the image does not
-supply itself. The aarch64 and riscv32 images then boot under QEMU and must print
+supply itself. The aarch64, riscv32 and armv4t images then boot under QEMU and must print
 what they promise. An x86-64 program that panics is linked and checked. The ESP32-C3 firmware is linked and checked but not run (it
 needs Espressif's QEMU fork).
 
     freestanding.py [--compiler COIL]
 
-Needs ld.lld, clang (to assemble the boot stubs), llvm-nm, qemu-system-aarch64
-and qemu-system-riscv32; `brew install lld qemu` adds what LLVM does not ship.
+Needs ld.lld, clang (to assemble the boot stubs), llvm-nm, qemu-system-aarch64,
+qemu-system-riscv32 and qemu-system-arm; `brew install lld qemu` adds what LLVM does not ship.
 """
 
 from __future__ import annotations
@@ -150,6 +150,28 @@ def riscv32(coil: str, tools: dict[str, str], work: Path) -> int:
         return 1
 
 
+def armv4t(coil: str, tools: dict[str, str], work: Path) -> int:
+    """The same program as riscv32's, on an ARM that has all that an ARM7TDMI does, and one of its own conventions."""
+    base, failures = SRC / "armv4t", 0
+    # start.s calls riscv32's answer; the other program's takes its place.
+    for source, entry in ((SRC / "riscv32/answer.coil", []),
+                          (base / "convention.coil", ["--defsym=esp32c3_smoke.answer=convention_answer"])):
+        label = f"armv4t/{source.stem}"
+        try:
+            boot_o, obj, elf = work / "arm-start.o", work / "arm.o", work / "arm.elf"
+            run([tools["clang"], "--target=armv4t-none-eabi", "-c", str(base / "start.s"), "-o", str(boot_o)],
+                f"{label}: assemble start.s")
+            run([coil, "emit-obj", str(source), "-o", str(obj), "--target", "armv4t-none-eabi"], f"{label}: emit-obj")
+            link_clean(tools, ["-T", str(base / "versatile.ld"), *entry, str(boot_o), str(obj)], elf, label)
+            boot([tools["qemu-system-arm"], "-M", "versatilepb", "-cpu", "arm926", "-nographic",
+                  "-semihosting", "-kernel", str(elf)], "coil armv4t: ok", label)
+            print(f"ok   {label}")
+        except (Failed, subprocess.TimeoutExpired) as error:
+            print(f"FAIL {error}")
+            failures += 1
+    return failures
+
+
 def esp32c3(coil: str, tools: dict[str, str], work: Path) -> int:
     label = "esp32c3/firmware"
     try:
@@ -170,7 +192,7 @@ def main() -> int:
     parser.add_argument("--compiler", default=os.environ.get("COIL") or shutil.which("coil") or "coil")
     args = parser.parse_args()
     tools = {name: llvm_tool(name) for name in ("ld.lld", "clang", "llvm-nm")}
-    tools |= {name: shutil.which(name) for name in ("qemu-system-aarch64", "qemu-system-riscv32")}
+    tools |= {name: shutil.which(name) for name in ("qemu-system-aarch64", "qemu-system-riscv32", "qemu-system-arm")}
     missing = [name for name, path in tools.items() if not path]
     if missing:
         print(f"FAIL freestanding needs {', '.join(missing)} (brew install lld qemu)")
@@ -178,7 +200,7 @@ def main() -> int:
     coil = str(Path(args.compiler).resolve()) if os.sep in args.compiler else args.compiler
     with tempfile.TemporaryDirectory(prefix="coil-freestanding-", dir=os.environ.get("COIL_TEST_SCRATCH")) as raw:
         work = Path(raw)
-        failures = aarch64(coil, tools, work) + x86_64(coil, tools, work) + riscv32(coil, tools, work) + esp32c3(coil, tools, work)
+        failures = aarch64(coil, tools, work) + x86_64(coil, tools, work) + riscv32(coil, tools, work) + armv4t(coil, tools, work) + esp32c3(coil, tools, work)
     print(f"freestanding: {'FAILED' if failures else 'PASS'}")
     return 1 if failures else 0
 

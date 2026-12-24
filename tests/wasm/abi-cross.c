@@ -34,6 +34,19 @@ static int run(void) {
 #ifdef _WIN32
 int _fltused = 0x9875;
 int entry(void) { return run(); }
+#elif defined(__arm__)
+/* A board of QEMU's, with nothing under the program: its stack is above its code, and
+   semihosting (SYS_EXIT_EXTENDED) gives QEMU the code to exit with. */
+__attribute__((used, noreturn)) static void start(void) {
+    uint32_t code[2] = {0x20026, (uint32_t)run()};
+    register uint32_t op __asm__("r0") = 0x20;
+    register uint32_t *block __asm__("r1") = code;
+    __asm__ volatile("svc 0x123456" :: "r"(op), "r"(block) : "memory");
+    __builtin_unreachable();
+}
+__attribute__((naked, noreturn)) void _start(void) {
+    __asm__ volatile("mov sp, #0x4000000\n b start");
+}
 #else
 __attribute__((noreturn)) void _start(void) {
     int code = run();

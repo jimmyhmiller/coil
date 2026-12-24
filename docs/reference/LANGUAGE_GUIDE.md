@@ -2675,7 +2675,7 @@ per operating system (`os-pick`).
 ### Target-specific code
 
 `(target-arch)` is the architecture being compiled for, a `coil.core.Arch`:
-`X86_64`, `Aarch64`, `Riscv32`, `Wasm32` or `Wasm64`. It is a compile-time
+`X86_64`, `Aarch64`, `Riscv32`, `Arm`, `Wasm32` or `Wasm64`. It is a compile-time
 question, asked in a macro, and the macro chooses what to expand to with a
 `match`. A `match` that leaves an architecture out is an error, so every target
 is a choice someone made. `(target-os)` is the operating system, a
@@ -2694,6 +2694,7 @@ which share its userland), `Windows` (COFF object generation), `Wasm`
     (Aarch64 [] `64)
     (Wasm64 [] `64)
     (Riscv32 [] `32)
+    (Arm [] `32)
     (Wasm32 [] `32)))
 
 (const POINTER-BITS (pointer-bits))
