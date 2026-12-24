@@ -60,14 +60,13 @@ defaults](PROJECTS.md#build-keys) and [toolchain builds](BOOTSTRAP.md).
 - `-O1`: the whole module at once, as a graph, by the backend's light plan
   (frame objects made values, stores forwarded, the graph simplified; no loop,
   range or vector passes), for about the compile time of `-O0` and most of the
-  optimizer's gain in run time. With DWARF, `-O1` is compiled as `-O0` is, so
-  that every local is still where a debugger can find it.
+  optimizer's gain in run time.
 - `-O2` and `-O3` (the same): the whole module at once, as a graph, with
   inlining, copy forwarding across functions, and the whole optimizer.
 - `native.logic` says which: `native_compile`, `native_light?` and `native_level`.
-- With DWARF (the debug profile, or `-g`): from `-O2` the code is what it is without,
+- With DWARF (the debug profile, or `-g`): from `-O1` the code is what it is without,
   and [says of itself](DEBUGINFO_DWARF.md#the-native-backend-optimized-code) where it is
-  from and where variables are. Below `-O2` functions are compiled one at a time, and
+  from and where variables are. At `-O0` functions are compiled one at a time, and
   every local a debugger follows has a location, in a register or a
   frame slot, as it changes, and the `frame` section (`.debug_frame`) says how
   to find each caller and the registers it saved, so a local kept in a register

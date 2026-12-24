@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What a debugger shows of tests/backend/debug-values.coil from -O2 is what it
+"""What a debugger shows of tests/backend/debug-values.coil from -O1 is what it
 shows of what LLVM makes without optimization, or that it is nowhere: at each call of `stop`, for
 every function under way, its name, the line it is at, and each of its
 variables. The calls are the same ones in the same order, so a value that was
@@ -193,7 +193,7 @@ def compare(compiler, debugger, directory, source):
     zero = {(f[0], name) for stop in true['stops'] for f in stop for name, (made, v) in f[2].items() if made < f[1] and not v}
     assert not (own and zero), f'the program has variables that are 0, or nowhere, without optimization: {zero}'
     results = []
-    for level in ('-O2', '-O3'):
+    for level in ('-O1', '-O2', '-O3'):
         found = shown(compiler, debugger, directory, source, level, os.environ.get('DEBUG_VALUES_BACKEND', 'native'))
         wrong, right, nowhere = [], 0, []
         if len(found['stops']) != len(true['stops']):
