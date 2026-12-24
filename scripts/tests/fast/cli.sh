@@ -3305,7 +3305,7 @@ CASES
     (load (field (cast (ptr Tint) (mut t)) red))))
 EOF
   if build "$T/own-field.coil" "$T/own-field" --use coil.safety; then
-    expect_crash "null pointer dereference.*own-field.coil:9:" "safety: a function called field gives a checked pointer" "$T/own-field"
+    expect_crash "null pointer dereference.*own-field.coil:8:" "safety: a function called field gives a checked pointer" "$T/own-field"
   fi
   # Another module's function of that name is not what a bare `field` here means.
   cat > "$T/fieldnamed.coil" <<'EOF'
