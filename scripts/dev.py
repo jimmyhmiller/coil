@@ -97,6 +97,8 @@ def place_built_tools(output: Path) -> None:
 
 def build(args: argparse.Namespace) -> None:
     if args.variant == "candidate":
+        if getattr(args, "short", False):
+            raise SystemExit("--short is for `build full` and `build nollvm`: a candidate has no fixpoint")
         compiler = shutil.which("coil")
         if compiler is None:
             raise SystemExit("candidate build needs an existing `coil` on PATH")
@@ -130,6 +132,9 @@ def build(args: argparse.Namespace) -> None:
         execute(*command)
         return
     short = getattr(args, "short", False)
+    if short and not args.no_install:
+        raise SystemExit("build full --short leaves the compiler stage 0 built, which is not installed for a user: "
+                         "add --no-install")
     command = ["scripts/compiler/rebootstrap.sh", *(["--short"] if short else [])]
     if args.output:
         command.append(args.output)

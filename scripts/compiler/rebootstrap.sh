@@ -16,9 +16,10 @@
 # Requirements: LLVM (llvm-config on PATH; the compiler links libLLVM, as
 # Coil.toml's [native-dependencies] says) and a C toolchain (cc).
 #
-# With --short, for CI's Mac, stage 2 is the object stage 1 makes, linked: it makes the
-# same object again, or this fails. That proves as much of the compiler, but the one left
-# at dest is stage 1, which stage zero built. No toolchain is installed from it for a user.
+# With --short, for CI, stage 2 is the object stage 1 makes, linked: it makes the
+# same object again, or this fails. That proves that the compiler makes itself again, but not
+# that a release build of it by itself works: the one left at dest is stage 1, which stage
+# zero built. No toolchain is installed from it for a user.
 #
 # Usage: scripts/compiler/rebootstrap.sh [--short] [dest]      (default dest: build/bin/coil)
 #        STAGE0=/path/to/coil scripts/compiler/rebootstrap.sh

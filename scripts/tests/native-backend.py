@@ -14,13 +14,16 @@ for every commit on its main, so Coil's runs what can go wrong here alone:
            fact against the meanings of the nodes, and random CIR programs, the
            same each time, interpreted and compiled;
   --pin    whether the commit pinned in Coil.toml is one of the backend's main,
-           which its CI has run or will.
+           and its CI passed there: some of its jobs did, and none failed. One
+           that never ran (GitHub had no Mac for it) is said, and no failure.
 """
+import json
 import os
 import shlex
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -47,7 +50,17 @@ def pin() -> None:
     if not on_main:
         raise SystemExit(f"native-backend: FAIL — the pinned commit {dep['sha']} is not on the backend's main: "
                          "land it there first, and pin that commit")
-    print(f"native-backend: {dep['sha']} is on the backend's main")
+    repository = dep["git"].removesuffix(".git").removeprefix("https://github.com/")
+    request = urllib.request.Request(f"https://api.github.com/repos/{repository}/commits/{dep['sha']}/check-runs?per_page=100")
+    if token := os.environ.get("GITHUB_TOKEN"):
+        request.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(request, timeout=60) as answer:
+        jobs = {job["name"]: job["conclusion"] or job["status"] for job in json.load(answer)["check_runs"]}
+    for name, ended in sorted(jobs.items()):
+        print(f"  {ended:12} {name}")
+    if "success" not in jobs.values() or {"failure", "timed_out"} & set(jobs.values()):
+        raise SystemExit(f"native-backend: FAIL — the backend's CI did not pass for the pinned commit {dep['sha']}")
+    print(f"native-backend: {dep['sha']} is on the backend's main, and passed there")
 
 
 def short(compiler: str) -> None:

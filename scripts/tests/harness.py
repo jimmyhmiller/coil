@@ -312,9 +312,12 @@ def run_tier(tier: str, steps: list[Step], compiler: str, *, target_seconds: flo
     time the tier aims for (None: none); MEMORY_GB the line a step's largest process is warned
     at; HANG_SECONDS when a step is killed as hung."""
     if only:
-        steps = [s for s in steps if any(s.name == o or s.name.startswith(o.rstrip("/") + "/") for o in only)]
-        if not steps:
-            raise SystemExit(f"{tier}: no step matches {only}")
+        def named(step: Step, name: str) -> bool:
+            return step.name == name or step.name.startswith(name.rstrip("/") + "/")
+        unknown = [o for o in only if not any(named(s, o) for s in steps)]
+        if unknown:
+            raise SystemExit(f"{tier}: no step matches {unknown}")
+        steps = [s for s in steps if any(named(s, o) for o in only)]
     names = [s.name for s in steps]
     if len(set(names)) != len(names):
         raise SystemExit(f"{tier}: duplicate step names")

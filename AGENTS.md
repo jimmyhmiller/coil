@@ -146,12 +146,12 @@ Use this format:
   - **Never run CI's other checks as a routine**: not before a push, not to finish
     a task, not on another machine instead. They are the steps of
     `.github/workflows/ci.yml`, the only list of them: JIT, installed toolchain,
-    LLVM-free build, fuzzing, bare metal, memory. When CI fails
+    fuzzing, bare metal, memory. When CI fails
     in one, run that step's command by itself to find the cause. Do not make
     a script or a tier that runs them together.
   - **CI's jobs end after 30 minutes**, so some checks are not in it: the native
     backend's own tests (its own CI has them), whole programs and the C ABI as
-    WebAssembly in full, the LLVM-free compiler's fixpoint and on a Mac all of it,
+    WebAssembly in full, the LLVM-free compiler,
     and the coil.jit units of a program's own options. They run by hand on a Mac and
     on Linux **before a toolchain is installed for others**, never otherwise:
     "Before an install" in `docs/reference/COMPILER_TESTS.md`. A new check in CI
