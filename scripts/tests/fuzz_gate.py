@@ -17,7 +17,8 @@ the command rejects an option it does not know instead of silently running the
 default campaign.
 
 Budgets are ITERATION counts with fixed seeds, not wall-clock time, so a result
-does not depend on how loaded the machine is.
+does not depend on how loaded the machine is. Only the watchdog of an input that
+crashes or never ends is a time, so those campaigns run last, one after the other.
 
     python3 scripts/tests/fuzz_gate.py --compiler build/bin/coil
 """
@@ -192,7 +193,7 @@ def main() -> int:
                 p.stdout,
             )
 
-        def addresssanitizer() -> None:
+        def address_sanitizer() -> None:
             d = fixture_dir(tmp, "asan_regress.coil", "asan-off")
             p = run(compiler, d, "fuzz", "asan_regress.coil", "--seed", "7", "-n", "200000", "--status-every", "0")
             check(
@@ -264,9 +265,11 @@ def main() -> int:
         # Each has directories and a property of its own; a few campaigns run at once.
         with ThreadPoolExecutor(4) as pool:
             for ran in [pool.submit(part) for part in (
-                    planted_bugs, early_and_deep_failures, crashes, hangs,
-                    several_workers, addresssanitizer, corpus_lifecycle_and_command_line)]:
+                    planted_bugs, early_and_deep_failures, several_workers,
+                    address_sanitizer, corpus_lifecycle_and_command_line)]:
                 ran.result()
+        crashes()
+        hangs()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

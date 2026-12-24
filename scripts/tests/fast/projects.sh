@@ -703,6 +703,25 @@ expect 0 "workspace build: 1/1 members ok" "build --release fans out over the me
 [ -x "$WSFIX/light/build/release/light" ] && ok "a member is built with the flags given at the workspace's root" \
   || bad "a member is built with the flags given at the workspace's root" "$(ls -R "$WSFIX/light/build" 2>&1)"
 
+# A unit of a member holds the code of the workspace's prebuilt dependency, so whoever
+# links it needs no other; and that dependency may itself be a member.
+HOLDS="$W/holds"
+mkdir -p "$HOLDS/base/src" "$HOLDS/lib/src" "$HOLDS/app/src" "$W/holds-user"
+printf '[workspace]\nname = "holds"\nmembers = ["base", "lib", "app"]\n\n[dependencies]\nbase = { path = "base", prebuilt = true }\n' > "$HOLDS/Coil.toml"
+printf '[package]\nname = "base"\nentry = "src/api.coil"\n' > "$HOLDS/base/Coil.toml"
+printf '(module holds.base.api)\n(export six)\n(defn six [] (-> i64) 6)\n' > "$HOLDS/base/src/api.coil"
+printf '[package]\nname = "lib"\nentry = "src/api.coil"\n' > "$HOLDS/lib/Coil.toml"
+printf '(module holds.lib.api)\n(import "holds.base.api" :as base)\n(export answer)\n(defn answer [] (-> i64) (* 7 (base/six)))\n' > "$HOLDS/lib/src/api.coil"
+printf '[package]\nname = "app"\nentry = "src/main.coil"\n' > "$HOLDS/app/Coil.toml"
+printf '(module holds.app.main)\n(import "holds.lib.api" :as lib)\n(defn main [] (-> i64) (lib/answer))\n' > "$HOLDS/app/src/main.coil"
+run "$HOLDS/app" "$COIL" run
+expect 42 "" "a workspace's prebuilt dependency may be one of its members"
+run "$HOLDS/lib" "$COIL" build-unit src/api.coil -o "$W/holds-user/unit"
+expect 0 "unit.o" "build-unit builds a member of a workspace with a prebuilt dependency"
+printf '(module user)\n(import "holds.lib.api" :as lib)\n(defn main [] (-> i64) (lib/answer))\n' > "$W/holds-user/user.coil"
+run "$W/holds-user" "$COIL" run user.coil --unit unit
+expect 42 "" "a member's unit holds the code of the workspace's prebuilt dependency"
+
 echo "== hermetic"
 run "$W" "$COIL" run hermetic
 expect 42 "" "run DIR runs a hermetic package whose ambient name comes from a core provider"
