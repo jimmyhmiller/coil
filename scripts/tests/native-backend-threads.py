@@ -266,8 +266,7 @@ with tempfile.TemporaryDirectory(prefix='native-backend-threads-') as temporary:
                     emit(source, directory / 'threads.o', setting, how=how)
                     assert (directory / 'threads.o').read_bytes() == serial.read_bytes(), \
                         f'{source.name}: object differs under {how} {setting} (attempt {attempt})'
-    # There is one tracer, and what is shown is written as it is made: both keep to one
-    # thread, whether functions are compiled as a module or each on its own.
+    # There is one tracer, and what is shown is written as it is made: both keep to one thread.
     command = [str(COMPILER), 'emit-obj', str(generated), '--backend', 'native', '-O2', '-g']
     for target in ['aarch64-apple-darwin', 'x86_64-unknown-linux-gnu']:
         def told(threads, name, value):
@@ -282,13 +281,16 @@ with tempfile.TemporaryDirectory(prefix='native-backend-threads-') as temporary:
             events = [json.loads(line) for line in path.read_text().splitlines()]
             return [e['name'] for e in events if e['e'] == 'function'], len(events)
         serial = traced({'COIL_NATIVE_SERIAL': '1'})
-        assert len(set(serial[0])) >= FUNCTIONS, f'{target}: {len(serial[0])} functions traced'
+        # Every function of the program, by its name, and none it does not have.
+        ours = {name for name in serial[0] if name.startswith('parallel.emission.f')}
+        assert ours == {f'parallel.emission.f{i}' for i in range(FUNCTIONS)}, f'{target}: {len(ours)} functions traced'
         # Names are read as they are written: one whose memory is gone is other bytes.
         unreadable = [name for name in serial[0] if not name or not name.isascii() or not name.isprintable()]
         assert not unreadable, f'{target}: functions traced without a name: {unreadable[:5]}'
         assert traced({}) == serial, f'{target}: the trace differs from one made on one thread'
         shown = told({'COIL_NATIVE_SERIAL': '1'}, 'DECLARATIVE_SHOW', 'parallel.emission.f3')
-        assert 'parallel.emission.f3 as compiled' in shown, f'{target}: nothing is shown: {shown[-500:]}'
+        # As it is built: it is in place of every call of it, so is not compiled by itself.
+        assert 'parallel.emission.f3 as built' in shown, f'{target}: nothing is shown: {shown[-500:]}'
         assert told({}, 'DECLARATIVE_SHOW', 'parallel.emission.f3') == shown, f'{target}: what is shown differs'
     # A function that cannot be lowered: the failure reported is the first in
     # lowering order, on every path and in every run.
