@@ -219,6 +219,21 @@ Release compiler (`coil build --release`, build/release/rewrite at 8771996) agai
 - **The compiler building itself** (a copy of this repository): debug 22.5 s and 4.25 GB against the reference's 91 s and 3.52 GB; --release 20.8 s and 4.81 GB against 72.6 s and 3.65 GB. Peak memory was 2.75 GB on 2026-11-24: grown since, not in Leftovers Y (09cb88d's build peaks at 4.30 GB, HEAD's at 4.28).
 - **Found while measuring, fixed (8771996)**: every build of the logscan example ran out of memory (over 20 GB in 7 s): its regex patterns compile to a chain of `(ior (if ..) (ior ..))`, and an arithmetic literal's check doubled per level.
 
+## Memory of the converted compiler (2026-12-24)
+
+Peak of the whole process, x86-64 Linux, native backend, `build dsls/entry.coil --emit obj`; before the conversion is aadc98a91. The objects are the same.
+
+| program | before | converted | over |
+| --- | --- | --- | --- |
+| the compiler (its source at 370) | 2,425,920 KB, 1106.8e9 instructions | 3,037,460 KB, 1356.0e9 | 25% |
+| stogir-c | 3,035,832 KB, 1339.3e9 | 3,720,268 KB, 1542.9e9 | 22.5% |
+
+The converted compiler took 4,826,156 KB (1503.7e9) for its own source before c5faeb8a6. The aim was at most 10% over. What is left:
+
+- It is made while checking. After loading, the two are at 1380 and 1437 MiB; after checking, 2353 and 2966; lowering adds little to either.
+- The front end is one region, so what a rule makes on its way and does not keep stays to the end of checking. A profile of what takes chunks, stopped part of the way, showed it spread out: types copied out of a body's region (`Type--evacuate`), what is noted of each node (`checking.judge: node_noted`), lists of types, texts and impls that relations give (`type-shapes.parts`, `setup.declared`, `setup.settings_at`), dependencies noted (`dependencies`: entered, noted_at) and the children of a node, a list for each level (`engine-reach: crossing_calls`).
+- None of them is large alone. Not tried: a relation that gives many (`->*`) pushing into its caller's list, in place of a list for each level; and a region around each caller that keeps nothing.
+
 ## Where things are
 
 - **cimport:**
