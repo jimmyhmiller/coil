@@ -292,11 +292,11 @@ with tempfile.TemporaryDirectory(prefix='native-backend-threads-') as temporary:
         assert told({}, 'DECLARATIVE_SHOW', 'parallel.emission.f3') == shown, f'{target}: what is shown differs'
     # A function that cannot be lowered: the failure reported is the first in
     # lowering order, on every path and in every run.
-    for name, text, marker in [('failing', failing_program(), 'two statics are named parallel_failure_'),
+    for name, text, marker in [('failing', failing_program(), "C symbol 'parallel_failure_"),
                                ('failing-static', failing_static_program(),
-                                'two statics are named parallel_failure_cell, laid out differently'),
+                                "C symbol 'parallel_failure_cell' names two statics that are laid out differently"),
                                ('failing-named', failing_named_program(),
-                                'two statics are named parallel_named_cell')]:
+                                "C symbol 'parallel_named_cell' names two statics")]:
         failing = directory / f'{name}.coil'
         failing.write_text(text)
         # What failed, without the stack of the thread that says so.

@@ -21,6 +21,12 @@
 # The compiler is $COIL (default: `coil` on PATH). Exit status 0 only if every
 # check passes.
 set -uo pipefail
+# One part runs alone, named as the argument: none needs what another made.
+PARTS="app packages units workspace prebuilt"
+PART=${1:-all}
+case " all $PARTS " in *" $PART "*) ;; *) echo "usage: $0 [${PARTS// /|}]"; exit 2 ;; esac
+part() { [ "$PART" = all ] || [ "$PART" = "$1" ]; }
+
 . "$(dirname "$0")/../../compiler/clear-project-config.sh"
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -82,6 +88,7 @@ case "$(uname -s)-$(uname -m)" in
   *) UNIT_BACKEND=llvm ;;
 esac
 
+if part app; then
 echo "== app: build, artifacts and dependencies"
 run "$APP" "$COIL" build
 expect 0 "Built  build/debug/pfapp" "a bare build builds the package and its artifacts (src/banner.coil, a header-less script, declares no module)"
@@ -254,6 +261,8 @@ printf '(module pfpath-import)\n\n(import "app/src/main.coil" :use *)\n\n(defn m
 run "$W" "$COIL" check path-import.coil
 expect 1 "import paths are not supported" "an import naming a file path is rejected"
 
+fi  # app
+if part packages; then
 echo "== the manifest names the coil.jit a package links"
 MJ="$W/manifest-jit"
 mkdir -p "$MJ/src"
@@ -443,6 +452,8 @@ printf '(module pfptrdep.main)\n(defn main [] (-> i64) 0)\n' > "$W/ptrdep/src/ma
 run "$W/ptrdep" "$COIL" check
 expect 1 "is a [project] pointer, not a package" "a dependency on a pointer is an error naming the package"
 
+fi  # packages
+if part units; then
 echo "== units: build-unit and a consumer"
 run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build-unit mathlib.coil -o "$W/mathlib-unit"
 expect 0 "unit.o" "build-unit writes an interface and an object"
@@ -570,6 +581,8 @@ else
   echo "  (skip: a session with another build of the compiler: $REAL has no installed coil.jit units)"
 fi
 
+fi  # units
+if part packages; then
 echo "== a flat package"
 # No src/ or tests/: the package directory is the source root, so project-wide
 # commands reach a module beside the entry, not only the entry itself.
@@ -605,6 +618,8 @@ case "$RC $(cat "$MULTI/one.coil" "$MULTI/two.coil")" in
   *) bad "lint --fix fixes every file it is given" "exit $RC: $OUT" ;;
 esac
 
+fi  # packages
+if part workspace; then
 echo "== workspace"
 WS="$W/workspace"
 run "$WS" "$COIL" check
@@ -704,6 +719,8 @@ esac
   && ok "the core provider was linked as a unit" \
   || bad "the core provider was linked as a unit" "$(ls -R "$W/hermetic-unit/.coil" 2>&1 | head -20)"
 
+fi  # workspace
+if part prebuilt; then
 echo "== a prebuilt dependency that changed"
 # Its unit is built again when anything it was made from changed: a file a
 # reader read, one a reader says it read, one of include-str, a source of what
@@ -1026,6 +1043,8 @@ case "$RC:$OUT" in
 esac
 cp "$W/hermetic-main.coil" "$W/hermetic/src/main.coil"
 
+fi  # prebuilt
+if part packages; then
 echo "== no stdlib"
 # `stdlib = false` with a platform package supplying its own copies of the
 # binding macros and the modules they need. The macros start the metaprogram
@@ -1097,5 +1116,6 @@ else bad "a build that keeps its state tells it the same" "without the state: $t
 run "$TR" ./main-state
 expect 0 "runtime 42" "the program is the one the checker was told of"
 
+fi  # packages
 [ "$FAIL" = 0 ] && echo "projects: PASS" || echo "projects: FAIL"
 exit "$FAIL"

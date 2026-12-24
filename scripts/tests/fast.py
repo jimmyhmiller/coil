@@ -39,82 +39,130 @@ HANG_SECONDS = 600
 JOBS = min(6, os.cpu_count() or 1)
 
 
+CLI = ("run", "repl", "usage", "reference", "new-project", "check", "fmt", "lint", "objects", "native", "cir-ownership",
+       "cir-copies", "cross", "cimport", "cexport", "debuginfo", "sanitizers", "safety-traps", "debug-checks",
+       "debug-allocator", "crash", "test-runner", "fuzz")
+# The sections the one-minute suite leaves to the other.
+SLOWER_CLI = ("native", "cir-ownership", "cir-copies", "lint")
+
+
 def stdlib_suites() -> list[str]:
     return sorted(p.name for p in (harness.ROOT / "tests" / "stdlib").glob("*_test.coil"))
+
+
+def suite(name: str, *flags: str, only: str | None = None, **options) -> Step:
+    """A run of a suite of tests/suite, a package of deftests: NAME is SUITE or SUITE-HOW."""
+    chosen = ["--filter", only] if only else []
+    return Step(f"suite/{name}", ["coil", "test", "--suite", name.split("-")[0], *flags, "--jobs", "4", *chosen],
+                cwd=harness.ROOT / "tests/suite", **options)
+
+
+def jit_unit(compiler: str) -> Path | None:
+    """The coil.jit unit installed beside COMPILER, which a candidate has not."""
+    unit = Path(compiler).parent.parent / "lib/coil/units/llvm/jit-llvm/coil.compiler.jit_api"
+    return unit if (unit / "unit.o").is_file() else None
+
+
+def installed_steps(unit: Path) -> list[Step]:
+    """The checks that link the in-process compiler: with UNIT they need not build it."""
+    return [
+        # coil.jit sessions: replacement, lifetime, policy, projects.
+        Step("installed/jit-sessions", [PY, "scripts/tests/jit-static-session.py"],
+             env={"COIL_TEST_JIT_UNIT": str(unit)}, long=True),
+        # coil.test.compile, code compiled while a test runs.
+        # A program with the compiler in it, and the examples of docs/reference/STATEFUL_JIT.md.
+        suite("jit"),
+        Step("installed/compile-errors", [PY, "scripts/tests/compile-errors.py"]),
+    ]
 
 
 def steps(quick: bool) -> list[Step]:
     cli = f"{FAST}/cli.sh"
     corpus = [PY, "scripts/oracle.py", "corpus"]
+    diag = [PY, "scripts/oracle.py", "diag", "gate"]
+    wasm = [PY, f"{FAST}/wasm.py", "--only"]
     result = [
+        # What the language means, the same however it is compiled (tests/suite/language).
+        suite("language", "--backend", "native", quick=True),
+        suite("language-O2", "--backend", "native", "-O2", quick=True),
+        suite("language-llvm", "--backend", "llvm", "-O0"),
+        suite("language-llvm-O2", "--backend", "llvm", "-O2", quick=True),
+        suite("language-asan", "--sanitize", "address"),
+        suite("language-interpreted", "--backend", "native", env={"COIL_META_INTERP": "1"}),
+        suite("language-safety", "--use", "coil.safety"),
+        # The standard library, mostly as properties.
+        suite("library", "--backend", "native", quick=True),
+        suite("library-llvm-O2", "--backend", "llvm", "-O2"),
+        suite("library-asan", "--sanitize", "address"),
+        suite("library-safety", "--use", "coil.safety"),
+        # Whole projects, sessions, languages, C, a debugger, and programs refused.
+        suite("compiler", quick=True, long=True),
+        # What the documentation shows, and the examples, do what they say.
+        suite("docs", long=True),
         # The examples workspace: ten real packages a user would write.
-        Step("examples/build", [PY, f"{FAST}/examples.py", "build"]),
+        Step("examples/build", [PY, f"{FAST}/examples.py", "build"], quick=True),
         Step("examples/test", [PY, f"{FAST}/examples.py", "test"]),
         Step("examples/test-core", [PY, f"{FAST}/examples.py", "test", "calc", "huffman"], quick=True),
         Step("examples/native", [PY, f"{FAST}/examples.py", "native"]),
-        Step("examples/safety", [PY, f"{FAST}/examples.py", "safety"]),
-        Step("examples/fmt", [PY, f"{FAST}/examples.py", "fmt"]),
+        Step("examples/safety", [PY, f"{FAST}/examples.py", "safety"], quick=True),
+        Step("examples/fmt", [PY, f"{FAST}/examples.py", "fmt"], quick=True),
         # The consolidated runtime corpus, one lane per way of running a program.
         Step("corpus/native", [*corpus, "native"], quick=True),
         Step("corpus/llvm", [*corpus, "llvm"], quick=True),
-        Step("corpus/interp", [*corpus, "interp"]),
-        Step("corpus/safety", [*corpus, "safety"]),
-        Step("corpus/meta-interp", [*corpus, "meta-interp"]),
+        Step("corpus/interp", [*corpus, "interp"], quick=True),
+        Step("corpus/native-quick-debug", [*corpus, "native-quick-debug"]),
+        Step("corpus/safety", [*corpus, "safety", "--all"]),
+        Step("corpus/meta-interp", [*corpus, "meta-interp", "--all"]),
         # Compile and build diagnostics against byte-exact goldens.
-        Step("diag/compile", [PY, "scripts/oracle.py", "diag", "gate", "compile"], quick=True),
-        Step("diag/link", [PY, "scripts/oracle.py", "diag", "gate", "link"]),
-        Step("diag/no-hang", [PY, "scripts/oracle.py", "diag", "gate", "no-hang"], quick=True),
+        Step("diag/compile", [*diag, "compile"], quick=True),
+        Step("diag/link", [*diag, "link"], quick=True),
+        Step("diag/no-hang", [*diag, "no-hang"], quick=True),
         # The command-line contract.
-        Step("cli/run", [cli, "run"], quick=True),
-        Step("cli/usage", [cli, "usage"]),
-        Step("cli/reference", [cli, "reference"]),
-        Step("cli/new-project", [cli, "new-project"]),
-        Step("cli/check", [cli, "check"], long=True),
-        Step("cli/fmt", [cli, "fmt"], quick=True),
-        Step("cli/lint", [cli, "lint"]),
-        Step("cli/objects", [cli, "objects"], long=True),
-        Step("cli/cross", [cli, "cross"]),
-        Step("cli/cimport", [cli, "cimport"]),
-        Step("cli/cexport", [cli, "cexport"]),
-        Step("cli/debuginfo", [cli, "debuginfo"]),
-        Step("cli/sanitizers", [cli, "sanitizers"]),
-        Step("cli/safety-traps", [cli, "safety-traps"]),
-        Step("cli/debug-checks", [cli, "debug-checks"]),
-        Step("cli/debug-allocator", [cli, "debug-allocator"]),
-        Step("cli/crash", [cli, "crash"]),
-        Step("cli/test-runner", [cli, "test-runner"]),
-        Step("cli/fuzz", [cli, "fuzz"]),
-        # One workspace using every Coil.toml feature.
-        Step("projects", [f"{FAST}/projects.sh"], long=True),
+        *[Step(f"cli/{name}", [cli, name], quick=name not in SLOWER_CLI, long=name in ("lint", "check", "cir-ownership", "cir-copies"))
+          for name in CLI],
+        # One package using every Coil.toml feature, workspaces, prebuilt units.
+        *[Step(f"projects/{part}", [f"{FAST}/projects.sh", part], quick=part in ("units", "workspace"), long=part in ("app", "prebuilt"))
+          for part in ("app", "packages", "units", "workspace", "prebuilt")],
         # The C ABI in both directions, and extern aliases.
         Step("c-abi", [PY, "scripts/tests/c-abi.py"], quick=True),
         Step("c-abi-shapes", [PY, "scripts/tests/c-abi-shapes.py", "--count", "140"], quick=True),
         # What cimport binds of a header's records, passed both ways.
-        Step("cimport-records", [PY, "scripts/tests/cimport-records.py"]),
+        Step("cimport-records", [PY, "scripts/tests/cimport-records.py"], quick=True),
+        # The C functions the compiler and library declare agree with the system's headers.
+        Step("extern-prototypes", ["sh", "-c", f'{PY} scripts/tests/extern-prototypes.py "$COIL"']),
         # WebAssembly programs run under node.
-        Step("wasm", [PY, f"{FAST}/wasm.py"], long=True),
-        Step("wasm/quick", [PY, f"{FAST}/wasm.py", "--quick"], quick=True),
+        *[Step(f"wasm/{part}", [*wasm, part], quick=part == "abi", long=True)
+          for part in ("abi", "host", "recursion", "programs-wasm32-wasm", "programs-wasm32-llvm",
+                       "programs-wasm64-wasm", "programs-wasm64-llvm")],
         # The first Ctrl-C ends a tier and all it started.
         Step("harness/interrupt", [PY, "scripts/tests/interrupt-test.py"]),
         # What hangs is ended, and what a busy machine runs slowly is not.
         Step("harness/limits", [PY, "scripts/tests/limits-test.py"]),
         # Generated units, the namespace index and reader providers stay bounded.
-        Step("memory/generated-units", [PY, "scripts/tests/generated-unit-memory.py", "--units", "16", "--no-baseline"]),
-        Step("memory/project-scan", [PY, "scripts/tests/project-scan-memory.py"]),
+        Step("memory/generated-units", [PY, "scripts/tests/generated-unit-memory.py", "--units", "16", "--no-baseline"], quick=True),
+        Step("generated-modules", [PY, "scripts/tests/generated-modules.py"]),
+        Step("memory/project-scan", [PY, "scripts/tests/project-scan-memory.py"], quick=True),
         # What the REPL keeps of a submission: every other one defines a function.
         Step("memory/repl-growth", [PY, "scripts/tests/repl-growth.py", "--submissions", "200", "--max-rss-slope-kb", "50"]),
-        Step("readers", [f"{FAST}/readers.sh"], long=True),
+        # The REPL's forms, through each backend.
+        Step("repl-forms/llvm", [PY, "scripts/tests/jit-single-form.py"], quick=True),
+        Step("repl-forms/native", [PY, "scripts/tests/jit-single-form.py", "--backend", "native"], quick=True),
+        *[Step(f"readers/{part}", [f"{FAST}/readers.sh", part], quick=part != "loom") for part in ("files", "languages", "loom")],
         # Macros, transforms, checkers and hygiene.
-        Step("meta", [f"{FAST}/meta.sh"]),
-        Step("simd", [PY, "scripts/tests/simd.py", "fast"]),
+        Step("meta", [f"{FAST}/meta.sh"], quick=True),
+        Step("simd", [PY, "scripts/tests/simd.py", "full"], quick=True),
+        # The property-testing library and coil fuzz.
+        Step("prop", ["sh", "scripts/tests/prop.sh"]),
+        Step("fuzz", ["sh", "-c", f'{PY} scripts/tests/fuzz_gate.py --compiler "$COIL"'], long=True),
+        Step("regex", ["coil", "test", "tests/regex/regex_reference_test.coil"]),
+        Step("demos", [PY, "scripts/tests/guide-demos.py"]),
     ]
-    result += [Step(f"stdlib/{name.removesuffix('_test.coil')}", ["coil", "test", f"tests/stdlib/{name}"])
+    result += [Step(f"stdlib/{name.removesuffix('_test.coil')}", ["coil", "test", f"tests/stdlib/{name}"], quick=True)
                for name in stdlib_suites()]
     if quick:
         return [s for s in result if s.quick]
-    # examples/test-core and wasm/quick are the quick tier's cut-down versions of
-    # examples/test and wasm.
-    return [s for s in result if s.name not in ("examples/test-core", "wasm/quick")]
+    # examples/test-core is the quick tier's cut-down version of examples/test.
+    return [s for s in result if s.name != "examples/test-core"]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -128,10 +176,18 @@ def main(argv: list[str] | None = None) -> int:
     tier = "quick" if args.quick else "fast"
     selected = steps(args.quick)
     if args.list:
-        harness.list_steps(selected)
+        # With the ones that only an installed compiler has.
+        harness.list_steps(selected + ([] if args.quick else installed_steps(Path("UNIT"))))
         return 0
+    compiler = harness.resolve_compiler(args.compiler)
+    if not args.quick:
+        unit = jit_unit(compiler)
+        if unit:
+            selected += installed_steps(unit)
+        else:
+            print("fast: NOT RUN installed/*: this compiler has no coil.jit unit beside it (dev.py install makes one)")
     return harness.run_tier(
-        tier, selected, harness.resolve_compiler(args.compiler),
+        tier, selected, compiler,
         target_seconds=QUICK_TARGET_SECONDS if args.quick else TARGET_SECONDS,
         memory_gb=MEMORY_LINE_GB, hang_seconds=HANG_SECONDS,
         refuse_whole_compiler=True, only=args.only, verbose=args.verbose, jobs=args.jobs)

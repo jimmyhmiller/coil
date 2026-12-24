@@ -269,6 +269,7 @@ def compiler_env(compiler: str, scratch: Path) -> dict[str, str]:
     (bindir / "coil").symlink_to(compiler)
     env = os.environ.copy()
     env["COIL"] = compiler
+    env["COIL_EXE"] = compiler  # what tests/suite calls it
     env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
     env["COIL_TEST_SCRATCH"] = str(scratch)
     env.pop("COIL_META_INTERP", None)

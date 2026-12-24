@@ -42,6 +42,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -58,6 +59,8 @@ LANES = ("llvm", "native", "native-debug", "native-quick", "native-quick-debug",
          "meta-interp", "opt3")
 BUILD_TIMEOUT = 120
 RUN_TIMEOUT = 30
+# How many diagnostic inputs are compiled at a time.
+AT_ONCE = min(4, os.cpu_count() or 1)
 
 
 @dataclass
@@ -459,8 +462,16 @@ def diag(compiler: str, action: str, which: str, only: list[str] | None) -> int:
         raise SystemExit(f"diag {which}: no inputs")
     with tempfile.TemporaryDirectory(prefix="coil-diag-", dir=os.environ.get("COIL_TEST_SCRATCH")) as raw:
         scratch = Path(raw)
-        for source in inputs:
-            got = diag_output(compiler, source, scratch)
+
+        # Each input has a directory of its own, for two may name one output.
+        def output(source: Path) -> bytes:
+            own = scratch / f"{source.parent.name}-{source.stem}"
+            own.mkdir()
+            return diag_output(compiler, source, own)
+
+        with ThreadPoolExecutor(AT_ONCE) as pool:
+            outputs = list(pool.map(output, inputs))
+        for source, got in zip(inputs, outputs):
             golden = source.parent / "reference" / f"{source.stem}.diag"
             if action == "bless":
                 if BAD_LOCATION in got:

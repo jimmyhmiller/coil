@@ -1,0 +1,241 @@
+;;; What the library asks of the system: files, processes, threads and time.
+(module suite.library.system)
+(import "coil.alloc" :use *)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.async" :as async)
+(import "coil.atomic" :as atomic)
+(import "coil.fs" :as fs)
+(import "coil.io" :as io)
+(import "coil.os" :as os)
+(import "coil.primitive" :as primitive)
+(import "coil.signals" :as signals :use [SignalSubscription])
+(import "coil.string" :as str :use [StringBuilder])
+(import "coil.subprocess" :as subprocess)
+(import "coil.sync" :use [Mutex Condition])
+(import "coil.temp" :as temp)
+(import "coil.thread" :use [Thread])
+(import "coil.cancellation" :as cancellation)
+(import "coil.time" :as time :use [Duration Instant])
+
+(defn heap [] (-> (dyn Allocator)) (malloc-allocator))
+
+(defn temporary [(name String)] (-> String)
+  (match (temp/path name) (Ok [p] p) (Err [_] (panic "no temporary directory"))))
+
+(deftest files
+  (let [a (heap) from (temporary "from") to (temporary "to")]
+    (assert (match (fs/write-file a from "one\ntwo\n") (Ok [_] true) (Err [_] false)))
+    (assert (match (fs/rename a from to) (Ok [_] true) (Err [_] false)))
+    (assert (match (fs/exists? a from) (Ok [yes] (not yes)) (Err [_] false)))
+    (match (fs/read-text a to) (Ok [text] (assert-eq text "one\ntwo\n")) (Err [_] (assert false)))
+    ; the errno of a missing file is 2 everywhere
+    (assert (match (fs/read-file a from) (Err [(Errno [2])] true) (_ false)))))
+
+(deftest lines-of-a-file
+  (let [a (heap) path (temporary "lines")]
+    (fs/write-file a path "first\n\nlast")
+    (match (fs/open-file a path fs/O_RDONLY 0)
+      (Err [_] (assert false))
+      (Ok [file]
+        (let [(mut file) file
+              (mut raw) (zeroed io/Reader)
+              (mut buffered) (zeroed io/BufferedInput)
+              lines (io/BufferedInput::init (mut buffered) (fs/File::reader (mut raw) (mut file)))
+              (mut line) (StringBuilder::new a)
+              (mut seen) 0]
+          (loop
+            (clear! (mut line))
+            (match (io/read-line lines (mut line))
+              (Ok [0] (break))
+              (Ok [_] (set! seen (+ (* seen 10) (len (trim-end (as-str line))))))
+              (Err [_] (do (assert false) (break)))))
+          (assert-eq seen 504))))))
+
+(defn lasting [(seconds i64)] (-> Duration)
+  (match (Duration::seconds seconds) (Ok [d] d) (Err [_] (panic "not a duration"))))
+(defn after [(seconds i64)] (-> Instant)
+  (match (Instant::from-now (lasting seconds)) (Ok [t] t) (Err [_] (panic "not a deadline"))))
+
+(defn run [(program String) (args (slice String)) (seconds i64)] (-> subprocess/RunResult)
+  (let [(mut result) (zeroed subprocess/RunResult)]
+    (match (subprocess/run (heap) (mut result)
+             (subprocess/RunOptions::new program args "" 4096 4096
+               (Some (after seconds)) (cast (ptr cancellation/Cancellation) 0) (lasting 1)))
+      (Ok [_] result)
+      (Err [e] (panic "could not run {}: {}" program e)))))
+
+(deftest processes
+  (let [r (run "sh" ["-c" "echo out; echo err >&2; exit 3"] 20)]
+    (assert-eq (cast String (.stdout r)) "out\n")
+    (assert-eq (cast String (.stderr r)) "err\n")
+    (assert-eq (.status r) (subprocess/ExitStatus::Exited 3)))
+  (assert-eq (.status (run "sh" ["-c" "kill -9 $$"] 20)) (subprocess/ExitStatus::Signaled 9))
+  (assert (.timed-out (run "sleep" ["30"] 0))))
+
+; ---- threads -----------------------------------------------------------------------
+
+(defstruct Shared [(lock Mutex) (ready Condition) (plain i64) (counted i64) (go bool)])
+
+(defn work [(arg (ptr i8))] (-> (ptr i8))
+  (let [s (cast (ptr Shared) arg)]
+    (Mutex::lock! (field s lock))
+    (while (not (.go s)) (Condition::wait! (field s ready) (field s lock)))
+    (Mutex::unlock! (field s lock))
+    (for [_ (range 0 10000)]
+      (atomic/add (field s counted) 1)
+      (Mutex::lock! (field s lock))
+      (set! (.plain s) (+ (.plain s) 1))
+      (Mutex::unlock! (field s lock)))
+    arg))
+
+(deftest threads-share-under-a-lock
+  (let [(mut s) (zeroed Shared)
+        (mut threads) (zeroed (array Thread 4))]
+    (Mutex::init (field (mut s) lock))
+    (Condition::init (field (mut s) ready))
+    (for [i (range 0 4)]
+      (Thread::spawn (index (cast (ptr Thread) (mut threads)) i) (fnptr-of work) (cast (ptr i8) (mut s))))
+    (Mutex::lock! (field (mut s) lock))
+    (set! (.go s) true)
+    (Condition::notify-all! (field (mut s) ready))
+    (Mutex::unlock! (field (mut s) lock))
+    (for [i (range 0 4)] (Thread::join (index (cast (ptr Thread) (mut threads)) i)))
+    (assert-eq [(.plain s) (.counted s)] [40000 40000])))
+
+(defn own-cell [] (-> (ptr i64)) (primitive/alloc-thread-local i64 100))
+(defn bump-own [(arg (ptr i8))] (-> (ptr i8))
+  (store! (own-cell) (+ (load (own-cell)) 1))
+  (store! (cast (ptr i64) arg) (load (own-cell)))
+  arg)
+
+(deftest a-thread-has-cells-of-its-own
+  (let [(mut t) (zeroed Thread) (mut seen) 0]
+    (store! (own-cell) 7)
+    (Thread::spawn (mut t) (fnptr-of bump-own) (cast (ptr i8) (mut seen)))
+    (Thread::join (mut t))
+    (assert-eq [seen (load (own-cell))] [101 7])))
+
+; ---- the process's own state ----------------------------------------------------------
+
+(deftest the-environment :test/own-process true
+  (assert (match (os/set-env! (heap) "COIL_SUITE" "a=b" true) (Ok [_] true) (Err [_] false)))
+  (assert (match (os/get-env (heap) "COIL_SUITE") (Ok [(Some [v])] (= v "a=b")) (_ false)))
+  (let [r (run "sh" ["-c" "printf %s \"$COIL_SUITE\""] 20)]
+    ; a child starts with this process's environment
+    (assert-eq (cast String (.stdout r)) "a=b")))
+
+(deftest time-moves-forward
+  (let [start (Instant::now)]
+    (match (Duration::millis 5) (Ok [d] (time/sleep d)) (Err [_] (assert false)))
+    (assert (>= (Duration::as-millis (Instant::elapsed start)) 5))
+    (assert (match (Duration::seconds -1) (Err [_] true) (Ok [_] false)))
+    ; adding carries just when the nanoseconds make a second
+    (for [near [-1 0 1]]
+      (let [n (+ (- 1000000000 (.nsec start)) near)]
+        (match (Duration::nanos n)
+          (Ok [d] (match (Instant::add start d)
+                    (Ok [later]
+                      (do (assert (< (.nsec later) 1000000000))
+                          (assert (> later start))
+                          (assert-eq (Duration::as-nanos (Instant::duration-since later start)) n)))
+                    (Err [_] (assert false))))
+          (Err [_] (assert false)))))))
+
+; ---- signals, read as data ---------------------------------------------------------------
+
+(extern raise :cc (C) [i32] (-> i32))
+
+(defn next-signal [(from (ptr SignalSubscription))] (-> i64)
+  (match (SignalSubscription::read from) (Ok [n] n) (Err [_] -1)))
+
+(defn refusal [(numbers (slice i32))] (-> (Option signals/SignalError))
+  (let [(mut other) (zeroed SignalSubscription)]
+    (match (SignalSubscription::subscribe (mut other) numbers)
+      (Ok [_] (None))
+      (Err [e] (Some e)))))
+
+(deftest signals-come-as-numbers
+  :test/own-process
+  true
+  (let [(mut from) (zeroed SignalSubscription)
+        user (cast i64 (signals/user-signal))
+        numbers (: [15 (signals/user-signal)] (array i32 2))]
+    (assert (match (refusal (: [15 9] (array i32 2)))
+              (Some [(signals/SignalError::InvalidSignal [n])] (= n 9))
+              (_ false)))
+    (assert (match (SignalSubscription::subscribe (mut from) numbers)
+              (Ok [_] true)
+              (Err [_] false)))
+    (assert (match (refusal numbers)
+              (Some [(signals/SignalError::AlreadySubscribed)] true)
+              (_ false)))
+    ; ones that would each have ended the process, in the order they came
+    (raise 15)
+    (raise (signals/user-signal))
+    (raise 15)
+    (assert-eq [(next-signal (mut from))
+                (next-signal (mut from))
+                (next-signal (mut from))]
+               [15 user 15])
+    (SignalSubscription::close! (mut from))
+    (SignalSubscription::close! (mut from))
+    ; and another may subscribe
+    (assert (match (refusal numbers) (None [] true) (_ false)))))
+
+; ---- tasks -------------------------------------------------------------------------------
+
+;;; Counts down to its answer; says how often it was polled, parked and closed.
+(defstruct Countdown
+  [(left i64) (polls i64) (parks i64) (closes i64) (cancelled bool)])
+
+(defn poll-countdown [(state (ptr i8)) (cx (ptr async/Context))]
+  (-> (async/Poll i64))
+  (let [c (cast (ptr Countdown) state)]
+    (set! (.polls c) (+ (.polls c) 1))
+    (if (= (.left c) 0)
+        (async/Poll::Ready (cast i64 (.user cx)))
+        (do (set! (.left c) (- (.left c) 1)) (async/Poll::Pending)))))
+
+(defn close-countdown [(state (ptr i8)) (cancelled bool)] (-> i64)
+  (let [c (cast (ptr Countdown) state)]
+    (set! (.closes c) (+ (.closes c) 1))
+    (set! (.cancelled c) cancelled)
+    7))
+
+;;; Parks twice; the third time there is nothing left to wait for.
+(defn park-countdown [(state (ptr i8))] (-> i64)
+  (let [c (cast (ptr Countdown) state)]
+    (set! (.parks c) (+ (.parks c) 1))
+    (if (> (.parks c) 2) 35 0)))
+
+;;; What a task of N steps comes to, run and then closed twice.
+(defn run-countdown [(c (ptr Countdown)) (n i64)]
+  (-> (Result i64 async/TaskError))
+  (let [(mut task) (zeroed (async/Task i64))
+        state (cast (ptr i8) c)
+        (mut cx) (async/Context :user (cast (ptr i8) 42))
+        (mut parker)
+          (async/Parker :park-fn (fnptr-of park-countdown) :state state)]
+    (set! (.left c) n)
+    (async/task-init (mut task)
+                     state
+                     (fnptr-of poll-countdown)
+                     (fnptr-of close-countdown))
+    (let [out (async/task-run (mut task) (mut cx) (mut parker))]
+      (assert-eq [(async/task-close (mut task)) (async/task-close (mut task))]
+                 [7 0])
+      (assert (match (async/task-poll (mut task) (mut cx))
+                (Err [(async/TaskError::Closed)] true)
+                (_ false)))
+      out)))
+
+(deftest a-task-gives-its-answer-once
+  (let [(mut c) (zeroed Countdown)]
+    (assert-eq (run-countdown (mut c) 2) (Ok 42))
+    (assert-eq [(.polls c) (.parks c) (.closes c)] [3 2 1])
+    (assert (not (.cancelled c))))
+  ; one that is given up on is cancelled, once
+  (let [(mut c) (zeroed Countdown)]
+    (assert-eq (run-countdown (mut c) 9) (Err (async/TaskError::ParkFailed 35)))
+    (assert-eq [(.polls c) (.parks c) (.closes c)] [3 3 1])
+    (assert (.cancelled c))))
