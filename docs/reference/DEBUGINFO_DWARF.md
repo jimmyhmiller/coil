@@ -26,16 +26,14 @@ On macOS a build that emits DWARF gathers `<exe>.dSYM` next to the executable
 
 ## One model, every backend
 
-`src/compiler/backend/debuginfo.coil` holds what does not depend on the backend: the
-translation of Coil types to debug types over the shared `LayoutDb`
-(`dbg-ty-of!`), and which names a debugger is shown (`dbg-name?`: not the
-checker's `$` temporaries, not the `x.slot` half of a mutable local).
-`src/compiler/object/dwarf.coil` turns the records (functions, variables, line rows,
-types) into `__debug_info` / `__debug_line` / `__debug_str` / `__debug_abbrev`
+`src/compiler/src/debuginfo.logic` says what does not depend on the backend: how each
+Coil type is described (`shape`), and which names a debugger is shown (`shown?`: not
+the checker's `$` temporaries, nor a name a template made). `debuginfo.loom` writes it
+(functions, variables, line rows, types), in the entries `debug.dwarf` declares, as `__debug_info` / `__debug_line` / `__debug_str` / `__debug_abbrev`
 (and `__debug_str_offs`, `__debug_addr`, `__debug_loclists`, `__debug_rnglists`) for the
-native backends: DWARF 5, whose lists and strings go by number and need no relocation of
-their own (its line table is version 4's); the LLVM backend hands the same
-records to LLVM's DIBuilder (`codegen.coil`, "debug info").
+native backends: DWARF 5, whose entries name their strings and lists by number and so need no
+relocation for them (its line table is version 4's); `llvmdebug.loom` writes the same
+for the LLVM backend, as LLVM's metadata.
 
 Types: integers, bools and floats are base types; pointers, references and
 function pointers are pointers; slices are `{data, len}`; arrays are arrays;
@@ -108,12 +106,17 @@ Compile time: debug info is encoded on its own thread.
 On Mach-O the linker records a debug map pointing at the temporary `.o`, so a
 build that emits DWARF runs **`dsymutil`** to gather `<exe>.dSYM` before that
 object is removed. Every DWARF address carries a relocation — each subprogram's
-`low_pc`, the two addresses of each function in `__debug_addr`, and the line
-program's `set_address` (one per function) — as an 8-byte **unsigned section
+`low_pc`, the two addresses of each function in `__debug_addr`, the start of each in
+`__debug_frame`, and the line program's `set_address` (one per function) — as an 8-byte **unsigned section
 relocation** against `__text` with the offset as the addend, clang's Mach-O
 scheme. Lists of locations and of ranges are relative to their function's
-address in `__debug_addr` and need none. Without the relocations `dsymutil`
+address in `__debug_addr` and need none; the unit's own `low_pc` is 0, no address of
+the code, and has none either. Without the relocations `dsymutil`
 rejects the object ("No valid relocations found. Skipping.").
+
+The unit's own strings (its producer, name and directory) are in place, not in the
+table by number: Apple's linker reads the name for the debug map, and one of its
+versions (ld-1267) crashes at a name in the form `strx`.
 
 On ELF (the native backend for Linux x86-64) the same addresses are
 `R_X86_64_64` relocations against a symbol at the start of `.text`, and the
