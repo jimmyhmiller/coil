@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""What a debugger shows of tests/backend/debug-values.coil from -O2 is what it
+"""What a debugger shows of tests/backend/debug-values.coil and three programs of other kinds beside it,
+debug-floats, debug-machine and debug-table, from -O1 is what it
 shows of what LLVM makes without optimization, or that it is nowhere: at each call of `stop`, for
 every function under way, its name, the line it is at, and each of its
 variables. The calls are the same ones in the same order, so a value that was
@@ -96,7 +97,7 @@ def by_gdb(gdb):
                 for symbol in block:
                     if (symbol.is_variable or symbol.is_argument) and symbol.name not in shown:
                         value = symbol.value(frame)
-                        if value.type.strip_typedefs().code == gdb.TYPE_CODE_STRUCT:
+                        if value.type.strip_typedefs().code in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_ARRAY):
                             continue
                         there = None
                         if not value.is_optimized_out:
@@ -193,7 +194,7 @@ def compare(compiler, debugger, directory, source):
     zero = {(f[0], name) for stop in true['stops'] for f in stop for name, (made, v) in f[2].items() if made < f[1] and not v}
     assert not (own and zero), f'the program has variables that are 0, or nowhere, without optimization: {zero}'
     results = []
-    for level in ('-O2', '-O3'):
+    for level in ('-O1', '-O2', '-O3'):
         found = shown(compiler, debugger, directory, source, level, os.environ.get('DEBUG_VALUES_BACKEND', 'native'))
         wrong, right, nowhere = [], 0, []
         if len(found['stops']) != len(true['stops']):
@@ -202,7 +203,7 @@ def compare(compiler, debugger, directory, source):
             # gdb stops for a function at its first byte, on the line it is defined at, when what
             # its prologue is followed by is another file's, put in place there. It has been given
             # what it is given all the same.
-            if own and ours and ours[0][0] == f'{MODULE}.stop' and ours[0][3] and ours[0][1] == ours[0][2]['v'][0]:
+            if ours and ours[0][0] == f'{source.stem}.stop' and ours[0][1] == ours[0][2]['v'][0]:
                 assert ours[0][2]['v'][1] is not None, f'stop {k}: what stop is given is nowhere'
                 ours[0][1] = theirs[0][1]
             if [f[:2] for f in ours] != [f[:2] for f in theirs]:
@@ -258,7 +259,7 @@ def main():
     own = HERE.parents[2] / 'tests/backend' / 'debug-values.coil'
     bad = 0
     with tempfile.TemporaryDirectory(prefix='native-backend-debug-values-') as temporary:
-        for source in [Path(f).resolve() for f in sys.argv[2:]] or [own]:
+        for source in [Path(f).resolve() for f in sys.argv[2:]] or [own, *(own.with_name(f'debug-{kind}.coil') for kind in ('floats', 'machine', 'table'))]:
             for level, stops, wrong, right, nowhere in compare(compiler, debugger, Path(temporary), source):
                 told = 100 * right // max(1, right + len(nowhere))
                 print(f'{source.name} {level}: at {stops} stops {right} values are right, {len(wrong)} wrong and '
