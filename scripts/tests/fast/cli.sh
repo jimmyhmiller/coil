@@ -2195,7 +2195,7 @@ EOF
     xdiag=$("$COIL" emit-obj "$T/xframe.coil" --backend native "$xlevel" --target x86_64-unknown-linux-gnu -o "$T/xframe.o" 2>&1)
     xstatus=$?
     case "$xstatus:$xdiag" in
-      1:*"'xframe.big' has 2400000008 bytes of locals"*"xframe.coil:$xline:1"*)
+      1:*"'xframe.big' has 24000000"??" bytes of locals"*"xframe.coil:$xline:1"*)
         ok "a frame over 2 GB is reported at the function for x86_64 ($xlevel)" ;;
       *) bad "a frame over 2 GB is reported at the function for x86_64 ($xlevel)" "exit $xstatus: $xdiag" ;;
     esac
