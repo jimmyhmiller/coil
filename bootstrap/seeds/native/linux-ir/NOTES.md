@@ -53,7 +53,7 @@ from that commit and linked against LLVM 21.1.8 (apt's `llvm-21`, on the x86_64 
 parsed by LLVM 21 `llvm-as` and compiled by LLVM 21 clang for
 x86_64-unknown-linux-gnu. It is the stage0 the Linux ELF seeds were refreshed from
 (`scripts/compiler/build-linux-ir-stage0.sh`, then `STAGE0=…
-scripts/compiler/refresh-seed.sh` on the x86_64 host): from ba966d691 a package's
+scripts/compiler/refresh-seed.sh` on the x86_64 host): from a1e46890e a package's
 manifest may say `own-statics`, which the seeds before it refuse.
 
 ## Rebuilding a stage0 from this IR

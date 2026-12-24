@@ -242,6 +242,12 @@ imported by name like one on disk.
   what code run at compile time calls, in any session but the one it runs for,
   which refuses it and says so. A thread that such code starts is another thread,
   and is refused.
+- A program stripped of its exports on macOS, and any program on Linux, has two
+  compilers in it once a session's code calls `coil.jit`: its own, and the one in the
+  `coil.jit` unit's library, which that code reaches. Each refuses a second thread for
+  itself only, and numbers its own tickets. So don't compile from the program while
+  another thread runs session code that compiles, and don't hand a session to code of
+  the other's: a session belongs to the compiler that made it.
 - While a submission's entry runs, other calls may compile, on any thread. If one is
   compiling when the entry returns, the submission waits for it before it is accepted.
 - `COIL_META_MAIN=1` asks for metaprograms on the process main thread. An

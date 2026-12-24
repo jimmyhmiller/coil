@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # A program that hosts a JIT session, whose submission's compile-time code opens a session
-# of its own. That one is of the coil.jit unit's library, a second compiler in the process:
-# the two have nothing of the compiler's in common, neither functions nor what they keep.
+# of its own. In the stripped program that one is of the coil.jit unit's library, a second
+# compiler in the process: the two share no function of the compiler's, and none of the
+# variables its package keeps (own-statics).
 #
 #   scripts/tests/session-in-stripped-program.sh COIL
 #
-# The program is run as it was built and stripped. Stripped, the library's functions are
-# found where they are not hidden by the program's of the same names.
+# The program is run as it was built and stripped. As built, on macOS, it exports the
+# compiler's functions, and the session within finds those; stripped, it finds the library's.
 set -uo pipefail
 COIL=${1:?usage: $0 COIL}
 COIL=$(cd "$(dirname "$COIL")" && pwd)/$(basename "$COIL")
@@ -38,7 +39,20 @@ cp "$T/host" "$T/stripped"
 strip "$T/stripped" 2>/dev/null || { echo "FAIL strip"; exit 1; }
 [ "$(uname)" != Darwin ] || codesign -f -s - "$T/stripped" 2>/dev/null || { echo "FAIL codesign"; exit 1; }
 # A hang is a failure too: one seen with the two compilers sharing did.
-within() { perl -e 'alarm shift; exec @ARGV' 180 "$@"; }
+within() { perl -e 'alarm shift; exec @ARGV or die "exec: $!\n"' 180 "$@"; }
+# Without a second compiler in the stripped program this would test nothing.
+if [ "$(uname)" = Darwin ]; then
+  for program in host stripped; do
+    exports=$(nm -gU "$T/$program") || { echo "FAIL nm $program"; exit 1; }
+    case "$exports" in *__mh_execute_header*) ;; *) echo "FAIL no exports read of $program"; exit 1 ;; esac
+    case "$program:$exports" in
+      host:*coil.compiler.jit_api.jit-session-new*) echo "ok   host exports the compiler" ;;
+      host:*) echo "FAIL host does not export the compiler"; failed=1 ;;
+      stripped:*coil.compiler.jit_api.jit-session-new*) echo "FAIL stripped still exports the compiler"; failed=1 ;;
+      *) echo "ok   stripped does not" ;;
+    esac
+  done
+fi
 for program in host stripped; do
   for round in 1 2 3; do
     out=$(cd "$T" && within "./$program" 2>&1); rc=$?
