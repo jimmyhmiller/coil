@@ -939,6 +939,22 @@ for backend in native llvm; do
     done
   done
 done
+# Unless their package says that a unit keeps its own.
+sed 's/^entry/own-statics = true\nentry/' "$P/shared/Coil.toml" > "$W/own.toml"
+cp "$P/shared/Coil.toml" "$W/one.toml"
+cp "$W/own.toml" "$P/shared/Coil.toml"
+printf '[package]\nname = "both"\nentry = "src/main.coil"\n\n[dependencies]\nuses = { path = "../uses", prebuilt = true }\nshared = { path = "../shared" }\n' > "$P/both/Coil.toml"
+for backend in native llvm; do
+  [ "$backend" = native ] && [ "$UNIT_BACKEND" != native ] && continue
+  for level in 0 2; do
+    run "$P/both" "$COIL" run --backend "$backend" "-O$level"
+    expect 0 "shared 2 1 1 1" "a unit has variables of its own where their package says so ($backend, -O$level)"
+  done
+done
+sed 's/= true/= yes/' "$W/own.toml" > "$P/shared/Coil.toml"
+run "$P/both" "$COIL" check
+expect 1 "[package] own-statics must be true or false" "own-statics is a truth"
+cp "$W/one.toml" "$P/shared/Coil.toml"
 # So it is three deep, and for two units that share a third the program does not name.
 mkdir -p "$P/above/src" "$P/beside/src" "$P/deep/src"
 printf '[package]\nname = "above"\nentry = "src/above.coil"\nsource-roots = ["src"]\n\n[dependencies]\nuses = { path = "../uses", prebuilt = true }\n' > "$P/above/Coil.toml"
