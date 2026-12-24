@@ -3285,10 +3285,28 @@ null-field|null pointer dereference.*safety_checks.coil:@:|(.a (cast (ptr Pair) 
 memcpy|memcpy source and destination overlap.*safety_checks.coil:@:|(memcpy p (primitive/index p (+ n 3)) 8)
 null-bits-load|null pointer dereference.*safety_checks.coil:@:|(load (field (cast (ptr Tint) (- n 1)) green))
 null-bits-store|null pointer dereference.*safety_checks.coil:@:|(store! (field (cast (ptr Tint) (- n 1)) blue) 7)
+null-bits-qualified|null pointer dereference.*safety_checks.coil:@:|(load (primitive/field (cast (ptr Tint) (- n 1)) red))
+null-bits-local|null pointer dereference.*safety_checks.coil:@:|(load (field kept blue))
+null-bits-kept|null pointer dereference.*safety_checks.coil:@:|(load (field (.to holder) green))
+null-bits-nested|null pointer dereference.*safety_checks.coil:@:|(load (field (field (cast (ptr Outer) (- n 1)) tint) red))
 nonnull-cast|a null pointer cast to \(nonnull T\).*safety_checks.coil:@:|(load (cast (nonnull i64) (- n 1)))
 CASES
   out=$("$T/safety" index 2>&1)
   case "$out" in *"stack trace:"*) ok "safety: a trap prints a stack trace" ;; *) bad "safety: a trap prints a stack trace" "$out" ;; esac
+  # A program's own function called `field` gives a pointer, which is checked as any other.
+  cat > "$T/own-field.coil" <<'EOF'
+(module own-field)
+(import "coil.layout" :as layout)
+(defstruct Tint :layout (layout/Layout::Bits) :backing u16 [(red :bits u5) (blue :bits u11)])
+(defn field [(p (ptr Tint)) (n i64)] (-> (ptr i64)) (cast (ptr i64) (- n 1)))
+(defn main [] (-> i64)
+  (let [(mut t) (Tint :red 1 :blue 2)
+        red 1]
+    (load (field (cast (ptr Tint) (mut t)) red))))
+EOF
+  if build "$T/own-field.coil" "$T/own-field" --use coil.safety; then
+    expect_crash "null pointer dereference.*own-field.coil:9:" "safety: a function called field gives a checked pointer" "$T/own-field"
+  fi
   # Naming it turns on the library's own checks, and so does coil.safety.operations,
   # which checks the same operations and leaves the heap as it is.
   cat > "$T/collection.coil" <<'EOF'
