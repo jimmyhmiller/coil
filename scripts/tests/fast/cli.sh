@@ -1216,11 +1216,25 @@ section_lint() {
     (given f))
   (let [f (cast (ptr i8) (fnptr-of first-of))] (own f))
   (let [f (fnptr-of first-of)] (given (cast (ptr i8) (cast (fnptr (cc/NativeCc::C) [Pair] i64) f))))
-  (let [(mut ops) (Ops :run (cast (ptr i8) (fnptr-of first-of)) ; warned
+  (let [(mut ops) (Ops :run (cast (ptr i8) (fnptr-of first-of))
                        :kept (cast (ptr i8) (fnptr-of first-of)))]
     (set! (.run ops) (cast (ptr i8) (fnptr-of first-of))) ; warned
     (own (.kept ops))
     (given (.run ops)))
+  (let [(mut ops) (Ops :run (cast (ptr i8) (fnptr-of first-of)) :kept (cast (ptr i8) 0))
+        (mut other) (Ops :run (cast (ptr i8) 0) :kept (cast (ptr i8) 0))]
+    (own (.run ops))
+    (given (.run other))
+    (store! (field ops kept) (cast (ptr i8) (fnptr-of first-of))) ; warned
+    (given (load (field ops kept))))
+  (let [(mut f) (cast (ptr i8) (fnptr-of first-of))]
+    (own f)
+    (set! f (cast (ptr i8) 0))
+    (given f)
+    (if (= (own f) 0) (set! f (cast (ptr i8) (fnptr-of first-of))) (do (given f) 0)))
+  (let [(mut kept) (cast (ptr i8) 0) cell (cast (ptr (ptr i8)) (mut kept))]
+    (store! cell (cast (ptr i8) (fnptr-of first-of)))
+    (given (cast (ptr i8) cell)))
   (given (if (= (own (kept-result)) 1) (result) (cast (ptr i8) (fnptr-of first-of)))) ; warned
   (given (cast (ptr i8) (cast (fnptr (cc/NativeCc::C) [Pair] i64) (fnptr-of first-of))))
   (given (cast (ptr i8) (fnptr-of exported)))
@@ -1229,7 +1243,7 @@ section_lint() {
   (own (cast (ptr i8) (fnptr-of first-of))))
 EOF
   out=$("$COIL" lint "$T/callback-address.coil" 2>&1)
-  if [ "$(grep -o "callback-address.coil:[0-9]*" <<<"$out" | cut -d: -f2 | sort -n)" = "$(grep -n "; warned" "$T/callback-address.coil" | cut -d: -f1)" ]; then
+  if [ "$(grep -A1 "takes its struct by reference" <<<"$out" | grep -o "callback-address.coil:[0-9]*" | cut -d: -f2 | sort -n)" = "$(grep -n "; warned" "$T/callback-address.coil" | cut -d: -f1)" ]; then
     ok "lint warns of a plain address given to C of a function that takes a struct, and of no other"
   else
     bad "lint warns of a plain address given to C of a function that takes a struct, and of no other" "$out"
@@ -3469,6 +3483,8 @@ null-in-field|null pointer dereference.*safety_checks.coil:@:|(.b (.to k))
 null-set|null pointer dereference.*safety_checks.coil:@:|(set! (.b q) 5)
 null-second|null pointer dereference.*safety_checks.coil:@:|(load (field r b))
 null-nested|null pointer dereference.*safety_checks.coil:@:|(store! (field (field k pair) b) 3)
+null-behind|null pointer dereference.*safety_checks.coil:@:|(.b to-p)
+null-mut-field|null pointer dereference.*safety_checks.coil:@:|(load (field p b))
 null-bits-load|null pointer dereference.*safety_checks.coil:@:|(load (field (cast (ptr Tint) (- n 1)) green))
 null-bits-store|null pointer dereference.*safety_checks.coil:@:|(store! (field (cast (ptr Tint) (- n 1)) blue) 7)
 null-bits-qualified|null pointer dereference.*safety_checks.coil:@:|(load (primitive/field (cast (ptr Tint) (- n 1)) red))
