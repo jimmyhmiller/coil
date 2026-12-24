@@ -2,7 +2,7 @@
 QEMU runs as a whole board, on macOS too.
 
 The program checks both tests/wasm/abi.c's fixed cases and the generated
-arguments and results. The RV32IMC and ARMv4T programs need soft-float compiler-rt.
+arguments and results. The RV32IMC, ARMv4T and Thumb programs need soft-float compiler-rt.
 A large Windows frame needs __chkstk. Set RV32_BUILTINS, ARMV4T_BUILTINS or WIN64_BUILTINS
 to the platform runtime archive, or use Zig to build it.
 """
@@ -19,14 +19,18 @@ ARM = "aarch64-unknown-linux-gnu"
 RV = "riscv32-unknown-none-elf"
 WIN = "x86_64-pc-windows-msvc"
 V4T = "armv4t-none-eabi"
-TARGETS = (ARM, RV, V4T, WIN)
+THUMB = "thumbv4t-none-eabi"
+BOARD = (V4T, THUMB)
+TARGETS = (ARM, RV, *BOARD, WIN)
 # What each is called when its runtime routines are asked for, and how Zig is.
 BUILTINS = {
     RV: ("RV32_BUILTINS", ["riscv32-freestanding-none", "-mcpu=generic_rv32+m+c"], "libbuiltins.a"),
     V4T: ("ARMV4T_BUILTINS", ["arm-freestanding-eabi", "-mcpu=arm7tdmi"], "libbuiltins.a"),
     WIN: ("WIN64_BUILTINS", ["x86_64-windows-msvc"], "compiler_rt.lib"),
 }
-FLAGS = {RV: ["-march=rv32imc", "-mabi=ilp32"], V4T: ["-mcpu=arm7tdmi", "-marm", "-mfloat-abi=soft"]}
+BUILTINS[THUMB] = BUILTINS[V4T]
+FLAGS = {RV: ["-march=rv32imc", "-mabi=ilp32"], V4T: ["-mcpu=arm7tdmi", "-marm", "-mfloat-abi=soft"],
+         THUMB: ["-mcpu=arm7tdmi", "-mthumb", "-mfloat-abi=soft"]}
 
 
 def run(work: Path, *cmd: str | Path) -> None:
@@ -53,12 +57,13 @@ def check(work: Path, target: str, compiler: str, backend: str, descriptions: li
         objs.append(str(builtins(work, target)))
     if target == WIN:
         runner = [os.environ.get("WINE") or shutil.which("wine64") or "wine", "./test.exe"]
-    elif target == V4T:
+    elif target in BOARD:
         runner = ["qemu-system-arm", "-M", "versatilepb", "-cpu", "arm926", "-display", "none", "-semihosting", "-kernel", "test.exe"]
     else:
         runner = [f"qemu-{target.split('-')[0]}", "./test.exe"]
     failures = 0
-    for level in (0, 2):
+    # The native backend compiles for these at the first two levels.
+    for level in (0, 1) if target in BOARD and backend == "native" else (0, 2):
         for src in (TESTS / "abi.coil", Path("shapes.coil")):
             run(work, compiler, "build", src, "--target", target, "--backend", backend, f"-O{level}",
                 "--emit", "obj", "--quiet", "-o", src.name + ".o")
@@ -66,7 +71,7 @@ def check(work: Path, target: str, compiler: str, backend: str, descriptions: li
         if target == WIN:
             run(work, "lld-link", "/nodefaultlib", "/entry:entry", "/subsystem:console", "/out:test.exe", *inputs)
         else:
-            run(work, "ld.lld", "-static", *(["--image-base=0x10000"] if target == V4T else []), "-o", "test.exe", *inputs)
+            run(work, "ld.lld", "-static", *(["--image-base=0x10000"] if target in BOARD else []), "-o", "test.exe", *inputs)
         code = subprocess.run(runner, cwd=work, timeout=120).returncode
         label = f"{target} {backend} -O{level}"
         if code == 0:
