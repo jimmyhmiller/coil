@@ -95,8 +95,8 @@ text nothing writes (`len`, `sub`, `find`, `split`, `trim`; build one with
 (cast i64 f)   (: 200 u8)
 ```
 
-Parameters: `(p Point)` is an immutable reference, `(p (mut Point))` a mutable
-one (pass `(mut place)`), and `(p (ptr Point))` a raw pointer.
+Parameters: `(p Point)` is a value, as in C, `(p (ref Point))` a read-only
+reference, `(p (mut Point))` a mutable one (pass `(mut place)`), and `(p (ptr Point))` a raw pointer.
 
 ## Remember
 

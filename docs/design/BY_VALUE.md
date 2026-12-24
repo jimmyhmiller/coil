@@ -26,7 +26,7 @@ A Coil function still receives the address of the value, and may not write throu
 contract is new: *what lies there does not change until the function returns, as far as the
 function can tell*. The caller keeps it, by giving the address of a copy in its own frame
 unless it can prove that the original will do. Without a proof it copies. The function
-never copies, so its code is the same whoever calls it, and code compiled apart (a unit, an
+does not copy, so its code is the same whoever calls it, and code compiled apart (a unit, an
 earlier submission) needs to know nothing but the contract.
 
 ## When the original will do
@@ -47,38 +47,66 @@ Either of these is a proof. `P` is the place the argument lies in.
    happens to P later cannot be told. A function that writes nothing but its own locals is
    the common case.
 
+An operand of a construction, an assignment or a primitive is a value in the same way: a
+struct's field given `x` holds what `x` was, though a later field's expression writes it.
+There the first proof is asked, for the operands that come after.
+
 ## What is known of a function
 
-Worked out from its checked body, once, when a call first asks:
+`src/compiler/src/byvalue.loom` goes through a function's checked body, in the order it runs
+in, once those it calls are known; functions that call each other are gone through together
+until nothing new is found. It is done for the functions a unit lowers and all they call.
 
-- **keeps(i)**: whether the address given for parameter `i` may outlive the call: stored,
-  returned, given to a function that keeps it, or to one that is not known.
-- **writes**: whether it may write anything but its own locals. An assignment through a
-  pointer or a mutable reference does, and so do an atomic or volatile operation, a call
-  through a pointer or a trait object, inline IR that is given an address, and a function
-  whose body is not at hand, but for the few C functions listed as reading only.
-- **early(i)**: whether every read of parameter `i` is before anything that writes. Giving
-  it on by value to a function reads it then, if that one is early in it too; else it is
-  read for as long as that call runs. In a loop a read is after the loop's own writes. A
-  branch that never comes back (a panic) counts for nothing after it.
+Memory is told apart by classes. Each local's storage is one, so is each value made in place
+and what each parameter leads to; one more is everything out of the function's sight. When an
+expression may reach either of two, they become one (Steensgaard's analysis). So a class holds
+all that an address may lead to, and a local whose address got out is seen to be in the same
+class as the outside. What is found for each parameter:
 
-A function that is asked about while its own answer is being worked out is taken to keep,
-to write and not to be early. That is a proof not found, so at worst a copy too many.
+- whether what it leads to may be reached once the function has returned (**kept**), or by
+  what the function gives (**given**), or by what another parameter leads to (**joined**);
+- whether that may be **written**, and whether it may be read after something the caller can
+  see was written (**late**); for a value, whether the place it was given in is (**place
+  late**), which is what a copy hangs on.
+
+And of the function: whether it writes what it was not given. A function whose body is not at
+hand, a call through a pointer or a trait object, a fence, a volatile access and LLVM IR that
+may touch memory are taken to do everything. What a few C functions do is written in
+`byvalue.logic`. A way that ends in a call that never returns, as a bounds check's does, counts
+for nothing: whoever would notice is never reached.
+
+## Function pointers
+
+`(fnptr-of f)` with no type written has a `(ref T)` where `f` takes a `T` by value, and a call
+through it lends. Whoever calls promises nothing, so such a pointer is of an entry that copies
+the value and calls `f`, unless `f` reads it only before it writes. Written with the type `T`,
+the pointer passes a value as C does, and that is a copy already.
 
 ## Tail calls
 
 A copy lies in the caller's frame, so two things need care:
 
-- A function that has given a copy to a call that *returned* may still end in a tail call.
-  Nothing may use that address any more, as C says of a parameter's. The argument is
-  marked so in CIR, and does not make the frame escape.
-- A call in tail position that itself needs a copy. If it calls the function it is in, the
-  call is a jump to the beginning: the new values are all read first, then written to the
-  room this function keeps for each such parameter. The stack stays as it is however deep
-  the recursion.
+- **A copy given to a call that has returned** must not keep the function from ending in a
+  tail call. CIR takes a frame whose address was given to a call for one that may still be
+  used. The analysis knows better: when nothing a last call is given, and nothing kept
+  outside, leads to the frame, the lowering says so (`frame-escapes`).
+- **A last call that needs a copy** can't leave the frame the copy is in. Where functions come
+  round to themselves by last calls alone, each gets a second body, `SYMBOL$byvalue$words`,
+  which receives an aggregate as its words, among its arguments, under the `Tail` convention,
+  by which the arguments' room goes with the frame. The first round is a call into it; from
+  there each body leaves for the next, and the recursion runs in the room of one. Last calls
+  that don't come round are plain calls, a frame each.
+
+The limits: values of more than 900 words together, recursion by function pointers or trait
+objects, and what was already no tail call (an owner to drop, a result given in memory).
+
+## What it costs
+
+Measured on the compiler compiling itself (macOS, instructions retired): NUMBERS
 
 ## What this is not
 
-A pointer to a function made with `(fnptr-of f)` alone has `(ref T)` where `f` takes a `T`
-by value. A call through it lends by the pointer's own type, and the caller answers for the
-contract. Written with the type `T`, it is given a copy.
+`(x (ref T))` and `(m (mut T))` say in the type that they see what is written. `coil.safety`
+has nothing to say about a value that can't change. `safe.check` still takes a value given by
+value for lent as long as the call runs (its S0007), so it refuses programs that are right
+now; that is stricter than need be, not wrong.

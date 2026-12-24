@@ -458,12 +458,12 @@ can't have it. A C function that does not return can be declared the same way,
   arguments may be its own type parameters, `(fnptr-of hash-key [K])`, and an
   anonymous function there may use them too.
 - A C function pointer that takes a struct or sum by value, `(fnptr (cc/NativeCc::C) [Point]
-  i64)`, passes it by value as C does. A Coil function takes it by reference, so
+  i64)`, passes it by value as C does. A Coil function receives its address, so
   `fnptr-of` or `(fn …)` reaches it through a by-value entry, also when inference
   supplies the pointer type. The two are different addresses, and the type written
   says which one you get: `(: (fnptr-of f) TYPE)`, `(cast TYPE (fnptr-of f))`, or a
   parameter or field of that type. Where no pointer type is wanted, as in
-  `(cast (ptr i8) (fnptr-of f))`, it is the address Coil calls, which takes the
+  `(cast (ptr i8) (fnptr-of f))`, it is an address that takes the
   struct by reference, `(fnptr (cc/NativeCc::C) [(ref Point)] i64)`; only for a
   function that an `export-c` names is it the by-value one.
 
@@ -579,10 +579,13 @@ parameters of a callable `def`.
 - `(.field v)` reads a field, `(.. v a b)` is shorthand for `(.b (.a v))`, and
   `(set! (.field v) x)` writes one. Reading a field of a call result works too;
   writing one is an error, since the temporary would be discarded.
-- A parameter's type decides how it passes. `(r Rect)` is an immutable
-  reference, so passing a big struct never copies it. `(r (mut Rect))` is a
-  mutable reference, and the caller passes `(mut place)`. `(r (ptr Rect))` is a
-  raw pointer.
+- A parameter's type decides how it passes. `(r Rect)` is given a value, as in C:
+  the one the argument had when it was evaluated, whatever is written to where it
+  came from while the function runs. The compiler leaves the copy out where nobody
+  can tell. `(r (ref Rect))` is a read-only reference, never a copy, and sees what
+  is written; an argument is lent to it as it is, `(area r)`. `(r (mut Rect))` is a
+  mutable reference, and the caller passes `(mut place)`. `(r (ptr Rect))` is a raw
+  pointer.
 - `[1 2 3]` is an `(array i64 3)`. Where Coil expects a `(slice T)`, it borrows the
   array as one.
 - `[]` is empty, so it takes its type from where it stands: a parameter, a return

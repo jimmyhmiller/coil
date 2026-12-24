@@ -191,7 +191,9 @@ guarantees; a program that breaks one is undefined.
   match; an `extern` with one of those names must be the C routine.
 - A function whose frame does not escape (CIR's `frame-escapes`) can end in a
   tail call; and once a function has a tail call, no callee whose frame
-  escapes is put in its place.
+  escapes is put in its place. Coil's compiler clears `frame-escapes` where it
+  knows that no call the function ends in can reach the frame
+  ([BY_VALUE.md](../design/BY_VALUE.md)).
 - Two frame objects never overlap, and a store to a frame object nothing else
   can reach changes no memory reached another way.
 
