@@ -116,7 +116,10 @@ rejects the object ("No valid relocations found. Skipping.").
 
 The unit's own strings (its producer, name and directory) are in place, not in the
 table by number: Apple's linker reads the name for the debug map, and crashes at
-a name in the form `strx` (ld-1221 to ld-1267, those of Xcode 26.0 to 26.6).
+a name in the form `strx`. These objects have been linked, and gathered whole, with
+Apple's ld-1221.4, ld-1230.1, ld-1266.8 and ld-1267 (Xcode 26.0.1 to 26.6) and each
+one's `dsymutil`, and with LLVM 21's `ld64.lld` and `dsymutil` 19 and 21. Newer
+linkers of Apple's have not been tried.
 
 On ELF (the native backend for Linux x86-64) the same addresses are
 `R_X86_64_64` relocations against a symbol at the start of `.text`, and the
