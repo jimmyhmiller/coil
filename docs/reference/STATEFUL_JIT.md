@@ -281,8 +281,8 @@ A session publishes runtime code through one of two backends:
 
 | Backend | Hosts | Compiles | Generated code |
 |---|---|---|---|
-| `(Native)` | macOS arm64 (the default there), Linux x86-64 (the default in a `--jit=native` build) | fast, about 5 ms for a small submission | the native backend's straight-from-CIR compile; several times faster than LLVM `-O0`'s |
-| `(Llvm)` | macOS arm64, Linux x86-64 (the default there), in a `--jit=llvm` build | slower, and more so as `opt-level` rises | LLVM's `default<ON>` pipeline, like an AOT `-ON` build |
+| `(Native)` | macOS arm64, Linux x86-64; the default on both | fast, about 5 ms for a small submission | the native backend's straight-from-CIR compile; several times faster than LLVM `-O0`'s |
+| `(Llvm)` | macOS arm64, Linux x86-64, in a `--jit=llvm` build | slower, and more so as `opt-level` rises | LLVM's `default<ON>` pipeline, like an AOT `-ON` build |
 
 `jit-session-new` uses the host's default at level 0. To choose, pass a
 `JitOptions` to `jit-session-new-with-options`, which returns a `Result`:
@@ -838,8 +838,8 @@ it where the toolchain is.
 On macOS arm64 a session uses the native backend unless you choose `Llvm`; Coil
 links the toolchain's libLLVM into a program that imports `coil.jit`
 automatically, unless it is built `--jit=native`. On Linux x86-64 a session
-defaults to LLVM's ORC JIT (`jit-backend` reports `"llvm-orc"`) and `(Native)`
-publishes through the native backend as ELF. A `--jit=native` build has only that
+publishes through the native backend as ELF unless you choose `Llvm`, its ORC JIT
+(`jit-backend` reports `"llvm-orc"`). A `--jit=native` build has only the native one
 (`jit-backend` reports `"x86_64-elf"`) and links no LLVM; otherwise a program
 embedding `coil.jit` there must link LLVM:
 
