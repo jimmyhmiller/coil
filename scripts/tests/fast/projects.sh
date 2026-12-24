@@ -1114,6 +1114,39 @@ printf '(module app)\n(import "lib.settings" :as theirs)\n(import "app.settings"
 run "$PR/app" "$COIL" run
 expect 0 "12 102" "a dependency's files are read with its own reader of their suffix, the program's with the program's"
 
+# Reading a file loads the module it is: the reader's own functions are checked
+# first, and with them the impls there are, one of which names that module. Only a
+# build for another system loads it so late, and one of these two is that.
+echo "== readers: a module its own reading brings in"
+RT="$W/read-once"
+mkdir -p "$RT/src"
+printf '[package]\nname = "once"\nentry = "src/main.coil"\n[readers]\n".rec" = "once.rec/reader"\n[modules]\n"once.thing" = "src/thing.rec"\n' > "$RT/Coil.toml"
+printf 'Thing\n' > "$RT/src/thing.rec"
+cat > "$RT/src/rec.coil" <<'EOF'
+(module once.rec)
+(import "coil.readers" :as readers :use [Input Read])
+(import "coil.primitive" :as primitive)
+(defstruct Rec [])
+(defn named [(t String)] (-> String) (let [name (trim t)] (if (= (len name) 0) "Nameless" name)))
+(impl readers/Reader Rec
+  (read [(self Rec) (input Input)] (-> Read)
+    (let [name (primitive/datum->syntax (.context input) (named (.text input)))]
+      (readers/read-all input `(do (defstruct ~name [(x i64)]) (impl ~name (new [] (-> ~name) (~name :x 7))))))))
+(const reader (Rec))
+EOF
+cat > "$RT/src/user.coil" <<'EOF'
+(module once.user)
+(import "once.thing" :as t)
+(deftrait Weigh [Self] (weigh [(self (ref Self))] (-> i64)))
+(impl Weigh t/Thing (weigh [(self (ref t/Thing))] (-> i64) (+ 7 (.x (load self)))))
+(defn seven [] (-> i64) (let [thing (zeroed t/Thing)] (weigh thing)))
+EOF
+printf '(module once.main)\n(import "once.user" :as user)\n(import "once.thing" :as thing)\n(defn main [] (-> i64) (user/seven))\n' > "$RT/src/main.coil"
+for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+  run "$RT" "$COIL" build --backend native --emit obj --target "$target" -o once.o
+  expect 0 "" "a module its own reading brings in is read once, for $target"
+done
+
 # A module of the program's that the toolchain's own packages have one of too, met
 # after an import of theirs loaded them.
 echo "== a module named as one of the toolchain's"
