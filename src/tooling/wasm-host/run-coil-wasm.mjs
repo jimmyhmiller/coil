@@ -297,6 +297,74 @@ function sideDataSize(bytes) {
 }
 
 let compilerExports = null;                        // set after instantiate
+let nextThreadKey = 1;
+const threadKeys = new Map();
+const sideModules = [];
+const sideFunctions = [null];
+const sideExports = new Map();
+let hostNameBuf = 0n;
+let hostNameCap = 0;
+
+function readUtf8(ptr, len) {
+  const n = Number(len), p = Number(ptr);
+  return Buffer.from(u8().subarray(p, p + n)).toString('utf8');
+}
+
+function lookupCompilerHostFn(opName) {
+  const bytes = Buffer.from(opName, 'utf8');
+  if (bytes.length > hostNameCap) {
+    hostNameCap = Math.max(bytes.length, 256);
+    hostNameBuf = malloc(BigInt(hostNameCap));
+  }
+  writeBytes(hostNameBuf, bytes);
+  const idx = BigInt(compilerExports.coil_wasm_host_address(hostNameBuf, BigInt(bytes.length)));
+  if (idx <= 0n) throw new Error(`side-module: unknown compiler host op coil.host.${opName}`);
+  const fn = compilerExports.__indirect_function_table.get(idx);
+  if (typeof fn !== 'function') throw new Error(`side-module: invalid host table index ${idx} for coil.host.${opName}`);
+  return fn;
+}
+
+function coil_wasm_meta_load(bytesPtr, bytesLen) {
+  const modBytes = Uint8Array.prototype.slice.call(u8(), Number(bytesPtr), Number(bytesPtr) + Number(bytesLen));
+  const mod = new WebAssembly.Module(modBytes);
+  const sideEnv = { memory: mem() };
+  for (const imp of WebAssembly.Module.imports(mod)) {
+    if (imp.module !== 'env' || imp.name in sideEnv) continue;
+    if (imp.name.startsWith('coil.host.')) {
+      sideEnv[imp.name] = lookupCompilerHostFn(imp.name.slice('coil.host.'.length));
+    } else if (sideExports.has(imp.name)) {
+      sideEnv[imp.name] = sideExports.get(imp.name);
+    } else if (imp.name in env) {
+      sideEnv[imp.name] = env[imp.name];
+    } else {
+      sideEnv[imp.name] = trap(`side:${imp.name}`);
+    }
+  }
+  const inst = new WebAssembly.Instance(mod, { env: sideEnv });
+  for (const [k, v] of Object.entries(inst.exports)) {
+    if (typeof v === 'function') sideExports.set(k, v);
+  }
+  sideModules.push(inst);
+  return BigInt(sideModules.length);
+}
+
+function coil_wasm_meta_export(handle, namePtr, nameLen) {
+  const inst = sideModules[Number(handle) - 1];
+  if (!inst) return 0n;
+  const name = readUtf8(namePtr, nameLen);
+  const fn = inst.exports[name];
+  if (typeof fn !== 'function') return 0n;
+  sideFunctions.push(fn);
+  return BigInt(sideFunctions.length - 1);
+}
+
+function coil_wasm_meta_call(fnId, a0, a1, a2, a3, a4, a5, a6, a7) {
+  const fn = sideFunctions[Number(fnId)];
+  if (typeof fn !== 'function') throw new Error(`coil_wasm_meta_call: invalid fn id ${fnId}`);
+  const all = [a0, a1, a2, a3, a4, a5, a6, a7];
+  const r = fn(...all.slice(0, fn.length));
+  return r === undefined ? 0n : BigInt(r);
+}
 
 // instantiate a metaprogram/comptime side-module sharing the compiler's memory: its
 // static data lands in a fresh __memory_base region, its shadow stack in another, and
@@ -420,7 +488,49 @@ const env = {
   realpath:(p,out)=>{ try{const r=Buffer.from(fs.realpathSync(cstr(p))+'\0');const dst=out===0n?malloc(BigInt(r.length)):out;writeBytes(dst,r);return dst;}catch{return 0n;} },
   fopen:(p,mode)=>{ try{return BigInt(fs.openSync(cstr(p), cstr(mode).includes('w')?'w':'r'));}catch{return 0n;} },
   fclose:(f)=>{ if(Number(f)>2){try{fs.closeSync(Number(f));}catch{}} return 0; },
+  fread:(ptr,sz,nm,f)=>{
+    const s = Number(sz), c = Number(nm), total = s * c;
+    if (total === 0) return 0n;
+    const b = Buffer.alloc(total);
+    try { const n = fs.readSync(Number(f), b, 0, total, null); writeBytes(ptr, b.subarray(0, n)); return BigInt(Math.floor(n / s)); }
+    catch { return 0n; }
+  },
   fwrite:(ptr,sz,nm,f)=>{ const n=Number(sz)*Number(nm); doWrite(Number(f),ptr,BigInt(n)); return BigInt(nm); },
+  fileno:(f)=>Number(f),
+  lseek:(fd,off,whence)=>{
+    try {
+      if (Number(whence) === 2) return BigInt(fs.fstatSync(Number(fd)).size) + BigInt(off);
+      if (Number(whence) === 0 && BigInt(off) === 0n) return 0n;
+      return -1n;
+    } catch (e) { hostFail(e); return -1n; }
+  },
+  readlink:(p,buf,sz)=>{
+    try {
+      const r = Buffer.from(fs.readlinkSync(cstr(p)));
+      const n = Math.min(r.length, Number(sz));
+      writeBytes(buf, r.subarray(0, n));
+      return BigInt(n);
+    } catch (e) { hostFail(e); return -1n; }
+  },
+  memmem:(hay,hayLen,needle,needleLen)=>{
+    const h = Number(hay), hl = Number(hayLen), n = Number(needle), nl = Number(needleLen);
+    if (nl === 0) return BigInt(h);
+    if (nl > hl) return 0n;
+    const m = u8();
+    const idx = Buffer.from(m.buffer, m.byteOffset + h, hl).indexOf(Buffer.from(m.buffer, m.byteOffset + n, nl));
+    return idx < 0 ? 0n : BigInt(h + idx);
+  },
+  strerror:(err)=>{
+    const b = Buffer.from(`errno ${Number(err)}\0`);
+    const p = malloc(BigInt(b.length));
+    writeBytes(p, b);
+    return p;
+  },
+  sysconf:(name)=>Number(name)===29||Number(name)===30?65536n:1n,
+  getrusage:(_who,out)=>{ u8().fill(0,Number(out),Number(out)+144); return 0; },
+  nanosleep:()=>0,
+  flock:()=>0, fcntl:()=>0, sigemptyset:()=>0, madvise:()=>0,
+  backtrace:()=>0, backtrace_symbols_fd:()=>{},
   opendir:hostOpendir, readdir:hostReaddir, closedir:hostClosedir,
   getcwd:(b,sz)=>{ const r=Buffer.from(process.cwd()+'\0'); writeBytes(b,r); return b; },
   getenv:hostGetenv, setenv:hostSetenv, unsetenv:hostUnsetenv,
@@ -508,9 +618,14 @@ const env = {
   getpagesize:()=>65536,
   __cxa_atexit:()=>0,
   // threads — init/lock are noops (single-threaded); create spawns → WALL1
-  pthread_self:()=>1,  // the only thread there is
+  pthread_self:()=>1n,  // the only thread there is
   pthread_mutex_init:()=>0, pthread_mutex_lock:()=>0, pthread_mutex_unlock:()=>0,
   pthread_cond_init:()=>0, pthread_cond_signal:()=>0, pthread_cond_wait:()=>0,
+  pthread_cond_broadcast:()=>0, pthread_cond_destroy:()=>0,
+  pthread_key_create:(out,_dtor)=>{ const k = nextThreadKey++; threadKeys.set(k, 0n); dv().setUint32(Number(out), k, true); return 0; },
+  pthread_key_delete:(k)=>{ threadKeys.delete(Number(k)); return 0; },
+  pthread_getspecific:(k)=>threadKeys.get(Number(k)) ?? 0n,
+  pthread_setspecific:(k,v)=>{ threadKeys.set(Number(k), BigInt(v)); return 0; },
   pthread_attr_init:()=>0, pthread_attr_destroy:()=>0,
   pthread_attr_setstacksize:()=>0, pthread_attr_setguardsize:()=>0, pthread_join:()=>0,
   // metahost's mh-halt records the metaprogram diagnostic in the compiler's
@@ -526,6 +641,7 @@ const env = {
   // Wall 1: comptime JIT / dylib / subprocess — the wasm meta path replaces these
   // with meta_run_wasm (run a metaprogram as a shared-memory side-module in-sandbox).
   meta_run_wasm, meta_run_ct,
+  coil_wasm_meta_load, coil_wasm_meta_export, coil_wasm_meta_call,
   // JIT/dylib in-sandbox execution stays a hard trap. `system` is different: the
   // compiler uses it only to invoke the host TOOLCHAIN (cc) to LINK the final object
   // it just emitted — a host build service, not sandboxed code execution, exactly like
@@ -535,6 +651,20 @@ const env = {
   dlopen: trap('dlopen'), dlsym: trap('dlsym'), dlerror: trap('dlerror'), dladdr:()=>0,
   dlclose: trap('dlclose'),
   posix_spawnp: trap('posix_spawnp'), waitpid: trap('waitpid'),
+  dup: trap('dup'), dup2: trap('dup2'), pipe: trap('pipe'), poll: trap('poll'),
+  fork: trap('fork'), execvp: trap('execvp'),
+  posix_spawn_file_actions_init: trap('posix_spawn_file_actions_init'),
+  posix_spawn_file_actions_destroy: trap('posix_spawn_file_actions_destroy'),
+  posix_spawn_file_actions_adddup2: trap('posix_spawn_file_actions_adddup2'),
+  posix_spawn_file_actions_addopen: trap('posix_spawn_file_actions_addopen'),
+  posix_spawn_file_actions_addchdir_np: trap('posix_spawn_file_actions_addchdir_np'),
+  posix_spawnattr_init: trap('posix_spawnattr_init'),
+  posix_spawnattr_destroy: trap('posix_spawnattr_destroy'),
+  posix_spawnattr_setflags: trap('posix_spawnattr_setflags'),
+  posix_spawnattr_setpgroup: trap('posix_spawnattr_setpgroup'),
+  posix_spawnattr_setsigmask: trap('posix_spawnattr_setsigmask'),
+  __divti3: trap('__divti3'), __modti3: trap('__modti3'),
+  __udivti3: trap('__udivti3'), __umodti3: trap('__umodti3'),
   system: (cmdPtr) => {                              // returns i32 (a JS Number, not BigInt)
     const cmd = cstr(cmdPtr);
     try { execSync(cmd, { stdio: 'inherit' }); return 0; }

@@ -2297,6 +2297,26 @@ EOF
     "$COIL" check "$T/ximport/src/main.coil" --target wasm64-unknown-unknown
   expect_rc 0 "an import a macro chose between (--target x86_64 Linux)" \
     "$COIL" emit-obj "$T/ximport/src/main.coil" --target x86_64-unknown-linux-gnu -o "$T/ximport.o"
+  # Native backend: AArch64 Linux ELF (including TLS, debug info, -O0/-O2, --shared)
+  # and Intel macOS Mach-O (including TLS, -O0/-O2).
+  cat > "$T/xnat.coil" <<'EOF'
+(module xnat)
+(import "coil.primitive" :as primitive)
+(defn slot [] (-> (ptr i64)) (primitive/alloc-thread-local i64))
+(defn add [(a i64) (b i64)] (-> i64) (+ a b))
+(defn main [] (-> i64)
+  (let [p (slot)]
+    (store! p (add 20 22))
+    (- (load p) 42)))
+EOF
+  expect_rc 0 "native backend emits AArch64 Linux ELF object with TLS and -g (-O0)" \
+    "$COIL" emit-obj "$T/xnat.coil" --backend native -O0 -g --target aarch64-unknown-linux-gnu -o "$T/xnat-a64-o0.o"
+  expect_rc 0 "native backend emits AArch64 Linux ELF object with TLS (-O2 --shared)" \
+    "$COIL" emit-obj "$T/xnat.coil" --backend native -O2 --shared --target aarch64-unknown-linux-gnu -o "$T/xnat-a64-so.o"
+  expect_rc 0 "native backend emits Intel macOS Mach-O object with TLS (-O0)" \
+    "$COIL" emit-obj "$T/xnat.coil" --backend native -O0 -g --target x86_64-apple-macosx11.0.0 -o "$T/xnat-x64-o0.o"
+  expect_rc 0 "native backend emits Intel macOS Mach-O object with TLS (-O2)" \
+    "$COIL" emit-obj "$T/xnat.coil" --backend native -O2 --target x86_64-apple-macosx11.0.0 -o "$T/xnat-x64-o2.o"
   # x86-64 reaches its frame by 32-bit distances: one over 2 GB is said at the
   # function, at either level, where the encoder panicked.
   cat > "$T/xframe.coil" <<'EOF'
