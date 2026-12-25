@@ -261,10 +261,13 @@ def target_models(coil: str, work: Path) -> None:
                           ("x86_64-linux-gnu-macho", b"\xcf\xfa\xed\xfe"),
                           ("aarch64-unknown-darwin", b"\xcf\xfa\xed\xfe")):
         out = work / "alias.o"
-        built = run([coil, "build", WASM / "abi.coil", "--emit", "obj", "--target", triple,
-                     "--backend", "auto", "--print-backend", "-o", out], triple)
-        if f"backend llvm target {triple}" not in built.stdout + built.stderr or not out.read_bytes().startswith(magic):
-            raise Failed(f"wrong ABI or generator for {triple}: {built.stdout}{built.stderr}")
+        # AArch64 Linux is the native backend's own by default; LLVM still makes it when asked.
+        own = "native" if triple == "aarch64-apple-linux-gnu" else "llvm"
+        for asked, made in dict.fromkeys((("auto", own), ("llvm", "llvm"))):
+            built = run([coil, "build", WASM / "abi.coil", "--emit", "obj", "--target", triple,
+                         "--backend", asked, "--print-backend", "-o", out], triple)
+            if f"backend {made} target {triple}" not in built.stdout + built.stderr or not out.read_bytes().startswith(magic):
+                raise Failed(f"wrong ABI or generator for {triple}: {built.stdout}{built.stderr}")
 
     for triple, message in (("x86_64-pc-linux-gnux32-elf", "requires 64-bit pointers"),
                             ("x86_64-unknown-nacl", "requires 64-bit pointers"),
