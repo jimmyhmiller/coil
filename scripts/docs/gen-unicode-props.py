@@ -318,12 +318,12 @@ def render_data(top: list, mid: list, leaf: list, keys: list) -> str:
 ; three-level trie: top[cp >> {TOP_SHIFT}], then mid[(top << {MID_BITS}) + (cp >> {LEAF_BITS} & {(1 << MID_BITS) - 1})],
 ; then leaf[(mid << {LEAF_BITS}) + (cp & {(1 << LEAF_BITS) - 1})]. Equal blocks are shared at each level.
 
-(defn unicode-version [] (-> (slice u8))
+(defn unicode-version [] (-> String)
   "{UCD_VERSION}")
 
 {bits}
 
-(defn category-abbrev [(index i64)] (-> (slice u8))
+(defn category-abbrev [(index i64)] (-> String)
   (case index {abbrev} "Cn"))
 
 {table("trie-top", "u16", top, f"{len(top)} entries: middle block per {1 << TOP_SHIFT} code points.")}

@@ -1140,7 +1140,7 @@ cat > "$NS/platform/src/platform/prelude.coil" <<'EOF'
 (module platform.prelude)
 (import "coil.primitive" :as primitive)
 (import "coil.binding" :use [let fn defn] :reexport)
-(defsum Keyword (KeywordValue [(name (slice u8))]))
+(defsum Keyword (KeywordValue [(name String)]))
 (defsum InlinePolicy (Always) (Hint) (Never))
 (def store! primitive/store!)
 EOF
