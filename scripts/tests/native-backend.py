@@ -15,7 +15,8 @@ for every commit on its main, so Coil's runs what can go wrong here alone:
            same each time, interpreted and compiled;
   --pin    whether the commit pinned in Coil.toml is one of the backend's main,
            and its CI passed there: some of its jobs did, and none failed. One
-           that never ran (GitHub had no Mac for it) is said, and no failure.
+           that never ran (GitHub had no Mac for it), or that a time limit
+           ended, is said, and no failure.
 """
 import json
 import os
@@ -51,16 +52,27 @@ def pin() -> None:
         raise SystemExit(f"native-backend: FAIL — the pinned commit {dep['sha']} is not on the backend's main: "
                          "land it there first, and pin that commit")
     repository = dep["git"].removesuffix(".git").removeprefix("https://github.com/")
-    request = urllib.request.Request(f"https://api.github.com/repos/{repository}/commits/{dep['sha']}/check-runs?per_page=100")
-    if token := os.environ.get("GITHUB_TOKEN"):
-        request.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(request, timeout=60) as answer:
-        jobs = {job["name"]: job["conclusion"] or job["status"] for job in json.load(answer)["check_runs"]}
-    for name, ended in sorted(jobs.items()):
-        print(f"  {ended:12} {name}")
-    if "success" not in jobs.values() or {"failure", "timed_out"} & set(jobs.values()):
+
+    def asked(path: str):
+        request = urllib.request.Request(f"https://api.github.com/repos/{repository}/{path}?per_page=100")
+        if token := os.environ.get("GITHUB_TOKEN"):
+            request.add_header("Authorization", f"Bearer {token}")
+        with urllib.request.urlopen(request, timeout=60) as answer:
+            return json.load(answer)
+
+    def ended(job: dict) -> str:
+        """How JOB ended: a step's time limit ends its job as a failure, which only a note on it tells apart."""
+        if job["conclusion"] != "failure":
+            return job["conclusion"] or job["status"]
+        faults = [note["message"] for note in asked(f"check-runs/{job['id']}/annotations") if note["annotation_level"] == "failure"]
+        return "timed_out" if faults and all("has timed out after" in fault for fault in faults) else "failure"
+
+    jobs = {job["name"]: ended(job) for job in asked(f"commits/{dep['sha']}/check-runs")["check_runs"]}
+    for name, end in sorted(jobs.items()):
+        print(f"  {end:12} {name}")
+    if "success" not in jobs.values() or "failure" in jobs.values():
         raise SystemExit(f"native-backend: FAIL — the backend's CI did not pass for the pinned commit {dep['sha']}")
-    print(f"native-backend: {dep['sha']} is on the backend's main, and passed there")
+    print(f"native-backend: {dep['sha']} is on the backend's main, and no job of its CI failed there")
 
 
 def short(compiler: str) -> None:
