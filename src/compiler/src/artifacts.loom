@@ -10,6 +10,7 @@ use rewrite.check *;
 use rewrite.lower *;
 use rewrite.native *;
 use rewrite.engine *;
+use rewrite.engine-rules as engine_rules;
 use rewrite.meta as meta;
 use rewrite.primitive-table as table;
 use rewrite.artifacts-rules as rules;
@@ -28,6 +29,9 @@ record Metadata {
   checkers: List[Text],
   // The syntax its code holds, by its slot's number.
   syntax: List[Written],
+  // Whether this provider has no writable module statics and only uses pure
+  // syntax host operations, so multiple files may be read concurrently.
+  parallel: bool,
 }
 
 // Syntax as an image records it: where it was written (PATH, empty for
@@ -101,6 +105,7 @@ fn metadata_text(m: Metadata) -> Text {
     let w = m.syntax[i];
     b.add_text("{rules::syntax_line(i, w.path, w.lo, w.hi, hex(w.text))}\n");
   }
+  if m.parallel { b.add_text("{rules::parallel_line(true)}\n"); }
   b.finish_text()
 }
 
@@ -111,7 +116,7 @@ fn metadata_mistake(detail: Text) -> Diag {
 // The metadata TEXT says: each line a word and its value.
 fn parse_metadata(text: Text) -> Result[Metadata] {
   let m = Metadata { provider: "", entry: "", compiler: "", host: "", options: "", inputs: List[Input](),
-                     key: "", symbol: "", install: "", image: "", slots: List[Text](), checkers: List[Text](), syntax: List[Written]() };
+                     key: "", symbol: "", install: "", image: "", slots: List[Text](), checkers: List[Text](), syntax: List[Written](), parallel: false };
   let all = lines(text);
   if len(all) == 0 or all[0] != rules::metadata_header() { return Err(metadata_mistake("it is not a provider artifact's")); }
   for k in 1..len(all) {
@@ -147,6 +152,7 @@ fn parse_metadata(text: Text) -> Result[Metadata] {
       let hi = match whole_number(parts[2]) { Some(n) => n, None => return Err(metadata_mistake(line)) };
       m.syntax.push(Written { path: loom::slice_text(value, at, len(value)), lo: lo, hi: hi, text: unhex(parts[3]) });
     }
+    else if word == "parallel" { m.parallel = value == "true"; }
     else if word == "input" {
       var gap = 0;
       while gap < len(value) and value[gap] != ' ' { gap += 1; }
@@ -198,7 +204,7 @@ fn build_provider(c: Compiler, reader: Text, out: Text) -> Result[Text] {
   for f in funcs { try refuse_reflection(f); }
   let m = Metadata { provider: reader, entry: "{module}.{function}", compiler: compiler_identity(), host: host_name(),
                      options: build_options(c), inputs: inputs_of(c), key: "", symbol: called.symbol,
-                     install: match install { Some(f) => f.symbol, None => "" }, image: "", slots: List[Text](), checkers: List[Text](), syntax: List[Written]() };
+                     install: match install { Some(f) => f.symbol, None => "" }, image: "", slots: List[Text](), checkers: List[Text](), syntax: List[Written](), parallel: false };
   m.key = key_of(m);
   let root = normalized(absolute(out));
   make_directories(root);
@@ -350,7 +356,7 @@ fn open_artifact(c: Compiler, dir: Text) -> Result[ArtifactReader] {
   let handle = try load_image(c, dir, m);
   let entry = library_has(handle, m.symbol);
   if entry == 0 { return Err(mistake("entry", "")); }
-  let r = ArtifactReader { provider: m.provider, entry: m.entry, address: entry };
+  let r = ArtifactReader { provider: m.provider, entry: m.entry, address: entry, parallel: m.parallel };
   c.artifact_readers.put(dir, r);
   Ok(r)
 }
@@ -364,9 +370,12 @@ fn load_image(c: Compiler, dir: Text, m: Metadata) -> Result[i64] {
   if changed != "" { return Err(mistake("input", changed)); }
   if m.image != image_digest(dir) { return Err(mistake("image", "")); }
   let image = join_path(dir, rules::image_name(host_os()));
-  // RTLD_NOW | RTLD_LOCAL: bound whole now, its names its own.
-  let handle = library_opened(image, 2 as i32);
-  if handle == 0 { return Err(mistake("open", library_mistake_said())); }
+  // Open privately: fast direct dlopen on first open in this process,
+  // private copy if another session opens the same image later.
+  let handle = match open_private(image, true) {
+    Ok(h) => h,
+    Err(d) => return Err(mistake("open", d.msg)),
+  };
   for op in m.slots {
     let slot = library_has(handle, "coil.host-slot.{op}");
     if slot == 0 { return Err(mistake("metadata", "the image has no slot for {op}")); }
@@ -382,50 +391,117 @@ fn load_image(c: Compiler, dir: Text, m: Metadata) -> Result[i64] {
     invoke_compile_time(install, words);
   }
   // Each syntax slot holds its node, made again.
-  let parsed = Map[Text, List[Syntax]]();
   for k in 0..len(m.syntax) {
     let slot = library_has(handle, "coil.syntax-slot.{k}");
     if slot == 0 { return Err(mistake("metadata", "the image has no syntax slot {k}")); }
-    let node = try remade(c, m.syntax[k], parsed);
+    let node = try remade(c, m.syntax[k]);
     unsafe { loom::put_words!(slot, [node as i64]); }
   }
   Ok(handle)
 }
 
+fn index_written_nodes(node: Syntax, by_span: Map[i64, List[Syntax]]) {
+  let key = (node.lo << 32) | (node.hi & 4294967295);
+  match by_span.find(key) {
+    Some(xs) => xs.push(node),
+    None => {
+      let xs = List[Syntax]();
+      xs.push(node);
+      by_span.put(key, xs);
+    }
+  }
+  if loom::syntax_list?(node) or loom::syntax_vector?(node) {
+    for i in 0..loom::syntax_count(node) { index_written_nodes(loom::syntax_nth(node, i), by_span); }
+  }
+}
+
+// Extract the leading (module NAME) declaration name without parsing the whole file.
+fn leading_module_name(txt: Text) -> Text {
+  let n = len(txt);
+  var i = 0;
+  while i < n {
+    let ch = txt[i];
+    if ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' {
+      i += 1;
+    } else if ch == ';' {
+      while i < n and txt[i] != '\n' { i += 1; }
+    } else {
+      break;
+    }
+  }
+  if i + 8 >= n or txt[i] != '(' { return ""; }
+  if loom::slice_text(txt, i + 1, i + 7) != "module" { return ""; }
+  var j = i + 7;
+  if j >= n or (txt[j] != ' ' and txt[j] != '\t' and txt[j] != '\n' and txt[j] != '\r') { return ""; }
+  while j < n and (txt[j] == ' ' or txt[j] == '\t' or txt[j] == '\n' or txt[j] == '\r') { j += 1; }
+  let start = j;
+  while j < n and txt[j] != ' ' and txt[j] != '\t' and txt[j] != '\n' and txt[j] != '\r' and txt[j] != ')' and txt[j] != ';' { j += 1; }
+  if j > start { loom::slice_text(txt, start, j) } else { "" }
+}
+
 // The syntax W records, made again: the node written at its span in its
 // source, read again (it is the source the image was made from, its inputs
 // checked); else read from its text.
-fn remade(c: Compiler, w: Written, parsed: Map[Text, List[Syntax]]) -> Result[Syntax] {
+fn remade(c: Compiler, w: Written) -> Result[Syntax] {
   if w.path != "" {
-    let forms = match parsed.find(w.path) {
-      Some(f) => f,
+    let source = match c.remade_sources.find(w.path) {
+      Some(id) => id,
       None => {
-        let source = try read_source(c, library_path(library_root(c), w.path));
-        let f = try parse_source(c, source);
-        parsed.put(w.path, f);
-        f
+        let id = try read_source(c, library_path(library_root(c), w.path));
+        if not c.source_modules.has?(id) {
+          let nm = leading_module_name(source_text_of(c, id));
+          if nm != "" { source_module!(c, id, nm); }
+        }
+        c.remade_sources.put(w.path, id);
+        id
       }
     };
-    for f in forms {
-      match written_at(f, w) { Some(node) => return Ok(node), None => {} }
+    if w.lo >= 0 and w.hi >= w.lo {
+      let txt = source_text_of(c, source);
+      if w.hi <= len(txt) {
+        let snippet = loom::slice_text(txt, w.lo, w.hi);
+        match loom::read_forms(snippet, source) {
+          Ok(forms) => if len(forms) == 1 {
+            let node = forms[0];
+            loom::shift_place!(node, w.lo);
+            if node.lo == w.lo and node.hi == w.hi and loom::syntax_source(node) == w.text {
+              return Ok(node);
+            }
+          },
+          Err(_) => {}
+        }
+      }
+    }
+    let by_span = match c.remade_parsed.find(w.path) {
+      Some(m) => m,
+      None => {
+        let f = try parse_source(c, source);
+        if len(f) > 0 {
+          match f[0] {
+            #(module $name) => if loom::syntax_symbol?(name) { source_module!(c, source, loom::syntax_name(name)); },
+            _ => {}
+          }
+        }
+        let m = Map[i64, List[Syntax]]();
+        for form in f { index_written_nodes(form, m); }
+        c.remade_parsed.put(w.path, m);
+        m
+      }
+    };
+    let key = (w.lo << 32) | (w.hi & 4294967295);
+    match by_span.find(key) {
+      Some(xs) => {
+        for node in xs {
+          if node.lo == w.lo and node.hi == w.hi and loom::syntax_source(node) == w.text { return Ok(node); }
+        }
+      }
+      None => {}
     }
   }
   match loom::read_forms(w.text, -1) {
     Ok(forms) => if len(forms) == 1 { Ok(forms[0]) } else { Err(mistake("metadata", "syntax that is not one form: {w.text}")) },
     Err(_) => Err(mistake("metadata", "syntax that does not read: {w.text}")),
   }
-}
-
-// The node under NODE written at W's span, with W's text.
-fn written_at(node: Syntax, w: Written) -> Option[Syntax] {
-  if node.lo > w.lo or node.hi < w.hi { return None; }
-  if node.lo == w.lo and node.hi == w.hi and loom::syntax_source(node) == w.text { return Some(node); }
-  if loom::syntax_list?(node) or loom::syntax_vector?(node) {
-    for i in 0..loom::syntax_count(node) {
-      match written_at(loom::syntax_nth(node, i), w) { Some(found) => return Some(found), None => {} }
-    }
-  }
-  None
 }
 
 fn hex(t: Text) -> Text {
@@ -459,6 +535,202 @@ fn read_with_artifact(c: Compiler, r: ArtifactReader, context: Syntax, site: Syn
   call_metaprogram(c, r.provider, r.provider, name, loom::null_syntax(), r.address, words, site)
 }
 
+// ---- automatic source-hashed reader cache -----------------------------------------
+
+record ReaderCacheSpec {
+  reader: Text,
+  owner: Module,
+  entry_name: Text,
+  sources_before: i64,
+  sources_after: i64,
+}
+
+fn auto_reader_cache_on?(c: Compiler) -> bool {
+  if not LLVM_LINKED or c.cross or loom::some?(c.published) or c.track_deps or tracing?() or len(c.meta_link_flags) > 0 { return false; }
+  if compile_time_route(true, false) != "library" { return false; }
+  if loom::some?(env("REWRITE_DUMP_LIBRARY")) { return false; }
+  let setting = match env("COIL_META_CACHE") { Some(v) => v, None => "" };
+  let home = match env("HOME") { Some(h) => h, None => "" };
+  engine_rules::cache_on?(setting) and home != ""
+}
+
+fn can_cache_reader?(c: Compiler, reader: Text, owner_path: Text) -> bool {
+  auto_reader_cache_on?(c) and owner_path != "" and not c.virtual_sources.has?(owner_path) and path_exists?(owner_path)
+}
+
+fn reader_cache_dir(c: Compiler, reader: Text, owner_path: Text) -> Text {
+  let home = match env("HOME") { Some(h) => h, None => "" };
+  let root = rules::reader_cache_directory(home);
+  let lookup = text_hash("{reader}\n{normalized(absolute(owner_path))}\n{compiler_identity()}\n{host_name()}\n{build_options(c)}\n{library_root(c)}");
+  join_path(root, lookup)
+}
+
+fn try_cached_reader(c: Compiler, reader: Text) -> Option[ArtifactReader] {
+  if not auto_reader_cache_on?(c) { return None; }
+  var slash = -1;
+  for i in 0..len(reader) { if reader[i] == '/' { slash = i; } }
+  if slash <= 0 or slash == len(reader) - 1 { return None; }
+  let module = loom::slice_text(reader, 0, slash);
+  let owner_path = match c.paths.find(module) { Some(p) => p, None => return None };
+  if owner_path == "" or c.virtual_sources.has?(owner_path) or not path_exists?(owner_path) { return None; }
+  let dir = reader_cache_dir(c, reader, owner_path);
+  match c.artifact_readers.find(dir) { Some(r) => return Some(r), None => {} }
+  let meta_path = join_path(dir, "metadata");
+  if not path_exists?(meta_path) { return None; }
+  let m = match read_file(meta_path) {
+    Some(text) => match parse_metadata(text) { Ok(m) => m, Err(_) => return None },
+    None => return None,
+  };
+  if m.provider != reader or m.compiler != compiler_identity() or m.host != host_name() or m.options != build_options(c) {
+    return None;
+  }
+  let handle = match load_image(c, dir, m) { Ok(h) => h, Err(_) => return None };
+  let entry = library_has(handle, m.symbol);
+  if entry == 0 { return None; }
+  if c.unit_build {
+    let lib = library_root(c);
+    for i in m.inputs { c.made_from.put(library_path(lib, i.path), i.digest); }
+  }
+  let r = ArtifactReader { provider: m.provider, entry: m.entry, address: entry, parallel: m.parallel };
+  c.artifact_readers.put(dir, r);
+  Some(r)
+}
+
+fn note_reader_input(c: Compiler, seen: Map[Text, bool], out: List[Input], path: Text, text_opt: Option[Text]) {
+  if path == "" or c.virtual_sources.has?(path) or not path_exists?(path) { return; }
+  let key = library_name(library_root(c), path);
+  if seen.has?(key) { return; }
+  let text = match text_opt {
+    Some(t) => t,
+    None => match read_file(path) { Some(t) => t, None => return },
+  };
+  seen.put(key, true);
+  out.push(Input { digest: text_hash(text), path: key });
+}
+
+fn collect_reader_module_closure(c: Compiler, name: Text, visited: Map[Text, bool], seen: Map[Text, bool], out: List[Input]) {
+  if name == "" or visited.has?(name) { return; }
+  visited.put(name, true);
+  match c.paths.find(name) { Some(p) => note_reader_input(c, seen, out, p, None), None => {} }
+  match c.modules.find(name) {
+    Some(m) => {
+      note_reader_input(c, seen, out, m.path, None);
+      for imp in m.imports { collect_reader_module_closure(c, imp.module, visited, seen, out); }
+      for named in m.named { collect_reader_module_closure(c, named, visited, seen, out); }
+    }
+    None => {}
+  }
+}
+
+fn sort_inputs(xs: List[Input]) {
+  for i in 1..len(xs) {
+    let cur = xs[i];
+    var j = i;
+    while j > 0 and text_before?(cur.path, xs[j - 1].path) {
+      xs.set_at(j, xs[j - 1]);
+      j -= 1;
+    }
+    xs.set_at(j, cur);
+  }
+}
+
+fn reader_inputs_of(c: Compiler, owner: Module, funcs: List[Func], sources_before: i64, sources_after: i64) -> List[Input] {
+  let visited = Map[Text, bool]();
+  let seen = Map[Text, bool]();
+  let out = List[Input]();
+  collect_reader_module_closure(c, owner.name, visited, seen, out);
+  for f in funcs { collect_reader_module_closure(c, f.module, visited, seen, out); }
+  for id in sources_before..sources_after {
+    match source_of(c.sources, id) {
+      Some(src) => note_reader_input(c, seen, out, src.path, Some(src.text)),
+      None => {}
+    }
+  }
+  for k in c.kept {
+    if k.kind == "include" { note_reader_input(c, seen, out, k.key, Some(k.text)); }
+  }
+  for mp in loom::map_values(c.manifests) { note_reader_input(c, seen, out, mp, None); }
+  sort_inputs(out);
+  out
+}
+
+fn remember_cached_reader(c: Compiler, spec: ReaderCacheSpec, address: i64) {
+  let destination = reader_cache_dir(c, spec.reader, spec.owner.path);
+  c.artifact_readers.put(destination, ArtifactReader { provider: spec.reader, entry: spec.entry_name, address: address, parallel: false });
+}
+
+fn parallel_safe_op?(op: Text) -> bool {
+  if op == "code-read" or op == "warn" or op == "report" or op == "report-detailed"
+     or op == "suggest" or op == "delete" or op == "insert-after" or op == "insert-before"
+     or op == "code-exported?" or op == "code-macro?" or op == "code-from-user?"
+     or op == "code-file" or op == "code-line" or op == "code-src" or op == "code-col"
+     or op == "code-doc" or op == "code-opaque" or op == "code-from-opaque"
+     or op == "code-lift" { return false; }
+  true
+}
+
+fn parallel_safe_reader?(u: Unit, slots: List[Text]) -> bool {
+  for s in u.thread_locals {
+    let name = u.names[s];
+    if not starts_with?(name, "coil.panic.")
+       and not starts_with?(name, "coil.reader.")
+       and not starts_with?(name, "coil.meta-runtime.") {
+      return false;
+    }
+  }
+  for op in slots { if not parallel_safe_op?(op) { return false; } }
+  for d in u.data {
+    if d.writable {
+      let name = u.names[d.symbol];
+      if not starts_with?(name, "coil.meta-runtime.")
+         and not starts_with?(name, "coil.meta.")
+         and not starts_with?(name, "coil.panic.")
+         and not starts_with?(name, "coil.alloc.")
+         and not starts_with?(name, "coil.args.")
+         and not starts_with?(name, "coil.io.")
+         and not starts_with?(name, "coil.reader.")
+         and not starts_with?(name, "coil.os.")
+         and not starts_with?(name, "coil.host-slot.")
+         and not starts_with?(name, "coil.syntax-slot.") {
+        return false;
+      }
+    }
+  }
+  true
+}
+
+fn save_cached_reader(c: Compiler, spec: ReaderCacheSpec, funcs: List[Func], u: Unit, entry_symbol: Text, install_symbol: Text, built_path: Text) {
+  for f in funcs { match refuse_reflection(f) { Ok(_) => {}, Err(_) => return } }
+  for k in c.kept { if k.kind == "cimport" { return; } }
+  let bytes = match read_file(built_path) { Some(b) => b, None => return };
+  let inputs = reader_inputs_of(c, spec.owner, funcs, spec.sources_before, spec.sources_after);
+  let m = Metadata {
+    provider: spec.reader, entry: spec.entry_name, compiler: compiler_identity(), host: host_name(),
+    options: build_options(c), inputs: inputs, key: "", symbol: entry_symbol,
+    install: install_symbol, image: text_hash(bytes), slots: List[Text](), checkers: List[Text](), syntax: List[Written](), parallel: false,
+  };
+  m.key = key_of(m);
+  for name in u.names {
+    if starts_with?(name, "coil.host-slot.") { m.slots.push(loom::slice_text(name, 15, len(name))); }
+  }
+  m.parallel = parallel_safe_reader?(u, m.slots);
+  for node in u.syntax_nodes {
+    let path = match source_of(c.sources, node.source) { Some(s) => if path_exists?(s.path) { library_name(library_root(c), s.path) } else { "" }, None => "" };
+    m.syntax.push(Written { path: path, lo: node.lo, hi: node.hi, text: loom::syntax_source(node) });
+  }
+  if changed_input(m, library_root(c)) != "" { return; }
+  let destination = reader_cache_dir(c, spec.reader, spec.owner.path);
+  let root = directory_of(destination);
+  make_directories(root);
+  let staging = "{destination}.staging-{process_tag()}";
+  make_directories(staging);
+  let image_path = join_path(staging, rules::image_name(host_os()));
+  if not write_file(image_path, bytes) { remove_staging(staging); return; }
+  if not write_file(join_path(staging, "metadata"), metadata_text(m)) { remove_staging(staging); return; }
+  if path_exists?(destination) { remove_staging(destination); }
+  if not rename_file(staging, destination) { remove_staging(staging); }
+}
+
 // ---- checker profiles ---------------------------------------------------------------
 // A profile is a module's checkers compiled into an image once
 // (artifacts.logic: profile identity); a command that runs them loads the
@@ -467,7 +739,7 @@ fn read_with_artifact(c: Compiler, r: ArtifactReader, context: Syntax, site: Syn
 fn profile_metadata(c: Compiler, module: Text, checkers: List[Text]) -> Metadata {
   let m = Metadata { provider: module, entry: rules::profile_entry(), compiler: compiler_identity(), host: host_name(),
                      options: rules::profile_options(), inputs: inputs_of(c), key: "", symbol: "", install: "", image: "",
-                     slots: List[Text](), checkers: checkers, syntax: List[Written]() };
+                     slots: List[Text](), checkers: checkers, syntax: List[Written](), parallel: false };
   m.key = key_of(m);
   m
 }

@@ -37,6 +37,7 @@ use rewrite.transform-rules as transform_rules;
 use rewrite.timings as timings;
 use rewrite.style as style;
 use rewrite.primitive-rules (PrimRule);
+use coil.thread as thread;
 
 const OWN_JIT: Text = comptime(if primitive::code_sym(primitive::jit_implementation()) == "llvm" { "llvm" } else { "native" });
 
@@ -153,6 +154,10 @@ state Compiler {
   // (artifacts.loom), and by DIR, the reader each opened one is.
   reader_artifacts: shared List[Text],
   artifact_readers: shared Map[Text, ArtifactReader],
+  remade_sources: fresh Map[Text, i64],
+  remade_parsed: fresh Map[Text, Map[i64, List[Syntax]]],
+  preread_done: fresh bool,
+  pre_read: fresh Map[Text, PreRead],
   // --lint-profile DIR: the checker profile the checkers come from, and
   // once opened, each checker's address by its symbol.
   lint_profile: shared Text,
@@ -903,6 +908,10 @@ fn new_compiler(stdlib: Text, prelude: bool) -> Compiler {
     moved_bodies: false,
     reader_artifacts: List[Text](),
     artifact_readers: Map[Text, ArtifactReader](),
+    remade_sources: Map[Text, i64](),
+    remade_parsed: Map[Text, Map[i64, List[Syntax]]](),
+    preread_done: false,
+    pre_read: Map[Text, PreRead](),
     lint_profile: "",
     profile_checkers: None,
     sanitizer: "none",
@@ -2308,8 +2317,15 @@ fn require_module_in(c: Compiler, name: Text, at: Syntax) -> Result[Module] {
       // What those read may have read this module already.
       try absent_providers_first(c, name, at);
       if let Some(m) = c.modules.find(name) { return existing_module(c, m); }
-      let source = try read_source(c, path);
       let reader = match c.module_readers.find(name) { Some(r) => r, None => reader_by_kind(c, path) };
+      if reader != "" and not c.preread_done {
+        c.preread_done = true;
+        preread_dsl_modules(c);
+      }
+      let source = match if reader != "" { c.pre_read.find(path) } else { None } {
+        Some(pr) => if pr.reader == reader { pr.source } else { try read_source(c, path) },
+        None => try read_source(c, path),
+      };
       // Reading a file can load the module it is: compiling its reader resolves
       // the impls there are, and in a cross build one that names this module
       // brings it into the program (import_target). The module is that one.
@@ -2510,7 +2526,8 @@ record DepRecord { kind: Text, target: Text, declaration: bool, body: bool, addr
 
 // A provider artifact opened (artifacts.loom): the provider module it was
 // built from, and the address of its entry, loaded.
-record ArtifactReader { provider: Text, entry: Text, address: i64 }
+record ArtifactReader { provider: Text, entry: Text, address: i64, parallel: bool }
+record PreRead { source: i64, result: Syntax, reader: Text }
 
 // A let's binder: FORM, the name or its (mut NAME); the identity of the local
 // it binds (as references to it are filed); VALUE, what it binds.
@@ -3930,11 +3947,42 @@ fn index_expansion(c: Compiler, m: Module, expansion: Syntax) -> Result[bool] {
 // method_shaped?). The library is read for it, as for defn; in the modules
 // below it (coil.core, and what coil.binding is made of), a member is read
 // as written, as is a member shaped otherwise.
+// Whether an impl method MEMBER has only plain distinct (name Type) parameters
+// (no destructuring patterns, wildcards, variadics, or annotations), in which
+// case coil.binding/normalize-method returns it unchanged.
+fn plain_impl_method?(member: Syntax) -> bool {
+  let n = loom::syntax_count(member);
+  if n < 3 { return false; }
+  var pi = 1;
+  while pi < n and loom::syntax_keyword?(loom::syntax_nth(member, pi)) { pi += 2; }
+  if pi + 1 >= n { return false; }
+  if loom::syntax_vector?(loom::syntax_nth(member, pi)) and pi + 2 < n and loom::syntax_vector?(loom::syntax_nth(member, pi + 1)) {
+    pi += 1;
+  }
+  let params = loom::syntax_nth(member, pi);
+  if not loom::syntax_vector?(params) { return false; }
+  let pc = loom::syntax_count(params);
+  let seen = Map[Text, bool]();
+  for i in 0..pc {
+    let entry = loom::syntax_nth(params, i);
+    if not loom::syntax_list?(entry) or loom::syntax_vector?(entry) or loom::syntax_count(entry) != 2 { return false; }
+    let pat = loom::syntax_nth(entry, 0);
+    if not loom::syntax_symbol?(pat) { return false; }
+    let nm = loom::syntax_name(pat);
+    if nm == "_" or nm == "&" or nm == "..." or seen.has?(nm) { return false; }
+    seen.put(nm, true);
+  }
+  true
+}
+
 fn normalized_impl(c: Compiler, m: Module, form: Syntax) -> Result[Syntax] {
   let library = "coil.binding";
   if c.expand_top == 0 or not c.prelude or m.name == c.core or m.name == library or m.name == "coil.primitive" or not c.paths.has?(library) { return Ok(form); }
   var shaped = false;
-  for k in 1..loom::syntax_count(form) { if traits::method_shaped?(loom::syntax_nth(form, k)) { shaped = true; } }
+  for k in 1..loom::syntax_count(form) {
+    let member = loom::syntax_nth(form, k);
+    if traits::method_shaped?(member) and not plain_impl_method?(member) { shaped = true; }
+  }
   if not shaped { return Ok(form); }
   let binding = try require_module(c, library, form);
   let normalizer = match binding.decls.find("normalize-method") {
@@ -3944,7 +3992,7 @@ fn normalized_impl(c: Compiler, m: Module, form: Syntax) -> Result[Syntax] {
   let items = List[Syntax]();
   for k in 0..loom::syntax_count(form) {
     let member = loom::syntax_nth(form, k);
-    if k > 0 and traits::method_shaped?(member) {
+    if k > 0 and traits::method_shaped?(member) and not plain_impl_method?(member) {
       // (defn* name ...) without its head: the member as normalized.
       let declaration = try engine::expand(c, m, normalizer, loom::list_of(member), member);
       let normalized = loom::make_sequence(loom::syntax_items_from(declaration, 1), false, member);
@@ -5105,7 +5153,101 @@ fn read_with_reader(c: Compiler, reader: Text, path: Text, source: i64, at: Synt
   forms
 }
 
+record ReaderJob { path: Text, text: Text, source: i64, reader: Text, address: i64, context: Syntax }
+record ReaderBatch { c: Compiler, jobs: List[ReaderJob], results: List[Option[Syntax]], use_arena: bool }
+
+fn run_reader_job(batch: ReaderBatch, k: i64) -> i64 {
+  let job = batch.jobs[k];
+  let out = meta::run_parallel_reader_once(batch.c, job.address, job.context, job.path, job.text, job.source, batch.use_arena);
+  batch.results.set_at(k, Some(out));
+  0
+}
+
+fn preread_threads(count: i64) -> i64 {
+  if BUILT_WASM { return 1; }
+  match env("COIL_NATIVE_SERIAL") { Some(_) => return 1, None => {} }
+  let n = match thread::available_parallelism() { Ok(k) => k as i64, Err(_) => 1 };
+  let capped = if n < 1 { 1 } else if n > 8 { 8 } else { n };
+  if count < capped { count } else { capped }
+}
+
+// Pre-read DSL modules whose cached reader artifacts are marked parallel-safe.
+// Runs inside meta.readers timing; any file whose reader errors leaves its
+// result as None and is re-read sequentially if actually imported.
+fn preread_dsl_modules(c: Compiler) {
+  if BUILT_WASM or c.cross or tracing?() or loom::some?(c.published) or c.track_deps or c.unit_build { return; }
+  if not artifacts::auto_reader_cache_on?(c) { return; }
+  let candidates = List[ReaderJob]();
+  let seen_paths = Map[Text, bool]();
+  for name in c.path_order {
+    if c.modules.has?(name) or unit_interface?(c, name) { continue; }
+    let path = match c.paths.find(name) { Some(p) => p, None => continue };
+    if seen_paths.has?(path) or c.pre_read.has?(path) or c.virtual_sources.has?(path) or not path_exists?(path) { continue; }
+    let reader = match c.module_readers.find(name) { Some(r) => r, None => reader_by_kind(c, path) };
+    if reader == "" or not reader_definition?(reader) { continue; }
+    match artifacts::try_cached_reader(c, reader) {
+      Some(r) => if r.parallel {
+        seen_paths.put(path, true);
+        candidates.push(ReaderJob { path: path, text: "", source: -1, reader: reader, address: r.address, context: loom::null_syntax() });
+      },
+      None => {}
+    }
+  }
+  let total = len(candidates);
+  let threads = preread_threads(total);
+  if total < 4 or threads <= 1 { return; }
+  match engine::install_meta_runtime(c, loom::null_syntax()) { Ok(_) => {}, Err(_) => return }
+  timings::span_begin("meta.readers");
+  let jobs = List[ReaderJob]();
+  let results = List[Option[Syntax]]();
+  for cand in candidates {
+    match read_source(c, cand.path) {
+      Ok(src_id) => {
+        let txt = source_text_of(c, src_id);
+        let ctx = read_context(c, cand.path, src_id, "import");
+        jobs.push(ReaderJob { path: cand.path, text: txt, source: src_id, reader: cand.reader, address: cand.address, context: ctx });
+        results.push(None);
+      }
+      Err(_) => {}
+    }
+  }
+  if len(jobs) >= 4 {
+    // Schedule largest DSL files first (LPT) so tail stragglers start at t=0.
+    for i in 1..len(jobs) {
+      let cur = jobs[i];
+      var j = i - 1;
+      while j >= 0 and len(jobs[j].text) < len(cur.text) {
+        jobs.set_at(j + 1, jobs[j]);
+        j -= 1;
+      }
+      jobs.set_at(j + 1, cur);
+    }
+    let use_arena = loom::syntax_open?();
+    let batch = ReaderBatch { c: c, jobs: jobs, results: results, use_arena: use_arena };
+    spread_workers(len(jobs), threads, run_reader_job, batch, 67108864, "reading DSL modules");
+    if use_arena { loom::syntax_adopt_workers!(); }
+    for k in 0..len(jobs) {
+      match results[k] {
+        Some(res) => {
+          let j = jobs[k];
+          c.pre_read.put(j.path, PreRead { source: j.source, result: res, reader: j.reader });
+        }
+        None => {}
+      }
+    }
+  }
+  timings::span_end("meta.readers");
+}
+
 fn read_with_provider(c: Compiler, reader: Text, path: Text, source: i64, at: Syntax, role: Text) -> Result[List[Syntax]] {
+  if role == "import" {
+    match c.pre_read.find(path) {
+      Some(pr) => if pr.reader == reader and pr.source == source {
+        return read_answer(c, reader, path, source, pr.result, c.sources.count);
+      },
+      None => {}
+    }
+  }
   // A provider artifact of this reader, one of those given, reads with its
   // compiled provider, the reader's module not compiled at all.
   for dir in c.reader_artifacts {
@@ -5115,6 +5257,10 @@ fn read_with_provider(c: Compiler, reader: Text, path: Text, source: i64, at: Sy
   // A manifest names a reader by its definition (coil.project refuses a
   // module named alone), and so does --use (main.loom).
   if not reader_definition?(reader) { fail "the reader '{reader}' of {path} is named by no definition, MODULE/NAME"; }
+  match artifacts::try_cached_reader(c, reader) {
+    Some(r) => return read_through_artifact(c, r, path, source, at, role),
+    None => {}
+  }
   read_with_definition(c, reader, path, source, at, role)
 }
 
@@ -5210,12 +5356,31 @@ fn decl_noun(d: Decl) -> Text {
 // FORM ...), and its text ending at END, after which only space may follow;
 // or (read-form-failed LO HI MESSAGE), an error at bytes LO..HI of the file.
 fn read_with_definition(c: Compiler, reader: Text, path: Text, source: i64, at: Syntax, role: Text) -> Result[List[Syntax]] {
+  let sources_before = c.sources.count;
+  let transforms_before = len(c.transforms);
+  let checkers_before = len(c.checkers);
+  let derivers_before = len(loom::map_keys(c.derivers));
+  let annotations_before = len(loom::map_keys(c.annotations));
   let entry = try reader_entry(c, reader, at);
   let said = "reading '{path}' with reader '{reader}': ";
   // The module that defines the reader is compiled whole, as the module of
   // the entry is (run_reader).
   try check_reader_module(c, entry.owner, said);
-  let ran = try run_reader(c, entry.home, entry.f, one_syntax(read_context(c, path, source, role)), path, source, said, at);
+  let sources_after = c.sources.count;
+  let no_hooks = len(c.transforms) == transforms_before
+    and len(c.checkers) == checkers_before
+    and len(loom::map_keys(c.derivers)) == derivers_before
+    and len(loom::map_keys(c.annotations)) == annotations_before;
+  let cache = if no_hooks and artifacts::can_cache_reader?(c, reader, entry.owner.path) {
+    Some(artifacts::ReaderCacheSpec {
+      reader: reader,
+      owner: entry.owner,
+      entry_name: "{entry.home.name}.{entry.f.name}",
+      sources_before: sources_before,
+      sources_after: sources_after,
+    })
+  } else { None };
+  let ran = try run_reader_with_cache(c, entry.home, entry.f, one_syntax(read_context(c, path, source, role)), path, source, said, at, cache);
   read_answer(c, reader, path, source, ran.result, ran.floor)
 }
 
@@ -5270,6 +5435,10 @@ record ReaderRun { result: Syntax, floor: i64 }
 // Its module is compiled whole, as a provider is; what goes wrong is said
 // after SAID, "reading 'PATH' with …: ".
 fn run_reader(c: Compiler, home: Module, f: Func, args: List[Syntax], path: Text, source: i64, said: Text, at: Syntax) -> Result[ReaderRun] {
+  run_reader_with_cache(c, home, f, args, path, source, said, at, None)
+}
+
+fn run_reader_with_cache(c: Compiler, home: Module, f: Func, args: List[Syntax], path: Text, source: i64, said: Text, at: Syntax, cache: Option[artifacts::ReaderCacheSpec]) -> Result[ReaderRun] {
   try check_reader_module(c, home, said);
   try engine::install_meta_runtime(c, at);
   let state = meta::meta_state();
@@ -5283,7 +5452,7 @@ fn run_reader(c: Compiler, home: Module, f: Func, args: List[Syntax], path: Text
   // While a reader runs it may register generated modules.
   let accepting = c.generated_accepting;
   c.generated_accepting = true;
-  let ran = engine::run_provider(c, home, f, args, at);
+  let ran = engine::run_provider_with_cache(c, home, f, args, at, cache);
   c.generated_accepting = accepting;
   state.reading = outer;
   state.read_from = outer_read;

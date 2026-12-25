@@ -1,7 +1,11 @@
-;;; Optional Coil reader: compile .syntax to immutable-in-use PEG tables at build time.
+;;; Optional Coil reader: compile .syntax to native recursive-descent functions
+;;; (with a lazy PEG table fallback for syntax errors and concrete parses).
 (module coil.langkit.syntax)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
 (import "coil.primitive" :as primitive)
 (import "coil.meta" :as meta)
+(import "coil.string" :as str)
 (import "coil.result" :use [Ok Err])
 (import "coil.langkit.grammar" :as grammar)
 (import "coil.langkit.peg" :as p)
@@ -41,40 +45,348 @@
     (p/Op::ChoiceOf [_ count] count)
     (_ 0)))
 
+;;; ---- static analyses for compiled PEG emission ---------------------------------
+
+(defn compute-can-cap [(g p/Grammar) (alc (dyn Allocator))] (-> (ArrayList bool))
+  (let [n (len (.exprs g))
+        (mut caps) (ArrayList::new [bool] alc)]
+    (for [_ (range 0 n)] (push! (mut caps) false))
+    (let [(mut changed) true]
+      (while changed
+        (set! changed false)
+        (for [id (range 0 n)]
+          (unless (get caps id)
+            (let [v (match (.op (get (.exprs g) id))
+                      (p/Op::Capture [_ _] true)
+                      (p/Op::Sequence [a b] (or (get caps a) (get caps b)))
+                      (p/Op::Choice [a b] (or (get caps a) (get caps b)))
+                      (p/Op::SequenceOf [start count]
+                        (let [(mut any) false]
+                          (for [k (range start (+ start count))]
+                            (when (get caps (get (.items g) k)) (set! any true)))
+                          any))
+                      (p/Op::ChoiceOf [start count]
+                        (let [(mut any) false]
+                          (for [k (range start (+ start count))]
+                            (when (get caps (get (.items g) k)) (set! any true)))
+                          any))
+                      (p/Op::Many [a] (get caps a))
+                      (p/Op::Maybe [a] (get caps a))
+                      (p/Op::Call [r] (get caps (.body (get (.rules g) r))))
+                      (p/Op::Token [_ _ sp] (if (>= sp 0) (get caps (.body (get (.rules g) sp))) false))
+                      (_ false))]
+              (when v
+                (set! (mut caps) id true)
+                (set! changed true)))))))
+    caps))
+
+(defn compute-nullable [(g p/Grammar) (alc (dyn Allocator))] (-> (ArrayList bool))
+  (let [n (len (.exprs g))
+        (mut nulls) (ArrayList::new [bool] alc)]
+    (for [_ (range 0 n)] (push! (mut nulls) false))
+    (let [(mut changed) true]
+      (while changed
+        (set! changed false)
+        (for [id (range 0 n)]
+          (unless (get nulls id)
+            (let [v (match (.op (get (.exprs g) id))
+                      (p/Op::Literal [s] (= (len s) 0))
+                      (p/Op::Token [s _ sp] (and (= (len s) 0) (or (< sp 0) (get nulls (.body (get (.rules g) sp))))))
+                      (p/Op::Sequence [a b] (and (get nulls a) (get nulls b)))
+                      (p/Op::Choice [a b] (or (get nulls a) (get nulls b)))
+                      (p/Op::SequenceOf [start count]
+                        (let [(mut all) true]
+                          (for [k (range start (+ start count))]
+                            (unless (get nulls (get (.items g) k)) (set! all false)))
+                          all))
+                      (p/Op::ChoiceOf [start count]
+                        (let [(mut any) false]
+                          (for [k (range start (+ start count))]
+                            (when (get nulls (get (.items g) k)) (set! any true)))
+                          any))
+                      (p/Op::Many [_] true)
+                      (p/Op::Maybe [_] true)
+                      (p/Op::Ahead [_] true)
+                      (p/Op::Not [_] true)
+                      (p/Op::Call [r] (get nulls (.body (get (.rules g) r))))
+                      (p/Op::Capture [_ a] (get nulls a))
+                      (_ false))]
+              (when v
+                (set! (mut nulls) id true)
+                (set! changed true)))))))
+    nulls))
+
+(defn rule-sym [(r i64) (alc (dyn Allocator))] (-> Code)
+  (let [(mut sb) (str/StringBuilder::new alc)]
+    (str/format! (mut sb) "__peg-r-{}" r)
+    (primitive/code-symbol (finish! (mut sb)))))
+
+(defn hex-digit [(n i64)] (-> u8)
+  (cast u8 (if (< n 10) (+ 48 n) (+ 87 n))))
+
+(defn u64-lit [(w u64) (alc (dyn Allocator))] (-> Code)
+  (let [(mut sb) (str/StringBuilder::new alc)]
+    (push-str! (mut sb) "0x")
+    (let [(mut shift) 60]
+      (while (>= shift 0)
+        (push! (mut (.bytes sb)) (hex-digit (cast i64 (& (>> w (cast u64 shift)) (: 15 u64)))))
+        (set! shift (- shift 4))))
+    (let [sym (primitive/code-symbol (finish! (mut sb)))]
+      `(: ~sym u64))))
+
+;;; Compile-time predict guard for expression ID against byte value B-CODE.
+;;; Returns None if every byte/EOF is possible (no check needed).
+(defn predict-code [(g p/Grammar) (id i64) (b-code Code) (alc (dyn Allocator))] (-> (Option Code))
+  (let [base (* id 5)
+        w0 (get (.starts g) base)
+        w1 (get (.starts g) (+ base 1))
+        w2 (get (.starts g) (+ base 2))
+        w3 (get (.starts g) (+ base 3))
+        w4 (get (.starts g) (+ base 4))
+        every (: 0xFFFFFFFFFFFFFFFF u64)]
+    (if (and (= w0 every) (= w1 every) (= w2 every) (= w3 every) (= w4 (: 1 u64)))
+        (None [Code])
+        ;; Check if only a single bit is set across all 5 words.
+        (let [(mut count) 0
+              (mut only) -1]
+          (for [wi (range 0 5)]
+            (let [(mut w) (get (.starts g) (+ base wi))]
+              (while (and (!= w (: 0 u64)) (<= count 1))
+                (set! count (+ count 1))
+                (when (= count 1)
+                  (let [(mut bit) 0
+                        (mut t) w]
+                    (while (= (& t (: 1 u64)) (: 0 u64))
+                      (set! t (>> t (: 1 u64)))
+                      (set! bit (+ bit 1)))
+                    (set! only (+ (* wi 64) bit))))
+                (set! w (& w (- w (: 1 u64)))))))
+          (cond (= count 0) (Some `false)
+                (= count 1) (Some `(= ~b-code ~only))
+                (and (= w2 (: 0 u64)) (= w3 (: 0 u64)) (= w4 (: 0 u64)))
+                  (Some `(peg/fast-predict-ascii ~b-code ~(u64-lit w0 alc) ~(u64-lit w1 alc)))
+                :else
+                  (Some `(peg/fast-predict ~b-code
+                                           ~(u64-lit w0 alc) ~(u64-lit w1 alc)
+                                           ~(u64-lit w2 alc) ~(u64-lit w3 alc)
+                                           ~(u64-lit w4 alc))))))))
+
+(defn emit-lit [(s String)] (-> Code)
+  (let [n (len s)]
+    (cond (= n 0) `true
+          (= n 1) `(peg/fast-lit1 __s (: ~(cast i64 (get s 0)) u8))
+          (= n 2) `(peg/fast-lit2 __s (: ~(cast i64 (get s 0)) u8) (: ~(cast i64 (get s 1)) u8))
+          :else `(peg/fast-lit __s ~s))))
+
+(defn emit-seq [(g p/Grammar) (caps (ArrayList bool)) (nulls (ArrayList bool))
+                (ids (slice i64)) (alc (dyn Allocator))] (-> Code)
+  (let [n (len ids)]
+    (cond (= n 0) `true
+          (= n 1) (emit-expr g caps nulls (get ids 0) alc)
+          :else
+            ;; Only need to save/restore nodes.len if an item before the last can capture.
+            (let [(mut any-cap) false]
+              (for [i (range 0 (- n 1))]
+                (when (get caps (get ids i)) (set! any-cap true)))
+              (let [(mut steps) (primitive/code-list-new)]
+                (for [i (range 0 n)]
+                  (push! (mut steps) (emit-expr g caps nulls (get ids i) alc)))
+                (if any-cap
+                    `(let* [__p (peg/fast-pos __s)
+                            __n (peg/fast-nodes-len __s)]
+                       (if (and ~@steps)
+                           true
+                           (do (peg/fast-set-pos! __s __p)
+                               (peg/fast-set-nodes-len! __s __n)
+                               false)))
+                    `(let* [__p (peg/fast-pos __s)]
+                       (if (and ~@steps)
+                           true
+                           (do (peg/fast-set-pos! __s __p)
+                               false)))))))))
+
+(defn emit-choice [(g p/Grammar) (caps (ArrayList bool)) (nulls (ArrayList bool))
+                   (ids (slice i64)) (alc (dyn Allocator))] (-> Code)
+  (let [n (len ids)]
+    (cond (= n 0) `false
+          (= n 1) (emit-expr g caps nulls (get ids 0) alc)
+          :else
+            ;; Chain right-to-left using one __b = (peg/fast-byte __s) read.
+            (let [last-id (get ids (- n 1))
+                  last-body (emit-expr g caps nulls last-id alc)
+                  (mut acc) (match (predict-code g last-id `__b alc)
+                              (Some [guard] `(and ~guard ~last-body))
+                              (None [] last-body))
+                  (mut i) (- n 2)]
+              (while (>= i 0)
+                (let [alt-id (get ids i)
+                      alt-body (emit-expr g caps nulls alt-id alc)
+                      alt (match (predict-code g alt-id `__b alc)
+                            (Some [guard] `(and ~guard ~alt-body))
+                            (None [] alt-body))]
+                  (set! acc `(if ~alt true (if (peg/fast-fatal? __s) false ~acc))))
+                (set! i (- i 1)))
+              `(let* [__b (peg/fast-byte __s)] ~acc)))))
+
+(defn emit-expr [(g p/Grammar) (caps (ArrayList bool)) (nulls (ArrayList bool))
+                 (id i64) (alc (dyn Allocator))] (-> Code)
+  (match (.op (get (.exprs g) id))
+    (p/Op::Literal [s] (emit-lit s))
+    (p/Op::ByteRange [lo hi]
+      (if (= lo hi)
+          `(peg/fast-lit1 __s (: ~(cast i64 lo) u8))
+          `(peg/fast-range __s (: ~(cast i64 lo) u8) (: ~(cast i64 hi) u8))))
+    (p/Op::AnyByte [] `(peg/fast-any __s))
+    (p/Op::Call [r] `(~(rule-sym r alc) __s))
+    (p/Op::Sequence [a b]
+      (let [(mut arr) (: [a b] (array i64 2))]
+        (emit-seq g caps nulls (slice::new (cast (ptr i64) (mut arr)) 2) alc)))
+    (p/Op::SequenceOf [start count]
+      (emit-seq g caps nulls (slice::new (primitive/index (.data (.items g)) start) count) alc))
+    (p/Op::Choice [a b]
+      (let [(mut arr) (: [a b] (array i64 2))]
+        (emit-choice g caps nulls (slice::new (cast (ptr i64) (mut arr)) 2) alc)))
+    (p/Op::ChoiceOf [start count]
+      (emit-choice g caps nulls (slice::new (primitive/index (.data (.items g)) start) count) alc))
+    (p/Op::Token [text word space]
+      (let [lit-code (emit-lit text)
+            word-check (if (< word 0)
+                           `true
+                           (let [w-call `(~(rule-sym word alc) __s)
+                                 w-cap (get caps (.body (get (.rules g) word)))]
+                             (if w-cap
+                                 `(let* [__wp (peg/fast-pos __s)
+                                         __wn (peg/fast-nodes-len __s)
+                                         __wm ~w-call]
+                                    (peg/fast-set-pos! __s __wp)
+                                    (peg/fast-set-nodes-len! __s __wn)
+                                    (and (not __wm) (not (peg/fast-fatal? __s))))
+                                 `(let* [__wp (peg/fast-pos __s)
+                                         __wm ~w-call]
+                                    (peg/fast-set-pos! __s __wp)
+                                    (and (not __wm) (not (peg/fast-fatal? __s)))))))
+            sp-code (if (< space 0) `true `(~(rule-sym space alc) __s))]
+        `(let* [__tp (peg/fast-pos __s)]
+           (if (and ~lit-code ~word-check)
+               (if ~sp-code true (do (peg/fast-set-pos! __s __tp) false))
+               (do (peg/fast-set-pos! __s __tp) false)))))
+    (p/Op::Many [a]
+      (let [body (emit-expr g caps nulls a alc)
+            step (match (predict-code g a `(peg/fast-byte __s) alc)
+                   (Some [guard] `(and ~guard ~body))
+                   (None [] body))]
+        (if (get nulls a)
+            `(let* [(mut __go) true]
+               (loop
+                 (if (and (__peg-p/load __go) (not (peg/fast-fatal? __s)))
+                     (let* [__before (peg/fast-pos __s)]
+                       (__peg-p/store! __go ~step)
+                       (if (and (__peg-p/load __go) (= __before (peg/fast-pos __s)))
+                           (do (peg/fast-set-fatal! __s) 0)
+                           0))
+                     (break)))
+               (not (peg/fast-fatal? __s)))
+            `(do (loop (if ~step (do) (break))) (not (peg/fast-fatal? __s))))))
+    (p/Op::Maybe [a]
+      (let [body (emit-expr g caps nulls a alc)
+            step (match (predict-code g a `(peg/fast-byte __s) alc)
+                   (Some [guard] `(and ~guard ~body))
+                   (None [] body))]
+        `(do (if ~step true false) (not (peg/fast-fatal? __s)))))
+    (p/Op::Ahead [a]
+      (let [body (emit-expr g caps nulls a alc)]
+        (if (get caps a)
+            `(let* [__p (peg/fast-pos __s)
+                    __n (peg/fast-nodes-len __s)
+                    __ok ~body]
+               (peg/fast-set-pos! __s __p)
+               (peg/fast-set-nodes-len! __s __n)
+               (and __ok (not (peg/fast-fatal? __s))))
+            `(let* [__p (peg/fast-pos __s)
+                    __ok ~body]
+               (peg/fast-set-pos! __s __p)
+               (and __ok (not (peg/fast-fatal? __s)))))))
+    (p/Op::Not [a]
+      (let [body (emit-expr g caps nulls a alc)]
+        (if (get caps a)
+            `(let* [__p (peg/fast-pos __s)
+                    __n (peg/fast-nodes-len __s)
+                    __ok ~body]
+               (peg/fast-set-pos! __s __p)
+               (peg/fast-set-nodes-len! __s __n)
+               (and (not __ok) (not (peg/fast-fatal? __s))))
+            `(let* [__p (peg/fast-pos __s)
+                    __ok ~body]
+               (peg/fast-set-pos! __s __p)
+               (and (not __ok) (not (peg/fast-fatal? __s)))))))
+    (p/Op::Capture [name a]
+      (let [body (emit-expr g caps nulls a alc)]
+        `(let* [__id (peg/fast-push! __s ~name)]
+           (if ~body
+               (do (peg/fast-finish! __s __id) true)
+               (do (peg/fast-set-nodes-len! __s __id) false)))))))
+
 ;;; The module G is, each part marked with where the grammar's file has it.
-(defn generate [(g p/Grammar)] (-> Code)
-  (let [(mut forms) (primitive/code-list-new)
-        (mut items) 0]
+(defn generate [(g0 p/Grammar)] (-> Code)
+  (let [alc (meta/expansion-allocator)
+        (mut g) g0]
+    (p/predict! (mut g))
+    (let [caps (compute-can-cap g alc)
+          nulls (compute-nullable g alc)
+          (mut table-forms) (primitive/code-list-new)
+          (mut rule-fns) (primitive/code-list-new)
+          (mut items) 0]
     (for [r (.rules g)]
-      (push! (mut forms) (reader/originate-at (.at r) (.at r) `(peg/declare! (mut g) ~(.name r)))))
-    ;; The operands of the sequences and choices, each at its sequence or choice.
-    ;; They were added with it (peg/add-items!), so each one's follow the last one's.
+      (push! (mut table-forms) (reader/originate-at (.at r) (.at r) `(peg/declare! g ~(.name r)))))
     (for [e (.exprs g)]
       (let [count (item-count (.op e))]
         (for [k (range items (+ items count))]
-          (push! (mut forms)
-                 (reader/originate-at (.at e) (.at e) `(push! (mut (.items g)) ~(get (.items g) k)))))
+          (push! (mut table-forms)
+                 (reader/originate-at (.at e) (.at e) `(push! (__peg-p/field g items) ~(get (.items g) k)))))
         (set! items (+ items count))))
     (assert (= items (len (.items g))))
     (for [e (.exprs g)]
-      (push! (mut forms) (reader/originate-at (.at e) (.at e) `(peg/add! (mut g) ~(op-code (.op e))))))
+      (push! (mut table-forms) (reader/originate-at (.at e) (.at e) `(peg/add! g ~(op-code (.op e))))))
     (for [i (range 0 (len (.rules g)))]
       (let [r (get (.rules g) i)]
-        (push! (mut forms) (reader/originate-at (.at r) (.at r) `(peg/define! (mut g) ~i ~(.body r))))
+        (push! (mut table-forms) (reader/originate-at (.at r) (.at r) `(peg/define! g ~i ~(.body r))))
         (when (.labeled r)
-          (push! (mut forms) (reader/originate-at (.at r) (.at r) `(peg/label! (mut g) ~i ~(.label r)))))))
-    `(do
-       (import "coil.langkit.peg" :as peg)
-       (import "coil.alloc" :use [Allocator])
-       (export grammar)
-       (defn grammar [(alc (dyn Allocator))] (-> peg/Grammar)
-         (let [(mut g) (peg/create alc)]
-           ~@forms
-           (set! (.start g) ~(.start g))
-           (set! (.space g) ~(.space g))
-           (set! (.comment g) ~(.comment g))
-           (peg/predict! (mut g))
-           g)))))
+          (push! (mut table-forms) (reader/originate-at (.at r) (.at r) `(peg/label! g ~i ~(.label r)))))
+        ;; Compiled native rule function for rule i.
+        (let [body (emit-expr g caps nulls (.body r) alc)
+              checked `(if (peg/fast-enter! __s)
+                           (let* [__ok ~body]
+                             (peg/fast-leave! __s)
+                             __ok)
+                           false)
+              fn-body (match (predict-code g (.body r) `(peg/fast-byte __s) alc)
+                        (Some [guard] `(if ~guard ~checked false))
+                        (None [] checked))]
+          (push! (mut rule-fns)
+                 (reader/originate-at (.at r) (.at r)
+                   `(defn* ~(rule-sym i alc) [(__s (ptr peg/FastState))] (-> bool) ~fn-body))))))
+    (let [start-fn (rule-sym (.start g) alc)]
+      `(do
+         (import "coil.langkit.peg" :as peg)
+         (import "coil.alloc" :use [Allocator])
+         (import "coil.primitive" :as __peg-p)
+         (export grammar)
+         ~@rule-fns
+         (defn* __peg-table [(g (ptr peg/Grammar))] (-> void)
+           ~@table-forms
+           (__peg-p/store! (__peg-p/field g start) ~(.start g))
+           (__peg-p/store! (__peg-p/field g space) ~(.space g))
+           (__peg-p/store! (__peg-p/field g comment) ~(.comment g))
+           (peg/predict! g))
+         (defn* grammar [(alc (dyn Allocator))] (-> peg/Grammar)
+           (let* [(mut g) (peg/create alc)]
+             (__peg-p/store! (__peg-p/field g start) ~(.start g))
+             (__peg-p/store! (__peg-p/field g space) ~(.space g))
+             (__peg-p/store! (__peg-p/field g comment) ~(.comment g))
+             (peg/set-compiled! g
+                                (__peg-p/fnptr-of ~start-fn)
+                                (__peg-p/fnptr-of __peg-table))
+             (__peg-p/load g))))))))
 
 ;;; The grammar TEXT, of the file at PATH, as Coil.
 (defn compile-grammar [(text String) (path String)] (-> Code)

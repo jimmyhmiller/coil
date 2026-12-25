@@ -109,6 +109,11 @@ record MetaState {
   // search by name (decl_step), made once for the expansion running and
   // the program as it then is.
   decl_index: Option[DeclIndex],
+  // True on a parallel reader pre-read worker thread.
+  parallel_worker: bool,
+  // ArrayList<Sexp> address already placed directly in syntax-home by
+  // place_langkit, so scratch_end's promote skips walking it again.
+  promoted_items: i64,
 }
 
 // Index the model once while a checker reads it. Keep declarations and
@@ -215,6 +220,8 @@ record DeclCandidate { module: Text, key: Text, decl: Decl }
 fn candidate_name(cand: DeclCandidate) -> Text { "{cand.module}.{name_rules::declared_name(cand.key)}" }
 
 fn meta_state() -> MetaState {
+  let w = loom::worker_meta_state();
+  if w != 0 { return unsafe { w as MetaState }; }
   match loom::root[MetaState](meta_root) { Some(s) => s, None => fail "no compilation is installed" }
 }
 
@@ -224,8 +231,25 @@ const meta_root: i64 = 0;
 const escape_root: i64 = 1;
 const sessions_root: i64 = 2;
 
-fn install_meta_state(s: MetaState) { loom::set_root!(meta_root, Some(s)); }
-fn no_meta_state() { let none: Option[MetaState] = None; loom::set_root!(meta_root, none); }
+fn install_meta_state(s: MetaState) {
+  match loom::root[MetaState](meta_root) {
+    Some(old) => { old.cursor = loom::scratch_cursor(); old.limit = loom::scratch_limit(); }
+    None => {}
+  }
+  loom::set_root!(meta_root, Some(s));
+  loom::set_scratch_window!(s.cursor, s.limit);
+  sync_scratch_active(s);
+}
+fn no_meta_state() {
+  match loom::root[MetaState](meta_root) {
+    Some(old) => { old.cursor = loom::scratch_cursor(); old.limit = loom::scratch_limit(); }
+    None => {}
+  }
+  let none: Option[MetaState] = None;
+  loom::set_root!(meta_root, none);
+  loom::set_scratch_window!(0, 0);
+  loom::set_scratch_active!(false);
+}
 
 // What follows is the result of the expansion that returned last, being
 // checked or indexed; within_end, when that is done.
@@ -410,28 +434,118 @@ fn host_code_list_like_built(proto: Syntax, items: Syntax) -> Syntax {
   loom::finish_sequence(out, loom::syntax_vector?(proto), proto)
 }
 
+// Place CODE (a reader-constructed syntax tree with "langkit origin" spans)
+// at LO..HI of R's source, giving every symbol CONTEXT's hygiene and every node
+// GENERATED provenance. Equivalent to coil.langkit.reader/place, in one host call.
+// When DIRECT_HOME is true, writes directly into syntax-home (promoting any
+// scratch strings on the fly) so scratch_end can skip re-walking the tree.
+fn place_langkit(r: Reading, state: MetaState, direct_home: bool, mark: i64, context: Syntax, code: Syntax, lo: i64, hi: i64) -> Syntax {
+  if loom::syntax_symbol?(code) {
+    let out = if direct_home {
+      loom::make_symbol_home(loom::syntax_name(code), context, state.chunk_starts, state.chunk_ends, state.chunk_index, scratch_chunk, mark)
+    } else {
+      loom::make_symbol(loom::syntax_name(code), context)
+    };
+    out.hyg = context.hyg;
+    out.hmod = context.hmod;
+    out.horigin = context.horigin;
+    if context.source != r.source or (state.mark > 0 and load::expansion_mark(state.compiler, out.ctxt) == state.mark) {
+      loom::set_made_in!(out, engine::GENERATED);
+    }
+    out.source = r.source;
+    out.lo = lo;
+    out.hi = hi;
+    return out;
+  }
+  if loom::syntax_list?(code) or loom::syntax_vector?(code) {
+    let is_vec = loom::syntax_vector?(code);
+    let n = loom::syntax_count(code);
+    if not is_vec and n == 4 {
+      let head = loom::syntax_nth(code, 0);
+      if loom::syntax_symbol?(head) {
+        let name = loom::syntax_name(head);
+        if len(name) == 14 and name == "langkit origin" {
+          let lo2 = loom::syntax_int(loom::syntax_nth(code, 1));
+          let hi2 = loom::syntax_int(loom::syntax_nth(code, 2));
+          if lo2 < 0 or lo2 > len(r.text) { out_of_range("code-at", 1, lo2); }
+          if hi2 < lo2 or hi2 > len(r.text) { out_of_range("code-at", 2, hi2); }
+          return place_langkit(r, state, direct_home, mark, context, loom::syntax_nth(code, 3), lo2, hi2);
+        }
+      }
+    }
+    let items = loom::sequence_storage(n);
+    for i in 0..n { loom::append_syntax!(items, place_langkit(r, state, direct_home, mark, context, loom::syntax_nth(code, i), lo, hi)); }
+    let out = loom::finish_sequence(items, is_vec, code);
+    if code.source != r.source or (state.mark > 0 and load::expansion_mark(state.compiler, out.ctxt) == state.mark) {
+      loom::set_made_in!(out, engine::GENERATED);
+    }
+    out.source = r.source;
+    out.lo = lo;
+    out.hi = hi;
+    return out;
+  }
+  let out = if direct_home {
+    loom::copy_atom_home(code, state.chunk_starts, state.chunk_ends, state.chunk_index, scratch_chunk, mark)
+  } else {
+    loom::box_in_syntax_heap(loom::deref(code))
+  };
+  if code.source != r.source or (state.mark > 0 and load::expansion_mark(state.compiler, out.ctxt) == state.mark) {
+    loom::set_made_in!(out, engine::GENERATED);
+  }
+  out.source = r.source;
+  out.lo = lo;
+  out.hi = hi;
+  out
+}
+
 // (code-at C LO HI): C, its items shared, placed at bytes LO..HI of the file
 // a reader is reading, so that what is said of it points at the text it
 // stands for: a reader of another syntax places the forms it makes there.
 fn host_code_at(c: Syntax, lo: i64, hi: i64) -> Syntax {
-  let r = match meta_state().read_from {
+  let state = meta_state();
+  let r = match state.read_from {
     Some(r) => r,
     None => host_fail("code-at places code in the file a reader is reading, and no reader is reading one"),
   };
   if lo < 0 or lo > len(r.text) { out_of_range("code-at", 1, lo); }
   if hi < lo or hi > len(r.text) { out_of_range("code-at", 2, hi); }
+  if lo == 0 and hi == 0 and loom::syntax_list?(c) and not loom::syntax_vector?(c) and loom::syntax_count(c) == 3 {
+    let head = loom::syntax_nth(c, 0);
+    if loom::syntax_symbol?(head) and loom::syntax_name(head) == "langkit finish" {
+      let nf = len(state.frames);
+      let in_pass = nf > 1 and state.frames[nf - 2].pass;
+      let direct_home = nf > 0 and state.frames[nf - 1].freed and not in_pass;
+      if direct_home {
+        let mark = state.frames[nf - 1].mark;
+        let was_building = loom::syntax_building?();
+        if was_building { loom::set_syntax_building!(0); }
+        let out = place_langkit(r, state, true, mark, loom::syntax_nth(c, 1), loom::syntax_nth(c, 2), 0, 0);
+        if was_building { loom::set_syntax_building!(1); }
+        state.promoted_items = loom::list_items_address(out);
+        return out;
+      }
+      let on = syntax_begin();
+      let out = place_langkit(r, state, false, 0, loom::syntax_nth(c, 1), loom::syntax_nth(c, 2), 0, 0);
+      syntax_end(on);
+      return out;
+    }
+  }
   let on = syntax_begin();
   let out = if sequence?(c) {
-    let items = loom::sequence_storage(count_of(c));
-    for i in 0..count_of(c) { loom::append_syntax!(items, loom::syntax_nth(c, i)); }
-    loom::finish_sequence(items, loom::syntax_vector?(c), c)
+    match loom::share_sequence(c, loom::syntax_vector?(c), c) {
+      Some(shared) => shared,
+      None => {
+        let items = loom::sequence_storage(count_of(c));
+        for i in 0..count_of(c) { loom::append_syntax!(items, loom::syntax_nth(c, i)); }
+        loom::finish_sequence(items, loom::syntax_vector?(c), c)
+      }
+    }
   } else {
     loom::box_in_syntax_heap(loom::deref(c))
   };
   // What the reader made is no author's (facts.loom: walk), nor any longer the
   // run's, which would stand where the reader was called (engine.loom:
   // place_at_call).
-  let state = meta_state();
   let by_run = state.mark > 0 and load::expansion_mark(state.compiler, out.ctxt) == state.mark;
   if c.source != r.source or by_run { loom::set_made_in!(out, engine::GENERATED); }
   out.source = r.source;
@@ -515,7 +629,7 @@ fn host_meta_template_mark() -> i64 {
   let mark = fresh_mark();
   // Its site, macro, definition and parent are the expansion's
   // (load.loom: expansion_mark).
-  load::note_template_mark(c, mark, load::expansion_mark(c, s.mark));
+  if not s.parallel_worker { load::note_template_mark(c, mark, load::expansion_mark(c, s.mark)); }
   mark
 }
 
@@ -1446,9 +1560,9 @@ fn settle_escape() {
       s.chunk_starts.truncate(frame.mark);
       s.chunk_ends.truncate(frame.mark);
     }
-    s.cursor = frame.cursor;
-    s.limit = frame.limit;
+    loom::set_scratch_window!(frame.cursor, frame.limit);
   }
+  sync_scratch_active(s);
   s.expanding = 0;
   s.macros = 0;
   s.running = "";
@@ -1486,6 +1600,12 @@ fn put_back_modes!(m: Modes) {
 
 fn host_fail(message: Text) -> never {
   let s = meta_state();
+  if s.parallel_worker {
+    release_scratch();
+    loom::set_syntax_building!(0);
+    loom::worker_meta_end!();
+    unsafe { loom::regions_unwind!(); pthread_exit(0 as Ptr[i8]); }
+  }
   if s.reading != "" {
     // A transform's failure: said as the mistakes of the program it was
     // handed when they are several (transforms.logic: failure_said_as_mistakes?).
@@ -4064,8 +4184,13 @@ fn host_definition_source(out: Ptr[i64], name: Syntax) {
 
 fn meta_allocate(bytes: i64, align: i64) -> Ptr[i8] {
   let size = if bytes <= 0 { 1 } else { bytes };
-  loom::set_word(2, loom::word(2) + size);
-  if scratching?() { return scratch_allocate(size, if align < 16 { 16 } else { align }); }
+  if not loom::parallel_active?() { loom::set_word(2, loom::word(2) + size); }
+  if loom::scratch_active?() {
+    let a = if align < 16 { 16 } else { align };
+    let fast = loom::scratch_fast_take!(size, a);
+    if (fast as i64) != 0 { return fast; }
+    return scratch_allocate(size, a);
+  }
   // In a compilation of its own (a generated module's owner), its region's: let
   // go with it.
   if loom::home_has_syntax?() { return loom::home_take(size, if align < 16 { 16 } else { align }); }
@@ -4088,9 +4213,11 @@ fn resize_scratch?(memory: Ptr[i8], old_bytes: i64, new_bytes: i64, new_align: i
   let at = memory as i64;
   let size = if new_bytes <= 0 { 1 } else { new_bytes };
   let old = if old_bytes <= 0 { 1 } else { old_bytes };
-  if at < s.chunk_starts[n - 1] or s.cursor - at != old or size > s.limit - at { return false; }
+  let cur = loom::scratch_cursor();
+  let lim = loom::scratch_limit();
+  if at < s.chunk_starts[n - 1] or cur - at != old or size > lim - at { return false; }
   if new_align > 1 and at % new_align != 0 { return false; }
-  s.cursor = at + size;
+  loom::set_scratch_window!(at + size, lim);
   true
 }
 
@@ -4144,10 +4271,11 @@ record ScratchFrame {
 
 const scratch_chunk: i64 = 4194304;
 
-fn scratching?() -> bool {
-  let s = meta_state();
-  len(s.frames) > 0 and s.frames[len(s.frames) - 1].freed
+fn sync_scratch_active(s: MetaState) {
+  loom::set_scratch_active!(len(s.frames) > 0 and s.frames[len(s.frames) - 1].freed);
 }
+
+fn scratching?() -> bool { loom::scratch_active?() }
 
 // Scratch chunks are disjoint and each is at least scratch_chunk bytes
 // long. Index every multiple of scratch_chunk inside one. An address in a
@@ -4166,23 +4294,30 @@ fn in_any_chunk?(address: i64) -> bool {
 }
 
 fn promote(s: MetaState, frame: ScratchFrame, node: Syntax) -> Syntax {
-  loom::promote_syntax(node, s.chunk_starts, s.chunk_ends, s.chunk_index, scratch_chunk, frame.mark)
+  let skip = s.promoted_items;
+  s.promoted_items = 0;
+  loom::promote_syntax_skip(node, s.chunk_starts, s.chunk_ends, s.chunk_index, scratch_chunk, frame.mark, skip)
 }
 
 fn scratch_allocate(size: i64, align: i64) -> Ptr[i8] {
+  let fast = loom::scratch_fast_take!(size, align);
+  if (fast as i64) != 0 { return fast; }
   let s = meta_state();
-  var at = (s.cursor + align - 1) / align * align;
-  if s.cursor == 0 or at + size > s.limit {
+  let cur = loom::scratch_cursor();
+  let lim = loom::scratch_limit();
+  var at = (cur + align - 1) / align * align;
+  var new_lim = lim;
+  if cur == 0 or at + size > lim {
     let bytes = if size + align > scratch_chunk { size + align } else { scratch_chunk };
     let chunk = if bytes == scratch_chunk { loom::spare_chunk_take!(scratch_chunk) } else { unsafe { malloc(bytes) as i64 } };
     if chunk == 0 { fail "out of memory for a metaprogram's scratch ({bytes} bytes)"; }
     s.chunk_starts.push(chunk);
     s.chunk_ends.push(chunk + bytes);
     index_chunk(s, len(s.chunk_starts) - 1);
-    s.limit = chunk + bytes;
+    new_lim = chunk + bytes;
     at = (chunk + align - 1) / align * align;
   }
-  s.cursor = at + size;
+  loom::set_scratch_window!(at + size, new_lim);
   unsafe { at as Ptr[i8] }
 }
 
@@ -4204,16 +4339,16 @@ fn release_scratch() {
   for i in 0..len(s.chunk_starts) { give_chunk(s, i); }
   s.chunk_starts.truncate(0);
   s.chunk_ends.truncate(0);
-  s.cursor = 0;
-  s.limit = 0;
+  loom::set_scratch_window!(0, 0);
 }
 
 // A metaprogram run begins: FREED, an expansion, whose scratch goes as it returns.
 fn scratch_begin(freed: bool) {
   let s = meta_state();
-  s.frames.push(ScratchFrame { mark: len(s.chunk_starts), cursor: s.cursor, limit: s.limit, freed: freed, pass: false, queries: None, type_symbols: None });
+  s.frames.push(ScratchFrame { mark: len(s.chunk_starts), cursor: loom::scratch_cursor(), limit: loom::scratch_limit(), freed: freed, pass: false, queries: None, type_symbols: None });
   // A frame of its own starts a chunk of its own, so it can be freed alone.
-  if freed { s.cursor = 0; s.limit = 0; }
+  if freed { loom::set_scratch_window!(0, 0); }
+  sync_scratch_active(s);
 }
 
 // It returned RESULT: promoted out of its scratch, which is then freed.
@@ -4222,6 +4357,7 @@ fn scratch_begin(freed: bool) {
 fn scratch_end(result: Syntax) -> Syntax {
   let s = meta_state();
   let frame = loom::pop(s.frames);
+  sync_scratch_active(s);
   frame.queries = None;
   frame.type_symbols = None;
   if not frame.freed { return result; }
@@ -4231,8 +4367,7 @@ fn scratch_end(result: Syntax) -> Syntax {
   for i in 0..n { give_chunk(s, frame.mark + i); }
   s.chunk_starts.truncate(frame.mark);
   s.chunk_ends.truncate(frame.mark);
-  s.cursor = frame.cursor;
-  s.limit = frame.limit;
+  loom::set_scratch_window!(frame.cursor, frame.limit);
   promoted
 }
 
@@ -4245,8 +4380,7 @@ const promoting_word: i64 = 6;
 // allocates there is past FRAME's chunks, which are then freed alone.
 fn promoted_into_pass(s: MetaState, frame: ScratchFrame, result: Syntax) -> Syntax {
   let n = len(s.chunk_starts) - frame.mark;
-  s.cursor = frame.cursor;
-  s.limit = frame.limit;
+  loom::set_scratch_window!(frame.cursor, frame.limit);
   let building = loom::word(3);
   loom::set_word(3, 1);
   loom::set_word(promoting_word, 1);
@@ -4281,9 +4415,9 @@ fn promoted_into_pass(s: MetaState, frame: ScratchFrame, result: Syntax) -> Synt
 // A pass begins: what word 3 was, for pass_end.
 fn pass_begin() -> i64 {
   let s = meta_state();
-  s.frames.push(ScratchFrame { mark: len(s.chunk_starts), cursor: s.cursor, limit: s.limit, freed: true, pass: true, queries: None, type_symbols: None });
-  s.cursor = 0;
-  s.limit = 0;
+  s.frames.push(ScratchFrame { mark: len(s.chunk_starts), cursor: loom::scratch_cursor(), limit: loom::scratch_limit(), freed: true, pass: true, queries: None, type_symbols: None });
+  loom::set_scratch_window!(0, 0);
+  sync_scratch_active(s);
   let building = loom::word(3);
   loom::set_word(3, 1);
   building
@@ -4293,12 +4427,12 @@ fn pass_begin() -> i64 {
 fn pass_end(building: i64) {
   let s = meta_state();
   let frame = loom::pop(s.frames);
+  sync_scratch_active(s);
   if not frame.pass { fail "a transform pass's scratch ended where another scratch is innermost"; }
   for i in frame.mark..len(s.chunk_starts) { give_chunk(s, i); }
   s.chunk_starts.truncate(frame.mark);
   s.chunk_ends.truncate(frame.mark);
-  s.cursor = frame.cursor;
-  s.limit = frame.limit;
+  loom::set_scratch_window!(frame.cursor, frame.limit);
   loom::set_word(3, building);
 }
 
@@ -4338,7 +4472,8 @@ fn pass_kept_all(forms: List[Syntax]) -> List[Syntax] {
 fn pass_suspend() -> i64 {
   if not in_pass?() { return -1; }
   let s = meta_state();
-  s.frames.push(ScratchFrame { mark: len(s.chunk_starts), cursor: s.cursor, limit: s.limit, freed: false, pass: false, queries: None, type_symbols: None });
+  s.frames.push(ScratchFrame { mark: len(s.chunk_starts), cursor: loom::scratch_cursor(), limit: loom::scratch_limit(), freed: false, pass: false, queries: None, type_symbols: None });
+  sync_scratch_active(s);
   let building = loom::word(3);
   loom::set_word(3, 0);
   building
@@ -4348,9 +4483,9 @@ fn pass_resume(building: i64) {
   if building < 0 { return; }
   let s = meta_state();
   let frame = loom::pop(s.frames);
+  sync_scratch_active(s);
   if frame.freed or frame.pass { fail "a transform pass's scratch resumed where another scratch is innermost"; }
-  s.cursor = frame.cursor;
-  s.limit = frame.limit;
+  loom::set_scratch_window!(frame.cursor, frame.limit);
   loom::set_word(3, building);
 }
 
@@ -4392,12 +4527,45 @@ fn meta_callbacks() -> List[i64] {
 // A pure syntax builder begins: inside an expansion, the syntax it makes
 // goes in that expansion's scratch (loom.rt: syntax-heap). Whether it did.
 fn syntax_begin() -> bool {
-  if not scratching?() or loom::word(3) > 0 { return false; }
-  loom::set_word(3, 1);
+  if not scratching?() or loom::syntax_building?() { return false; }
+  loom::set_syntax_building!(1);
   true
 }
 
-fn syntax_end(on: bool) { if on { loom::set_word(3, 0); } }
+fn syntax_end(on: bool) { if on { loom::set_syntax_building!(0); } }
+
+// Run a parallel-safe cached reader artifact on one file on a worker thread.
+// Sets up a thread-local MetaState and SyntaxScratch; any host_fail exits only
+// this worker thread cleanly.
+fn run_parallel_reader_once(c: load::Compiler, address: i64, context: Syntax, path: Text, text: Text, source: i64, use_arena: bool) -> Syntax {
+  if use_arena { loom::worker_syntax_ensure!(); }
+  let ws = MetaState {
+    compiler: c, likes: Map[i64, i64](), likes_after: 0,
+    chunk_starts: List[i64](), chunk_ends: List[i64](), chunk_index: Map[i64, i64](),
+    cursor: 0, limit: 0, frames: List[ScratchFrame](), expanding: 0, macros: 0,
+    running: "", module: "", mark: 0, within: List[i64](), last_mark: 0,
+    site: loom::null_syntax(), reading_form: loom::null_syntax(),
+    sources: c.sources, reading: "reading '{path}': ",
+    read_from: Some(Reading { path: path, text: text, source: source }),
+    nested: List[NestedReading](), modules: c.source_modules, failed: None,
+    caller: None, opaque: Map[i64, bool](), decl_index: None,
+    parallel_worker: true, promoted_items: 0,
+  };
+  loom::worker_meta_begin!(unsafe { ws as i64 });
+  scratch_begin(true);
+  let words = List[i64]();
+  words.push(context as i64);
+  while len(words) < 8 { words.push(0); }
+  let raw = region {
+    let returned = engine::invoke(address, words);
+    scratch_end(unsafe { returned as Syntax }) as i64
+  };
+  let out = unsafe { raw as Syntax };
+  release_scratch();
+  loom::set_syntax_building!(0);
+  loom::worker_meta_end!();
+  out
+}
 
 // What loom.rt's syntax-heap calls for scratch: a C function.
 fn syntax_scratch_allocate(bytes: i64, align: i64) -> Ptr[i8] {

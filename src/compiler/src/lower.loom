@@ -11,7 +11,9 @@ use rewrite.naming as naming;
 use rewrite.model *;
 use rewrite.load *;
 use rewrite.types *;
-use rewrite.host (starts_with?);
+use rewrite.host (starts_with?, spread, env, BUILT_WASM);
+use coil.thread as thread;
+use coil.primitive as primitive;
 use rewrite.abi *;
 use rewrite.ownership as ownership;
 use rewrite.dispatch (pointee);
@@ -47,6 +49,7 @@ use rewrite.engine-rules as engine_rules;
 use rewrite.style as style;
 use rewrite.llvmir-rules as llrules;
 use rewrite.byvalue as byvalue;
+use rewrite.timings as timings;
 
 // What lowering produces: functions and data under symbols, numbered in
 // the order they were first named.
@@ -449,6 +452,222 @@ record Lx {
 fn host_arch() -> Text { match targets::target_arch(targets::host_triple()) { Some(a) => a, None => fail "the host triple names no architecture" } }
 fn host_os() -> Text { match targets::target_os(targets::host_triple()) { Some(o) => o, None => fail "the host triple names no operating system" } }
 
+fn lower_threads(count: i64) -> i64 {
+  if BUILT_WASM { return 1; }
+  match env("COIL_NATIVE_SERIAL") { Some(_) => return 1, None => {} }
+  let most = count / 32;
+  let n = match thread::available_parallelism() { Ok(k) => k as i64, Err(_) => 1 };
+  let capped = if n < 1 { 1 } else if n > 8 { 8 } else { n };
+  if most < 1 { 1 } else if most < capped { most } else { capped }
+}
+
+fn child_unit(parent: Unit) -> Unit {
+  let wu = new_unit();
+  wu.debug = parent.debug;
+  wu.unwound = parent.unwound;
+  wu.sources = parent.sources;
+  wu.arch = parent.arch;
+  wu.os = parent.os;
+  wu.exact_tails = parent.exact_tails;
+  wu.align_functions = parent.align_functions;
+  wu.align_loops = parent.align_loops;
+  wu.triple = parent.triple;
+  wu.leaf_inlining = parent.leaf_inlining;
+  wu.debug_says = parent.debug_says;
+  wu.debug_follows = parent.debug_follows;
+  wu.vector_ir = parent.vector_ir;
+  wu.vector_parts = parent.vector_parts;
+  wu.sanitizer = parent.sanitizer;
+  wu.known = byvalue::Known { program: None, of: parent.known.of, copies: parent.known.copies, does: Map[Text, Text]() };
+  wu
+}
+
+record LowerChunks {
+  c: Compiler,
+  parent: Unit,
+  starts: List[i64],
+  ends: List[i64],
+  units: List[Option[Unit]],
+}
+
+fn lower_chunk(work: LowerChunks, k: i64) -> i64 {
+  let wu = child_unit(work.parent);
+  let lo = work.starts[k];
+  let hi = work.ends[k];
+  var i = lo;
+  while i < hi {
+    lower_function(wu, work.c, work.c.instances[i]);
+    i += 1;
+  }
+  loom::worker_memo_end!();
+  work.units.set_at(k, Some(wu));
+  0
+}
+
+fn remap_cir_func!(f: cir::Func, remap: List[i64], remap_locs: bool) {
+  unsafe {
+    let n = len(f.values);
+    for i in 0..n {
+      let vp = primitive::index(f.values.data, i);
+      let op = (vp.op) as i64;
+      if op == cop::OP_SYM or op == cop::OP_CALL or op == cop::OP_TAILCALL or op == cop::OP_SHIMCALL {
+        let s = vp.imm;
+        if s >= 0 { primitive::store!(primitive::field(vp, imm), remap[s]); }
+      }
+    }
+    let nf = len(f.code_fixes);
+    for i in 0..nf {
+      let fp = primitive::index(f.code_fixes.data, i);
+      let s = (fp.symbol) as i64;
+      primitive::store!(primitive::field(fp, symbol), remap[s] as u32);
+    }
+    if f.trace_pc > 0 { f.trace_pc = remap[f.trace_pc - 1] + 1; }
+    if remap_locs {
+      let nl = len(f.locs);
+      for i in 0..nl {
+        let lp = primitive::index(f.locs.data, i);
+        let loc = (primitive::load(lp)) as i64;
+        if loc != 0 {
+          let ms = mark_symbol(loc);
+          if ms >= 0 {
+            primitive::store!(lp, origin_mark(remap[ms], mark_number(loc)) as u64);
+          }
+        }
+      }
+    }
+  }
+}
+
+fn merge_unit(u: Unit, wu: Unit, seen_funcs: Map[i64, bool], seen_data: Map[i64, bool], seen_ir: Map[i64, bool], seen_declares: Map[Text, bool], seen_vtables: Map[i64, bool], seen_defs: Map[i64, bool], seen_cells: Map[i64, bool], seen_tls: Map[i64, bool], seen_roots: Map[i64, bool]) {
+  if not loom::some?(u.refused) and loom::some?(wu.refused) { u.refused = wu.refused; }
+  // Reverse index of wu.strings: symbol_id -> key (for string literals and vtables).
+  let str_key = Map[i64, Text]();
+  for k in loom::map_keys(wu.strings) {
+    match wu.strings.find(k) { Some(id) => str_key.put(id, k), None => {} }
+  }
+  let n_syms = len(wu.names);
+  let remap = List[i64]();
+  let skip_data = Map[i64, bool]();
+  var next_data_sym = len(u.data);
+  for s in 0..n_syms {
+    let name = wu.names[s];
+    if starts_with?(name, "coil.str.") {
+      match str_key.find(s) {
+        Some(text) => {
+          let dst = string_symbol(u, text, true) as i64;
+          remap.push(dst);
+          skip_data.put(s, true);
+        }
+        None => {
+          while u.ids.has?("coil.str.{next_data_sym}") { next_data_sym += 1; }
+          let dst = symbol_id(u, "coil.str.{next_data_sym}") as i64;
+          next_data_sym += 1;
+          remap.push(dst);
+        }
+      }
+    } else if starts_with?(name, "coil.vtable.") {
+      match str_key.find(s) {
+        Some(key) => {
+          match u.strings.find(key) {
+            Some(existing) => {
+              remap.push(existing);
+              skip_data.put(s, true);
+            }
+            None => {
+              while u.ids.has?("coil.vtable.{next_data_sym}") { next_data_sym += 1; }
+              let dst = symbol_id(u, "coil.vtable.{next_data_sym}") as i64;
+              next_data_sym += 1;
+              u.external.set_at(dst, false);
+              u.strings.put(key, dst);
+              remap.push(dst);
+            }
+          }
+        }
+        None => {
+          while u.ids.has?("coil.vtable.{next_data_sym}") { next_data_sym += 1; }
+          let dst = symbol_id(u, "coil.vtable.{next_data_sym}") as i64;
+          next_data_sym += 1;
+          remap.push(dst);
+        }
+      }
+    } else if starts_with?(name, "coil.static.") {
+      let dst = symbol_id(u, static_symbol(u, "")) as i64;
+      remap.push(dst);
+    } else {
+      let dst = symbol_id(u, name) as i64;
+      remap.push(dst);
+    }
+    if not wu.external[s] { u.external.set_at(remap[s], false); }
+  }
+  for d in wu.data {
+    if skip_data.has?(d.symbol) { continue; }
+    let dst = remap[d.symbol];
+    if seen_data.has?(dst) { continue; }
+    seen_data.put(dst, true);
+    d.symbol = dst;
+    for j in 0..len(d.pointees) { d.pointees.set_at(j, remap[d.pointees[j]]); }
+    u.data.push(d);
+  }
+  for l in wu.funcs {
+    let dst = remap[l.symbol];
+    if seen_funcs.has?(dst) {
+      unsafe { cir::func_free!(l.body); loom::unbox!(l.body); }
+      continue;
+    }
+    seen_funcs.put(dst, true);
+    l.symbol = dst;
+    if l.thread_local >= 0 { l.thread_local = remap[l.thread_local]; }
+    match l.trampoline { Some(tr) => { tr.impl = remap[tr.impl]; } None => {} }
+    if l.trail.symbol >= 0 { l.trail.symbol = remap[l.trail.symbol]; }
+    remap_cir_func!(l.body, remap, u.debug_says);
+    u.funcs.push(l);
+  }
+  for s in loom::map_keys(wu.binding) { match wu.binding.find(s) { Some(v) => u.binding.put(remap[s], v), None => {} } }
+  for s in loom::map_keys(wu.instance_statics) { u.instance_statics.put(remap[s], true); }
+  for s in loom::map_keys(wu.unnamed_cells) { u.unnamed_cells.put(remap[s], true); }
+  for s in loom::map_keys(wu.own_cells) { u.own_cells.put(remap[s], true); }
+  for s in loom::map_keys(wu.library_cells) { u.library_cells.put(remap[s], true); }
+  for s in loom::map_keys(wu.plain_cells) { u.plain_cells.put(remap[s], true); }
+  for s in wu.defs { let d = remap[s]; if not seen_defs.has?(d) { seen_defs.put(d, true); u.defs.push(d); } }
+  for s in wu.cells { let d = remap[s]; if not seen_cells.has?(d) { seen_cells.put(d, true); u.cells.push(d); } }
+  for s in wu.thread_locals { let d = remap[s]; if not seen_tls.has?(d) { seen_tls.put(d, true); u.thread_locals.push(d); } }
+  for s in loom::map_keys(wu.thread_local_data) {
+    let d = remap[s];
+    if not u.thread_local_data.has?(d) {
+      match wu.thread_local_data.find(s) {
+        Some(xs) => {
+          let mapped = List[i64]();
+          for x in xs { mapped.push(remap[x]); }
+          u.thread_local_data.put(d, mapped);
+        }
+        None => {}
+      }
+    }
+  }
+  for s in loom::map_keys(wu.addressed) { match wu.addressed.find(s) { Some(f) => u.addressed.put(remap[s], f), None => {} } }
+  for s in wu.vtables { let d = remap[s]; if not seen_vtables.has?(d) { seen_vtables.put(d, true); u.vtables.push(d); } }
+  for e in wu.entries {
+    if not u.entry_symbols.has?(e.name) {
+      u.entry_symbols.put(e.name, true);
+      u.entries.push(e);
+    }
+  }
+  for s in wu.roots { let d = remap[s]; if not seen_roots.has?(d) { seen_roots.put(d, true); u.roots.push(d); } }
+  for a in wu.aliases { u.aliases.push(Alias { symbol: remap[a.symbol], target: remap[a.target] }); }
+  for irf in wu.ir_functions {
+    let d = remap[irf.symbol];
+    if not seen_ir.has?(d) {
+      seen_ir.put(d, true);
+      irf.symbol = d;
+      u.ir_functions.push(irf);
+    }
+  }
+  for dec in wu.ir_declares {
+    if not seen_declares.has?(dec) { seen_declares.put(dec, true); u.ir_declares.push(dec); }
+  }
+  unsafe { cir::func_free!(wu.scratch); loom::unbox!(wu.scratch); }
+}
+
 fn lower_program(c: Compiler, leaf_inlining: bool, native: bool) -> Result[Unit] {
   let u = new_unit();
   u.debug = c.debug_info;
@@ -467,10 +686,45 @@ fn lower_program(c: Compiler, leaf_inlining: bool, native: bool) -> Result[Unit]
   u.vector_parts = native and has_parts?(c.target_arch);
   u.sanitizer = c.sanitizer;
   byvalue::learn(c, u.known, c.instances);
-  var i = 0;
-  while i < len(c.instances) {
-    lower_function(u, c, c.instances[i]);
-    i += 1;
+  let total = len(c.instances);
+  let threads = if c.trace { 1 } else { lower_threads(total) };
+  if threads > 1 {
+    // Pre-populate Source.lines so worker threads only read Sources.
+    for id in 0..c.sources.count {
+      match source_of(c.sources, id) { Some(src) => { let _ = source_position(src, 0); } None => {} }
+    }
+    let chunks = threads * 2;
+    let starts = List[i64]();
+    let ends = List[i64]();
+    let units = List[Option[Unit]]();
+    for k in 0..chunks {
+      starts.push((total * k) / chunks);
+      ends.push((total * (k + 1)) / chunks);
+      units.push(None);
+    }
+    let work = LowerChunks { c: c, parent: u, starts: starts, ends: ends, units: units };
+    spread(chunks, threads, lower_chunk, work, 67108864, "lowering CIR");
+    let seen_funcs = Map[i64, bool]();
+    let seen_data = Map[i64, bool]();
+    let seen_ir = Map[i64, bool]();
+    let seen_declares = Map[Text, bool]();
+    let seen_vtables = Map[i64, bool]();
+    let seen_defs = Map[i64, bool]();
+    let seen_cells = Map[i64, bool]();
+    let seen_tls = Map[i64, bool]();
+    let seen_roots = Map[i64, bool]();
+    for k in 0..chunks {
+      match work.units[k] {
+        Some(wu) => merge_unit(u, wu, seen_funcs, seen_data, seen_ir, seen_declares, seen_vtables, seen_defs, seen_cells, seen_tls, seen_roots),
+        None => {}
+      }
+    }
+  } else {
+    var i = 0;
+    while i < total {
+      lower_function(u, c, c.instances[i]);
+      i += 1;
+    }
   }
   lower_entries(u, c);
   // Each export-c's C symbol: an entry that receives its values as C does.
