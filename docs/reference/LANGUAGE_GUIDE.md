@@ -1739,7 +1739,7 @@ true
   written, so a call that prints doesn't land mid-line. A name is read where it
   prints, and an owner is lent to its `Display` or `Debug` impl, not moved.
 - `String` is text that nothing writes (see below). A `(slice u8)` is a byte
-  buffer, which may be written. Both compare with `=`.
+  buffer, which may be written.
 - `StringBuilder` (from `coil.string`) is text being built: a growable buffer.
   `push-str!`, `push!` (a byte), `push-rune!` and `format!` append to it,
   `as-str` lends its text, and `finish!` hands the text over as a `String`.
@@ -1818,17 +1818,12 @@ v-2
   `get-or-put!` when the map should keep its own (see "Collections and iteration").
 - `os/get-env` and `os/current-dir` return a `String` copied into the allocator
   you pass, which `String::free!` gives back.
-- A string literal is a `String`. While code moves to `String`, a `String` also
-  serves where a `(slice u8)` is read: as an argument or a field, for a generic
-  `(slice T)`, and through the byte slice's methods and trait impls when the
-  `String` has none of its own. It is never lent as a buffer to write:
-  `(fill! (mut s))` is refused. An `(ArrayList String)` serves as an
-  `(ArrayList (slice u8))` too, but a map keyed by one does not serve as a map
-  keyed by the other, nor does what holds such a map: the two types hash
-  differently, so no key would be found.
-- While code moves to `String`, `(let [(mut s) "ab"] …)` makes `s` a `(slice u8)`,
-  so that other bytes can replace what it holds. For a `String`, write its type:
-  `[(mut s) (: "ab" String)]`.
+- A string literal is a `String`, also where it starts a `(mut s)`. A `String` and a
+  `(slice u8)` are two types: neither is given for the other, nor an
+  `(ArrayList String)` for an `(ArrayList (slice u8))`, and `=` compares two of the
+  same one. Take text as `String` and a buffer as `(slice u8)`, and cast where they
+  meet. A loop says what it reads: `(for [b (bytes s)] …)` or `(for [r (runes s)] …)`.
+- `String::sub` cuts text and `subslice` a slice.
 
 ```coil
 (module example.unicode)
