@@ -101,7 +101,7 @@ def host_source(group: str, fixtures: list[str]) -> str:
     argv = any(f in TAKES_ARGV for f in fixtures)
     lines = [f"(module jit-host.{group})"]
     lines += [f'(import "{module_name(f)}" :as f{i})' for i, f in enumerate(fixtures)]
-    lines.append("(defn report [(name (slice u8)) (status i64)] (-> i64)")
+    lines.append("(defn report [(name String) (status i64)] (-> i64)")
     lines.append('  (if (= status 0) (do (println "PASS: {}" name) 0)')
     lines.append('      (do (println "FAIL: {} returned {}" name status) 1)))')
     lines.append("(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)" if argv
@@ -359,14 +359,13 @@ def make_providers(work: Path) -> Path:
         '  (p/code-read (p/code-str (p/code-nth context 2)) context))\n')
     (providers / "entry_provider2.coil").write_text('''(module entry.provider2)
 (import "coil.primitive" :as p)
-(import "coil.slice" :use [subslice])
 
 ;; Each submission is one `(defn NAME …)`. It gets a fresh identity that is not
 ;; retained after publication, NAME is bound to it, and the submission supplies
 ;; its own entry.
 (defn read-source [(context Code)] (-> Code)
   (let [path (p/code-str (p/code-nth context 1))
-        digits (subslice path 5 (- (len path) 1))
+        digits (String::sub path 5 (- (len path) 1))
         entry (p/syntax->datum (p/code-symbol `__coil_session_entry_s digits))
         read (p/code-read (p/code-str (p/code-nth context 2)) context)
         f (if (and (p/code-list? read) (= (get read 0) `do)) (get read 1) read)
