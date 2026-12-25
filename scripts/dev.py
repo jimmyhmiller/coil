@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import shlex
 import shutil
 import stat
@@ -40,26 +41,71 @@ PACKAGE = ROOT / "src" / "compiler"
 TOOLS = ("fmt", "balance")
 
 
-def build_tools(compiler: Path) -> None:
-    """Build the coil-NAME tools beside COMPILER, with it.
+def build_tools(compiler: Path, *, dest_dir: Path | None = None, release: bool = True,
+                backend: str | None = None) -> None:
+    """Build the coil-NAME tools beside COMPILER (or in DEST_DIR), with it.
 
     `coil NAME` runs the binary beside the running compiler, so a toolchain's tools
     are always that toolchain's. Each is an entry of the compiler's package, built
     in it (its readers read the languages the tool is written in).
     """
     compiler = compiler.resolve()
+    target_dir = (dest_dir or compiler.parent).resolve()
     env = {k: v for k, v in os.environ.items() if k not in PROJECT_VARIABLES}
     for tool in TOOLS:
-        output = compiler.parent / f"coil-{tool}"
-        result = subprocess.run([str(compiler), "build", f"dsls/{tool}-entry.coil", "--release",
-                                 "-o", str(output), "--quiet"],
-                                cwd=PACKAGE, env=env, capture_output=True, text=True)
+        output = target_dir / f"coil-{tool}"
+        cmd = [str(compiler), "build", f"dsls/{tool}-entry.coil"]
+        if release:
+            cmd.append("--release")
+        if backend:
+            cmd.extend(["--backend", backend])
+        cmd.extend(["-o", str(output), "--quiet"])
+        result = subprocess.run(cmd, cwd=PACKAGE, env=env, capture_output=True, text=True)
         if result.returncode != 0:
             raise SystemExit(f"building coil-{tool} failed:\n{result.stdout}{result.stderr}")
         print(f"built {output}")
 
 
-def build_compiler(compiler: str, output: Path) -> None:
+def compiler_backend_modules() -> list[str]:
+    """Every native-backend.* and native.* module imported by src/compiler."""
+    mods: set[str] = set()
+    pat = re.compile(r'(?:use\s+|import\s+")((?:native-backend|native)\.[a-zA-Z0-9_.-]+)')
+    for sub in ("src", "dsls"):
+        for path in (PACKAGE / sub).rglob("*"):
+            if not path.is_file():
+                continue
+            for m in pat.finditer(path.read_text(errors="ignore")):
+                mods.add(m.group(1))
+    return sorted(mods)
+
+
+def ensure_backend_unit(compiler: str, backend: str, release: bool, env: dict[str, str]) -> Path:
+    """Build or reuse a multi-module prebuilt unit for native-backend."""
+    nb_dir = native_backend.checkout()
+    dep = native_backend.pinned()
+    tag = dep.get("sha", "local")[:12]
+    profile = "release" if release else "debug"
+    unit_dir = ROOT / "build" / "units" / "native-backend" / f"{tag}-{backend}-{profile}"
+    mods = ",".join(compiler_backend_modules())
+    stamp_file = unit_dir / ".dev-stamp"
+    compiler_path = Path(compiler).resolve()
+    st = compiler_path.stat()
+    want_stamp = f"{compiler_path}\n{st.st_mtime_ns}\n{st.st_size}\n{mods}\n"
+    if ("sha" in dep and (unit_dir / "unit.o").is_file() and (unit_dir / "modules.txt").is_file()
+            and (unit_dir / "unit.key").is_file() and stamp_file.is_file()
+            and stamp_file.read_text() == want_stamp):
+        return unit_dir
+    cmd = [compiler, "build-unit", "native/cir.pass", "--unit-modules", mods, "--unit-package",
+           "-o", str(unit_dir), "--backend", backend, "--quiet"]
+    if release:
+        cmd.append("--release")
+    execute(*cmd, env=env, cwd=nb_dir)
+    stamp_file.write_text(want_stamp)
+    return unit_dir
+
+
+def build_compiler(compiler: str, output: Path, *, prebuilt_backend: bool = False,
+                   backend: str | None = None, release: bool = True) -> None:
     """COMPILER builds the compiler's package (src/compiler) optimized, and the
     result goes to OUTPUT with the tools beside it.
 
@@ -72,8 +118,22 @@ def build_compiler(compiler: str, output: Path) -> None:
     # package can already depend on fields added by this checkout. Named in the
     # environment, it reaches the processes that build the package's tools too.
     env["COIL_STDLIB"] = str(ROOT / "src" / "stdlib")
-    execute(compiler, "build", "--release", "--quiet", env=env, cwd=PACKAGE)
-    built = PACKAGE / "build" / "release" / "rewrite"
+    chosen_backend = backend or ("llvm" if release else "native")
+    cmd = [compiler, "build"]
+    if release:
+        cmd.append("--release")
+    if backend:
+        cmd.extend(["--backend", backend])
+    if prebuilt_backend:
+        unit_dir = ensure_backend_unit(compiler, chosen_backend, release, env)
+        cmd.extend(["dsls/entry.coil", "--unit", str(unit_dir), "-o", str(output), "--quiet"])
+        output.parent.mkdir(parents=True, exist_ok=True)
+        execute(*cmd, env=env, cwd=PACKAGE)
+        build_tools(Path(compiler), dest_dir=output.parent, release=release, backend=backend)
+        return
+    cmd.append("--quiet")
+    execute(*cmd, env=env, cwd=PACKAGE)
+    built = PACKAGE / "build" / ("release" if release else "debug") / "rewrite"
     output.parent.mkdir(parents=True, exist_ok=True)
     if built.resolve() != output.resolve():
         # Copied beside its place and renamed over it: a running compiler keeps
@@ -114,7 +174,13 @@ def build(args: argparse.Namespace) -> None:
         # compiler in the checkout in build/bin/native. A fresh checkout or
         # worktree has none.
         execute(str(ROOT / "scripts/native/build-curl.sh"))
-        build_compiler(compiler, output)
+        build_compiler(
+            compiler,
+            output,
+            prebuilt_backend=getattr(args, "prebuilt_backend", False),
+            backend=getattr(args, "backend", None),
+            release=not getattr(args, "debug", False),
+        )
         toolchain_stamp.stamp_path(output).write_text(stamp)
         print(f"built compiler candidate -> {output}")
         return
@@ -678,6 +744,12 @@ def parser() -> argparse.ArgumentParser:
     command = commands.add_parser("build", help="build a compiler candidate or rebuild and verify the compiler")
     command.add_argument("variant", choices=("candidate", "full", "nollvm"), nargs="?", default="full")
     command.add_argument("--output")
+    command.add_argument("--prebuilt-backend", action="store_true",
+                         help="candidate only: build/reuse native-backend as a prebuilt multi-module unit")
+    command.add_argument("--backend", choices=("native", "llvm"), default=None,
+                         help="candidate only: backend to compile the candidate with")
+    command.add_argument("--debug", action="store_true",
+                         help="candidate only: build an unoptimized debug candidate (fast iteration)")
     command.add_argument("--short", action="store_true",
                          help="CI's: full proves the fixpoint with one release build, whose compiler stage zero "
                               "made; nollvm leaves out the second stage and the fixpoint")

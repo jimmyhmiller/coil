@@ -12,6 +12,7 @@ use rewrite.model *;
 use rewrite.diag *;
 use rewrite.host *;
 use rewrite.host as host;
+use rewrite.manifest *;
 use coil.reader as rd;
 use coil.project as project;
 use rewrite.project as project_rules;
@@ -35,6 +36,7 @@ use rewrite.program as program_rules;
 use rewrite.transform-rules as transform_rules;
 use rewrite.timings as timings;
 use rewrite.style as style;
+use rewrite.primitive-rules (PrimRule);
 
 const OWN_JIT: Text = comptime(if primitive::code_sym(primitive::jit_implementation()) == "llvm" { "llvm" } else { "native" });
 
@@ -535,6 +537,10 @@ state Compiler {
   // Anywhere else, its questions are answered as codeops.logic:
   // unchecked_answer says.
   program_held: shared bool,
+  // Whether this compilation may query program dependencies (lint, repl,
+  // code->code base runs, sessions). Plain builds and checks with no
+  // checkers or transforms skip recording dependency, tail and drop facts.
+  track_deps: shared bool,
   // Whether the authored source and the facts filed about it can be read:
   // while the checkers after expansion run (codeops.logic: source_asked?).
   source_held: shared bool,
@@ -612,6 +618,13 @@ state Compiler {
   // model is made of (check.coil: recover_statements): while the mistakes
   // a failed transform's program holds are looked for.
   recover_bodies: fresh bool,
+  // Whether any module in this compilation has declared a name with a non-zero
+  // hygiene mark, or resolved an externref type.
+  has_marked_decls: shared bool,
+  has_externref: shared bool,
+  // Cached primitive table lookups (primitive-rules) to avoid re-scanning
+  // and allocating PrimRule records on every primitive check.
+  prim_rules: fresh Map[Text, Option[PrimRule]],
   // The recovery under way in the body being checked, if any.
   recovery: fresh Option[Recovery],
   // The mistakes the last body checked on past them held, after the first.
@@ -1033,6 +1046,7 @@ fn new_compiler(stdlib: Text, prelude: bool) -> Compiler {
     model_unread: false,
     model_hidden: false,
     program_held: false,
+    track_deps: false,
     source_held: false,
     deferring_imports: false,
     import_failure: None,
@@ -1050,6 +1064,9 @@ fn new_compiler(stdlib: Text, prelude: bool) -> Compiler {
     mark_results: loom::facts(Map[i64, i64](), 3),
     body_errors: List[Diag](), drop_mistake: None,
     recover_bodies: false,
+    has_marked_decls: false,
+    has_externref: false,
+    prim_rules: Map[Text, Option[PrimRule]](),
     recovery: None,
     recovered: List[Diag](),
     handed_mistakes: List[Diag](),
@@ -1817,7 +1834,7 @@ fn read_forms_read(c: Compiler, source: i64, spans: List[i64], heads: Option[Lis
   let src = match source_of(c.sources, source) { Some(s) => s, None => return Err(error_in(-1, -1, -1, "unknown source")) };
   let state = meta::meta_state();
   let reading = meta::NestedReading { path: src.path, source: source, heads: Map[Text, Text](), aliases: Map[Text, Text](),
-                                      known: Map[Text, Text](), pending: List[Text](), notes: List[meta::NestedNote]() };
+                                      known: Map[Text, Text](), pending: List[Text](), notes: List[meta::NestedNote](), unready: Map[Text, bool]() };
   state.nested.push(reading);
   let stream = loom::form_stream_open(src.text, source, c.sources.count, `fnptr-of`(nested_read));
   let forms = List[Syntax]();
@@ -1919,6 +1936,16 @@ fn unready?(c: Compiler, module: Text) -> bool {
   }
 }
 
+// The same, asked at a list of READING's file. Of a module that is not loaded, it is the
+// same for the whole file: the files being read are the same at each of its lists.
+fn unready_in?(c: Compiler, reading: meta::NestedReading, module: Text) -> bool {
+  if c.modules.has?(module) { return unready?(c, module); }
+  match reading.unready.find(module) { Some(b) => return b, None => {} }
+  let found = unready?(c, module);
+  reading.unready.put(module, found);
+  found
+}
+
 // Whether a module MODULE's text imports, or one theirs do, is one whose file
 // is being read (SEEN, those asked already). A module loaded already has
 // loaded what it imports.
@@ -1980,7 +2007,10 @@ fn reader_of_head(c: Compiler, reading: meta::NestedReading, head: Text, open: i
   let name = loom::slice_text(head, slash + 1, len(head));
   let key = "{module}/{name}";
   match reading.known.find(key) { Some(r) => return Ok(if r == "" { None } else { Some(r) }), None => {} }
-  if unready?(c, module) {
+  // One that could define no reader has none, ready or not; asked first, since that is
+  // known of a module once for all.
+  if not may_define_readers?(c, module, Map[Text, bool]()) { return Ok(None); }
+  if unready_in?(c, reading, module) {
     // Its readers cannot run yet; were the name one, the list is said so
     // once the module is loaded.
     c.unready.push(UnreadyHead { module: module, name: name, head: head, source: reading.source, lo: open, hi: at });
@@ -2029,6 +2059,15 @@ fn named_reader(c: Compiler, module: Text, name: Text) -> Result[Option[Text]] {
 // already). To define one is to implement coil.readers' Reader, which a module
 // does by importing it, or by a macro of a module that does.
 fn may_define_readers?(c: Compiler, module: Text, seen: Map[Text, bool]) -> bool {
+  let first = len(seen) == 0;
+  let found = leads_to_readers?(c, module, seen);
+  // Only when none could is it known of each: one that imports a module asked already,
+  // as in a cycle, was answered without it.
+  if first and not found { for m in loom::map_keys(seen) { if c.paths.has?(m) { c.may_read.put(m, false); } } }
+  found
+}
+
+fn leads_to_readers?(c: Compiler, module: Text, seen: Map[Text, bool]) -> bool {
   if module == "coil.readers" { return true; }
   match c.may_read.find(module) { Some(b) => return b, None => {} }
   if seen.has?(module) { return false; }
@@ -2038,9 +2077,9 @@ fn may_define_readers?(c: Compiler, module: Text, seen: Map[Text, bool]) -> bool
   let imports = match inspected_imports(c, path) { Some(xs) => xs, None => return false };
   var found = false;
   for imported in imports {
-    if may_define_readers?(c, imported, seen) { found = true; break; }
+    if leads_to_readers?(c, imported, seen) { found = true; break; }
   }
-  c.may_read.put(module, found);
+  if found { c.may_read.put(module, true); }
   found
 }
 
@@ -2200,6 +2239,9 @@ fn new_module(name: Text, source: i64, path: Text, forms: List[Syntax]) -> Modul
     next_hoist: 0,
     state: 0,
     accepted: 0,
+    lookup_cache: Map[Text, Option[Decl]](),
+    lookup_gen: -1,
+    has_marked_decls: false,
   }
 }
 
@@ -2777,7 +2819,9 @@ fn declare_name(c: Compiler, m: Module, name: Text, d: Decl, at: Syntax) -> Resu
     DVariant(_) => {}
     _ => if contains_text?(name, "::") { reject names::colons_in_name_mistake(name) at at; },
   }
-  if not loom::null?(at) and loom::syntax_symbol?(at) { c.name_roles.put(loom::syntax_id(at), "declares"); }
+  if tracks_facts?(c) and not loom::null?(at) and loom::syntax_symbol?(at) { c.name_roles.put(loom::syntax_id(at), "declares"); }
+  if marked?(at) { m.has_marked_decls = true; c.has_marked_decls = true; }
+  if m.state == 2 { m.lookup_gen = -1; }
   let key = decl_key(names::namespace(d), name, at);
   match m.decls.find(key) {
     Some(existing) => {
@@ -4150,7 +4194,7 @@ fn register_name(s: Syntax) -> Result[Text] {
 
 fn index_sum(c: Compiler, m: Module, form: Syntax, name: Syntax) -> Result[bool] {
   let def = SumDef { name: try symbol_name(name), module: m.name, form: form,
-                     tparams: List[Text](), generics: List[GenericParam](), variants: List[Variant](), state: 0, version: type_version(c), mark: name.hyg, identity: naming::versioned_name(m.name, loom::syntax_name(name), name.hyg, type_version(c)), holds_code: 0, holds: List[i64](), settled: false };
+                     tparams: List[Text](), generics: List[GenericParam](), variants: List[Variant](), state: 0, version: type_version(c), mark: name.hyg, identity: naming::versioned_name(m.name, loom::syntax_name(name), name.hyg, type_version(c)), holds_code: 0, holds: List[i64](), settled: false, laid_words: -1, laid_ptr: 0 };
   try declare_name(c, m, def.name, DSum(def), name);
   // Read as a form is (declarations.logic: sum_header): its annotations,
   // which resolve_sum reads, its type parameters, and its variants, names
@@ -4258,13 +4302,13 @@ fn lookup(c: Compiler, m: Module, name: Text, at: Syntax) -> Result[Option[Decl]
           match try lookup_in(c, owner, target, alias_target(form), "") {
             Some(v) => {
               // The reference went through the alias: checkers ask.
-              if not loom::null?(at) { c.node_aliases.put(loom::syntax_id(at), "{module}.{name_text_of(name)}"); }
+              if tracks_facts?(c) and not loom::null?(at) { c.node_aliases.put(loom::syntax_id(at), "{module}.{name_text_of(name)}"); }
               Ok(Some(v))
             }
             // A struct's alias called is the struct constructed.
             None => match try lookup_in(c, owner, target, alias_target(form), TYPES) {
               Some(DStruct(def)) => {
-                if not loom::null?(at) { c.node_aliases.put(loom::syntax_id(at), "{module}.{name_text_of(name)}"); }
+                if tracks_facts?(c) and not loom::null?(at) { c.node_aliases.put(loom::syntax_id(at), "{module}.{name_text_of(name)}"); }
                 Ok(Some(DStruct(def)))
               }
               _ => Ok(t),
@@ -4330,11 +4374,56 @@ fn lookup_trait(c: Compiler, m: Module, name: Text, at: Syntax) -> Result[Option
 const TYPES: Text = "type:";
 const TRAITS: Text = "trait:";
 
+// Whether anything in this compilation can query per-node, reference or
+// dependency facts (checkers, transforms, lint, repl, sessions, code->code
+// base runs, dump-checked/dump-resolved, or compile-time code before all
+// registrations are known).
+fn tracks_facts?(c: Compiler) -> bool {
+  c.track_deps or c.program_held or loom::some?(c.submission) or c.compile_time > 0 or len(c.checkers) > 0 or len(c.transforms) > 0
+}
+
 fn lookup_in(c: Compiler, m: Module, name: Text, at: Syntax, ns: Text) -> Result[Option[Decl]] {
   lookup_parts(c, m, name, name_parts(name), at, ns)
 }
 
 fn lookup_parts(c: Compiler, m: Module, name: Text, parts: NameParts, at: Syntax, ns: Text) -> Result[Option[Decl]] {
+  let marked = marked?(at);
+  let fq_blocked = marked and c.has_marked_decls and match parts { FullyQualified(_, _) => true, _ => false };
+  let cacheable = m.state == 2 and c.compile_time == 0 and not c.cross and not loom::some?(c.submission)
+    and (loom::null?(at) or not names::unscoped?(at))
+    and (not marked or (not m.has_marked_decls and not fq_blocked));
+  if cacheable {
+    if m.lookup_gen != c.impl_generation {
+      loom::clear_map!(m.lookup_cache);
+      m.lookup_gen = c.impl_generation;
+    }
+    let hmod = if loom::null?(at) { "" } else { rd::HygModule::name(at.hmod) };
+    let key = if not marked {
+      if hmod == "" {
+        if ns == "" { name } else { "{ns}{name}" }
+      } else {
+        if ns == "" { "{hmod}@{name}" } else { "{hmod}@{ns}{name}" }
+      }
+    } else {
+      if hmod == "" {
+        if ns == "" { "m@{name}" } else { "m@{ns}{name}" }
+      } else {
+        if ns == "" { "{hmod}@m@{name}" } else { "{hmod}@m@{ns}{name}" }
+      }
+    };
+    match m.lookup_cache.find(key) {
+      Some(hit) => return Ok(hit),
+      None => {
+        let ans = try lookup_parts_uncached(c, m, name, parts, at, ns);
+        m.lookup_cache.put(key, ans);
+        return Ok(ans);
+      }
+    }
+  }
+  lookup_parts_uncached(c, m, name, parts, at, ns)
+}
+
+fn lookup_parts_uncached(c: Compiler, m: Module, name: Text, parts: NameParts, at: Syntax, ns: Text) -> Result[Option[Decl]] {
   let found = names::visible_parts(c, m, name, parts, at, ns);
   match c.import_error {
     Some(d) => {
@@ -5378,31 +5467,6 @@ fn prebuilt_units(c: Compiler) -> Result[bool] {
   Ok(true)
 }
 
-// How an error names the file at PATH: from the working directory when it is
-// below it, else in full.
-fn from_here(path: Text) -> Text {
-  let whole = absolute(path);
-  let here = "{normalized(working_directory())}/";
-  if starts_with?(whole, here) { loom::slice_text(whole, len(here), len(whole)) } else { whole }
-}
-
-// TEXT, read from the Coil.toml at PATH, as a manifest, or the first mistake in
-// it, with its path and line.
-fn manifest_or_mistake(path: Text, text: Text) -> Result[project::Manifest] {
-  match loom::manifest_read(text) {
-    Ok(mf) => Ok(mf),
-    Err(mistake) => Err(error_in(-1, -1, -1, "{from_here(path)}:{mistake}")),
-  }
-}
-
-// The same, for a command: a mistake is said, and ends it.
-fn read_manifest(path: Text, text: Text) -> project::Manifest {
-  match manifest_or_mistake(path, text) {
-    Ok(mf) => mf,
-    Err(d) => { style::say("{unplaced_error(d.msg)}"); loom::exit(1) }
-  }
-}
-
 // The manifest of the package in DIR; an empty one when it has none.
 fn manifest_in(dir: Text) -> project::Manifest {
   let path = join_path(dir, "Coil.toml");
@@ -5756,11 +5820,15 @@ fn own_program(c: Compiler) -> Text {
   if me == "" { c.exe } else { me }
 }
 
+fn unit_interface_path?(dir: Text, path: Text) -> bool {
+  path == join_path(dir, "interface.coil") or starts_with?(path, "{join_path(dir, "interfaces")}/")
+}
+
 // Whether MODULE is read from a prebuilt unit's interface (units.loom wrote
 // it), not from a source.
 fn unit_interface?(c: Compiler, module: Text) -> bool {
   match c.paths.find(module) {
-    Some(path) => { for dir in c.units { if path == join_path(dir, "interface.coil") { return true; } } false }
+    Some(path) => { for dir in c.units { if unit_interface_path?(dir, path) { return true; } } false }
     None => false,
   }
 }
@@ -5771,7 +5839,7 @@ fn unit_interface?(c: Compiler, module: Text) -> bool {
 // or a root the command loads (Compiler.roots).
 fn stands_in?(c: Compiler, path: Text) -> bool {
   if c.virtual_sources.has?(path) or c.roots.has?(path) { return true; }
-  for dir in c.units { if path == join_path(dir, "interface.coil") { return true; } }
+  for dir in c.units { if unit_interface_path?(dir, path) { return true; } }
   false
 }
 
@@ -5791,6 +5859,25 @@ fn register_unit(c: Compiler, dir: Text) -> Result[bool] {
   match unit_rules::unit_refusal(dir, key, artifacts::own_identity(c), own_program(c), c.compiled_by != "", "{c.target_arch}-{c.target_os}", c.backend, linked) {
     Some(reason) => return Err(error_in(-1, -1, -1, reason)),
     None => {}
+  }
+  let manifest = join_path(dir, "modules.txt");
+  if path_exists?(manifest) {
+    let text = match read_file(manifest) { Some(t) => t, None => return Err(error_in(-1, -1, -1, "--unit {dir}: cannot read modules.txt")) };
+    var count = 0;
+    for line in lines(text) {
+      if line == "" { continue; }
+      let iface = join_path(dir, "interfaces/{line}.coil");
+      if not path_exists?(iface) { return Err(error_in(-1, -1, -1, "--unit {dir}: missing interface {iface}")); }
+      know_module(c, line, iface);
+      c.sources.names.put(iface, "<unit:{line}>");
+      count += 1;
+    }
+    if count == 0 { return Err(error_in(-1, -1, -1, "--unit {dir}: modules.txt lists no modules")); }
+    c.statics_of.put(normalized(absolute(dir)), false);
+    c.statics_of.put(normalized(absolute(join_path(dir, "interfaces"))), false);
+    c.units.push(dir);
+    c.native.objects.push(join_path(dir, "unit.o"));
+    return Ok(true);
   }
   match interface_module(dir) {
     Some(name) => {
@@ -6327,7 +6414,7 @@ fn catalog_names(c: Compiler, x: Text, forms: List[Syntax], names: Map[Text, boo
 
 // The authored name AT was read in ROLE and names D (none for a local).
 fn note_reference(c: Compiler, at: Syntax, role: Text, d: Option[Decl]) {
-  if loom::null?(at) or not loom::syntax_symbol?(at) { return; }
+  if not tracks_facts?(c) or loom::null?(at) or not loom::syntax_symbol?(at) { return; }
   let id = loom::syntax_id(at);
   c.node_roles.put(id, role);
   match d {
@@ -6364,7 +6451,7 @@ fn note_target(c: Compiler, id: i64, target: Text) {
 
 // AT, a reference of ROLE to what TARGET names, by its qualified name.
 fn note_reference_to(c: Compiler, at: Syntax, role: Text, target: Text) {
-  if loom::null?(at) or not loom::syntax_symbol?(at) { return; }
+  if not tracks_facts?(c) or loom::null?(at) or not loom::syntax_symbol?(at) { return; }
   let id = loom::syntax_id(at);
   c.node_roles.put(id, role);
   if target != "" { note_target(c, id, target); }

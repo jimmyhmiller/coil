@@ -492,6 +492,17 @@ run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build facade_consumer
 expect 0 "facade-consumer" "a consumer of a re-exporting unit reaches the re-exported names and every name the module declares"
 run "$W" ./facade-consumer
 expect 0 "" "the re-exported names behave as they do from source"
+# Multi-module build-unit (--unit-modules + --unit-package): exports both the
+# root module and its transitive user imports into one unit object.
+run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build-unit facade.coil --unit-modules pfunit.facade --unit-package -o "$W/multi-unit"
+expect 0 "modules.txt" "build-unit --unit-modules --unit-package writes a multi-module unit"
+[ -f "$W/multi-unit/interfaces/pfunit.facade.coil" ] && [ -f "$W/multi-unit/interfaces/pfunit.mathlib.coil" ] \
+  && ok "multi-module unit writes interfaces for transitive package modules" \
+  || bad "multi-module interfaces" "$(ls "$W/multi-unit/interfaces" 2>&1)"
+run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" build facade_consumer.coil --unit "$W/multi-unit" -o "$W/multi-consumer"
+expect 0 "multi-consumer" "a consumer compiles against a multi-module prebuilt unit"
+run "$W" ./multi-consumer
+expect 0 "" "the consumer links and runs against the multi-module prebuilt unit"
 printf '(module pfunit.facade-leak)\n(import "pfunit.facade" :use *)\n(defn excluded [] (-> i64) (bump!))\n(defn renamed [] (-> i64) (combine (Point :x 1 :y 2)))\n(defn main [] (-> i64) 0)\n' > "$W/units/facade_leak.coil"
 run "$W/units" env COIL_NAMESPACE_ROOTS="$W/units" "$COIL" check facade_leak.coil --unit "$W/facade-unit"
 case "$RC:$OUT" in
