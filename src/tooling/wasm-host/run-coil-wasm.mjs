@@ -417,7 +417,7 @@ const env = {
   mkdir:(p,mode)=>{ try{fs.mkdirSync(cstr(p),{mode:Number(mode)});return 0;}catch(e){return hostFail(e);} },
   chdir:(p)=>{ try{process.chdir(cstr(p));return 0;}catch(e){return hostFail(e);} },
   rename:(a,b)=>{ try{fs.renameSync(cstr(a),cstr(b));return 0;}catch{return -1;} },
-  realpath:(p,out)=>{ try{const r=Buffer.from(fs.realpathSync(cstr(p))+'\0');writeBytes(out,r);return out;}catch{return 0n;} },
+  realpath:(p,out)=>{ try{const r=Buffer.from(fs.realpathSync(cstr(p))+'\0');const dst=out===0n?malloc(BigInt(r.length)):out;writeBytes(dst,r);return dst;}catch{return 0n;} },
   fopen:(p,mode)=>{ try{return BigInt(fs.openSync(cstr(p), cstr(mode).includes('w')?'w':'r'));}catch{return 0n;} },
   fclose:(f)=>{ if(Number(f)>2){try{fs.closeSync(Number(f));}catch{}} return 0; },
   fwrite:(ptr,sz,nm,f)=>{ const n=Number(sz)*Number(nm); doWrite(Number(f),ptr,BigInt(n)); return BigInt(nm); },
@@ -500,7 +500,13 @@ const env = {
   logf:(x)=>Math.fround(Math.log(x)), log2f:(x)=>Math.fround(Math.log2(x)),
   log10f:(x)=>Math.fround(Math.log10(x)), powf:(x,y)=>Math.fround(Math.pow(x,y)),
   // process
-  abort:()=>{ throw new Error('env.abort() called'); }, exit:(c)=>{ throw new ExitSignal(Number(c)); },
+  abort:()=>{ throw new Error('env.abort() called'); },
+  exit:(c)=>{ throw new ExitSignal(Number(c)); },
+  _exit:(c)=>{ throw new ExitSignal(Number(c)); },
+  signal:()=>0n,
+  raise:()=>0,
+  getpagesize:()=>65536,
+  __cxa_atexit:()=>0,
   // threads — init/lock are noops (single-threaded); create spawns → WALL1
   pthread_self:()=>1,  // the only thread there is
   pthread_mutex_init:()=>0, pthread_mutex_lock:()=>0, pthread_mutex_unlock:()=>0,

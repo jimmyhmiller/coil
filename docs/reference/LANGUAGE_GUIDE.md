@@ -1727,9 +1727,10 @@ true
   width: `(: -1 i8)` is `ff`; `{:#x}` adds `0x`). A spec can add
   `[[fill]align][+][0][width][.precision]`: `{:>8}`, `{:.2}`, `{:08.3}`,
   `{:─^20}`. The fill is any one character; width counts characters.
-- A placeholder may name a value instead of taking the next argument: `{x}`,
-  `{x:?}` and `{x:>8}` format what `x` names where the string is written, as
-  Rust's inline arguments do. `{0}` positions are not supported.
+- A placeholder may name a value or pick a positional argument instead of taking
+  the next argument: `{x}`, `{x:?}` and `{x:>8}` format what `x` names where the
+  string is written, and `{0}`, `{1:x}` format the argument at that 0-based
+  position (and may repeat or reorder arguments without re-evaluating forms).
 - A float's `{}` rounds to at most six decimals (`1.5e-7` prints `0.0`); its `{:?}` is
   the shortest text that reads back as the same value (`0.1`, `1.5e-7`,
   `0.30000000000000004`), unless the spec gives a precision.

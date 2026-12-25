@@ -206,9 +206,12 @@ has the address of anything the session published, a static the two share for on
 the session's code and data stay in the process for good, since nothing says when that
 code is done with them. They are not the session's any more. So they do after
 compile-time code that both reads such a static and calls a C function the compiler does
-not know to keep no address (`keeps_nothing?`, `engine.logic`), finds one with `dlsym`, or
-makes a pointer of a number. Printing does the last two, so a session whose compile-time
-code reads a static of the program's and prints stays. Otherwise all of it is released.
+not verify to be a safe system C library routine (`keeps_nothing?`, `engine.logic`),
+calls through an unknown function pointer, finds a symbol with `dlsym`, or makes a
+pointer of a number. Standard printing (`print`/`println`/`eprint`/`eprintln`) and
+`os/errno` use verified system calls and compiler host operations, so a session whose
+compile-time code reads a static of the program's and prints is released. Otherwise all
+of it is released.
 
 A submission sees everything accepted before it. Never resubmit accepted
 source, because definitions are not overwritten (see below). A `(module NAME)`

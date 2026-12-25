@@ -7,7 +7,7 @@ optimized build, and `-g0` (or `--no-debug`) turns it off.
 
 | Backend | How a variable is found |
 |---|---|
-| native (`--backend native`, a debug build's default) | parameters and mutable variables: a shadow slot, or at `-O0` the register the backend keeps one in; immutable `let`s: location lists. From `-O1`, all of them location lists |
+| native (`--backend native`, a debug build's default) | at `-O0`: parameters and locals have a shadow slot (or a register the backend keeps one in for the whole function). From `-O1`: location lists |
 | LLVM (`--backend llvm`) | `llvm.dbg.declare` on its storage |
 
 To see every variable everywhere, build with `-O0 -g`: at `-O0` a debug build keeps
@@ -53,18 +53,13 @@ Read `tag`, then the payload member it names.
 
 ## The native backend: variables in registers
 
-At `-O0` the native backend keeps values in registers that change, so a variable needs a
-location the debugger can read without slowing the program:
+At `-O0` the native backend keeps values in registers that change, so every
+variable needs a stable location the debugger can read for its whole scope:
 
-- **Parameters and mutable variables** have a shadow slot in a per-function
-  debug frame: binding stores the value there, and every assignment to a
-  mutable variable stores again. They are visible with their current value for
-  the whole scope.
-- **Immutable `let`s** cost no code: as each instruction is
-  written, the compiler notes where the value is (a register, its spill slot,
-  or nowhere) when that changes, and the variable gets a location list. A value
-  a debugger follows is always computed (never folded into what reads it) and
-  kept until the end of its region.
+- **Parameters and `let` locals** (mutable and immutable) have a shadow slot in
+  a per-function debug frame: binding stores the value there, and every
+  assignment to a mutable variable stores again. Reads still use the SSA value,
+  and every variable stays visible with its current value for its whole scope.
 - **A variable kept in a register for the whole function**: the
   backend gives the scalar locals used most a register of their own, and says
   so (`object-place` in its `direct/walk.pass`); such a variable is described as
@@ -72,7 +67,6 @@ location the debugger can read without slowing the program:
   `native/cfi.pass`) says how each function builds its frame and where it saves
   the registers it uses, so a debugger finds the variable in every caller's
   frame too, as the caller had it.
-- **Constants** are described as their value.
 
 ## The native backend: optimized code
 
