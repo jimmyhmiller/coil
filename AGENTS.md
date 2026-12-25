@@ -152,10 +152,11 @@ Use this format:
   - **CI's jobs end after 30 minutes**, so some checks are not in it: the native
     backend's own tests (its own CI has them), whole programs and the C ABI as
     WebAssembly in full, the LLVM-free compiler, the fixpoint on a Mac, coil.jit linked into a program
-    of one's own, and the coil.jit units of a program's own options. They run by hand on a Mac and
-    on Linux **before a toolchain is installed for others**, never otherwise:
-    "Before an install" in `docs/reference/COMPILER_TESTS.md`. A new check in CI
-    takes another's place.
+    of one's own, and the coil.jit units of a program's own options. They run by hand **when a
+    change touches what they check**, never otherwise: "What CI leaves out" in
+    `docs/reference/COMPILER_TESTS.md`. A new check in CI takes another's place.
+  - **Before a toolchain is installed for others**: `test fast --quick` with it on
+    that machine, and the builds of the projects that use Coil. No more than that.
   - **The release**: `python3 scripts/dev.py build full` builds the fixpoint and
     installs. **Do not run it while diagnosing or iterating.**
 - **Adding a test.** Do not add a test per fixed bug. Extend the end-to-end

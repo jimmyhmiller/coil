@@ -192,7 +192,7 @@ give, and nothing was tested; run it again (`gh run rerun ID --failed`).
 
 A job ends after 30 minutes, and is meant to take 20 to 25: a slow runner takes 1.6
 times as long. A new check finds room by taking another's place, or is
-[run by hand before an install](#before-an-install).
+[run by hand when a change touches it](#what-ci-leaves-out).
 
 Each job builds the compiler and installs it into a private prefix, which warms the
 coil.jit unit. Linux proves the self-host fixpoint with
@@ -229,11 +229,12 @@ build/bin/coil --dest DIR/bin/coil`).
 | `scripts/tests/c-abi.py`, `scripts/compiler/oracle/x64/gate-cabi.sh` | the C ABI, LLVM and native against each other, and the System V rules against gcc | in FAST | ✓ |
 | `scripts/compiler/oracle/x64/gate-elf.sh`, `scripts/tests/elf-many-sections.py` | the ELF writer, and an object with more sections than its header counts | | ✓ |
 
-## Before an install
+## What CI leaves out
 
-CI does not show everything about a toolchain. Before one is installed for others to use,
-these run once on it, on a Mac and on Linux x86-64, beside FAST; one at a time where memory
-is short. They are no part of finishing a change or of a push.
+CI does not show everything about a toolchain. Of these, run by hand the one that checks what a
+change touches, on the machine it touches. They are no part of finishing any other change, of a
+push, or of an install: before a toolchain is installed for others, `test fast --quick` with it
+on that machine and the builds of the projects that use Coil are enough.
 
 ```sh
 python3 scripts/dev.py build full --no-install
