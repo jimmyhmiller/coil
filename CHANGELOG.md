@@ -15,7 +15,7 @@ stored has changed, and a cast copies nothing.
 |---|---|---|
 | a `String` `s` | its bytes, to read | `(cast (slice u8) s)` |
 | bytes `b`, a `(slice u8)` | text | `(cast String b)`, or `(String::from-utf8 b)`, which checks them |
-| an array of bytes `a` | text | `(cast String (slice a))` |
+| an array of bytes `a` | text | `(cast String (: a (slice u8)))` |
 | a `String` `s` | a loop over it | `(for [b (bytes s)] …)` for bytes, `(for [r (runes s)] …)` for characters |
 | a `String` `s` | a part of it | `(String::sub s from to)`, not `subslice` |
 
@@ -26,5 +26,9 @@ that holds text and says `(slice u8)` should say `String`.
   other bytes, start it with `(cast (slice u8) "ab")`.
 - `(hash s)` of such an `s` gives another number than before, since the two types hash
   differently. Hash `(cast (slice u8) s)` where a stored number must stay the same.
+- A text pattern matches a `String` only. For bytes inside a variant, name them and test
+  them: `(Some [b] :when (= b (cast (slice u8) "ab")) …)`.
+- `~x` in a macro's template gives back the type `x` had: of a `(slice u8)` it is bytes,
+  where it was a `String`. Write `~(cast String x)` for a string literal.
 - `coil.lint.string`, the lint that moved code, is gone with `primitive/migrate-text!`. The
   Coil before this one still has both: `coil lint --rule coil.lint.string --fix FILE`.
