@@ -307,17 +307,27 @@ def resolve_compiler(raw: str) -> str:
 def run_tier(tier: str, steps: list[Step], compiler: str, *, target_seconds: float | None,
              memory_gb: float, hang_seconds: float, refuse_whole_compiler: bool,
              only: list[str] | None = None, verbose: bool = False,
-             extra_env: dict[str, str] | None = None, jobs: int = 1) -> int:
-    """Run STEPS, JOBS at a time (1: in order), and report. TARGET_SECONDS is the wall
+             extra_env: dict[str, str] | None = None, jobs: int = 1,
+             not_run: list[Step] | None = None, not_run_because: str = "") -> int:
+    """Run STEPS, JOBS at a time (1: in order), and report. The last line names the steps of
+    NOT_RUN, which this compiler cannot run, and NOT_RUN_BECAUSE. TARGET_SECONDS is the wall
     time the tier aims for (None: none); MEMORY_GB the line a step's largest process is warned
     at; HANG_SECONDS when a step is killed as hung."""
-    if only:
-        def named(step: Step, name: str) -> bool:
-            return step.name == name or step.name.startswith(name.rstrip("/") + "/")
-        unknown = [o for o in only if not any(named(s, o) for s in steps)]
-        if unknown:
-            raise SystemExit(f"{tier}: no step matches {unknown}")
-        steps = [s for s in steps if any(named(s, o) for o in only)]
+    def named(step: Step, name: str) -> bool:
+        return step.name == name or step.name.startswith(name.rstrip("/") + "/")
+
+    def wanted(step: Step) -> bool:
+        return not only or any(named(step, o) for o in only)
+
+    unknown = [o for o in only or [] if not any(named(s, o) for s in [*steps, *(not_run or [])])]
+    if unknown:
+        raise SystemExit(f"{tier}: no step matches {unknown}")
+    steps = [s for s in steps if wanted(s)]
+    left_out = [s.name for s in not_run or [] if wanted(s)]
+    missing = (f"{len(left_out)} step{'' if len(left_out) == 1 else 's'} NOT RUN: {', '.join(left_out)} "
+               f"({not_run_because})") if left_out else ""
+    if not steps:
+        raise SystemExit(f"{tier}: {missing}")
     names = [s.name for s in steps]
     if len(set(names)) != len(names):
         raise SystemExit(f"{tier}: duplicate step names")
@@ -376,9 +386,9 @@ def run_tier(tier: str, steps: list[Step], compiler: str, *, target_seconds: flo
     failed = [r for r in results if not r.ok]
     if failed:
         print(f"{tier}: FAILED ({len(failed)} of {len(results)} steps: "
-              f"{', '.join(r.step.name for r in failed)})")
+              f"{', '.join(r.step.name for r in failed)})" + (f"; {missing}" if missing else ""))
         return 1
-    print(f"{tier}: PASS")
+    print(f"{tier}: passed, but {missing}" if missing else f"{tier}: PASS")
     return 0
 
 

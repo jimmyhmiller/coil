@@ -17,14 +17,17 @@ from heap import AT, BYTES, GARBAGE, IMAGE, NOTES, PARENT, UNREACHED, Heap, Why,
 from report import KB, Report, idle_page  # noqa: E402
 from budgets import budget  # noqa: E402
 from subject import Refused, Subject, module, named  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compiler"))
+from native_backend import git_environment  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 LAST = ROOT / "build" / "memory"
 NAMES = ("first", "second", "third", "last")
 
 def commit(of: Path) -> str:
-    said = subprocess.run(["git", "-C", str(of), "log", "-1", "--format=%h"], capture_output=True, text=True).stdout.strip()
-    dirty = subprocess.run(["git", "-C", str(of), "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True).stdout.strip()
+    env = git_environment()
+    said = subprocess.run(["git", "-C", str(of), "log", "-1", "--format=%h"], capture_output=True, text=True, env=env).stdout.strip()
+    dirty = subprocess.run(["git", "-C", str(of), "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True, env=env).stdout.strip()
     return said + (" with changes" if dirty else "") if said else of.name
 
 
