@@ -65,7 +65,7 @@ def main() -> int:
     (set! (.method r) "GET")
     (set! (.url r) "https://example.com/")
     (set! (.headers r) (slice::new [http/Header] (primitive/cast (ptr http/Header) 0) 0))
-    (set! (.body r) "")
+    (set! (.body r) (cast (slice u8) ""))
     (set! (.connect-timeout-ms r) 5000)
     (set! (.timeout-ms r) 10000)
     (set! (.follow-redirects r) true)
