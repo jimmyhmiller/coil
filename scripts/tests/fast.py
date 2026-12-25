@@ -189,17 +189,19 @@ def main(argv: list[str] | None = None) -> int:
         harness.list_steps(selected + ([] if args.quick else installed_steps(Path("UNIT"))))
         return 0
     compiler = harness.resolve_compiler(args.compiler)
+    not_run: list[Step] = []
     if not args.quick:
         unit = jit_unit(compiler)
         if unit:
             selected += installed_steps(unit)
         else:
-            print("fast: NOT RUN installed/*: this compiler has no coil.jit unit beside it (dev.py install makes one)")
+            not_run = installed_steps(Path("UNIT"))
     return harness.run_tier(
         tier, selected, compiler,
         target_seconds=QUICK_TARGET_SECONDS if args.quick else TARGET_SECONDS,
         memory_gb=MEMORY_LINE_GB, hang_seconds=HANG_SECONDS,
-        refuse_whole_compiler=True, only=args.only, verbose=args.verbose, jobs=args.jobs)
+        refuse_whole_compiler=True, only=args.only, verbose=args.verbose, jobs=args.jobs,
+        not_run=not_run, not_run_because="this compiler has no coil.jit unit beside it; dev.py install makes one")
 
 
 if __name__ == "__main__":
