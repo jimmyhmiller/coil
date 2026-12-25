@@ -3,7 +3,7 @@
 home that has no coil: the verified compiler and the tools of the same build are there,
 and nothing an earlier build left.
 
-    scripts/tests/build-install.py HOME [--short]
+    scripts/tests/build-install.py HOME [--short | --no-fixpoint]
 
 CI builds and installs its toolchain with this. HOME is a directory that is not
 there yet or is empty; the compiler goes to HOME/.local/bin/coil. What compiling caches
@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import dev  # noqa: E402
 
-if len(sys.argv) < 2 or sys.argv[2:] not in ([], ["--short"]):
+if len(sys.argv) < 2 or sys.argv[2:] not in ([], ["--short"], ["--no-fixpoint"]):
     raise SystemExit(__doc__)
 home = Path(sys.argv[1]).resolve()
 if home.exists() and any(home.iterdir()):

@@ -99,6 +99,8 @@ def build(args: argparse.Namespace) -> None:
     if args.variant == "candidate":
         if getattr(args, "short", False):
             raise SystemExit("--short is for `build full` and `build nollvm`: a candidate has no fixpoint")
+        if getattr(args, "no_fixpoint", False):
+            raise SystemExit("--no-fixpoint is for `build full`: a candidate has no fixpoint")
         compiler = shutil.which("coil")
         if compiler is None:
             raise SystemExit("candidate build needs an existing `coil` on PATH")
@@ -126,22 +128,26 @@ def build(args: argparse.Namespace) -> None:
     # nollvm: the compiler built --jit=native, which links no LLVM, verified and
     # left at build/bin/coil-nollvm (or --output); it is never installed.
     if variant == "nollvm":
+        if args.no_fixpoint:
+            raise SystemExit("--no-fixpoint is for `build full`: nollvm has --short")
         command = ["scripts/compiler/rebootstrap-nollvm.sh", *(["--short"] if args.short else [])]
         if args.output:
             command.append(args.output)
         execute(*command)
         return
-    short = getattr(args, "short", False)
-    if short and not args.no_install:
-        raise SystemExit("build full --short leaves the compiler stage 0 built, which is not installed for a user: "
+    if args.short and args.no_fixpoint:
+        raise SystemExit("--short proves the fixpoint, --no-fixpoint leaves it out: give one of them")
+    how = "--short" if args.short else "--no-fixpoint" if args.no_fixpoint else None
+    if how and not args.no_install:
+        raise SystemExit(f"build full {how} leaves the compiler stage 0 built, which is not installed for a user: "
                          "add --no-install")
-    command = ["scripts/compiler/rebootstrap.sh", *(["--short"] if short else [])]
+    command = ["scripts/compiler/rebootstrap.sh", *([how] if how else [])]
     if args.output:
         command.append(args.output)
     execute(*command)
     built = Path(args.output) if args.output else ROOT / "build" / "bin" / "coil"
-    if short:
-        # Its stage 2 is linked from an object, so no build of the package made them.
+    if how:
+        # No build of the whole package made them: stage 1 is built without its tools.
         build_tools(built)
     else:
         place_built_tools(built)
@@ -675,6 +681,9 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--short", action="store_true",
                          help="CI's: full proves the fixpoint with one release build, whose compiler stage zero "
                               "made; nollvm leaves out the second stage and the fixpoint")
+    command.add_argument("--no-fixpoint", action="store_true",
+                         help="CI's Mac: full builds the compiler with stage zero, and does not show that it makes "
+                              "itself again")
     command.add_argument(
         "--no-install",
         action="store_true",

@@ -151,7 +151,7 @@ Use this format:
     a script or a tier that runs them together.
   - **CI's jobs end after 30 minutes**, so some checks are not in it: the native
     backend's own tests (its own CI has them), whole programs and the C ABI as
-    WebAssembly in full, the LLVM-free compiler, coil.jit linked into a program
+    WebAssembly in full, the LLVM-free compiler, the fixpoint on a Mac, coil.jit linked into a program
     of one's own, and the coil.jit units of a program's own options. They run by hand on a Mac and
     on Linux **before a toolchain is installed for others**, never otherwise:
     "Before an install" in `docs/reference/COMPILER_TESTS.md`. A new check in CI

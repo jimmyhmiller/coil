@@ -21,13 +21,20 @@
 # that a release build of it by itself works: the one left at dest is stage 1, which stage
 # zero built. No toolchain is installed from it for a user.
 #
-# Usage: scripts/compiler/rebootstrap.sh [--short] [dest]      (default dest: build/bin/coil)
+# With --no-fixpoint, for CI's Mac, stage 1 is all there is: what stage zero built, not
+# shown to make itself again.
+#
+# Usage: scripts/compiler/rebootstrap.sh [--short | --no-fixpoint] [dest]      (default dest: build/bin/coil)
 #        STAGE0=/path/to/coil scripts/compiler/rebootstrap.sh
 # The verified compiler goes to dest, with the coil-NAME tools of the same build
 # beside it. `scripts/dev.py build full` runs this and installs them for the user.
 set -uo pipefail
 SHORT=
-if [ "${1:-}" = --short ]; then SHORT=1; shift; fi
+NO_FIXPOINT=
+case "${1:-}" in
+  --short) SHORT=1; shift ;;
+  --no-fixpoint) NO_FIXPOINT=1; shift ;;
+esac
 . "$(dirname "$0")/./clear-project-config.sh"
 cd "$(dirname "$0")/../.."
 # The sources this build starts from; recorded beside the result so an install
@@ -91,7 +98,9 @@ object_with() {
   (cd src/compiler && COIL_STDLIB="$PWD/../stdlib" "$1" emit-obj . -o "$2" --backend native --meta-opt=3 --quiet)
 }
 
-if [ -n "$SHORT" ]; then
+if [ -n "$NO_FIXPOINT" ]; then
+  echo "=== no FIXPOINT: asked for stage1 only ==="
+elif [ -n "$SHORT" ]; then
   echo "=== stage2: the object stage1 makes of the compiler, linked ==="
   object_with "$RB1" "$RUN_DIR/stage2.o" || { echo "stage2 object emission FAILED"; exit 1; }
   llvm=$(sh src/compiler/llvm-link.sh) || { echo "no flags to link LLVM"; exit 1; }
@@ -110,16 +119,19 @@ else
   wait "$stage2_pid" || { wait "$stage3_pid"; echo "stage2 object emission FAILED"; exit 1; }
   wait "$stage3_pid" || { echo "stage3 object emission FAILED"; exit 1; }
 fi
-cmp "$RUN_DIR/stage2.o" "$RUN_DIR/stage3.o" \
-  || { echo "FIXPOINT FAIL: the objects differ"; exit 2; }
-echo "  fixed point: PASS ($(wc -c < "$RUN_DIR/stage2.o") bytes)"
+if [ -z "$NO_FIXPOINT" ]; then
+  cmp "$RUN_DIR/stage2.o" "$RUN_DIR/stage3.o" \
+    || { echo "FIXPOINT FAIL: the objects differ"; exit 2; }
+  echo "  fixed point: PASS ($(wc -c < "$RUN_DIR/stage2.o") bytes)"
+fi
 
 DEST="${1:-build/bin/coil}"
-# The release build whose object was reproduced: stage 2, or stage 1 when --short.
+# The release build whose object was reproduced: stage 2, or stage 1 when --short
+# or --no-fixpoint.
 mkdir -p "$(dirname "$DEST")"
-if [ -n "$SHORT" ]; then cp "$RB1" "$DEST"; else cp "$RL2" "$DEST"; fi
+if [ -n "$SHORT$NO_FIXPOINT" ]; then cp "$RB1" "$DEST"; else cp "$RL2" "$DEST"; fi
 printf '%s\n' "$TOOLCHAIN_STAMP" > "$DEST.toolchain"
 # Re-sign after copy: macOS invalidates a Mach-O's ad-hoc signature on cp, and the
 # kernel SIGKILLs a mis-signed binary. Re-sign so the installed compiler runs.
 codesign -s - --force "$DEST" >/dev/null 2>&1 || true
-echo "=== VERIFIED compiler -> $DEST ==="
+if [ -n "$NO_FIXPOINT" ]; then echo "=== stage1 compiler -> $DEST ==="; else echo "=== VERIFIED compiler -> $DEST ==="; fi
