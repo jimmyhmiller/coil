@@ -155,35 +155,25 @@ Use this format:
   program that covers the area: a section of a `tests/corpus` program (rebless
   with `python3 scripts/oracle.py corpus bless --only NAME`), a case in a
   `tests/diag` file (`python3 scripts/oracle.py diag bless …`, then read the
-  golden), a check in `scripts/tests/fast/cli.sh`, a deftest in a `tests/stdlib`
-  suite. A check that builds the compiler, or needs an installed one, is a script
-  of its own and a step of `.github/workflows/ci.yml`.
+  golden), a check in `scripts/tests/fast/cli.sh`, a deftest in `tests/suite` or a
+  `tests/stdlib` suite, a refused line in `tests/suite/compiler/refused/*.coil.in`. A
+  check that builds the compiler, or needs an installed one, is a script of its own
+  and a step of `.github/workflows/ci.yml`.
 - **Never pin a line number of a file on disk in an expectation.** Reformatting
   or editing that file must not break the test. Name the source text and derive
   the line from it, as the `safety-traps` table in `cli.sh` and the `tests/diag`
   goldens do. A file that must stay unformatted is not named `*.coil`
   (`tests/cli/fmt/*_input.coil.in`).
-- ⚠ **`build full` peaks near 10.3 GB of memory.** Compiling the compiler once
-  costs about 5.2 GB (measured 2026-11-24: the largest single process of `build
-  candidate`), and the fixpoint step in `scripts/compiler/rebootstrap.sh`
-  deliberately emits the stage 2 and stage 3 objects at the same time, so two such
-  compiles are live at once (10.27 GB for the whole process tree, install
-  included). It was 5.33 GB on 2026-10-24, when one compile cost 2.7 GB. Of one
-  compile's 3.5 GB of frontend memory, expansion holds 1.5 GB (0.6 GB then), the
-  final check 1.3 GB (0.85 GB) and mono 0.46 GB (0.3 GB). Expansion keeps what
-  each of its ten generations resolved (35 MB apiece) and what each of its three
-  whole-program expansions made (210 MB apiece) until the compilation ends. The
-  install step that follows (`build full` without
-  `--no-install`, or `dev.py install`) warms the `coil.jit` unit with
-  `coil build-unit jit_api.coil`, which compiles the whole compiler at -O3 in a
-  single process; it stayed under that same peak. Do not run anything
-  else heavy beside either, and give them a memory cap when you run them in the
-  background. A candidate built by `build candidate` is heavier still per
-  compile than the installed compiler (the all-namespaces check needs about 10 GB
-  with a candidate and 3.3 GB with the installed one), so size parallel gates and
-  searches accordingly. The causes inside a single compile are tracked in the
-  `coil-bugs` pad: the self-build frontend re-parses and re-checks the expanded
-  program, and expansion re-resolves it several times.
+- ⚠ **`build full` peaks near 15 GB of memory.** Measured on 2026-12-24, macOS arm64:
+  the largest process of `build candidate` holds 5.5 GB; stage 2 or stage 3 of `build
+  full` holds up to 7.6 GB, and the fixpoint step in `scripts/compiler/rebootstrap.sh`
+  emits both objects at the same time, so two are live at once (15.1 GB for the whole
+  process tree, in four and a half minutes). The install step that follows (`build full`
+  without `--no-install`, or `dev.py install`) builds the `coil.jit` unit from
+  `src/compiler/src/jit-api.loom`, the whole compiler again in a single process. Do not
+  run anything else heavy beside either, and give them a memory cap when you run them in
+  the background. `coil build --timings` and `coil.memory`'s accounts say where a
+  compile's memory goes (`docs/rewrite/memory-tool.md`).
 - **Changing expansion, resolution or checking without meaning to change meaning?**
   Build a reference compiler from the commit before your change and run
   `python3 scripts/tests/pipeline-differential.py <reference> <candidate> --jobs 1`.
@@ -222,11 +212,10 @@ Use this format:
   environment variable that redirects it. A file here is
   the library's module it declares, `coil.X`: the compiler reads the directory
   (`coil namespaces` lists it), so adding or renaming one needs no table.
-- `src/tools/*.coil` — commands that are programs of their own. `coil NAME` runs the
-  `coil-NAME` beside the running compiler, then on `PATH`, the way `git NAME` does; dev.py
-  builds them beside every compiler it builds. They import only the standard library, so
-  the code they share lives there: `coil.source.*` (the formatter and delimiter repair),
-  `coil.project` (Coil.toml and a project's files) and `coil.path`.
+- `coil fmt` and `coil balance` are programs of their own, `coil-fmt` and `coil-balance`,
+  which `coil` runs from beside itself; dev.py builds them beside every compiler it builds,
+  from `src/compiler/dsls/fmt-entry.coil` and `balance-entry.coil`. `src/tooling/` holds
+  what is not Coil: the editors' files and the Node host for WebAssembly programs.
 - `src/examples/*.coil` — one idea each (`sums`, `hashmap`, `references`, `lisp`, …).
 - Dialects (Scheme, Brainfuck), applications (clox, CHIP-8, Space Invaders, Wasm),
   and research transforms (GC dialects, httptap) live in the separate
@@ -237,20 +226,17 @@ Use this format:
   **coil-experiments is out of scope.** It is a grab bag, not a consumer Coil
   must keep building: a change here never migrates, fixes or pushes it, even
   when the change breaks it. Work there only when explicitly asked.
-- `src/compiler/` — the compiler itself. Entry points sit at its root (`main*.coil`,
-  `driver.coil`, which dispatches commands, `jit_api.coil` for `coil.jit`, `prelude.coil`
-  for `coil.core`), with `pipeline.coil`, what compiling a program takes, shared by every
-  command; the rest is grouped by stage: `frontend/` (parser, loader, resolve, expander, check,
-  mono), `meta/` (the metaprogram engine, the code operations and the bytecode
-  interpreter), `backend/` (LLVM, wasm and native codegen; the native backend itself,
-  with its IR and assembler, is the package `native-backend`, below),
-  `object/` (instruction encoders, Mach-O/ELF/DWARF/wasm writers), `jit/` (with `session.coil`,
-  a live session, and `terminal.coil`, the terminal REPL over one), `artifact/` (units and
-  artifact identity), `cli/` (one module per command
-  family, with `project.coil` and `base.coil` beneath them; a command imports nothing above
-  it, and nothing imports a command but `driver.coil`), `support/` and `selftest/`.
-  Module names do not follow the folders: a module is found by its declared
-  `(module coil.compiler.NAME)`, so moving a file changes no import.
+- `src/compiler/` — the compiler itself: `Coil.toml` names every module and the reader of
+  each kind of file, `prelude.coil` is `coil.core`, `dsls/` has the languages, and `src/`
+  the compiler in them, one flat directory. `main.loom` is the entry and the commands
+  (their rules in `cli.logic`, their help in `help.logic`), `load.loom` the modules and
+  imports, `check.loom` the checker (its typing rules in `forms.judge`, what messages say
+  mostly in `diagnostics.logic` and beside the rule they are of), `engine.loom` what runs at
+  compile time, `meta.loom` and `codeops.logic` the operations on code, `lower.loom` the way
+  to CIR, `llvm.loom`, `native.loom` and `wasm.loom` the backends' adapters,
+  `debuginfo.loom` and `debug.dwarf` the debug information, `session.loom` a live session,
+  `jit-api.loom` what `coil.jit` calls, `repl.loom` the terminal REPL. A module is found by
+  the name `Coil.toml` gives its file.
 - `native-backend` — the native backend, CIR and the assembler: the repository
   coil-stogir-declarative (https://github.com/jimmyhmiller/coil-stogir-declarative), where it is developed. `Coil.toml` and
   `src/compiler/Coil.toml` both name it under `[dependencies]` as a git repository
@@ -267,8 +253,9 @@ Use this format:
   compiler compiles; nothing is generated. Its tests are its `tests/`, which its
   `tools/check.py` runs (`scripts/tests/native-backend.py` runs that). See
   `docs/reference/NATIVE_BACKEND.md`.
-- `tests/` — what FAST and CI's checks run: `corpus` (the runtime programs), `diag`
-  (diagnostic goldens), `cli`, `projects`, `stdlib`, `meta`, `readers`, `cabi`,
+- `tests/` — what FAST and CI's checks run: `suite` (deftests of the language, the library,
+  the commands and the guides), `corpus` (the runtime programs), `diag` (diagnostic
+  goldens), `backend`, `cli`, `projects`, `stdlib`, `meta`, `readers`, `cabi`,
   `wasm`, `simd`, `jit`, `http`, `compile-errors`, `regex`, plus `prop` and `fuzz` (property
   and fuzz targets) and `bootstrap` (the portable bootstrap's runtime). The
   scripts are `scripts/tests/`; `docs/reference/COMPILER_TESTS.md` maps them.
@@ -296,7 +283,3 @@ between them; the member directories are the source roots. A workspace-level
 `tests/` directory is also on the roots and is not a package. `check` and `build`
 at the root fan out over members that declare an `entry`; a member without one is
 a library and is compiled through whoever imports it.
-
-`[package] casefold = "<module>"` marks one module whose import ASCII-folds the
-importing file's identifiers, for case-insensitive guest languages. This replaced
-a hardcoded `coil.scheme` test in `loader.coil`.
