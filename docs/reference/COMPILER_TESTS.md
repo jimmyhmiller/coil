@@ -210,7 +210,8 @@ build/bin/coil --dest DIR/bin/coil`).
 | `scripts/tests/cimport-records.py` | random C records bound by `cimport` and passed both ways, against the C compiler: on the machine itself in FAST, and for AArch64 | in FAST | ✓ |
 | `scripts/tests/fast/wasm.py --programs` | whole programs as wasm32 and wasm64, from both backends at O2: eight corpus programs with their exact output, nine stdlib suites, SIMD in full and against the end of memory | by hand | |
 | `scripts/tests/simd.py full` | SIMD in full | in FAST | ✓ |
-| `scripts/tests/installed-toolchain.sh` * | the prefix layout and PATH resolution, every stdlib namespace from the install, coil.jit in a user program, the REPL | ✓ | |
+| `scripts/tests/installed-toolchain.sh` * | the prefix layout and PATH resolution, every stdlib namespace from the install, the REPL | ✓ | |
+| `scripts/tests/installed-toolchain.sh jit-sdk` * | coil.jit linked into a user program from the install | by hand | by hand |
 | `scripts/tests/installed-toolchain.sh jit-units` * | the coil.jit units a program's own options build (`--jit=native`, `--align-loops`) | by hand | |
 | `scripts/tests/install-pairing.py` | a compiler is installed only with its own library | | ✓ |
 | `scripts/tests/build-install.py` | `dev.py build full --no-install` installs nothing, and `dev.py install` the compiler and the tools it built; both jobs get their toolchain so | ✓ | ✓ |
@@ -244,6 +245,7 @@ for width in 32 64; do
   python3 scripts/tests/cimport-records.py --compiler "$COIL" --target "wasm$width-unknown-unknown" --rounds 3
 done
 scripts/tests/installed-toolchain.sh jit-units
+scripts/tests/installed-toolchain.sh jit-sdk
 ```
 
 ## Output backends
