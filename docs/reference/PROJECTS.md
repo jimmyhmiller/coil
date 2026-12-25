@@ -58,7 +58,7 @@ inputs and metaprograms as a bare `coil build`, and writes
 
 | Section | Keys | Purpose |
 |---|---|---|
-| `[package]` | `name`, `entry`, `source-roots`, `exclude`, `casefold`, `own-statics` | What the package is and where its source lives |
+| `[package]` | `name`, `entry`, `source-roots`, `exclude`, `own-statics` | What the package is and where its source lives |
 | `[workspace]` | `name`, `members` | A root that groups several packages (replaces `[package]`) |
 | `[project]` | `path` | Point this directory at a package or workspace in another one (the only section) |
 | `[dependencies]` | `NAME = { path … }` or `{ git … }` | Other Coil packages |
@@ -570,9 +570,6 @@ With that, an import of `src/data/people.json`, the module
 - `--use MODULE/NAME` on the command line reads the entry file itself with that
   reader; naming two is an error.
 - Repeating a suffix or mapping one file to two names is an error.
-
-`[package] casefold = "<module>"` marks one module whose import ASCII-folds
-the importing file's identifiers, for case-insensitive guest languages.
 
 `[package] own-statics = true` says that a prebuilt unit keeps this package's
 variables to itself. A variable of a package that a program and its units all

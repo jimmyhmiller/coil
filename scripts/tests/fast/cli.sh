@@ -118,6 +118,9 @@ EOF
   expect_rc 0 "run does not hand a project's configuration to its program" bash -c 'cd "$1" && "$2" run' _ "$T/run-env" "$COIL"
   expect_rc 3 "run hands its program what the user set" env COIL_PACKAGE_NAME=mine "$COIL" run "$T/run-env/src/main.coil"
   expect_rc 7 "run passes the program's exit status through" "$COIL" run "$T/seven.coil"
+  printf '%s\n' '(module nothing)' '(defn main [] (-> void) (println "done"))' > "$T/nothing.coil"
+  expect_rc 0 "a main that gives nothing ends with 0, native" "$COIL" run "$T/nothing.coil" --backend native
+  expect_rc 0 "a main that gives nothing ends with 0, LLVM" "$COIL" run "$T/nothing.coil" --backend llvm -O2
   expect_rc_out 134 'signal 6 \(SIGABRT\)' "run reports a signal death as 128+signo and names it" \
     "$COIL" run "$T/abort.coil"
 
@@ -3179,7 +3182,9 @@ section_debuginfo() {
     '        twice (* sum 2)]' \
     '    (+ sum twice)))' \
     '(defn main [] (-> i64) (checkpoint 41))' > "$T/dbgl.coil"
-  "$COIL" build "$T/dbgl.coil" -g -o "$T/dbgl" >/dev/null 2>&1
+  # Another dsymutil on PATH, such as Homebrew LLVM's, is not the one it runs.
+  mkdir -p "$T/other-dsymutil"; printf '#!/bin/sh\nexit 1\n' > "$T/other-dsymutil/dsymutil"; chmod +x "$T/other-dsymutil/dsymutil"
+  PATH="$T/other-dsymutil:$PATH" "$COIL" build "$T/dbgl.coil" -g -o "$T/dbgl" >/dev/null 2>&1
   [ -d "$T/dbgl.dSYM" ] && ok "build -g gathers a .dSYM" || bad "build -g gathers a .dSYM" "no $T/dbgl.dSYM"
   [ ! -e "$T/dbgl.o" ] && ok "build -g leaves no object beside the executable" \
                         || bad "build -g leaves no object beside the executable" "$T/dbgl.o exists"
@@ -3491,7 +3496,7 @@ memcpy|memcpy source and destination overlap.*safety_checks.coil:@:|(memcpy p (p
 null-mut|null pointer dereference.*safety_checks.coil:@:|(.b p)
 null-in-field|null pointer dereference.*safety_checks.coil:@:|(.b (.to k))
 null-set|null pointer dereference.*safety_checks.coil:@:|(set! (.b q) 5)
-null-second|null pointer dereference.*safety_checks.coil:@:|(load (field r b))
+null-second|null pointer dereference.*safety_checks.coil:@:|b (field r b)
 null-nested|null pointer dereference.*safety_checks.coil:@:|(store! (field (field k pair) b) 3)
 null-behind|null pointer dereference.*safety_checks.coil:@:|(.b to-p)
 null-mut-field|null pointer dereference.*safety_checks.coil:@:|(load (field p b))

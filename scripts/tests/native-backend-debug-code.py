@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""From -O2 the native backend's code is the same with debugging information
+"""From -O1 the native backend's code is the same with debugging information
 (-g) as without (--no-debug), byte for byte, for both machines: over the runtime
 corpus, among whose programs are some the compiler makes an entry for, of which
 code is in place of a call that is in no source. And what it says of the code is
@@ -165,12 +165,12 @@ with tempfile.TemporaryDirectory(prefix='native-backend-debug-code-') as tempora
     assert peaks['-g'] < 1000, f'a function with 2000 bodies in place takes {peaks} MB to compile'
     print(f'a function with 2000 bodies in place: {peaks} MB')
     if sys.platform.startswith('linux') and os.uname().machine == 'x86_64':
-        for level in ('-O0', '-O2'):
+        for level in ('-O0', '-O1', '-O2'):
             for linker in ['', *(['lld'] if shutil.which('ld.lld') else [])]:
                 mistake = linked(level, linker, Path(temporary))
                 assert not mistake, mistake
         print('programs of Coil and C, whose DWARF is of two versions: valid, and gdb shows both')
-    jobs = [(p, level, target, Path(temporary)) for p in PROGRAMS for level in ('-O2', '-O3') for target in TARGETS]
+    jobs = [(p, level, target, Path(temporary)) for p in PROGRAMS for level in ('-O1', '-O2', '-O3') for target in TARGETS]
     with ThreadPoolExecutor(2) as pool:
         wrong = [w for w in pool.map(differs, jobs) if w]
 for w in wrong:
