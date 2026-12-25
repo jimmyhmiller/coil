@@ -1457,7 +1457,7 @@ open(sys.argv[1], "w").write(
       (primitive/code-list-push! out (with-generated (primitive/code-nth modules i))))
     `(do ~@(primitive/code-list-done out))))
 (meta/register-transform gen :phase (phase/Phase::BeforeExpand))
-(defn judge-node [(n Code) (file (slice u8))] (-> i64)
+(defn judge-node [(n Code) (file String)] (-> i64)
   (when (and (primitive/code-from-user? n) (= (primitive/code-file n) file))
     (primitive/report n "the transform'"'"'s form counts as the user'"'"'s"))
   (when (primitive/code-list? n)
@@ -2525,14 +2525,14 @@ EOF
 (module stages)
 (import "coil.primitive" :as primitive)
 (defn here-os [] (-> Code) (let [t (primitive/code-str (primitive/target-os))] `~t))
-(defn os-name [] (-> (slice u8)) (here-os))
+(defn os-name [] (-> String) (here-os))
 (defn macro-saw [] (-> Code) (let [t (primitive/code-str (os-name))] `~t))
-(defn macro-view [] (-> (slice u8)) (macro-saw))
+(defn macro-view [] (-> String) (macro-saw))
 (defn gen-views [] (-> Code)
   (let [direct (primitive/code-str (primitive/target-os))
         via (primitive/code-str (os-name))]
-    `(do (defn ~(primitive/syntax->datum `generated-direct) [] (-> (slice u8)) ~direct)
-         (defn ~(primitive/syntax->datum `generated-via) [] (-> (slice u8)) ~via))))
+    `(do (defn ~(primitive/syntax->datum `generated-direct) [] (-> String) ~direct)
+         (defn ~(primitive/syntax->datum `generated-via) [] (-> String) ~via))))
 (gen-views)
 (defn main [] (-> i64) 0)
 EOF
@@ -2546,7 +2546,7 @@ EOF
   local fn want
   while read -r fn want; do
     case "$stages" in
-      *"(defn* $fn [] (-> (slice u8)) \"$want\")"*) ok "a cross build: $fn answers for $want" ;;
+      *"(defn* $fn [] (-> String) \"$want\")"*) ok "a cross build: $fn answers for $want" ;;
       *) bad "a cross build: $fn answers for $want" "$stages" ;;
     esac
   done <<EOF
@@ -2580,7 +2580,7 @@ EOF
 (import "coil.fs" :as fs)
 (import "coil.meta" :use [expansion-allocator])
 (import "coil.alloc" :use [Allocator Allocator-dyn])
-(defn write-text [(a (dyn Allocator)) (path (slice u8)) (text (slice u8))] (-> bool)
+(defn write-text [(a (dyn Allocator)) (path String) (text String)] (-> bool)
   (match (fs/write-file a path text) (Ok [_] true) (Err [_] false)))
 (defn write-note [(path Code)] (-> Code)
   (if (write-text (expansion-allocator) (primitive/code-str path) "hello\n")
@@ -3255,8 +3255,8 @@ section_debuginfo() {
   # literal copies it through a temporary the backend removes, which renumbers
   # the stack slots behind it) is still found in its own slot.
   printf '%s\n' '(module dbgs)' \
-    '(defstruct Stage [(name (slice u8)) (wall i64) (cpu i64)])' \
-    '(defn stage-begin :inline (Never) [(name (slice u8)) (n i64)] (-> Stage)' \
+    '(defstruct Stage [(name String) (wall i64) (cpu i64)])' \
+    '(defn stage-begin :inline (Never) [(name String) (n i64)] (-> Stage)' \
     '  (Stage :name name :wall (+ n 41) :cpu (+ n 51)))' \
     '(defn checkpoint :inline (Never) [(n i64)] (-> i64)' \
     '  (let [(mut sum) 0]' \
@@ -3389,7 +3389,7 @@ EOF
   (if (= argc 1)
       (do (println "{} {} {} {} {} {}"
                    (hash "a") (hash (String::sub "0123456789abcdef" 1 14))
-                   (hash (: "abc" (slice u8))) (map/key-hash 42)
+                   (hash (cast (slice u8) "abc")) (map/key-hash 42)
                    (hash (Point :x 3 :y 4)) (hash (Lit 42)))
           (println "{} {}" (: -9223372036854775808 i64)
                            (: -170141183460469231731687303715884105728 i128))
@@ -3577,7 +3577,7 @@ section_debug_checks() {
 (import "coil.alloc" :use *)
 (import "coil.arraylist" :use *)
 (import "coil.slice" :use *)
-(defn exercise [(mode (slice u8)) (s (slice i64))] (-> i64)
+(defn exercise [(mode String) (s (slice i64))] (-> i64)
     (cond (= mode "slice") (get s 7)
           (= mode "subslice") (len (subslice s 2 1))
           (= mode "list")

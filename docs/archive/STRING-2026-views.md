@@ -1,5 +1,8 @@
 # Proper strings for Coil
 
+**The move is over (December 2026):** `String` and `(slice u8)` are two types, and the transitional
+rules and the lint `coil.lint.string` this document describes are gone. See `CHANGELOG.md`.
+
 Status: partially implemented; immutable `String` is the text type (see Migration)
 
 **Renamed (December 2026):** the owned, growable UTF-8 buffer this document
