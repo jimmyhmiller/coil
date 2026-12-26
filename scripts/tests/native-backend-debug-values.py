@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""What a debugger shows of tests/backend/debug-values.coil and three programs of other kinds beside it,
-debug-floats, debug-machine and debug-table, from -O1 is what it
+"""What a debugger shows of tests/backend/debug-values.coil and four programs of other kinds beside it,
+debug-floats, debug-machine, debug-table and debug-calls, from -O1 is what it
 shows of what LLVM makes without optimization, or that it is nowhere: at each call of `stop`, for
 every function under way, its name, the line it is at, and each of its
 variables. The calls are the same ones in the same order, so a value that was
@@ -33,6 +33,20 @@ def plain(name):
     return name if name.startswith(MODULE + '.') or name == 'main' else f'{MODULE}.{name}'
 
 
+# The functions whose frames tail calls gave up, and a debugger worked out, since last looked.
+TAILS = []
+
+
+def tail_called(out, name, path, line):
+    """Whether a debugger is right to say that NAME, whose frame a tail call gave up, is what
+    called the last of the frames OUT: the call is on the line it says. LLVM's program, which is
+    compared with, does not tell of these, and there is nothing left of their variables."""
+    inner = out[-1][0].split('.')[-1]
+    text = Path(path).read_text().splitlines()[line - 1]
+    assert f'({inner} ' in text, f'{name}:{line} is shown to have called {inner} last, and has {text.strip()}'
+    TAILS.append(name)
+
+
 def by_lldb(debugger, lldb):
     debugger.SetAsync(False)
     target = debugger.CreateTarget(os.environ['DEBUG_VALUES_OF'])
@@ -46,6 +60,9 @@ def by_lldb(debugger, lldb):
             if at.GetFileSpec().GetFilename() != SOURCE:
                 if out:
                     break
+                continue
+            if frame.IsArtificial():
+                tail_called(out, plain(frame.GetFunctionName()), at.GetFileSpec().fullpath, at.GetLine())
                 continue
             shown = {}
             for v in frame.GetVariables(True, True, False, True):
@@ -94,6 +111,10 @@ def by_gdb(gdb):
                     break
                 frame = frame.older()
                 continue
+            if frame.type() == gdb.TAILCALL_FRAME:
+                tail_called(out, plain(frame.name()), at.symtab.fullname(), at.line)
+                frame = frame.older()
+                continue
             shown, block = {}, frame.block()
             while block:
                 for symbol in block:
@@ -134,8 +155,13 @@ def by_gdb(gdb):
 
 def look(run, frames, step, finish):
     """Written to DEBUG_VALUES_TO: the frames at every stop, and what steps from an inlined function do."""
-    stops, entered = [], []
-    run(f'{MODULE}.stop', lambda thread: stops.append(frames(thread)))
+    stops, entered, tails = [], [], []
+
+    def stopped(thread):
+        TAILS.clear()
+        stops.append(frames(thread))
+        tails.append(list(TAILS))
+    run(f'{MODULE}.stop', stopped)
 
     def walk(thread):
         # Where it stops for the function; the functions that steps go through; and where `finish` goes.
@@ -159,7 +185,7 @@ def look(run, frames, step, finish):
     if INLINED.startswith(MODULE + '.'):
         run(INLINED, walk)
         run(INLINED, leave)
-    Path(os.environ['DEBUG_VALUES_TO']).write_text(json.dumps({'stops': stops, 'entered': entered, 'left': left, 'first': first}))
+    Path(os.environ['DEBUG_VALUES_TO']).write_text(json.dumps({'stops': stops, 'entered': entered, 'left': left, 'first': first, 'tails': tails}))
 
 
 def __lldb_init_module(debugger, _names):
@@ -230,6 +256,9 @@ def compare(compiler, debugger, directory, source):
                         wrong.append(f'stop {k}: {name}:{line} {variable} is {is_}, not {value}')
                     else:
                         right += 1
+        # `either` went on through a pointer to the first two, which nothing can tell of.
+        if source.name == 'debug-calls.coil' and any(found['tails'][:2]):
+            wrong.append(f"frames are made up of calls that were not made: {found['tails']}")
         # A debugger stops where the first of an inlined call's code is, which a way through it may
         # miss: so not each time, but always in what is one of the calls, and with what that is given.
         calls = [([f[0] for f in e['at']], [e['at'][0][2][name][1] for name in GIVEN]) for e in true['entered'] if e['at']]
@@ -261,7 +290,7 @@ def main():
     own = HERE.parents[2] / 'tests/backend' / 'debug-values.coil'
     bad = 0
     with tempfile.TemporaryDirectory(prefix='native-backend-debug-values-') as temporary:
-        for source in [Path(f).resolve() for f in sys.argv[2:]] or [own, *(own.with_name(f'debug-{kind}.coil') for kind in ('floats', 'machine', 'table'))]:
+        for source in [Path(f).resolve() for f in sys.argv[2:]] or [own, *(own.with_name(f'debug-{kind}.coil') for kind in ('floats', 'machine', 'table', 'calls'))]:
             for level, stops, wrong, right, nowhere in compare(compiler, debugger, Path(temporary), source):
                 told = 100 * right // max(1, right + len(nowhere))
                 print(f'{source.name} {level}: at {stops} stops {right} values are right, {len(wrong)} wrong and '
