@@ -196,7 +196,7 @@ EOF
 (defn main [] (-> i64)
   (let [(mut head) (cast (ptr Node) 0)]
     (for [_ (range 0 1000000)]
-      (let [n (cast (ptr Node) (malloc 8))]
+      (let [n (claim (ptr Node) (malloc 8))]
         (set! (.next n) head)
         (set! head n)))
     (descend 1000000 (if (= (walk head 0) 1000000) 42 1))))
@@ -1927,10 +1927,10 @@ ret i64 0"))
 store <3 x i32> %v, ptr $0, align 4
 ret i64 0"))
 (defn main [] (-> i64)
-  (let [a (p/cast (ptr i64) (p/alloc-stack-bytes (: 16 u64)))
-        b (p/cast (ptr i64) (p/alloc-stack-bytes (: 16 u64)))
-        three (p/cast (ptr i32) (p/alloc-stack-bytes (: 16 u64)))
-        copied (p/cast (ptr i32) (p/alloc-stack-bytes (: 16 u64)))]
+  (let [a (p/claim (ptr i64) (p/alloc-stack-bytes (: 16 u64)))
+        b (p/claim (ptr i64) (p/alloc-stack-bytes (: 16 u64)))
+        three (p/claim (ptr i32) (p/alloc-stack-bytes (: 16 u64)))
+        copied (p/claim (ptr i32) (p/alloc-stack-bytes (: 16 u64)))]
     (for [i (range 0 2)]
       (store! (index a i) (+ 1 i))
       (store! (index b i) (+ 11 i)))
@@ -3526,7 +3526,7 @@ null-bits-qualified|null pointer dereference.*safety_checks.coil:@:|(load (primi
 null-bits-local|null pointer dereference.*safety_checks.coil:@:|(load (field kept blue))
 null-bits-kept|null pointer dereference.*safety_checks.coil:@:|(load (field (.to holder) green))
 null-bits-nested|null pointer dereference.*safety_checks.coil:@:|(load (field (field (cast (ptr Outer) (- n 1)) tint) red))
-nonnull-cast|a null pointer cast to \(nonnull T\).*safety_checks.coil:@:|(load (cast (nonnull i64) (- n 1)))
+nonnull-cast|a null pointer cast to \(nonnull T\).*safety_checks.coil:@:|(load (claim (nonnull i64) (- n 1)))
 CASES
   out=$("$T/safety" index 2>&1)
   case "$out" in *"stack trace:"*) ok "safety: a trap prints a stack trace" ;; *) bad "safety: a trap prints a stack trace" "$out" ;; esac
@@ -3535,7 +3535,7 @@ CASES
 (module own-field)
 (import "coil.layout" :as layout)
 (defstruct Tint :layout (layout/Layout::Bits) :backing u16 [(red :bits u5) (blue :bits u11)])
-(defn field [(p (ptr Tint)) (n i64)] (-> (ptr i64)) (cast (ptr i64) (- n 1)))
+(defn field [(p (ptr Tint)) (n i64)] (-> (ptr i64)) (claim (ptr i64) (- n 1)))
 (defn main [] (-> i64)
   (let [(mut t) (Tint :red 1 :blue 2)
         red 1]

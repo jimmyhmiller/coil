@@ -4,6 +4,26 @@ What changes for programs written in Coil. The newest is first.
 
 ## Unreleased
 
+### A cast that nothing vouches for makes a `(raw T)`, and `claim` makes it a `(ptr T)`
+
+A `(ptr T)`, `(nonnull T)`, `(mut T)` or `(ref T)` says that a `T` is there. A cast to one
+from an integer, from bytes or from a pointer to another type can't know that, so it now
+gives a `(raw T)`. That one can be read, written, indexed and compared like any pointer, but
+giving it where a `(ptr T)` is wanted is an error until the program says that it is true:
+
+| Where you have | write |
+|---|---|
+| memory of your own, `(cast (ptr Node) (malloc n))` | `(claim (ptr Node) (malloc n))` |
+| what a callback is given, `(cast (ptr Context) arg)` | `(claim (ptr Context) arg)` |
+| a null pointer, `(cast (ptr T) 0)`, or bytes, `(cast (ptr u8) p)` | the same as before |
+| a field that shares its bytes with one of another type (a C union's) | the same, but `(field u x)` is a `(raw T)` |
+
+Optimized LLVM builds rely on it: a store of one kind of value through trusted pointers is
+taken not to change a value of another kind (TBAA), so a loop over a list in a struct reads
+the list's address and length once. A `claim` that is not true can therefore give wrong
+results. The native backend makes the same code as before. See "Raw pointers" in
+`coil guide`.
+
 ### A `String` is no longer taken for a `(slice u8)`
 
 A string literal has been a `String` for a while, but a `String` still served wherever

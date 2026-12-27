@@ -287,8 +287,8 @@ def make_reader_project(work: Path) -> Path:
 (extern localeconv :cc (cc/NativeCc::C) [] (-> (ptr (ptr i8))))
 (defn leave-at [(at (ptr (ptr i64)))] (-> i64)
   (let [was (load at)] (store! at (shared/tally)) (store! at was) 7))
-(defn leave-in-environment [] (-> i64) (leave-at (primitive/cast (ptr (ptr i64)) (os/environment))))
-(defn leave-in-result [] (-> i64) (leave-at (primitive/cast (ptr (ptr i64)) (localeconv))))
+(defn leave-in-environment [] (-> i64) (leave-at (primitive/claim (ptr (ptr i64)) (os/environment))))
+(defn leave-in-result [] (-> i64) (leave-at (primitive/claim (ptr (ptr i64)) (localeconv))))
 ; A C function that is not known is given one in parts for all that its declaration says,
 ; or as of another type; and an address is a step from 1.
 (extern dup2 :cc (cc/NativeCc::C) [i32 i32] (-> i32))

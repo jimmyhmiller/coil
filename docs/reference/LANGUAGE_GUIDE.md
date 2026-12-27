@@ -1280,8 +1280,55 @@ boxed 7
 returns an `Option`). The typed APIs are `alloc/alloc`, `alloc/free`,
 `alloc/reallocate` and `alloc/destroy`.
 
-⚠ `(ptr T)` is a raw pointer: nothing checks its lifetime. Don't return a pointer
+⚠ Nothing checks the lifetime of what a `(ptr T)` points at. Don't return a pointer
 to a local.
+
+### Raw pointers: `raw` and `claim`
+
+A `(ptr T)` says that a T is where it points. A cast cannot say that of an
+address it knows nothing of, so `(cast (ptr T) x)` of an integer, or of a pointer
+to something else, gives a `(raw T)`: a pointer that reads, writes, steps and
+reaches fields as a `(ptr T)` does, where anything may be.
+
+- A `(ptr T)`, `(nonnull T)` or `(mut x)` goes where a `(raw T)` is asked for.
+- A `(raw T)` does not go where a `(ptr T)`, `(mut T)` or `(ref T)` is.
+  `(claim (ptr T) p)` is your word that a T is there, or that the memory is one's
+  from here on. An allocator says so of what it hands out, and a callback of the
+  `(ptr i8)` it is given as its context.
+- A cast that says nothing new keeps what is known: from a `(ptr T)` or `(mut x)`
+  to a T, from an array to a pointer to its element, between a signed and an
+  unsigned integer of one width, and of a written `0`, the null pointer.
+- `(ptr u8)` and `(ptr i8)` are never raw: the bytes of anything may be read.
+- An argument of a C function may be raw.
+- A field that shares its bytes with one of another type (a C union's) gives a raw
+  pointer: `(field u x)`, `(mut (.x u))`.
+
+An optimized LLVM build relies on it: a store of an `f64` through a `(ptr f64)` is
+taken not to change an `i64` behind a `(ptr i64)`, so a loop over a list reads the
+list's address and length once. Nothing is assumed of a `(raw T)`, or of bytes.
+⚠ A claim that is not true breaks that. After `(claim (ptr T) p)`, reach the memory
+through what the claim gave, not through older pointers of another type.
+
+```coil
+(module example.raw)
+
+(defstruct Point [(x i64) (y i64)])
+
+(defn sum [(p (ptr Point))] (-> i64) (+ (.x p) (.y p)))
+
+(defn main [] (-> i64)
+  (let [(mut words) [3 4]
+        p (cast (ptr Point) (mut words))]   ; a (raw Point)
+    (set! (.y p) 5)
+    (println "{}" (.y p))
+    (println "{}" (sum (claim (ptr Point) p))))
+  0)
+```
+
+```output
+5
+8
+```
 
 ### Pointers that are never null
 
@@ -1292,7 +1339,8 @@ through like one, and `field` and `index` on it give nonnull pointers. A
 There are two ways to make one:
 
 - `(nonnull-of p)` from `coil.nonnull` tests P and gives an `(Option (nonnull T))`;
-- `(cast (nonnull T) p)` is the writer's promise. `coil.safety` checks it.
+- `(cast (nonnull T) p)` of a `(ptr T)`, or `(claim (nonnull T) p)` of anything, is
+  the writer's promise. `coil.safety` checks it.
 
 A `(mut x)` place passed to a `(nonnull T)` parameter is its address, which is
 never null.
@@ -2454,7 +2502,7 @@ and collection written bare, and `coil.lint.metaprograms` the `checker` and
   bytes differently, those holding a struct off its alignment whose own data is all
   aligned, or is bitfields; Coil does as gcc there, so a C library built with clang
   gets them wrong from Coil, as it does from gcc. On macOS Coil does as clang.
-- `(cast (ptr T) (mut x))` gives C a raw pointer to a local.
+- `(cast (ptr T) (mut x))` gives C a pointer to a local.
 - A Coil function passed to C as a callback is `(fnptr-of f)`, or its address,
   `(cast (ptr i8) (fnptr-of f))`. If the callback takes a struct by value and C is
   given a plain address, write the pointer's type, or C calls the wrong entry and the
@@ -2589,13 +2637,13 @@ true
 | Places | `load`, `store!`, `field`, `index` (pointer arithmetic) |
 | Uninitialized storage | `alloc-stack` (frame lifetime), `alloc-stack-bytes`, `alloc-static` (a global cell, with an optional initializer, `:as "symbol"`, or sparse `:elements`) |
 | Storage for each thread | `alloc-thread-local` (a cell for each thread, with an optional constant initializer or sparse `:elements`; see below) |
-| Aliasing | `alias-load`/`alias-store!` promise type-based non-aliasing (TBAA) |
+| Aliasing | `alias-load`/`alias-store!` access memory through a pointer of another type than what is stored there |
 | Inline IR | `llvm-ir` |
 | Machine code | `machine-code`, a function's whole body (see below) |
 | SIMD | `(vec T N)`, `(mask N)`, and `coil.simd`; see [SIMD.md](SIMD.md) |
 
 `load`, `store!`, `field`, `index`, `cast`, `sizeof`, `alignof`, `offsetof`, `zeroed`,
-`fnptr-of` and `call-ptr` are also available without the prefix. `(index p k)` steps
+`claim`, `fnptr-of` and `call-ptr` are also available without the prefix. `(index p k)` steps
 a pointer by `k` elements; on a `(mut p)` local or parameter holding a pointer it
 steps the pointer the cell holds. `coil lint --fix`
 rewrites a `primitive/…` call that has an everyday spelling, such as those names or
