@@ -1256,6 +1256,7 @@ if [ "$RC" = 0 ] && [ -n "$told" ] && [ "$(printf '%s\n' "$OUT" | grep "sample.l
 else bad "a build that keeps its state tells it the same" "without the state: $told; with it, exit $RC: $OUT"; fi
 run "$TR" ./main-state
 expect 0 "runtime 42" "the program is the one the checker was told of"
+expect 0 "doubled 8" "a function added once the module was given back is expanded"
 
 fi  # packages
 [ "$FAIL" = 0 ] && echo "projects: PASS" || echo "projects: FAIL"
