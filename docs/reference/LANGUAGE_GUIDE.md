@@ -1233,8 +1233,21 @@ static, and the call inlines:
 42
 ```
 
-A value whose type is a parameter bounded by `Callable` is called the same way:
-`(defn apply [(F (Callable i64 i64))] [(f F) (x i64)] (-> i64) (f x))`.
+A value whose type is a parameter bounded by `Callable` is called the same way.
+The bound gives the types of the arguments, then that of the result:
+
+```coil
+(module example.callable-bound)
+(defn apply [(F (Callable i64 i64))] [(f F) (x i64)] (-> i64) (f x))
+
+(defn main [] (-> i64)
+  (println "{}" (apply (fn [x] (+ x 1)) 41))
+  0)
+```
+
+```output
+42
+```
 
 Where a function is wanted, the name of a function, an operator or a macro
 stands for the function that calls it: `(apply inc 41)`, `(map even? xs)` and
