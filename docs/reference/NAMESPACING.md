@@ -38,7 +38,8 @@ directory placement do not participate in identity.
 - `:use *` / `:use [names]` = Clojure's `:refer :all` / `:refer [names]`.
 - A `:use` of a name the module does not have is an error, on every target: a name a
   module defines only on some platforms is imported only there.
-- `:as alias` enables `alias/name`.
+- `:as alias` enables `alias/name`, and `::alias/name` for a keyword of that module
+  (`::name` is one of this module). An annotation is named by such a keyword.
 - `:exclude [names]` subtracts from `:use *`. Pairing it with `:use [names]` is an error
   (that is already a whitelist), reported at the import site.
 - `:rename [[from to] …]` refers the target's `from` under the local name `to`. Renaming
@@ -58,6 +59,7 @@ through module scope:
 | **Trait names** | `coil.core.Eq`, `app.Show` | you can define your own `Eq` without colliding |
 | **Trait methods** | `=`, `show` | name→all declaring traits; a call picks the one in scope |
 | Conventions | `app.fast2` | |
+| Annotations | `:app/note` | written `::note` in `app`, `::a/note` where `app` is imported `:as a` |
 
 Deliberately **not** namespaced: **externs** (C symbols are global by nature —
 `malloc` is `malloc`), and **consts** (flat global, like C `#define`).

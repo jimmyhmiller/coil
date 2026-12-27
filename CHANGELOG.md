@@ -4,6 +4,25 @@ What changes for programs written in Coil. The newest is first.
 
 ## Unreleased
 
+### An annotation belongs to its module, and keywords can name one
+
+`defannotation` takes a name, not a keyword, and the annotation is its module's. A keyword
+can be qualified as in Clojure: `::name` is `:this.module/name`, and `::alias/name` is
+`:the.module/name` for the module imported `:as alias`.
+
+| Before | now |
+|---|---|
+| `(defannotation :http/route Route)` | `(defannotation route Route)` |
+| `(defn f :http/route …)` | `(defn f ::http/route …)`, with `(import "my.http" :as http)` |
+| `:safety/checked false` | `::safety/checked false`, with `(import "coil.safety.checked" :as safety)` |
+| `:collection/copies-element "…"` | `::slice/copies-element "…"`, with `(import "coil.slice" :as slice)` |
+
+The old form is an error, as is declaring an annotation twice in a module; two modules can
+each have one of the same name. `::x` used to be a keyword named `:x`. A metaprogram that
+compares keywords writes `::alias/name` in its quoted code, and reads the full name,
+`"the.module/name"`, from `code-keyword-name`. The compiler's own annotations, `:inline`,
+`:cc` and `:params`, are written as before.
+
 ### A cast that nothing vouches for makes a `(raw T)`, and `claim` makes it a `(ptr T)`
 
 A `(ptr T)`, `(nonnull T)`, `(mut T)` or `(ref T)` says that a `T` is there. A cast to one

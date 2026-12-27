@@ -88,6 +88,24 @@ A type is written as its name, `i64`; the keyword `:i64` is a Keyword constant,
 not a type. `coil lint --fix` rewrites a program that still spells a type as a
 keyword (`(-> :i64)`, `[(n :u8)]`) to the names.
 
+A keyword can belong to a module, as in Clojure. `::name` is `:this.module/name`, and
+`::alias/name` is `:the.module/name` for the module imported `:as alias`; an alias
+nothing is imported as is an error. A module's keywords are resolved as it is read, so
+one in a macro's template means what it means where the macro is written.
+
+```coil
+(module example.keywords)
+(import "coil.slice" :as slice)
+
+(defn main [] (-> i64)
+  (println "{} {} {}" :fast ::fast ::slice/fast)
+  0)
+```
+
+```output
+:fast :example.keywords/fast :coil.slice/fast
+```
+
 An integer literal takes its width from context. A literal that does not fit its
 type is a compile error. One too big for an `i64`, up to 128 bits, needs that
 context: `(: 18446744073709551615 u64)`. A hex, octal or binary literal is a bit
@@ -531,23 +549,25 @@ to one).
 ### Annotations
 
 Declarations take typed `:key value` annotations between the name and the
-parameter list. `defannotation` declares a key and its value type; metaprograms
-read them.
+parameter list. `defannotation` declares one and its value type; metaprograms
+read them. An annotation belongs to the module that declares it, as a function
+does: `route`, below, is `:example.annotations/route`, written `::route` in its
+own module and `::http/route` where that module is imported `:as http`.
 
 ```coil
 (module example.annotations)
 (defsum Route (Get [(path String)]) (Post [(path String)]))
-(defannotation :http/route Route)
+(defannotation route Route)
 
-(defn list-users :http/route (Get "/users") [] (-> i64) 0)
+(defn list-users ::route (Get "/users") [] (-> i64) 0)
 
 (defn square :inline (Always) [(x i64)] (-> i64) (* x x))
 
 (defn main [] (-> i64) (square (list-users)))
 ```
 
-`:inline` (`Always`, `Hint`, `Never`) is built in. So is `:params`, which names the
-parameters of a callable `def`.
+The compiler's own have no module: `:inline` (`Always`, `Hint`, `Never`), `:cc`, and
+`:params`, which names the parameters of a callable `def`. Any other bare one is an error.
 
 ## Structs
 

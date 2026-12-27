@@ -151,7 +151,7 @@ EOF
   # A Code-signed main is a metaprogram run whatever annotations it carries. The
   # source it prints keeps two fresh identifiers apart, and stdin it reads is a
   # registered source whether it is named `-` or implied.
-  printf '(module run-annotated)\n(defannotation :flag bool)\n(defn main :flag true [] (-> Code) (quote (value 42)))\n' > "$T/annotated-main.coil"
+  printf '(module run-annotated)\n(defannotation flag bool)\n(defn main ::flag true [] (-> Code) (quote (value 42)))\n' > "$T/annotated-main.coil"
   out=$("$COIL" run "$T/annotated-main.coil" 2>&1); rc=$?
   [ "$rc" = 0 ] && [ "$out" = "(value 42)" ] && ok "run: an annotated Code-signed main is a metaprogram run" \
     || bad "run: an annotated Code-signed main is a metaprogram run" "exit $rc: $out"
@@ -1084,8 +1084,8 @@ EOF
   out=$(printf '(defn width [] (-> bool) (or (= 1 1) (= 2 2) (= 3 3) (= 4 4) (= 5 5)))\n' | "$COIL" fmt --width 40 - 2>&1)
   case "$out" in *$'\n      (= 2 2)\n'*) ok "fmt --width sets the line width" ;; *) bad "fmt --width sets the line width" "$out" ;; esac
   expect_rc 2 "fmt --width 0 is rejected" "$COIL" fmt --width 0 "$T/seven.coil"
-  out=$(printf '(defsum TheLongName :doc/hidden false (AlphaVariant [(first i64) (second i64)]) (Gamma))\n' | "$COIL" fmt --width 40 - 2>&1)
-  case "$out" in "(defsum TheLongName :doc/hidden false"$'\n'*) ok "fmt keeps a defsum's annotation pairs on its head line" ;;
+  out=$(printf '(defsum TheLongName ::doc/hidden false (AlphaVariant [(first i64) (second i64)]) (Gamma))\n' | "$COIL" fmt --width 40 - 2>&1)
+  case "$out" in "(defsum TheLongName ::doc/hidden false"$'\n'*) ok "fmt keeps a defsum's annotation pairs on its head line" ;;
     *) bad "fmt keeps a defsum's annotation pairs on its head line" "$out" ;; esac
 
   cp "$T/messy1.coil" "$T/write.coil"

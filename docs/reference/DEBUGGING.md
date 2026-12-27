@@ -104,12 +104,12 @@ The `coil.primitive` operations are the raw machine operations and are never
 checked: `primitive/iadd`, `isub` and `imul` wrap, and `primitive/cast` keeps the
 low bits. Spell an intended wrap or truncation with them. (Division and shift
 primitives are checked: their bad operands have no defined result.) To turn the
-checks off in one function, give it `:safety/checked false`, from
+checks off in one function, give it `::safety/checked false`, from
 `coil.safety.checked`:
 
 ```text
-(import "coil.safety.checked")
-(defn hash-step :safety/checked false [(h u64) (b u64)] (-> u64) (* (^ h b) 1099511628211))
+(import "coil.safety.checked" :as safety)
+(defn hash-step ::safety/checked false [(h u64) (b u64)] (-> u64) (* (^ h b) 1099511628211))
 ```
 
 Arithmetic on a type parameter is checked inside the integer impls, where its call
