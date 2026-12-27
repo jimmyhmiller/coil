@@ -381,7 +381,8 @@ def install(args: argparse.Namespace) -> None:
     destination = install_destination(args.dest)
     if args.build:
         built = ROOT / "build" / "bin" / "coil"
-        build(argparse.Namespace(variant=args.variant, output=str(built), no_install=True))
+        build(argparse.Namespace(variant=args.variant, output=str(built), no_install=True,
+                                 short=False, no_fixpoint=False))
         source = built
     else:
         source = Path(args.source).expanduser()
