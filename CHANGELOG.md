@@ -4,6 +4,20 @@ What changes for programs written in Coil. The newest is first.
 
 ## Unreleased
 
+### A macro is a type wherever a type is written
+
+A macro written as a parameter's, a field's or a variant's type is the type it expands to, as
+one written as a result was: `(defstruct Path [(ends (Twice i64))])`, with
+`(defn Twice [(t Code)] (-> Code) \`(array ~t 2))`.
+
+### `(Callable Args… R)` is held to its types
+
+A value given for `(F (Callable i64 i64))` whose type is called with a `bool` is an error where
+it is given, which names both types. It was one inside the function given it, or none if that
+never called it. A result nothing reads, `(Callable i64 void)`, still takes any.
+A bound may take its arguments as a pack, `(F (Callable Args... R))`, and `(f args...)` hands
+on a `(mut T)` among them.
+
 ### An annotation belongs to its module, and keywords can name one
 
 `defannotation` takes a name, not a keyword, and the annotation is its module's. A keyword
