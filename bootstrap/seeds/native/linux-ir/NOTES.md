@@ -48,13 +48,11 @@ one: an IR written by LLVM 22 carries `nocreateundeforpoison` on intrinsic
 declarations, which LLVM 21 rejects as an "unterminated attribute group", and that is
 exactly how the Linux CI job's IR fallback broke after the seeds went stale.
 
-Current artifact: emitted at commit `fa75ec6df` (2026-12-24) by a compiler built
-from that commit and linked against LLVM 21.1.8 (apt's `llvm-21`, on the x86_64 host itself);
+Current artifact: emitted at commit `cc8b46afa` (2026-12-27) by a compiler built
+from that commit on macOS and linked against LLVM 21.1.8 (Homebrew's `llvm@21`);
 parsed by LLVM 21 `llvm-as` and compiled by LLVM 21 clang for
-x86_64-unknown-linux-gnu. It is the stage0 the Linux ELF seeds were refreshed from
-(`scripts/compiler/build-linux-ir-stage0.sh`, then `STAGE0=…
-scripts/compiler/refresh-seed.sh` on the x86_64 host): from a1e46890e a package's
-manifest may say `own-statics`, which the seeds before it refuse.
+x86_64-unknown-linux-gnu. From that commit a keyword may be qualified by a module's
+alias and `defannotation` takes a name, which the seeds before it refuse.
 
 ## Rebuilding a stage0 from this IR
 
