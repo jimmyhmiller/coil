@@ -159,6 +159,11 @@ Use this format:
     that machine, and the builds of the projects that use Coil. No more than that.
   - **The release**: `python3 scripts/dev.py build full` builds the fixpoint and
     installs. **Do not run it while diagnosing or iterating.**
+- **GitHub releases** are weekly: `.github/workflows/release.yml` runs
+  `scripts/release/release.py`, which sets the version, pins the newest native backend whose
+  CI passed, and publishes when CI and both archives passed. `gh workflow run release.yml`
+  makes one now. Do not set the version by hand. What `CHANGELOG.md` has under
+  `## Unreleased` becomes the release's notes.
 - **Adding a test.** Do not add a test per fixed bug. Extend the end-to-end
   program that covers the area: a section of a `tests/corpus` program (rebless
   with `python3 scripts/oracle.py corpus bless --only NAME`), a case in a

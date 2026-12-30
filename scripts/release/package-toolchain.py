@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create a deterministic Coil toolchain archive and its publication descriptor."""
+"""Create a deterministic Coil toolchain archive of a release, and what describes it."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import stat
 import subprocess
 import tarfile
 import tempfile
-from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -55,10 +54,7 @@ def main() -> None:
     parser.add_argument("--compiler", default="build/bin/coil")
     parser.add_argument("--output", required=True)
     parser.add_argument("--commit", required=True)
-    parser.add_argument("--sequence", required=True, type=int)
-    # nightly: the private channel's builds; release: a tagged GitHub release.
-    parser.add_argument("--channel", choices=["nightly", "release"], default="nightly")
-    parser.add_argument("--published-at")
+    parser.add_argument("--version", required=True)
     parser.add_argument("--signing-identity")
     parser.add_argument("--notary-profile")
     args = parser.parse_args()
@@ -66,9 +62,6 @@ def main() -> None:
     commit = args.commit.lower()
     if len(commit) not in {40, 64} or any(c not in "0123456789abcdef" for c in commit):
         raise SystemExit("--commit must be a full lowercase hexadecimal commit ID")
-    if args.sequence < 1:
-        raise SystemExit("--sequence must be positive")
-    published_at = args.published_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     target = target_name()
@@ -104,11 +97,9 @@ def main() -> None:
         release_metadata = tree / "share" / "coil" / "release.json"
         release_metadata.parent.mkdir(parents=True)
         release_metadata.write_text(json.dumps({
-            "schema": 1,
-            "channel": args.channel,
+            "schema": 2,
+            "version": args.version,
             "commit": commit,
-            "sequence": args.sequence,
-            "published_at": published_at,
             "target": target,
         }, sort_keys=True) + "\n")
         epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
@@ -124,9 +115,8 @@ def main() -> None:
         "artifact": artifact.name,
         "sha256": digest,
         "size": artifact.stat().st_size,
+        "version": args.version,
         "commit": commit,
-        "sequence": args.sequence,
-        "published_at": published_at,
     }
     (output / f"{target}.json").write_text(json.dumps(descriptor, sort_keys=True) + "\n")
     print(json.dumps(descriptor, sort_keys=True))

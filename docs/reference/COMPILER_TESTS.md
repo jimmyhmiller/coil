@@ -196,10 +196,10 @@ times as long. A new check finds room by taking another's place, or is
 Each job builds the compiler and installs it into a private prefix, which warms the
 coil.jit unit. Linux proves the self-host fixpoint with
 `dev.py build full --short`: stage 2 is the object that stage 1 makes, linked, and must make
-the same object again, so there is one release build in place of two. The nightly has both,
+the same object again, so there is one release build in place of two. A release has both,
 and so tests what a release build of the compiler by itself makes. The Mac's job runs
 `dev.py build full --no-fixpoint`, stage 1 alone, which the seed builds: that the compiler
-makes itself again on a Mac, the nightly shows, and every `dev.py build full` that installs.
+makes itself again on a Mac, a release shows, and every `dev.py build full` that installs.
 The checks run against that install. By itself, a check takes a compiler as its argument or from
 `$COIL`; those marked * need an installed one (`dev.py install --source
 build/bin/coil --dest DIR/bin/coil`).

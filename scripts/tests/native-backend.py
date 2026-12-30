@@ -5,6 +5,7 @@
     scripts/tests/native-backend.py <coil> [--count N] [--part NAME] ...
     scripts/tests/native-backend.py <coil> --short
     scripts/tests/native-backend.py --pin
+    scripts/tests/native-backend.py --latest
 
 The backend is a repository of its own (coil-stogir-declarative); what its
 tests are and what each checks is in its tools/check.py. Its own CI runs them
@@ -16,7 +17,9 @@ for every commit on its main, so Coil's runs what can go wrong here alone:
   --pin    whether the commit pinned in Coil.toml is one of the backend's main,
            and its CI passed there: some of its jobs did, and none failed. One
            that never ran (GitHub had no Mac for it), or that a time limit
-           ended, is said, and no failure.
+           ended, is said, and no failure;
+  --latest prints the newest commit of the backend's main whose CI passed so and has
+           ended, or the pinned one if none after it did. A release pins it.
 """
 import json
 import os
@@ -37,6 +40,50 @@ import project_config  # noqa: E402
 SHORT = {"rules": [[]], "cir-fuzz": [["250", "1"], ["250", "251"]]}
 
 
+def asked(dep: dict, path: str):
+    """GitHub's answer about the backend's repository."""
+    repository = dep["git"].removesuffix(".git").removeprefix("https://github.com/")
+    request = urllib.request.Request(f"https://api.github.com/repos/{repository}/{path}?per_page=100")
+    if token := os.environ.get("GITHUB_TOKEN"):
+        request.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(request, timeout=60) as answer:
+        return json.load(answer)
+
+
+def ended_jobs(dep: dict, sha: str) -> dict[str, str]:
+    """How each job of the backend's CI ended for the commit SHA; its status, if it has not."""
+    def ended(job: dict) -> str:
+        """How JOB ended: a step's time limit ends its job as a failure, which only a note on it tells apart."""
+        if job["conclusion"] != "failure":
+            return job["conclusion"] or job["status"]
+        faults = [note["message"] for note in asked(dep, f"check-runs/{job['id']}/annotations") if note["annotation_level"] == "failure"]
+        return "timed_out" if faults and all("has timed out after" in fault for fault in faults) else "failure"
+
+    return {job["name"]: ended(job) for job in asked(dep, f"commits/{sha}/check-runs")["check_runs"]}
+
+
+def passed(jobs: dict[str, str]) -> bool:
+    return "success" in jobs.values() and "failure" not in jobs.values()
+
+
+def latest() -> None:
+    dep = native_backend.pinned()
+    if "path" in dep:
+        raise SystemExit(f"native-backend: pinned to a directory, {dep['path']}, not to a commit of its main")
+    after = asked(dep, f"compare/{dep['sha']}...main")
+    if after["status"] not in ("ahead", "identical"):
+        raise SystemExit(f"native-backend: the pinned commit {dep['sha']} is not on the backend's main ({after['status']})")
+    # The comparison is given oldest first and a page at a time; the main branch's own list, newest first.
+    for commit in asked(dep, "commits"):
+        if commit["sha"] == dep["sha"]:
+            break
+        jobs = ended_jobs(dep, commit["sha"])
+        if passed(jobs) and not {"queued", "in_progress", "waiting", "pending", "requested"} & set(jobs.values()):
+            print(commit["sha"])
+            return
+    print(dep["sha"])
+
+
 def pin() -> None:
     dep = native_backend.pinned()
     if "path" in dep:
@@ -51,26 +98,10 @@ def pin() -> None:
     if not on_main:
         raise SystemExit(f"native-backend: FAIL — the pinned commit {dep['sha']} is not on the backend's main: "
                          "land it there first, and pin that commit")
-    repository = dep["git"].removesuffix(".git").removeprefix("https://github.com/")
-
-    def asked(path: str):
-        request = urllib.request.Request(f"https://api.github.com/repos/{repository}/{path}?per_page=100")
-        if token := os.environ.get("GITHUB_TOKEN"):
-            request.add_header("Authorization", f"Bearer {token}")
-        with urllib.request.urlopen(request, timeout=60) as answer:
-            return json.load(answer)
-
-    def ended(job: dict) -> str:
-        """How JOB ended: a step's time limit ends its job as a failure, which only a note on it tells apart."""
-        if job["conclusion"] != "failure":
-            return job["conclusion"] or job["status"]
-        faults = [note["message"] for note in asked(f"check-runs/{job['id']}/annotations") if note["annotation_level"] == "failure"]
-        return "timed_out" if faults and all("has timed out after" in fault for fault in faults) else "failure"
-
-    jobs = {job["name"]: ended(job) for job in asked(f"commits/{dep['sha']}/check-runs")["check_runs"]}
+    jobs = ended_jobs(dep, dep["sha"])
     for name, end in sorted(jobs.items()):
         print(f"  {end:12} {name}")
-    if "success" not in jobs.values() or "failure" in jobs.values():
+    if not passed(jobs):
         raise SystemExit(f"native-backend: FAIL — the backend's CI did not pass for the pinned commit {dep['sha']}")
     print(f"native-backend: {dep['sha']} is on the backend's main, and no job of its CI failed there")
 
@@ -100,6 +131,8 @@ def short(compiler: str) -> None:
 match sys.argv[1:]:
     case ["--pin"]:
         pin()
+    case ["--latest"]:
+        latest()
     case [coil, "--short"]:
         short(str(Path(coil).resolve()))
     case [coil, *options]:

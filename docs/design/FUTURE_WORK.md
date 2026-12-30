@@ -40,14 +40,11 @@ Verified end to end with a path dependency, including a library shipping a metap
 that the consumer enables with one `[metaprograms] use` line; the git path is
 implemented (`m-prepare-deps`) but has not been exercised against a real remote here.
 
-### 1.2 No release or versioning story
+### 1.2 Releases
 
-`coil --version` works (`--version`, `-V` and `version` all print `coil 0.2.1`). The
-string is static and bumped by hand: baking the git commit in would put version.coil in
-main.coil's import closure, churning the `full` snapshot every commit, and a stamp from
-a dirty tree lies about what the binary holds. What is still missing is the rest — there
-is no release artifact, no install path, no channel — the compiler is a binary committed to a repo.
-Anyone adopting Coil needs to answer "which Coil?" and today there is no answer.
+A release is made every week, for macOS arm64 and Linux x86-64: `scripts/release/release.py`,
+which `.github/workflows/release.yml` runs, sets the version in `cli.logic` and publishes it on
+GitHub. There is no installer and no way to update an installed one but to unpack the next.
 
 ### 1.3 Diagnostics stop at the first error
 
