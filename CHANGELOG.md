@@ -16,6 +16,10 @@ names or that is on `PATH`, then on `PATH`, then where Homebrew and Debian put t
 `--jit=native` and `jit = "native"` are still taken and change nothing. A package that linked libLLVM
 only for `coil.jit` (`--link-flag -lLLVM`) can stop. `(primitive/jit-implementation)` is gone.
 
+### gdb shows the frames tail calls gave up
+
+In optimized code built with `-g`, gdb shows a function whose last call replaced it, as lldb did.
+
 ### A macro is a type wherever a type is written
 
 A macro written as a parameter's, a field's or a variant's type is the type it expands to, as

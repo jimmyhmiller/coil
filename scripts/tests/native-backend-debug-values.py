@@ -234,6 +234,9 @@ def compare(compiler, debugger, directory, source):
             if ours and ours[0][0] == f'{source.stem}.stop' and ours[0][1] == ours[0][2]['v'][0]:
                 assert ours[0][2]['v'][1] is not None, f'stop {k}: what stop is given is nowhere'
                 ours[0][1] = theirs[0][1]
+            # A frame that a tail call gave up here and not there: the debugger says whose it was.
+            if len(ours) < len(theirs):
+                theirs = [f for f in theirs if f[0] not in found['tails'][k]]
             if [f[:2] for f in ours] != [f[:2] for f in theirs]:
                 wrong.append(f'stop {k}: in {[f[:2] for f in ours]}, not {[f[:2] for f in theirs]}')
                 continue
