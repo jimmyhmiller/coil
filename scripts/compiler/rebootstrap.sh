@@ -114,8 +114,12 @@ else
   build_with "$RB1" "$RL2" || { echo "stage2 FAILED"; exit 1; }
 
   echo "=== FIXPOINT: the objects stage1 and stage2 make of the compiler ==="
-  # The two emissions are independent; run them at once.
+  # The two emissions are independent, and each takes up to 10 GB: at once where there is
+  # room for both, as there is not on GitHub's machines.
+  if [ "$(uname -s)" = Darwin ]; then memory=$(($(sysctl -n hw.memsize) / 1048576))
+  else memory=$(($(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) / 1024)); fi
   object_with "$RB1" "$RUN_DIR/stage2.o" & stage2_pid=$!
+  [ "$memory" -ge 30000 ] || wait "$stage2_pid" || { echo "stage2 object emission FAILED"; exit 1; }
   object_with "$RL2" "$RUN_DIR/stage3.o" & stage3_pid=$!
   wait "$stage2_pid" || { wait "$stage3_pid"; echo "stage2 object emission FAILED"; exit 1; }
   wait "$stage3_pid" || { echo "stage3 object emission FAILED"; exit 1; }
