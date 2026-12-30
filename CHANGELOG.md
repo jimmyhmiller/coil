@@ -4,13 +4,19 @@ What changes for programs written in Coil. The newest is first.
 
 ## Unreleased
 
+### `--release` uses Coil's own backend; LLVM is opt-in
+
+A release build was compiled by LLVM unless told otherwise. It is compiled by the native
+backend, as a debug build is, and needs no LLVM. `--backend llvm`, or `backend = "llvm"` under
+`[build]`, asks for LLVM; some programs, mostly tight loops LLVM vectorizes, are still faster
+with it. A target only LLVM compiles for by default (iOS, Windows, bare metal, RISC-V,
+ARMv4T) has to name it: with no backend named it is an error, where LLVM was used unasked.
+
 ### Coil links no LLVM
 
-Neither `coil` nor a program that imports `coil.jit` links libLLVM. `--release` (which has LLVM
-by default, as before), `--backend llvm`, the sanitizers and an `(Llvm)` JIT session run LLVM's own `opt` and `llc`, version 21 or
+Neither `coil` nor a program that imports `coil.jit` links libLLVM. `--backend llvm`, the sanitizers and an `(Llvm)` JIT session run LLVM's own `opt` and `llc`, version 21 or
 later, which have to be installed: Coil looks beside the `llvm-config` that `LLVM_CONFIG`
 names or that is on `PATH`, then on `PATH`, then where Homebrew and Debian put them.
-`--release --backend native`, or `backend = "native"` under `[build]`, needs no LLVM.
 
 `--jit=llvm` and `jit = "llvm"` are errors, since there is nothing to choose:
 `--jit=native` and `jit = "native"` are still taken and change nothing. A package that linked libLLVM

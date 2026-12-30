@@ -623,7 +623,7 @@ def example(args: argparse.Namespace) -> None:
         build_dir.mkdir(parents=True, exist_ok=True)
         obj, boot, elf = (build_dir / f"{program}.{suffix}" for suffix in ("o", "boot.o", "elf"))
         execute(args.compiler, "emit-obj", f"src/examples/freestanding/{program}.coil", "-o", str(obj),
-                "--target", "aarch64-unknown-none")
+                "--target", "aarch64-unknown-none", "--backend", "llvm")
         execute("clang", "-target", "aarch64-unknown-none", "-c", "src/examples/freestanding/start.s", "-o", str(boot))
         execute("ld.lld", "--gc-sections", "-T", "src/examples/freestanding/virt.ld", str(boot), str(obj), "-o", str(elf))
         if not args.build_only:
@@ -638,7 +638,7 @@ def example(args: argparse.Namespace) -> None:
         linker = ROOT / "src/examples/freestanding/riscv32/virt.ld"
         obj, boot, elf = (build_dir / f"answer.{suffix}" for suffix in ("o", "boot.o", "elf"))
         execute(args.compiler, "emit-obj", str(source), "-o", str(obj),
-                "--target", "riscv32-unknown-none-elf")
+                "--target", "riscv32-unknown-none-elf", "--backend", "llvm")
         execute(str(llvm_bindir / "clang"), "--target=riscv32-unknown-elf", "-march=rv32imc", "-mabi=ilp32",
                 "-c", str(start), "-o", str(boot))
         lld = llvm_bindir / "ld.lld"
@@ -663,7 +663,7 @@ def example(args: argparse.Namespace) -> None:
         obj, elf, flash = (build_dir / name for name in
                            ("firmware.o", "firmware.elf", "flash.bin"))
         execute(args.compiler, "emit-obj", str(source), "-o", str(obj),
-                "--target", "riscv32-unknown-none-elf")
+                "--target", "riscv32-unknown-none-elf", "--backend", "llvm")
         lld = llvm_bindir / "ld.lld"
         if not lld.is_file():
             found_lld = shutil.which("ld.lld")

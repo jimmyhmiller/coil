@@ -67,7 +67,7 @@ them.
 The compiler has no freestanding mode. It emits an object for a target, and the
 recipe in `scripts/dev.py` does the rest:
 
-1. `coil emit-obj prog.coil --target aarch64-unknown-none -o prog.o`
+1. `coil emit-obj prog.coil --target aarch64-unknown-none --backend llvm -o prog.o`
 2. `clang -target aarch64-unknown-none -c start.s` — the boot stub: set the stack
    pointer, enable FP/SIMD (the optimizer uses SIMD for struct initialization),
    zero `.bss`, then call `coil_start`.

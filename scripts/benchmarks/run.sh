@@ -49,7 +49,7 @@ RESULTS="src/benchmarks/RESULTS.md"
   echo "# Coil vs C vs Zig benchmarks"
   echo
   echo "Host: \`$(uname -msr)\`, $($CC --version | head -1)$([ "$HAVE_ZIG" = 1 ] && echo ", zig $(zig version)")."
-  echo "Coil = \`coil build\` (LLVM -O3); C = \`cc -O3\`; Zig = \`-OReleaseFast\`. All verified to print identical results."
+  echo "Coil = \`coil build\` --release (Coil's own backend); C = \`cc -O3\`; Zig = \`-OReleaseFast\`. All verified to print identical results."
   echo
 } > "$RESULTS"
 

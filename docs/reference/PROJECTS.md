@@ -122,8 +122,10 @@ unless you explicitly request an incompatible backend on the command line.
 
 `backend = "auto"` selects the native backend on supported native targets,
 the direct emitter on WebAssembly and LLVM elsewhere. With no backend
-setting, a release profile also uses LLVM on native targets, for which its
-`opt` and `llc` have to be installed. See
+setting the choice is the same, for debug and release, but LLVM is never
+chosen: a target that needs it is an error until you name `backend = "llvm"`
+(or `--backend llvm`), which runs LLVM's `opt` and `llc`; they have to be
+installed. See
 [WebAssembly](WASM.md) for stack, features and linking.
 
 ## Dependencies

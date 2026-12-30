@@ -1970,7 +1970,7 @@ ret i64 0"))
     0))
 EOF
   sed -e 's/= load </= load volatile </' -e 's/^store </store volatile </' "$T/vector-memory.coil" > "$T/vector-volatile.coil"
-  for how in "" "--release" "--backend llvm"; do
+  for how in "" "--release" "--backend llvm" "--backend llvm --release"; do
     for kind in memory volatile; do
       # shellcheck disable=SC2086
       expect_rc_out 0 '11 12 1 2 | 7 7 7 1' "llvm-ir vector loads and stores: $kind ${how:-debug}" "$COIL" run $how "$T/vector-$kind.coil"
@@ -2137,7 +2137,7 @@ ret i64 %v"))
 (defn main [] (-> i64) (likely 7))
 EOF
   expect_rc_out 1 "does not apply to a build for another --target" "build --emit-state refuses another target" \
-    "$COIL" build "$T/state-llvm.coil" --target armv4t-none-eabi --emit-state "$T/state-arm.saved" -o "$T/state-arm"
+    "$COIL" build "$T/state-llvm.coil" --target armv4t-none-eabi --backend llvm --emit-state "$T/state-arm.saved" -o "$T/state-arm"
   if "$COIL" build "$T/state-llvm.coil" --backend llvm --emit-state "$T/state-llvm.saved" -o "$T/state-llvm" >"$T/state.log" 2>&1; then
     expect_rc 7 "a build that saves its state is compiled by the backend it names" "$T/state-llvm"
   else bad "a build that saves its state is compiled by the backend it names" "$(cat "$T/state.log")"; fi
@@ -2406,7 +2406,7 @@ EOF
     # An Apple embedded target links against its own platform's SDK, not the
     # host's macOS defaults.
     if xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
-      out=$("$COIL" build "$T/seven.coil" -o "$T/simseven" --target arm64-apple-ios18.0-simulator 2>&1); rc=$?
+      out=$("$COIL" build "$T/seven.coil" -o "$T/simseven" --target arm64-apple-ios18.0-simulator --backend llvm 2>&1); rc=$?
       kind=$(vtool -show-build "$T/simseven" 2>&1)
       case "$kind" in
         *IOSSIMULATOR*) [ "$rc" = 0 ] && ok "an iOS simulator build links for the iOS simulator platform" \
@@ -2682,7 +2682,7 @@ EOF
 (defn main [] (-> i64) (quiet!) (primitive/cast i64 (sub2 (riscv/read-mhartid) 3)))
 EOF
   expect_rc 0 "a (cc/Lowering::Shim) convention's trampoline assembles for RISC-V" \
-    "$COIL" emit-obj "$T/rv-shim.coil" -o "$T/rv-shim.o" --target riscv32-unknown-none-elf
+    "$COIL" emit-obj "$T/rv-shim.coil" -o "$T/rv-shim.o" --target riscv32-unknown-none-elf --backend llvm
   local rv_ir rv_quiet
   rv_ir=$("$COIL" emit-ir "$T/rv-shim.coil" --target riscv32-unknown-none-elf 2>&1)
   rv_quiet=$(awk '/^define .*rv-shim.quiet!/,/^}/' <<<"$rv_ir")

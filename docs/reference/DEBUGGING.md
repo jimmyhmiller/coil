@@ -23,8 +23,8 @@ All of these flags work on `build`, `run`, `check` and `test`.
 
 A debug build (`coil build` without `--release`) emits DWARF: line
 breakpoints, stepping, backtraces, parameters, locals and their types (structs,
-sums, slices) in `lldb` and `gdb`. It compiles at `-O0` with the native backend
-where that compiles for the target, LLVM elsewhere. `--release -g` adds DWARF to
+sums, slices) in `lldb` and `gdb`. It compiles at `-O0` with the native backend.
+`--release -g` adds DWARF to
 an optimized build; `-g0` (or `--no-debug`) turns it off. On macOS the build
 gathers `<exe>.dSYM` beside the executable. See `DEBUGINFO_DWARF.md` for how
 each backend finds variables.

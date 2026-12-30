@@ -150,7 +150,7 @@ refusal proves `COIL_META_INTERP=1` selected it and the lane is not silently
 running the native engine. The `native*` lanes compile with the native
 backend (`NATIVE_BACKEND.md`): `native` at `-O3`, `native-debug` at `-O3` with
 debug information, `native-quick` at `-O0`, and `native-quick-debug` as a debug
-build; `llvm`, `safety` and `opt3` are release builds through LLVM. Its checks in
+build; `safety` is a release build, and `llvm` and `opt3` are ones through LLVM. Its checks in
 FAST are `cli/native`, the Stogir rows of
 `scripts/tests/fast/cli.sh native`, and `scripts/tests/stogir-x86-sweep.py`
 compares it with LLVM over the corpus, the demos, the stdlib suites and the

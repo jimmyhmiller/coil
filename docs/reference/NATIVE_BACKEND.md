@@ -45,11 +45,12 @@ libraries. Use `--emit obj` for a separate link, for example
 coil build tests/wasm/abi.coil --target wasm32 --backend auto --emit obj --print-backend -o abi.o
 ```
 
-Without a backend setting, debug builds follow this table. On a native
-target, `--release` defaults to LLVM. Pass `--backend auto` (or name
-`backend = "auto"` in the package) to keep the target-based choice even for
-release, which needs no LLVM.
-LLVM IR commands and instrumentation select LLVM. See [package
+Without a backend setting, every build, debug or release, uses Coil's own
+backend for its target. LLVM is used only when you ask for it: with
+`--backend llvm`, with `backend = "llvm"` in the package, or with a command
+that is LLVM's to answer (LLVM IR, `--sanitize`, `coil fuzz`). For a target that
+only LLVM compiles for by default, a build that names no backend is an error;
+`--backend auto` uses LLVM there without being told. See [package
 defaults](PROJECTS.md#build-keys) and [toolchain builds](BOOTSTRAP.md).
 
 ### Native optimization levels
@@ -97,7 +98,7 @@ The compiler files below live in `src/compiler/src/`.
 - `unit-module.loom` makes the same CIR a module of Stogir's own, for `wasm.loom` (its Wasm module
   and object writers) and `native-arm.loom` (its ARM writer: `--target armv4t-none-eabi` or
   `thumbv4t-none-eabi` with `--backend native`, at `-O0` and `-O1`, without debug information,
-  machine code or pinned conventions; LLVM is the default there and has them).
+  machine code or pinned conventions; `--backend llvm` has them).
 - `inline-ir.loom` translates the [inline LLVM IR](#the-llvm-ir-escape-hatch)
   supported across backends.
 - `native-backend` — the backend, CIR and the assembler: a package the

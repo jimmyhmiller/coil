@@ -97,7 +97,7 @@ def aarch64(coil: str, tools: dict[str, str], work: Path) -> int:
         try:
             obj, elf = work / f"{name}.o", work / f"{name}.elf"
             run([coil, "emit-obj", str(SRC / f"{name}.coil"), "-o", str(obj),
-                 "--target", "aarch64-unknown-none"], f"{label}: emit-obj")
+                 "--target", "aarch64-unknown-none", "--backend", "llvm"], f"{label}: emit-obj")
             link_clean(tools, ["-T", str(SRC / "virt.ld"), str(boot_o), str(obj)], elf, label)
             boot([tools["qemu-system-aarch64"], "-M", "virt", "-cpu", "cortex-a57", "-nographic",
                   "-kernel", str(elf)], want, label)
@@ -120,7 +120,7 @@ def x86_64(coil: str, tools: dict[str, str], work: Path) -> int:
 (defn start :cc (cc/NativeCc::C) [(n i64)] (-> i64)
   (if (> n 3) (panic "too many: {}" n) (* n 2)))
 ''')
-        run([coil, "emit-obj", str(source), "-o", str(obj), "--target", "x86_64-unknown-none"],
+        run([coil, "emit-obj", str(source), "-o", str(obj), "--target", "x86_64-unknown-none", "--backend", "llvm"],
             f"{label}: emit-obj")
         link_clean(tools, ["-e", "coil_start", str(obj)], elf, label)
         print(f"ok   {label} (linked)")
@@ -138,7 +138,7 @@ def riscv32(coil: str, tools: dict[str, str], work: Path) -> int:
         run([tools["clang"], "--target=riscv32-unknown-elf", "-march=rv32imc", "-mabi=ilp32",
              "-c", str(base / "start.s"), "-o", str(boot_o)], f"{label}: assemble start.s")
         run([coil, "emit-obj", str(base / "answer.coil"), "-o", str(obj),
-             "--target", "riscv32-unknown-none-elf"], f"{label}: emit-obj")
+             "--target", "riscv32-unknown-none-elf", "--backend", "llvm"], f"{label}: emit-obj")
         link_clean(tools, ["-m", "elf32lriscv", "-T", str(base / "virt.ld"), str(boot_o), str(obj)],
                    elf, label)
         boot([tools["qemu-system-riscv32"], "-M", "virt", "-bios", "none", "-nographic",
@@ -156,7 +156,7 @@ def armv4t(coil: str, tools: dict[str, str], work: Path) -> int:
     base, failures = SRC / "armv4t", 0
     # start.s calls riscv32's answer; the other program's takes its place.
     answer, convention = (SRC / "riscv32/answer.coil", []), (base / "convention.coil", ["--defsym=esp32c3_smoke.answer=convention_answer"])
-    llvm, native = [], [["--backend", "native", f"-O{level}"] for level in (0, 1)]
+    llvm, native = ["--backend", "llvm", "-O2"], [["--backend", "native", f"-O{level}"] for level in (0, 1)]
     for arch in ("armv4t", "thumbv4t"):
         target = ["--target", f"{arch}-none-eabi"]
         for (source, entry), how in ((answer, llvm), (convention, llvm), (answer, native[0]), (answer, native[1])):
@@ -165,7 +165,7 @@ def armv4t(coil: str, tools: dict[str, str], work: Path) -> int:
                 boot_o, obj, elf = work / "arm-start.o", work / "arm.o", work / "arm.elf"
                 run([tools["clang"], "--target=armv4t-none-eabi", "-c", str(base / "start.s"), "-o", str(boot_o)],
                     f"{label}: assemble start.s")
-                run([coil, "build", str(source), "--emit", "obj", "--release", "-o", str(obj), *target, *how, *([] if how else ["-O2"])],
+                run([coil, "build", str(source), "--emit", "obj", "--release", "-o", str(obj), *target, *how],
                     f"{label}: build")
                 link_clean(tools, ["-T", str(base / "versatile.ld"), *entry, str(boot_o), str(obj)], elf, label)
                 boot([tools["qemu-system-arm"], "-M", "versatilepb", "-cpu", "arm926", "-nographic",
@@ -199,7 +199,7 @@ def esp32c3(coil: str, tools: dict[str, str], work: Path) -> int:
         base = SRC / "esp32c3"
         obj, elf = work / "firmware.o", work / "firmware.elf"
         run([coil, "emit-obj", str(base / "firmware.coil"), "-o", str(obj),
-             "--target", "riscv32-unknown-none-elf"], f"{label}: emit-obj")
+             "--target", "riscv32-unknown-none-elf", "--backend", "llvm"], f"{label}: emit-obj")
         link_clean(tools, ["-m", "elf32lriscv", "-T", str(base / "esp32c3.ld"), str(obj)], elf, label)
         print(f"ok   {label} (linked; running it needs Espressif's QEMU)")
         return 0

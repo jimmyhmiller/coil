@@ -227,7 +227,7 @@ def comparisons(coil: str, work: Path) -> None:
                 raise Failed(f"wrong explicit {target} selection or result: {built.stdout}{built.stderr}")
     if sys.platform in ("linux", "darwin"):
         host = "Linux" if sys.platform == "linux" else "macOS"
-        bad = run([coil, "build", source, "--target", "x86_64-pc-windows-msvc", "-o", exe],
+        bad = run([coil, "build", source, "--target", "x86_64-pc-windows-msvc", "--backend", "llvm", "-o", exe],
                   "foreign executable", expect_ok=False)
         if bad.returncode != 1 or f"on this {host} host" not in bad.stdout + bad.stderr:
             raise Failed(f"wrong foreign executable diagnostic: {bad.stdout}{bad.stderr}")
@@ -239,6 +239,10 @@ def comparisons(coil: str, work: Path) -> None:
     if (f"backend llvm target {target}" not in built.stdout + built.stderr
             or elf[:5] != b"\x7fELF\x01" or int.from_bytes(elf[18:20], "little") != 243):
         raise Failed(f"expected LLVM and a RISC-V32 ELF object: {built.stdout}{built.stderr}")
+    unnamed = run([coil, "build", source, "--target", target, "--emit", "obj", "-o", work / "unnamed.o"],
+                  "LLVM unasked", expect_ok=False)
+    if unnamed.returncode != 1 or "`--backend llvm`" not in unnamed.stdout + unnamed.stderr or (work / "unnamed.o").exists():
+        raise Failed(f"a target of LLVM's compiled with no backend named: {unnamed.stdout}{unnamed.stderr}")
     for flags, reason in (([], "WebAssembly target"),
                           (["--target", "wasm32", "--emit", "obj"], "final WebAssembly module"),
                           (["--target", "wasm64", "--lib"], "final WebAssembly module")):

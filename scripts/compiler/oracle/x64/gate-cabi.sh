@@ -195,7 +195,7 @@ run_one "native        <-> gcc" --backend native
 # into two separate `double` parameters instead of demoting it to byval once
 # the SSE registers ran out. c-signature now tracks register consumption across
 # the parameter list, exactly as clang does, so both backends agree here.)
-run_one "LLVM backend  <-> gcc (control)" --release
+run_one "LLVM backend  <-> gcc (control)" --backend llvm --release
 
 echo
 [ "$fail" = 0 ] && { echo "x64 gate-cabi: PASS"; exit 0; } || { echo "x64 gate-cabi: $fail case(s) FAILED"; exit 1; }
