@@ -225,7 +225,7 @@ def notes(repository: str, last: str, tag: str, released: str) -> str:
 | Platform | Archive | Needs |
 |---|---|---|
 | macOS 26 or newer, Apple silicon | `coil-aarch64-apple-darwin.tar.gz` | Xcode command line tools |
-| Linux, x86-64, glibc 2.39 or newer | `coil-x86_64-unknown-linux-gnu.tar.gz` | gcc or clang |
+| Linux, x86-64, glibc 2.38 or newer | `coil-x86_64-unknown-linux-gnu.tar.gz` | gcc or clang |
 
 ```sh
 mkdir -p ~/.coil
