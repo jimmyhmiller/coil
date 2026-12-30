@@ -36,8 +36,8 @@ order against the actual target machine before it optimizes the module.
 
 Both native generators and the direct Wasm generator are in every
 compiler. Force `--backend native` or `--backend wasm` to require one.
-`--backend llvm` also accepts native and Wasm targets and needs an
-LLVM-linked compiler for object emission. A compilation error always
+`--backend llvm` also accepts native and Wasm targets and needs LLVM's
+`opt` and `llc` installed for object emission. A compilation error always
 stops the build. A cross link needs the platform's linker, SDK and
 libraries. Use `--emit obj` for a separate link, for example
 
@@ -46,8 +46,9 @@ coil build tests/wasm/abi.coil --target wasm32 --backend auto --emit obj --print
 ```
 
 Without a backend setting, debug builds follow this table. On a native
-target, an LLVM-linked compiler defaults to LLVM for `--release`. Pass
-`--backend auto` to keep the target-based choice even for release.
+target, `--release` defaults to LLVM. Pass `--backend auto` (or name
+`backend = "auto"` in the package) to keep the target-based choice even for
+release, which needs no LLVM.
 LLVM IR commands and instrumentation select LLVM. See [package
 defaults](PROJECTS.md#build-keys) and [toolchain builds](BOOTSTRAP.md).
 
@@ -88,8 +89,11 @@ The compiler files below live in `src/compiler/src/`.
   `macho.object`, `elf.object` and `debug.dwarf` describe the objects
   and debug information.
 - `llvm.loom` adapts compiler data for Stogir's LLVM printer,
-  `llvmdebug.loom` supplies debug metadata and `llvm-object.loom` uses
-  libLLVM for verification, optimization and object emission.
+  `llvmdebug.loom` supplies debug metadata and `llvm-object.loom` has
+  Stogir's LLVM driver (`adapter/llvm-tools.coil` there) make the object: it runs `opt`,
+  which verifies and optimizes the module, and `llc`. Coil links no LLVM. The programs are
+  those beside the `llvm-config` that `$LLVM_CONFIG` names, else the one on `PATH`, else
+  `opt` on `PATH`, else a Homebrew or Debian LLVM's; version 21 or later.
 - `unit-module.loom` makes the same CIR a module of Stogir's own, for `wasm.loom` (its Wasm module
   and object writers) and `native-arm.loom` (its ARM writer: `--target armv4t-none-eabi` or
   `thumbv4t-none-eabi` with `--backend native`, at `-O0` and `-O1`, without debug information,
@@ -270,8 +274,7 @@ Behavioral: runtime equality with the LLVM backend, not equality of code.
 - `python3 scripts/oracle.py corpus native|native-debug|native-quick|native-quick-debug`
   builds the runtime corpus at `-O3`, `-O3` with DWARF, `-O0`, and `-O0` with DWARF,
   and compares each program's output and exit status with the references the LLVM
-  build blessed. FAST runs `corpus/native`; the LLVM-free bootstraps gate on
-  `native-quick`.
+  build blessed. FAST runs `corpus/native`; `native-quick` is run by hand.
 - `scripts/tests/c-abi.py` links native and LLVM objects together and against C;
   `scripts/compiler/oracle/x64/gate-cabi.sh` checks the System V eightbyte rules
   against **gcc**, `gate-elf.sh` the ELF objects the native backend writes.

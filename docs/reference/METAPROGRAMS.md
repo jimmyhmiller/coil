@@ -602,11 +602,10 @@ expansion time (`tests/meta/samecode_test.coil` runs the same code both ways).
 This covers **every** compile-time call site with one semantics: macros, `comptime`,
 checkers and transforms. So a helper behaves the same whichever reaches it.
 
-How the metaprogram object is produced depends on the host, invisibly: the LLVM build
-uses the LLVM backend, the compiler built `--jit=native` (which links no LLVM) links
-the native backend's object as a shared library with `cc`, and inside a wasm sandbox the bytecode interpreter (`interp.coil`, see
+How the metaprogram object is produced depends on the host, invisibly: the native
+backend's code is loaded in the process, or linked as a shared library with `cc`, and inside a wasm sandbox the bytecode interpreter (`interp.coil`, see
 `docs/reference/BYTECODE_INTERP.md`) runs the same mono'd sub-program in-process. Same semantics,
-three ways of getting native (or emulated) execution.
+two ways of getting native (or emulated) execution.
 
 **Macro bodies can call macros** (the TOWER): `when`/`cond`/`try!`/`fmt` inside a
 metaprogram's own body expand at definition time, type-directedly — a call to a

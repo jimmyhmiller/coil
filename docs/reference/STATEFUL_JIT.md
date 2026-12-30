@@ -147,26 +147,16 @@ session compiles may not import `coil.jit` itself: the submission is refused wit
 error that names both. Build the program again with the `coil` there, or run it with
 the one that built it.
 
-### Choosing the implementation: `--jit=llvm|native`
+### What a program that imports `coil.jit` links
 
-`coil.jit` has two implementations of the same interface, chosen per build:
+The compiler, from its prebuilt unit, and only the system's own libraries: no LLVM. The
+`src/examples/jit_sdk.coil` program is 3.3 MB at `-O3`. The native backend publishes
+runtime code on macOS arm64 (as Mach-O) and Linux x86-64 (as ELF); on any other target
+`jit-supported?` is false. A session whose backend is `(Llvm)` runs LLVM's `opt` and
+`llc`, so those have to be on the machine the program runs on.
 
-| `--jit=` | Backends | Links |
-|---|---|---|
-| `llvm` (the default) | `Native` and `Llvm` | libLLVM, a shared library of about 170 MB |
-| `native` | `Native` | no LLVM: only the system's own libraries |
-
-```sh
-coil build app.coil --jit=native    # or [build] jit = "native" in Coil.toml
-```
-
-The source does not change: a `--jit=native` program still imports `coil.jit`, and
-asking it for `(Llvm)` gets `(Err (UnsupportedBackend (Llvm)))`. The
-`src/examples/jit_sdk.coil` program is 3.3 MB at `-O3` either way; built
-`--jit=native` it depends on nothing else. Each implementation has its own prebuilt
-unit. The native backend publishes runtime code on macOS arm64 (as Mach-O) and
-Linux x86-64 (as ELF); on any other target a `--jit=native` build has no backend and
-`jit-supported?` is false.
+A package or a command line from when there was a choice may still say `jit = "native"`
+or `--jit=native`, which changes nothing. `llvm`, which linked libLLVM, is an error.
 
 ### Session API
 
@@ -291,7 +281,7 @@ A session publishes runtime code through one of two backends:
 | Backend | Hosts | Compiles | Generated code |
 |---|---|---|---|
 | `(Native)` | macOS arm64, Linux x86-64; the default on both | fast, about 5 ms for a small submission | the native backend's straight-from-CIR compile; several times faster than LLVM `-O0`'s |
-| `(Llvm)` | macOS arm64, Linux x86-64, in a `--jit=llvm` build | slower, and more so as `opt-level` rises | LLVM's `default<ON>` pipeline, like an AOT `-ON` build |
+| `(Llvm)` | macOS arm64, Linux x86-64, where LLVM's `opt` and `llc` are installed | slower, and more so as `opt-level` rises | LLVM's `default<ON>` pipeline, like an AOT `-ON` build |
 
 `jit-session-new` uses the host's default at level 0. To choose, pass a
 `JitOptions` to `jit-session-new-with-options`, which returns a `Result`:
@@ -844,20 +834,10 @@ it where the toolchain is.
 
 ## Platforms
 
-On macOS arm64 a session uses the native backend unless you choose `Llvm`; Coil
-links the toolchain's libLLVM into a program that imports `coil.jit`
-automatically, unless it is built `--jit=native`. On Linux x86-64 a session
-publishes through the native backend as ELF unless you choose `Llvm`, its ORC JIT
-(`jit-backend` reports `"llvm-orc"`). A `--jit=native` build has only the native one
-(`jit-backend` reports `"x86_64-elf"`) and links no LLVM; otherwise a program
-embedding `coil.jit` there must link LLVM:
+On macOS arm64 and Linux x86-64 a session publishes through the native backend, as
+Mach-O and as ELF, unless you choose `Llvm`. `jit-backend` names the host's default.
 
-```sh
-coil build app.coil --link-flag "-L$(llvm-config --libdir)" --link-flag -lLLVM
-```
-
-The stock `coil repl` is already linked against LLVM; the LLVM-free Linux compiler's
-REPL publishes through the native backend. On both platforms, old
+On both platforms, old
 code stays mapped for function pointers that captured it. Each new
 generation's `alloc-static` storage keeps the addresses the previous
 generation gave it.

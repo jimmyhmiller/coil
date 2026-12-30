@@ -8,9 +8,9 @@ rewrite starts over with a different architecture.
 
 - **Backend boundary: CIR** (`native.cir` in `../coil/src/declarative`).
   - Native: CIR → the declarative backend's direct a64 compiler → `rt/image` → Mach-O (`src/native.loom`).
-  - LLVM: CIR printed as LLVM IR (`src/llvm.loom`), compiled in this process by the libLLVM the compiler links (`src/objects.logic`, `src/llvm-object.loom`; see "LLVM in process").
+  - LLVM: CIR printed as LLVM IR (`src/llvm.loom`), compiled by LLVM's `opt` and `llc`, which Stogir's driver runs (`src/objects.logic`, `src/llvm-object.loom`). The compiler links no LLVM; "LLVM in process" below is how it was.
   - Metaprograms: CIR → the same direct compiler (its quick plan) → `rt/jit`, loaded into the compiler's process and called (`src/engine.loom`).
-  - Reader providers: CIR → LLVM IR → LLVM in process at `--meta-opt` (else `-O`) → a shared library the compiler opens, cached by what it is in `~/.cache/coil/metaprog` (`src/engine.logic`).
+  - Reader providers: CIR → the native backend at `--meta-opt` (else `-O`) → a shared library the compiler opens, cached by what it is in `~/.cache/coil/metaprog` (`src/engine.logic`).
     Code operations are host functions in `src/meta.loom`. There is no interpreter: macros, readers and derivers run as native code.
 - **Languages** (`dsls/`). Each is a lang-kit grammar plus a reader written as a Coil metaprogram.
   - `src/stdlib/langkit` (`coil.langkit.*`): vendored lang-kit, unchanged from the upstream commit its NOTICE names. Change it upstream, then copy.

@@ -147,8 +147,7 @@ native build agrees with it. The lanes are `llvm`, `native`, `native-debug`,
 and `meta-interp` lanes. The `meta-interp` lane always includes the programs
 marked `meta-interp-refused=`: only the interpreted engine refuses them, so the
 refusal proves `COIL_META_INTERP=1` selected it and the lane is not silently
-running the native engine. The LLVM-free and x64 bootstraps run the corpus on
-the native backend (`native-quick`). The `native*` lanes compile with the native
+running the native engine. The `native*` lanes compile with the native
 backend (`NATIVE_BACKEND.md`): `native` at `-O3`, `native-debug` at `-O3` with
 debug information, `native-quick` at `-O0`, and `native-quick-debug` as a debug
 build; `llvm`, `safety` and `opt3` are release builds through LLVM. Its checks in
@@ -214,7 +213,7 @@ build/bin/coil --dest DIR/bin/coil`).
 | `scripts/tests/simd.py full` | SIMD in full | in FAST | ✓ |
 | `scripts/tests/installed-toolchain.sh` * | the prefix layout and PATH resolution, every stdlib namespace from the install, the REPL | ✓ | |
 | `scripts/tests/installed-toolchain.sh jit-sdk` * | coil.jit linked into a user program from the install | by hand | by hand |
-| `scripts/tests/installed-toolchain.sh jit-units` * | the coil.jit units a program's own options build (`--jit=native`, `--align-loops`) | by hand | |
+| `scripts/tests/installed-toolchain.sh jit-units` * | a coil.jit program links no LLVM, and the coil.jit unit a program's own options build (`--align-loops`) | by hand | |
 | `scripts/tests/install-pairing.py` | a compiler is installed only with its own library | | ✓ |
 | `scripts/tests/build-install.py` | `dev.py build full --no-install` installs nothing, and `dev.py install` the compiler and the tools it built; both jobs get their toolchain so | ✓ | ✓ |
 | `scripts/tests/jit-single-form.py`, `jit-static-session.py` * | the REPL's forms and coil.jit sessions, through LLVM and the native backend | in FAST | ✓ |
@@ -225,7 +224,6 @@ build/bin/coil --dest DIR/bin/coil`).
 | `scripts/tests/native-backend.py --short` | that this Coil compiles the backend rightly: every rewrite rule and fact, and 500 random CIR programs | by hand | by hand |
 | `scripts/tests/native-backend.py` | the native backend's own tests, its `tools/check.py` from its checkout (`scripts/compiler/native_backend.py`): every rewrite rule and fact against the nodes' meanings, the languages' toy client, objects linked in memory and by the system linker, calls, CIR's interpreter, and 6000 random programs each through the compile from CIR and the whole pipeline. The backend's own CI runs them on both machines for the commits of its main | by hand | by hand |
 | `scripts/tests/freestanding.py` | every `src/examples/freestanding` program links bare-metal (aarch64, riscv32, armv4t and thumbv4t, by LLVM and natively, ESP32-C3) with `ld.lld --gc-sections` and no undefined symbols, then boots under QEMU; needs `brew install lld qemu` | ✓ | |
-| `dev.py build nollvm` | the LLVM-free compiler from this host's seed: it links no libLLVM, passes the native corpus, writes Wasm with no tools on PATH and refuses LLVM object generation; without `--short`, it reproduces itself too | by hand | by hand |
 | `scripts/tests/wasm-emitter.py` | builds Stogir’s emitter for both Wasm widths, compares the emitted modules and objects byte for byte with a native emitter, validates them and runs the modules | by hand | |
 | `scripts/tests/c-abi.py`, `scripts/compiler/oracle/x64/gate-cabi.sh` | the C ABI, LLVM and native against each other, and the System V rules against gcc | in FAST | ✓ |
 | `scripts/compiler/oracle/x64/gate-elf.sh`, `scripts/tests/elf-many-sections.py` | the ELF writer, and an object with more sections than its header counts | | ✓ |
@@ -241,8 +239,7 @@ on that machine and the builds of the projects that use Coil are enough.
 python3 scripts/dev.py build full --no-install
 python3 scripts/dev.py install --source build/bin/coil --dest DIR/bin/coil; export COIL=DIR/bin/coil
 python3 scripts/tests/native-backend.py "$COIL"             # half an hour; or its own CI, green for the pinned commit
-python3 scripts/dev.py build nollvm
-python3 scripts/tests/wasm-emitter.py --compiler build/bin/coil-nollvm
+python3 scripts/tests/wasm-emitter.py --compiler build/bin/coil
 python3 scripts/tests/fast/wasm.py --compiler "$COIL" --programs
 for width in 32 64; do
   python3 scripts/tests/c-abi-shapes.py --compiler "$COIL" --target "wasm$width-unknown-unknown" --count 100
@@ -273,7 +270,7 @@ They reject unexpected runtime imports.
 The second command reports time to build, output bytes and median execution
 time over three processes. It checks the result of 50 parses of 1,800 JSON
 records on each backend at O0 and O2, including process startup. Omit
-`--measure` to run the nested emitter check with an LLVM-free compiler.
+`--measure` to run the nested emitter check.
 Stogir's own `tools/check.py --outputs` additionally compares arbitrary CIR
 against the interpreter, including mutated memory. Its `OUTPUTS.md` lists
 the required tools and the cross-target checks.
@@ -293,7 +290,7 @@ control and native threads have separate host tests.
 
 For a real DOM and streaming compilation check, run
 `node web/browsertest.mjs --compiler build/bin/coil --with-llvm`. The
-[browser tests](../../web/README.md) include an LLVM-free invocation.
+[browser tests](../../web/README.md) include an invocation without LLVM.
 
 To compare generated programs, run the full arithmetic, calling convention,
 memory, recursion, regex and JSON benchmarks from the repository root.

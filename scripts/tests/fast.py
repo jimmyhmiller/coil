@@ -61,7 +61,7 @@ def jit_unit(compiler: str) -> Path | None:
     """The coil.jit unit of COMPILER: what $COIL_TEST_JIT_UNIT names, as CI sets it, or the
     one installed beside it, which a candidate has not."""
     named = os.environ.get("COIL_TEST_JIT_UNIT")
-    unit = Path(named or Path(compiler).parent.parent / "lib/coil/units/llvm/jit-llvm/coil.compiler.jit_api")
+    unit = Path(named or Path(compiler).parent.parent / "lib/coil/units/native/coil.compiler.jit_api")
     if (unit / "unit.o").is_file():
         return unit
     if named:

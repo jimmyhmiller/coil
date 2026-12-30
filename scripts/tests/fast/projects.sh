@@ -263,22 +263,18 @@ expect 1 "import paths are not supported" "an import naming a file path is rejec
 
 fi  # app
 if part jit; then
-echo "== the manifest names the coil.jit a package links"
+echo "== a package's jit key, which chooses nothing now"
 MJ="$W/manifest-jit"
 mkdir -p "$MJ/src"
-printf '[package]\nname = "mj"\n\n[build]\njit = "native"\n\n[profile.orc]\ninherits = "debug"\njit = "llvm"\n' > "$MJ/Coil.toml"
-cat > "$MJ/src/main.coil" <<'EOF'
-(module mj)
-(import "coil.primitive" :as primitive)
-(defn linked [] (-> Code) (if (= (primitive/code-sym (primitive/jit-implementation)) "native") `"native" `"llvm"))
-(defn main [] (-> i64) (println "jit {}" (linked)) 0)
-EOF
-run "$MJ" "$COIL" run
-expect 0 "jit native" "[build] jit is the package's"
-run "$MJ" "$COIL" run --profile orc
-expect 0 "jit llvm" "a profile's jit is over [build]'s"
+printf '[package]\nname = "mj"\n\n[build]\njit = "native"\n' > "$MJ/Coil.toml"
+printf '(module mj)\n(defn main [] (-> i64) (println "built") 0)\n' > "$MJ/src/main.coil"
+run "$MJ" "$COIL" run --jit=native
+expect 0 "built" "jit = \"native\" and --jit=native are taken"
 run "$MJ" "$COIL" run --jit=llvm
-expect 0 "jit llvm" "--jit is over the manifest's"
+expect 1 "coil.jit links no LLVM" "--jit=llvm is refused, saying why"
+printf '[package]\nname = "mj"\n\n[profile.orc]\ninherits = "debug"\njit = "llvm"\n' > "$MJ/Coil.toml"
+run "$MJ" "$COIL" run
+expect 1 "coil.jit links no LLVM" "and jit = \"llvm\""
 
 echo "== a constant that compiles in a JIT session"
 # Compile-time code that uses coil.jit loads a second compiler into the first one's
@@ -307,15 +303,10 @@ cat > "$CJ/main.coil" <<'EOF'
 (defn compiled-now [] (-> Code) (let [n (compiled 1)] `(+ ~n 0)))
 (defn main [] (-> i64) (println "{} {} {}" before after (compiled-now)) 0)
 EOF
-# Only with the LLVM JIT, whose units are installed with the compiler: --jit=native would
-# build one here, the whole compiler in 5 GB.
-for how in "--jit=llvm" "--jit=llvm --backend llvm"; do
-  # shellcheck disable=SC2086
-  run "$CJ" "$COIL" build main.coil $how -o main
-  expect 0 "Built" "a constant and a macro compile in a JIT session ($how)"
-  run "$CJ" ./main
-  expect 0 "4 7 2" "and have what the session made ($how)"
-done
+run "$CJ" "$COIL" build main.coil -o main
+expect 0 "Built" "a constant and a macro compile in a JIT session"
+run "$CJ" ./main
+expect 0 "4 7 2" "and have what the session made"
 
 fi  # jit
 if part packages; then
@@ -560,14 +551,14 @@ echo "== a session with another build of the compiler"
 # binary, and links to its library, with the units' keys saying the other built them.
 REAL=$(python3 -c 'import os, shutil, sys; print(os.path.realpath(shutil.which(sys.argv[1])))' "$COIL")
 LIB="$(dirname "$(dirname "$REAL")")/lib/coil"
-if [ -d "$LIB/units/$UNIT_BACKEND/jit-llvm" ]; then
+if [ -d "$LIB/units/$UNIT_BACKEND" ]; then
   FOREIGN="$W/foreign-coil"
-  mkdir -p "$FOREIGN/bin" "$FOREIGN/lib/coil/units/$UNIT_BACKEND/jit-llvm"
+  mkdir -p "$FOREIGN/bin" "$FOREIGN/lib/coil/units/$UNIT_BACKEND"
   cp "$REAL" "$FOREIGN/bin/coil"
   echo "$OTHER_ID" > "$FOREIGN/bin/coil.toolchain"
   for part in "$LIB"/*; do [ "$(basename "$part")" = units ] || ln -s "$part" "$FOREIGN/lib/coil/"; done
-  for unit in "$LIB/units/$UNIT_BACKEND/jit-llvm"/*; do
-    into="$FOREIGN/lib/coil/units/$UNIT_BACKEND/jit-llvm/$(basename "$unit")"
+  for unit in "$LIB/units/$UNIT_BACKEND"/*; do
+    into="$FOREIGN/lib/coil/units/$UNIT_BACKEND/$(basename "$unit")"
     mkdir "$into" && ln -s "$unit"/* "$into/" && rm "$into/unit.key" && cp "$unit/unit.key" "$into/" && other_build "$into/unit.key"
   done
   mkdir -p "$W/hosted"
@@ -585,7 +576,7 @@ if [ -d "$LIB/units/$UNIT_BACKEND/jit-llvm" ]; then
   (println "nested {}" (submit "(module inner) (import \"coil.jit\" :as jit) (defn has [] (-> i64) (if (jit/jit-supported?) 1 2)) (const n (comptime (has)))" "(- n 1)"))
   0)
 EOF
-  run "$W/hosted" "$COIL" build main.coil --jit=llvm -o main
+  run "$W/hosted" "$COIL" build main.coil -o main
   expect 0 "Built" "a program that hosts a JIT session builds"
   run "$W/hosted" env PATH="$(dirname "$REAL"):$PATH" ./main
   expect 0 "nested 0" "what it compiles may import coil.jit, with the coil that built it"
@@ -594,7 +585,7 @@ EOF
   expect 0 "the program was built with coil $MINE" "and the one that built the program"
   expect 0 "nested 1" "and the submission fails"
   expect 0 "plain 0" "code that does not import coil.jit compiles with either"
-  run "$W/hosted" "$FOREIGN/bin/coil" build main.coil --unit "$LIB/units/$UNIT_BACKEND/jit-llvm/coil.compiler.jit_api" -o other
+  run "$W/hosted" "$FOREIGN/bin/coil" build main.coil --unit "$LIB/units/$UNIT_BACKEND/coil.compiler.jit_api" -o other
   expect 1 "was made by coil $MINE, not by this compiler, coil 000000000000" "a coil.jit unit of another build is refused"
 else
   echo "  (skip: a session with another build of the compiler: $REAL has no installed coil.jit units)"

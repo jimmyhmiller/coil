@@ -4,14 +4,17 @@ The Coil compiler is self-hosted: it is the package `src/compiler`, written in i
 languages (`.loom`, `.logic`, …, compiled by Coil's readers and metaprograms, with the
 native backend, the repository [coil-stogir-declarative](https://github.com/jimmyhmiller/coil-stogir-declarative), which both
 `Coil.toml`s pin as a git dependency). A fresh checkout rebuilds a
-verified compiler from a committed seed. There are two builds:
+verified compiler from a committed seed, and needs a C compiler (`cc`) for it and
+nothing else:
 
-| Build | Command | Needs | The compiler it builds |
-|-------|---------|-------|------------------------|
-| Full | `python3 scripts/dev.py build full` | `cc` + LLVM 21 | native, direct WebAssembly and LLVM with libLLVM |
-| LLVM-free | `python3 scripts/dev.py build nollvm` | just `cc` | native and direct WebAssembly without libLLVM |
+```sh
+python3 scripts/dev.py build full
+```
 
-Both run on macOS arm64 and Linux x86-64, and pick that host's seed.
+It runs on macOS arm64 and Linux x86-64, and picks that host's seed. The compiler links
+no LLVM. Its `llvm` backend, which sanitizers and some targets need, runs LLVM's own
+`opt` and `llc` (version 21 or later) from the LLVM on the machine that asks for it; see
+[the native backend](NATIVE_BACKEND.md#files).
 
 ## Fast inner loop
 
@@ -35,13 +38,13 @@ and optional local checks.
 To prove the fixpoint and install the compiler, run `python3 scripts/dev.py build full`.
 This command does not run the test suites.
 
-Candidate builds and both bootstraps compile the package against this
+Candidate builds and the bootstrap compile the package against this
 checkout's standard library, even when stage zero comes from an older
-installation. Each bootstrap creates its own temporary prefix for the stage
+installation. The bootstrap creates its own temporary prefix for the stage
 compilers, library, prelude, Wasm host and native archives. A test outside
 the checkout sees the same inputs as the build.
 
-## Full build with LLVM
+## The full build
 
 ```sh
 python3 scripts/dev.py build full          # verifies, then installs locally and globally
@@ -51,49 +54,15 @@ python3 scripts/dev.py build full          # verifies, then installs locally and
 seed for this host (`bootstrap/seeds/native/coil-seed` on macOS,
 `coil-seed-linux-x86_64` on Linux), else the `coil` on `PATH`. Stage zero builds
 stage 1, stage 1 builds stage 2, and the objects stage 1 and stage 2 make of the
-compiler with the native backend must be the same bytes. The compiler links libLLVM
-for its LLVM backend (`src/compiler/Coil.toml`'s `[native-dependencies]`, through
-`llvm-link.sh`; `COIL_LLVM_LINK=static` links LLVM's archives, as a release does).
+compiler with the native backend must be the same bytes. What the result links is
+looked at too: no LLVM (`otool -L`, `ldd`).
 After the fixpoint the same artifact is put at `build/bin/coil`. `build full` then
 builds the `coil-NAME` tools with it and installs them all as the user-level `coil`
 (an existing user-owned `coil` on `PATH`, else `~/.local/bin/coil`);
 `--no-install` or `COIL_SKIP_INSTALL=1` leaves the user-level one alone.
 
-## LLVM-free: only a C compiler
-
-```sh
-python3 scripts/dev.py build nollvm   # verifies, then leaves build/bin/coil-nollvm
-```
-
-The compiler built with `--jit=native` links no LLVM. On supported native
-targets it uses the native backend even for `--release`. It can also emit
-standalone wasm32 and wasm64 programs and relocatable WebAssembly objects
-directly. A Wasm object link needs LLD. See [WebAssembly](WASM.md) for
-multi-unit builds, imported C code and running programs in Node.
-
 Compile-time code runs on the native backend. A reader or a metaprogram
-that needs a library uses `cc` to link it (`engine.loom`). Requesting an
-LLVM object explicitly or choosing an LLVM-only target produces a
-diagnostic in this build. There is no automatic fallback from a backend
-error. A JIT session also refuses an LLVM backend.
-
-Both builds are the same sources: `engine.loom`, `llvm.loom` and `main.loom` choose
-`llvm-object`/`llvm-jit` or their no-LLVM counterparts with
-`comptime if (primitive::jit_implementation)`, and the compiler's own package does not
-link its `llvm` native dependency when built `--jit=native` (`jit.logic: sdk_links?`),
-as a program that imports `coil.jit` does not.
-
-`scripts/compiler/rebootstrap-nollvm.sh` takes stage zero from `$STAGE0`, else the
-committed LLVM-free seed for this host (`coil-seed-nollvm`,
-`coil-seed-nollvm-linux-x86_64`), else the `coil` on `PATH`, and proves:
-
-1. **No LLVM**: stage 2 links no libLLVM (`otool -L`, `ldd`).
-2. **Fixpoint**: the objects stage 1 and stage 2 make of the compiler are the same bytes.
-3. **Corpus**: `tests/corpus` passes on the `native` and `native-quick` lanes with stage 2.
-4. **WebAssembly**. Stage 2 writes a standalone wasm32 module with an empty tool
-   search path. When `wasm-tools` and Node are present, it validates and runs
-   the module. Both tools are required for the FAST Wasm tests.
-5. **Refusal**. Stage 2 rejects a request for LLVM object generation.
+that needs a library uses `cc` to link it (`engine.loom`).
 
 ## Install globally
 
@@ -112,20 +81,13 @@ the requested operation.
 
 ## The seeds
 
-- `bootstrap/seeds/native/coil-seed`: the full compiler, macOS arm64
+- `bootstrap/seeds/native/coil-seed`: macOS arm64; links only libSystem
   (`SEED_VERSION`).
-- `bootstrap/seeds/native/coil-seed-linux-x86_64`: the full compiler, Linux x86-64
+- `bootstrap/seeds/native/coil-seed-linux-x86_64`: Linux x86-64; links only libc
   (`SEED_VERSION_LINUX`).
-- `bootstrap/seeds/native/coil-seed-nollvm`: the LLVM-free compiler, macOS arm64; links
-  only libSystem (`SEED_VERSION_NOLLVM`).
-- `bootstrap/seeds/native/coil-seed-nollvm-linux-x86_64`: the LLVM-free compiler, Linux
-  x86-64; links only libc (`SEED_VERSION_NOLLVM_LINUX`).
-- `bootstrap/seeds/native/linux-ir/`: the full compiler as LLVM IR for Linux, the escape
-  hatch when the Linux seed's libLLVM does not match the host (its `NOTES.md`).
 
 The compiler hosts compile-time native code and needs a matching native
-seed. Compiling a program to WebAssembly is available from either seed.
-`python3 scripts/tests/wasm-emitter.py --compiler build/bin/coil-nollvm`
+seed. `python3 scripts/tests/wasm-emitter.py --compiler build/bin/coil`
 compiles Stogir's emitter to both Wasm widths, runs each emitter and compares
 its modules and relocatable objects byte for byte with a native build.
 
@@ -141,13 +103,11 @@ language the compiler is written in changed), refresh the seeds after committing
 source, so each stamp names that commit:
 
 ```sh
-scripts/compiler/refresh-seed.sh          # this host's full seed
-scripts/compiler/refresh-seed.sh nollvm   # this host's LLVM-free seed
+scripts/compiler/refresh-seed.sh          # this host's seed
 git add bootstrap/seeds/native/ && git commit -m 'Refresh the self-host seeds'
 ```
 
-Run both on macOS and on Linux (`computer.jimmyhmiller.com`), and refresh the Linux IR
-with `scripts/compiler/emit-linux-ir.sh`. `refresh-seed.sh` updates a seed only after
+Run it on macOS and on Linux (`computer.jimmyhmiller.com`). `refresh-seed.sh` updates a seed only after
 its rebootstrap passes, so a broken seed is never written. If a seed is too old to
 build the tree, give it a stage zero that can: `STAGE0=/path/to/coil
-scripts/compiler/refresh-seed.sh [nollvm]`.
+scripts/compiler/refresh-seed.sh`.

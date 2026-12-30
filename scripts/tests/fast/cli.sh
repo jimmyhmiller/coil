@@ -1861,6 +1861,32 @@ EOF_COIL
     bad "normalized LLVM preserves quoted user data" "emit-ir failed: $(cat "$T/normalize-data.err")"
   fi
 
+  # The LLVM backend runs LLVM's own opt and llc: one that is there and is no LLVM is
+  # an error that names it and says what to do, and leaves no output.
+  mkdir -p "$T/no-llvm"
+  printf '#!/bin/sh\necho "$(dirname "$0")"\n' > "$T/no-llvm/llvm-config"
+  printf '#!/bin/sh\nexit 9\n' > "$T/no-llvm/opt"
+  cp "$T/no-llvm/opt" "$T/no-llvm/llc"; chmod +x "$T/no-llvm"/*
+  expect_rc_out 1 'help: install LLVM .*--backend native needs none' "an LLVM that does not run is an error that says what to do" \
+    env LLVM_CONFIG="$T/no-llvm/llvm-config" "$COIL" emit-obj "$T/lib.coil" --backend llvm -o "$T/no-llvm/lib.o"
+  expect_rc_out 1 'cannot run .*/no-llvm/none' "an LLVM_CONFIG that names nothing is not passed over for another LLVM" \
+    env LLVM_CONFIG="$T/no-llvm/none" "$COIL" emit-obj "$T/lib.coil" --backend llvm -o "$T/no-llvm/lib.o"
+  [ ! -e "$T/no-llvm/lib.o" ] && ok "and nothing is written" || bad "and nothing is written" "lib.o is there"
+  # Nor does the compiler hold an LLVM of its own.
+  local links
+  if [ "$(uname)" = Darwin ]; then links=$(otool -L "$(command -v "$COIL")"); else links=$(ldd "$(command -v "$COIL")"); fi
+  case "$links" in
+    *LLVM*) bad "the compiler links no LLVM" "$links" ;;
+    *libSystem*|*libc.so*) ok "the compiler links no LLVM" ;;
+    *) bad "the compiler links no LLVM" "no C library among what it links: $links" ;;
+  esac
+  # WebAssembly is written with no tool at all. (In a directory of its own: this
+  # repository's workspace has a git dependency, which is fetched with git.)
+  mkdir -p "$T/toolless"; cp "$ROOT/tests/wasm/wasm32.coil" "$T/toolless/"
+  local compiler; compiler=$(realpath "$(command -v "$COIL")")
+  expect_rc 0 "a wasm32 program is built with no tool on PATH" \
+    env -C "$T/toolless" PATH=/nonexistent LLVM_CONFIG=/nonexistent "$compiler" build wasm32.coil --backend wasm -O2 -o "$T/direct.wasm"
+
   # The LLVM verifier rejecting a module is a clean error, and the old output survives.
   cat > "$T/invalid.coil" <<'EOF'
 (module invalid.module)
@@ -2888,6 +2914,19 @@ EOF
 
 # ---------------------------------------------------------------------------
 section_cexport() {
+  # C code linked with compile-time code calls what the program exports, which is there
+  # once the program is: until then a stub is (lower.loom: lower_absent_export).
+  mkdir -p "$T/callbacks"
+  cp "$ROOT"/tests/cli/callbacks/* "$T/callbacks/"
+  if cc -fPIC -c "$T/callbacks/calls.c" -o "$T/callbacks/calls.o"; then
+    (cd "$T/callbacks" && "$COIL" build callbacks.coil --link-flag "$T/callbacks/calls.o" -o callbacks >/dev/null 2>&1)
+    expect_rc 33 "C code linked with compile-time code calls the program's exports as it runs" "$T/callbacks/callbacks"
+    expect_rc_out 1 'C code called coil_said, a function this program exports, while the program is being compiled' \
+      "and a call of one while the program is compiled is refused" \
+      bash -c 'cd "$1" && "$2" build called.coil --link-flag "$1/calls.o" -o called' _ "$T/callbacks" "$COIL"
+  else
+    bad "C code linked with compile-time code calls the program's exports" "cc failed"
+  fi
   mkdir -p "$T/hdr"
   cat > "$T/hdr/hdr.coil" <<'EOF'
 (module hdr)
@@ -2961,7 +3000,7 @@ int main(void) {
   return bad;
 }
 EOF
-  for flags in "" "--release"; do
+  for flags in "" "--release" "--release --backend llvm"; do
     if (cd "$T/same" && "$COIL" build same.coil --lib $flags -o same.a >/dev/null 2>&1) \
        && (cd "$T/same" && cc same.c same.a -o same 2>/dev/null); then
       (cd "$T/same" && ./same); rc=$?

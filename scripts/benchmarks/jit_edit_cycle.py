@@ -78,13 +78,13 @@ def main() -> None:
         source = directory / 'probe.coil'
         executable = directory / 'probe'
         source.write_text(harness(args.definitions, args.edits))
-        installed_unit = (compiler_path.parent.parent / 'lib/coil/units/llvm/jit-llvm'
+        installed_unit = (compiler_path.parent.parent / 'lib/coil/units/native'
                           / 'coil.compiler.jit_api' / 'unit.o')
         unit_flags: list[str] = []
         if not installed_unit.is_file():
             unit = directory / 'jit-unit'
-            run(str(compiler_path), 'build-unit', str(ROOT / 'src/compiler/jit_api.coil'),
-                '-o', str(unit), '--backend', 'llvm', '-O3', '--quiet')
+            run(str(compiler_path), 'build-unit', str(ROOT / 'src/compiler/src/jit-api.loom'),
+                '-o', str(unit), '--backend', 'native', '-O3', '--quiet')
             unit_flags = ['--unit', str(unit)]
         run(str(compiler_path), 'build', str(source), '--release', '-o', str(executable),
             *unit_flags, '--quiet')

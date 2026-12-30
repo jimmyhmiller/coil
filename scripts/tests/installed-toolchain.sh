@@ -108,30 +108,19 @@ allns() {
 
 jit_sdk() {
   local units="$PREFIX/lib/coil/units"
-  [ -f "$units/llvm/jit-llvm/coil.compiler.jit_api/unit.o" ] \
-    && ok "install warmed the coil.jit unit for the default (LLVM) backend" \
-    || bad "install warmed the coil.jit unit" "no $units/llvm/jit-llvm/coil.compiler.jit_api/unit.o"
-  # Where a debug build uses the native backend, install warms its unit too.
-  case "$(uname -sm)" in
-    "Darwin arm64"|"Linux x86_64")
-      [ -f "$units/native/jit-llvm/coil.compiler.jit_api/unit.o" ] \
-        && ok "install warmed the coil.jit unit a debug build (the native backend) links" \
-        || bad "install warmed the debug build's coil.jit unit" "no $units/native/jit-llvm/coil.compiler.jit_api/unit.o" ;;
-  esac
-  local iface; iface=$(cat "$units/llvm/jit-llvm/coil.compiler.jit_api/interface.coil" 2>/dev/null)
+  [ -f "$units/native/coil.compiler.jit_api/unit.o" ] \
+    && ok "install warmed the coil.jit unit" \
+    || bad "install warmed the coil.jit unit" "no $units/native/coil.compiler.jit_api/unit.o"
+  local iface; iface=$(cat "$units/native/coil.compiler.jit_api/interface.coil" 2>/dev/null)
   case "$iface" in
     *"(module coil.compiler.jit_api)"*)
       case "$iface" in
         *'(import "coil.compiler.driver"'*) bad "the coil.jit unit interface imports no compiler module" "it imports coil.compiler.driver" ;;
         *) ok "the coil.jit unit interface imports no compiler module" ;;
       esac ;;
-    *) bad "the coil.jit unit interface imports no compiler module" "no interface under $units/llvm/jit-llvm" ;;
+    *) bad "the coil.jit unit interface imports no compiler module" "no interface under $units/native" ;;
   esac
   mkdir -p "$T/sdk" "$T/no-cc"
-  local link=()
-  if [ "$HOST_OS" = Linux ]; then
-    link=(--link-flag "-L$("${LLVM_CONFIG:-llvm-config}" --libdir)" --link-flag -lLLVM --link-flag -lm)
-  fi
   cat > "$T/sdk/c-externs.coil" <<'EOF'
 (module jit-c-externs)
 (import "coil.jit" :use [jit-backend])
@@ -143,7 +132,7 @@ jit_sdk() {
 EOF
   expect_rc 0 "a coil.jit program declaring libc functions with their C prototypes builds and runs" \
     bash -c 'cd "$1" && "$2" build c-externs.coil -o c-externs "${@:3}" && ./c-externs' \
-    _ "$T/sdk" "$COIL" ${link[@]+"${link[@]}"}
+    _ "$T/sdk" "$COIL"}
   # A package whose JIT is the native backend reaches the SDK's native
   # backend sources through coil.jit; lint reads them with the toolchain's reader,
   # as a build does. (It compiles the backend, so it is no FAST check.)
@@ -163,7 +152,7 @@ EOF
   printf '#!/bin/sh\necho "FAIL: an in-process JIT session invoked cc: $*" >&2\nexit 97\n' > "$T/no-cc/cc"
   chmod +x "$T/no-cc/cc"
   cp src/examples/jit_sdk.coil "$T/sdk/main.coil"
-  if (cd "$T/sdk" && "$COIL" build main.coil -o app ${link[@]+"${link[@]}"}) >"$T/sdk.log" 2>&1; then
+  if (cd "$T/sdk" && "$COIL" build main.coil -o app}) >"$T/sdk.log" 2>&1; then
     expect_rc 0 "coil.jit embeds the installed compiler and keeps static definitions" \
       bash -c 'cd "$1" && PATH="$2:$3:$PATH" ./app' _ "$T/sdk" "$T/no-cc" "$PREFIX/bin"
     # A function the SDK exports: one it only calls itself may be put in place of its calls.
@@ -249,54 +238,31 @@ jit_units() {
   printf '#!/bin/sh\necho "FAIL: an in-process JIT session invoked cc: $*" >&2\nexit 97\n' > "$T/no-cc/cc"
   chmod +x "$T/no-cc/cc"
   cp src/examples/jit_sdk.coil "$T/sdk/main.coil"
-  # --jit=native: the same program, publishing through the native backend alone,
-  # links no LLVM. This check reads Mach-O dependencies, so it runs on macOS.
+  # It links no LLVM. This check reads Mach-O dependencies, so it runs on macOS.
   if [ "$HOST_OS" = Darwin ]; then
-    cat > "$T/sdk/native-refuses-llvm.coil" <<'EOF'
-(module jit-native-refuses-llvm)
-(import "coil.alloc" :use [malloc-allocator])
-(import "coil.jit" :as jit)
-(defn main [] (-> i64)
-  (let [defaults (jit/jit-default-options)]
-    (cond (not (jit/jit-supported?)) 1
-          :else
-            (match (jit/jit-session-new-with-options
-                     (malloc-allocator)
-                     (jit/JitOptions :toolchain (.toolchain defaults) :backend (jit/JitBackend::Llvm) :opt-level 0))
-              (Ok [_] 2)
-              (Err [error]
-                   (match error (jit/JitOptionsError::UnsupportedBackend [_] 0) (jit/JitOptionsError::InvalidOptLevel [_] 3)))))))
-EOF
-    if (cd "$T/sdk" && "$COIL" build main.coil -o app-native --jit=native) >"$T/sdk-native.log" 2>&1; then
-      expect_rc 0 "a --jit=native coil.jit application runs" \
+    if (cd "$T/sdk" && "$COIL" build main.coil -o app-native) >"$T/sdk-native.log" 2>&1; then
+      expect_rc 0 "a coil.jit application runs with no cc" \
         bash -c 'cd "$1" && PATH="$2:$3:$PATH" ./app-native' _ "$T/sdk" "$T/no-cc" "$PREFIX/bin"
       local native_deps; native_deps=$(otool -L "$T/sdk/app-native" 2>&1)
       case "$native_deps" in
-        *libLLVM*) bad "a --jit=native coil.jit application links no LLVM" "$native_deps" ;;
-        *libSystem*) ok "a --jit=native coil.jit application links no LLVM" ;;
-        *) bad "a --jit=native coil.jit application links no LLVM" "otool printed no dependencies: $native_deps" ;;
+        *libLLVM*) bad "a coil.jit application links no LLVM" "$native_deps" ;;
+        *libSystem*) ok "a coil.jit application links no LLVM" ;;
+        *) bad "a coil.jit application links no LLVM" "otool printed no dependencies: $native_deps" ;;
       esac
-      # A debug build, so the native backend's units.
-      [ -f "$units/native/jit-native/coil.compiler.jit_api/unit.o" ] \
-        && [ -f "$units/native/jit-llvm/coil.compiler.jit_api/unit.o" ] \
-        && ok "--jit=native builds its own coil.jit unit beside the llvm one" \
-        || bad "--jit=native builds its own coil.jit unit beside the llvm one" "$(ls -R "$units" 2>&1 | head -20)"
     else
-      bad "a --jit=native coil.jit application builds from the installed toolchain" "$(tail -20 "$T/sdk-native.log")"
+      bad "a coil.jit application builds from the installed toolchain" "$(tail -20 "$T/sdk-native.log")"
     fi
-    expect_rc 0 "a --jit=native coil.jit refuses the Llvm backend as unsupported" \
-      bash -c 'cd "$1" && "$2" run native-refuses-llvm.coil --jit=native' _ "$T/sdk" "$COIL"
   fi
   # A program built with an option its units are built with links a unit of its own, and
   # leaves the others' in place.
   local tuned before after
-  before=$(cksum < "$units/llvm/jit-llvm/coil.compiler.jit_api/unit.o")
-  tuned=$(cd "$T/sdk" && "$COIL" build main.coil -o app-tuned --backend llvm --align-loops 32 --no-unwind-tables 2>&1) \
+  before=$(cksum < "$units/native/coil.compiler.jit_api/unit.o")
+  tuned=$(cd "$T/sdk" && "$COIL" build main.coil -o app-tuned --align-loops 32 --no-unwind-tables 2>&1) \
     || bad "a coil.jit application builds with --align-loops and --no-unwind-tables" "$(tail -20 <<< "$tuned")"
-  after=$(cksum < "$units/llvm/jit-llvm/coil.compiler.jit_api/unit.o")
-  [ -f "$units/llvm/jit-llvm-loops-32-no-unwind-tables/coil.compiler.jit_api/unit.o" ] && [ "$before" = "$after" ] \
+  after=$(cksum < "$units/native/coil.compiler.jit_api/unit.o")
+  [ -f "$units/native-loops-32-no-unwind-tables/coil.compiler.jit_api/unit.o" ] && [ "$before" = "$after" ] \
     && ok "a coil.jit application with options of its own links a unit built with them" \
-    || bad "a coil.jit application with options of its own links a unit built with them" "$tuned $(ls "$units/llvm" 2>&1)"
+    || bad "a coil.jit application with options of its own links a unit built with them" "$tuned $(ls "$units" 2>&1)"
 }
 
 repl_session() { printf '%s\n' "$@" ':q' | "$COIL" repl 2>&1; }

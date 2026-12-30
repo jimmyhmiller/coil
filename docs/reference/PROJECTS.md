@@ -107,7 +107,6 @@ backend = "auto"           # auto, native, llvm or wasm
 wasm-features = "-tail-call"
 wasm-stack-size = 16       # MiB
 debug = true               # DWARF in every profile, release builds included
-jit = "native"             # coil.jit without LLVM; same as --jit=native
 
 [run]
 args = ["--verbose"]
@@ -123,9 +122,8 @@ unless you explicitly request an incompatible backend on the command line.
 
 `backend = "auto"` selects the native backend on supported native targets,
 the direct emitter on WebAssembly and LLVM elsewhere. With no backend
-setting, a release profile also uses LLVM on native targets when the compiler
-links LLVM. The `jit` setting chooses the implementation of `coil.jit`
-linked into a program independently of the output backend. See
+setting, a release profile also uses LLVM on native targets, for which its
+`opt` and `llc` have to be installed. See
 [WebAssembly](WASM.md) for stack, features and linking.
 
 ## Dependencies
@@ -306,7 +304,7 @@ does the same from the command line.
 ```toml
 [native-dependencies]
 libcurl = { pkg-config = "libcurl" }
-llvm    = { flags-command = "llvm-config --ldflags --libs --system-libs" }
+sdl2    = { flags-command = "sdl2-config --libs" }
 ```
 
 A `flags-command`'s whitespace-separated stdout is passed to the linker. A
@@ -425,8 +423,7 @@ coil test --profile safe    # the tests, built under coil.safety
 - `debug` starts at `-O0`; `release`, and a profile that starts from it, at
   `[build] optimization` (`-O3` unless it says). A profile's own `optimization`
   replaces either, and a flag on the command line (`-O2`) still wins. `[build]
-  debug = true` gives every profile DWARF. `jit` works like `optimization`, and
-  `--jit=` wins over both.
+  debug = true` gives every profile DWARF.
 - A profile inherits everything its `inherits` names, and its own keys take
   precedence. A profile with no `inherits` starts from `release`.
 - Only the package's own profiles apply; a dependency's are ignored. Outside a

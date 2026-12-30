@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The coil.jit session API: retained environments, lifetime, policy and projects.
 
-    jit-static-session.py [COMPILER] [--jit=llvm|native]        (default: $COIL)
+    jit-static-session.py [COMPILER]        (default: $COIL)
 
 Each fixture in tests/jit/ is an SDK host program whose `main` returns 0 on
 success. They are grouped into a few host programs, each of which imports its
@@ -13,15 +13,13 @@ The unit comes from COIL_TEST_JIT_UNIT (CI passes the installed
 toolchain's warmed one); without it this builds one, which compiles
 the whole compiler.
 
-`--jit=native` builds the unit and every host with coil.jit's native-only
-implementation: no LLVM is linked, every session publishes through the native backend (as
-Mach-O on macOS, as ELF on Linux), and the fixture that exercises the LLVM
-backend is left out.
+The hosts are built by the native backend. Most sessions publish through it too (as
+Mach-O on macOS, as ELF on Linux); the fixture of the LLVM backend runs LLVM's opt
+and llc, which have to be here.
 """
 from __future__ import annotations
 
 import os
-import shlex
 import sys
 import tempfile
 import time
@@ -34,13 +32,9 @@ import cleanup_on_signal  # noqa: E402
 import limits  # noqa: E402
 cleanup_on_signal.install()
 
-ARGS = [arg for arg in sys.argv[1:] if not arg.startswith("--jit=")]
-JIT = next((arg.split("=", 1)[1] for arg in sys.argv[1:] if arg.startswith("--jit=")), "llvm")
-if JIT not in ("llvm", "native"):
-    raise SystemExit(f"--jit must be llvm or native, not {JIT}")
-raw_compiler = ARGS[0] if ARGS else os.environ.get("COIL")
+raw_compiler = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("COIL")
 if not raw_compiler:
-    raise SystemExit("usage: jit-static-session.py COMPILER [--jit=llvm|native] (or set $COIL)")
+    raise SystemExit("usage: jit-static-session.py COMPILER (or set $COIL)")
 COMPILER = Path(raw_compiler).resolve()
 TOOLCHAIN_ENV = os.environ.copy()
 TOOLCHAIN_ENV.pop("COIL_NAMESPACE_ROOTS", None)
@@ -395,8 +389,7 @@ def main() -> None:
         (toolbin / "coil").symlink_to(COMPILER)
         TOOLCHAIN_ENV["PATH"] = str(toolbin) + os.pathsep + os.environ["PATH"]
 
-        # the warmed unit is the default implementation's; another builds its own
-        given = os.environ.get("COIL_TEST_JIT_UNIT") if JIT == "llvm" else None
+        given = os.environ.get("COIL_TEST_JIT_UNIT")
         unit = Path(given) if given else work / "sdk"
         if not given:
             # from the compiler's own library: an installed toolchain ships the
@@ -406,7 +399,7 @@ def main() -> None:
             shipped = COMPILER.parent.parent / "lib/coil/compiler"
             sdk = shipped if (shipped / "src/jit-api.loom").exists() else ROOT / "src/compiler"
             run(COMPILER, "build-unit", "src/jit-api.loom", "-o", unit.resolve(),
-                "--backend", JIT, f"--jit={JIT}", "-O3", "--quiet", cwd=sdk, cpu=1800)
+                "--backend", "native", "-O3", "--quiet", cwd=sdk, cpu=1800)
         # The unit depends on the compiler and library files it read, each recorded
         # by its library-relative name so a copied or moved toolchain keeps the unit.
         sources = (unit / "unit.sources").read_text()
@@ -415,11 +408,7 @@ def main() -> None:
             assert name in recorded, (name, sources)
         # Hosts are a few lines around calls into the -O3 unit, which does all the
         # JIT work, so they are built at -O0.
-        flags = ["--unit", unit, "--backend", JIT, f"--jit={JIT}", "-O0"]
-        if sys.platform.startswith("linux") and JIT == "llvm":
-            for flag in shlex.split(run(os.environ.get("LLVM_CONFIG", "llvm-config"),
-                                       "--ldflags", "--libs", "--system-libs").stdout):
-                flags += ["--link-flag", flag]
+        flags = ["--unit", unit, "--backend", "native", "-O0"]
         build_env = dict(TOOLCHAIN_ENV, COIL_NAMESPACE_ROOTS=str(FIXTURES))
 
         project = make_project(work)
@@ -439,8 +428,6 @@ def main() -> None:
         for group, fixtures in GROUPS.items():
             if sys.platform != "darwin":
                 fixtures = [f for f in fixtures if f != "scratch_footprint"]
-            if JIT == "native":
-                fixtures = [f for f in fixtures if f != "llvm_backend"]
             source = work / f"host_{group.replace('-', '_')}.coil"
             source.write_text(host_source(group, fixtures))
             binary = work / f"host-{group}"
@@ -507,8 +494,7 @@ def main() -> None:
         scribbled = dict(TOOLCHAIN_ENV, MallocScribble="1", MallocPreScribble="1",
                          MALLOC_PERTURB_="85")
         run(adopted, state, env=scribbled)
-        if JIT == "llvm":
-            run(adopted, state, "llvm", env=scribbled)
+        run(adopted, state, "llvm", env=scribbled)
         # the state of another build of the same source is another program's
         other, other_state = work / "adopted-state-2", work / "adopted-2.state"
         run(COMPILER, "build", FIXTURES / "adopted_state.coil", "-o", other,

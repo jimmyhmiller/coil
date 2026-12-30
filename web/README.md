@@ -8,7 +8,7 @@ headless Chromium from the repository root. Set `CHROME` to the executable
 path if it differs from the default macOS location.
 
 ```sh
-node web/browsertest.mjs --compiler build/bin/coil-nollvm
+node web/browsertest.mjs --compiler build/bin/coil
 node web/browsertest.mjs --compiler build/bin/coil --with-llvm
 ```
 

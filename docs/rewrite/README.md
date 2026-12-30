@@ -41,7 +41,7 @@ Any Coil compiler builds the package, including a build of this one. In
 
 ```sh
 coil build                         # build/debug/rewrite, about 1 min
-coil build --release               # build/release/rewrite, optimized (LLVM), about 2 min
+coil build --release               # build/release/rewrite, optimized, about 1 min
 build/release/rewrite build        # this compiler building itself
 ```
 
@@ -53,8 +53,7 @@ it from a stage zero twice, checks the fixpoint and installs it.
 The first build on a machine needs some `coil`: an installed one, a
 `build/release/rewrite` from before, or the seed in `bootstrap/seeds/native`.
 After that it builds itself (`python3 scripts/dev.py build full` checks that
-the result is a fixpoint). It needs LLVM
-(`llvm-config` on PATH, for the LLVM backend it links), a C toolchain and, for
+the result is a fixpoint). It needs a C toolchain and, for
 `coil.http.client`, the archives `scripts/native/build-curl.sh` builds.
 
 ## Installing it as `coil`

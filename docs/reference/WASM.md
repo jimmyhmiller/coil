@@ -9,9 +9,7 @@ wasm-tools validate page.wasm
 
 The diagnostic `backend wasm target wasm32-unknown-unknown` confirms that
 Stogir wrote the module directly from CIR. The compiler needs neither LLVM
-nor a linker for this single-module build. Both the full and LLVM-free
-toolchains include the emitter. See [Bootstrapping](BOOTSTRAP.md) for builds.
-
+nor a linker for this single-module build. 
 ## Selecting a target
 
 | Request | Result |

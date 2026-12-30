@@ -119,9 +119,9 @@ def lane_build_flags(lane: str) -> list[str]:
         "native-quick": ["--backend", "native", "-O0", "--no-debug"],
         # the debug profile itself.
         "native-quick-debug": ["--backend", "native"],
-        "llvm": ["--release"],
+        "llvm": ["--backend", "llvm", "--release"],
         "safety": ["--release", "--use", "coil.safety"],
-        "opt3": ["--release", "-O3"],
+        "opt3": ["--backend", "llvm", "--release", "-O3"],
     }[lane]
 
 

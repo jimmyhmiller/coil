@@ -118,7 +118,7 @@ def build_compiler(compiler: str, output: Path, *, prebuilt_backend: bool = Fals
     # package can already depend on fields added by this checkout. Named in the
     # environment, it reaches the processes that build the package's tools too.
     env["COIL_STDLIB"] = str(ROOT / "src" / "stdlib")
-    chosen_backend = backend or ("llvm" if release else "native")
+    chosen_backend = backend or "native"
     cmd = [compiler, "build"]
     if release:
         cmd.append("--release")
@@ -158,7 +158,7 @@ def place_built_tools(output: Path) -> None:
 def build(args: argparse.Namespace) -> None:
     if args.variant == "candidate":
         if getattr(args, "short", False):
-            raise SystemExit("--short is for `build full` and `build nollvm`: a candidate has no fixpoint")
+            raise SystemExit("--short is for `build full`: a candidate has no fixpoint")
         if getattr(args, "no_fixpoint", False):
             raise SystemExit("--no-fixpoint is for `build full`: a candidate has no fixpoint")
         compiler = shutil.which("coil")
@@ -191,16 +191,6 @@ def build(args: argparse.Namespace) -> None:
     # native backend writes for.
     if host not in (("darwin", "arm64"), ("linux", "x86_64")):
         raise SystemExit(f"{variant} bootstrap is unsupported on {host[0]}/{host[1]}")
-    # nollvm: the compiler built --jit=native, which links no LLVM, verified and
-    # left at build/bin/coil-nollvm (or --output); it is never installed.
-    if variant == "nollvm":
-        if args.no_fixpoint:
-            raise SystemExit("--no-fixpoint is for `build full`: nollvm has --short")
-        command = ["scripts/compiler/rebootstrap-nollvm.sh", *(["--short"] if args.short else [])]
-        if args.output:
-            command.append(args.output)
-        execute(*command)
-        return
     if args.short and args.no_fixpoint:
         raise SystemExit("--short proves the fixpoint, --no-fixpoint leaves it out: give one of them")
     how = "--short" if args.short else "--no-fixpoint" if args.no_fixpoint else None
@@ -472,51 +462,42 @@ def install_tools(source: Path, destination: Path) -> None:
 def warm_jit_unit(compiler: Path, libdir: Path) -> None:
     """Prebuild coil.compiler.jit_api as a unit beside the library.
 
-    A program that imports coil.jit links the in-process compiler. Compiled from
-    source that is ~28s of LLVM per build; against a unit it is a fraction of a
-    second. A unit's object follows the calling convention of the backend that
-    emitted it, and Coil's backends do not share one for every aggregate, so
-    there is one unit per backend, and per coil.jit implementation (`--jit=llvm`
-    links LLVM's ORC JIT, `--jit=native` does not):
-    `<lib>/coil/units/<backend>/jit-<implementation>/coil.compiler.jit_api`
-    (the layout `shipped-unit-dir` in driver.coil reads). A consumer links only
-    the unit built by its own backend, and the compiler builds a missing one on
-    the first build that imports coil.jit. Installing warms the units of the
-    common paths, so they are fast from the start: a release build's (the
-    compiler's default backend, `llvm` for this LLVM-linked build) and, where the
-    native backend compiles for the host, a debug build's (`native`, which a build
-    without --release uses there). Both link `--jit=llvm`, the default
-    implementation. Always -O3: every consumer optimization level shares the one
-    unit. Best-effort: without one the compiler builds it on demand.
+    A program that imports coil.jit links the in-process compiler, compiled from
+    source once, as a unit, and linked from then on. A unit's object follows the
+    calling convention of the backend that emitted it, and Coil's backends do not
+    share one for every aggregate, so there is one unit per backend:
+    `<lib>/coil/units/<backend>/coil.compiler.jit_api` (units.logic:
+    shipped_unit_dir). Installing warms the native backend's, which every host
+    build links unless it asks for --backend llvm; the compiler builds a missing
+    one on the first build that needs it. Always -O3: every consumer optimization
+    level shares the one unit. Best-effort: without one the compiler builds it on
+    demand.
     """
     sdk = libdir / "compiler"
     entry = sdk / "src" / "jit-api.loom"
     if not entry.is_file():
         return
     units = libdir / "units"
-    # The single-backend layout that preceded per-backend units. Nothing reads
-    # it any more, and its arm64 object must never be linked into an LLVM build.
+    # Units of the layouts before this one, which nothing reads.
     shutil.rmtree(units / "coil.compiler.jit_api", ignore_errors=True)
-    # The per-backend layout that preceded per-implementation units.
     for backend in units.iterdir() if units.is_dir() else ():
-        shutil.rmtree(backend / "coil.compiler.jit_api", ignore_errors=True)
-    backends = ["llvm"]
-    if (sys.platform, platform.machine().lower()) in {("darwin", "arm64"), ("linux", "x86_64")}:
-        backends.append("native")
-    for backend in backends:
-        out = units / backend / "jit-llvm" / "coil.compiler.jit_api"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        # In the SDK's package, whose readers read the compiler's languages.
-        env = {k: v for k, v in os.environ.items() if k not in PROJECT_VARIABLES}
-        result = subprocess.run([str(compiler), "build-unit", "src/jit-api.loom", "-o", str(out),
-                                 "--backend", backend, "--jit=llvm", "-O3", "--quiet"],
-                                cwd=sdk, env=env, capture_output=True, text=True)
-        if result.returncode == 0:
-            print(f"warmed coil.jit unit -> {out}")
-        else:
-            print(f"note: could not warm the {backend} coil.jit unit; the first such coil.jit build will build it")
-            print("\n".join((result.stdout + result.stderr).strip().splitlines()[:12]))
-            shutil.rmtree(out, ignore_errors=True)
+        for old in backend.glob("jit-*"):
+            shutil.rmtree(old, ignore_errors=True)
+    if (sys.platform, platform.machine().lower()) not in {("darwin", "arm64"), ("linux", "x86_64")}:
+        return
+    out = units / "native" / "coil.compiler.jit_api"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # In the SDK's package, whose readers read the compiler's languages.
+    env = {k: v for k, v in os.environ.items() if k not in PROJECT_VARIABLES}
+    result = subprocess.run([str(compiler), "build-unit", "src/jit-api.loom", "-o", str(out),
+                             "--backend", "native", "-O3", "--quiet"],
+                            cwd=sdk, env=env, capture_output=True, text=True)
+    if result.returncode == 0:
+        print(f"warmed coil.jit unit -> {out}")
+    else:
+        print("note: could not warm the coil.jit unit; the first coil.jit build will build it")
+        print("\n".join((result.stdout + result.stderr).strip().splitlines()[:12]))
+        shutil.rmtree(out, ignore_errors=True)
 
 
 def warm_lint_profile(compiler: Path, libdir: Path) -> None:
@@ -621,12 +602,6 @@ def test(args: argparse.Namespace) -> None:
     status = interrupt.run_forwarding(command, cwd=ROOT, env=env)
     if status:
         raise SystemExit(status)
-
-
-def llvm_flags(mode: str) -> list[str]:
-    result = subprocess.run(["scripts/compiler/llvm-link-flags.sh", mode], cwd=ROOT,
-                            text=True, stdout=subprocess.PIPE, check=True)
-    return shlex.split(result.stdout)
 
 
 def benchmark(args: argparse.Namespace) -> None:
@@ -743,7 +718,7 @@ def parser() -> argparse.ArgumentParser:
     commands = result.add_subparsers(dest="command", required=True)
 
     command = commands.add_parser("build", help="build a compiler candidate or rebuild and verify the compiler")
-    command.add_argument("variant", choices=("candidate", "full", "nollvm"), nargs="?", default="full")
+    command.add_argument("variant", choices=("candidate", "full"), nargs="?", default="full")
     command.add_argument("--output")
     command.add_argument("--prebuilt-backend", action="store_true",
                          help="candidate only: build/reuse native-backend as a prebuilt multi-module unit")
@@ -752,8 +727,7 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--debug", action="store_true",
                          help="candidate only: build an unoptimized debug candidate (fast iteration)")
     command.add_argument("--short", action="store_true",
-                         help="CI's: full proves the fixpoint with one release build, whose compiler stage zero "
-                              "made; nollvm leaves out the second stage and the fixpoint")
+                         help="CI's: full proves the fixpoint with one release build, whose compiler stage zero made")
     command.add_argument("--no-fixpoint", action="store_true",
                          help="CI's Mac: full builds the compiler with stage zero, and does not show that it makes "
                               "itself again")

@@ -7,7 +7,8 @@ Stogir's LOAD_v / STORE_v, which no pass removes, forwards, hoists, sinks,
 repeats or pairs with a neighbour. This builds
 tests/backend/stogir-volatile.coil at -O1, -O2 and -O3, runs it, and counts
 the loads and stores that address the device in each function's body:
-  - a polling loop and a spin loop keep exactly one load inside the loop;
+  - a polling loop loads once for each round, also where it is unrolled, and a spin
+    loop has exactly one load;
   - two reads stay two loads, also of neighbouring registers (no LDP);
   - an unused read stays; a store followed by another store to the same
     register stays, volatile or not; neighbouring stores are not one STP;
@@ -31,7 +32,6 @@ ENV['COIL_LIBRARY_STATE'] = '0'
 
 # function -> (loads, stores, loads in a loop, calls)
 EXPECTED = {
-    'poll': (1, 0, 1, 0),
     'spin': (1, 0, 1, 0),
     'twice': (2, 0, 0, 0),
     'neighbours': (2, 0, 0, 0),
@@ -90,6 +90,24 @@ def census(body):
     return (loads, stores, looped, calls), pairs
 
 
+def rounds(body):
+    """For each loop, its loads of the device and how far its counter goes each time round."""
+    result = []
+    for end, (address, mnemonic, operands) in enumerate(body):
+        target = re.search(r'0x([0-9a-f]+) <', operands)
+        if not target or not (mnemonic.startswith('b.') or mnemonic in ('cbz', 'cbnz')):
+            continue
+        inside = [i for i in body[:end + 1] if i[0] >= int(target.group(1), 16)]
+        if int(target.group(1), 16) > address:
+            continue
+        compared = ' '.join(o for _, m, o in inside if m in ('cmp', 'cbz', 'cbnz', 'subs', 'adds'))
+        steps = [int(step.group(2), 16) for _, m, o in inside if m in ('add', 'adds', 'sub', 'subs')
+                 if (step := re.fullmatch(r'(x\d+), \1, #0x([0-9a-f]+)', o))
+                 and re.search(rf'\b{step.group(1)}\b', compared)]
+        result.append((sum(m.startswith('ld') and '[sp' not in o for _, m, o in inside), steps))
+    return result
+
+
 with tempfile.TemporaryDirectory(prefix='stogir-volatile-') as temporary:
     for level in (1, 2, 3):
         exe = Path(temporary) / f'program{level}'
@@ -111,5 +129,11 @@ with tempfile.TemporaryDirectory(prefix='stogir-volatile-') as temporary:
             assert pairs == 0, f'-O{level}: {name} pairs volatile accesses:\n{listing}'
             assert got == expected, \
                 f'-O{level}: {name}: loads, stores, loads in a loop, calls = {got}, expected {expected}:\n{listing}'
+        poll = bodies.get(PREFIX + 'poll')
+        assert poll, f'-O{level}: poll is not in the program'
+        loops = rounds(poll)
+        assert loops and all(steps == [loads] for loads, steps in loops), \
+            f'-O{level}: poll: loads and steps of its loops = {loops}, expected as many loads as rounds:\n' + \
+            '\n'.join(f'  {m} {o}' for _, m, o in poll)
 
 print('stogir volatile: ok')

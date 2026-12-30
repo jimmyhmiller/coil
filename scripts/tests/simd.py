@@ -165,7 +165,7 @@ def codegen(coil: str, work: Path, native: bool = False) -> None:
     config = os.environ.get("LLVM_CONFIG", "llvm-config")
     bindir = Path(run([config, "--bindir"], "llvm-config --bindir").stdout.strip())
     library = work / ("probe.dylib" if platform.system() == "Darwin" else "probe.so")
-    run([coil, "build", SIMD / "codegen.coil", "--shared", "--release", *(["--backend", "native"] if native else []),
+    run([coil, "build", SIMD / "codegen.coil", "--shared", "--release", "--backend", "native" if native else "llvm",
          "-o", library, "--quiet"], "build codegen.coil")
     # By the exported names: an export is its function under a second name, and
     # a listing of the whole library labels each address with only one of them.
@@ -233,13 +233,14 @@ def main() -> int:
     # LLVM, named (a build that names no profile is a debug build), and native: straight from
     # CIR and optimized, where masks and vectors stay in registers from one operation to the next.
     natives = [["--backend", native], ["--release", "--backend", native]] if native else []
-    backends = [["--release"], *natives]
+    llvm = ["--release", "--backend", "llvm"]
+    backends = [llvm, *natives]
     own_code = [lambda work: codegen(coil, work, native=True)] if native else []
     if args.mode == "fast":
         steps = [lambda work: differential(coil, FAST_SHAPES, backends, work),
                  lambda work: codegen(coil, work), *own_code]
     else:
-        semantic_builds = [["--backend", "llvm", "-O0"], ["--release"], *natives]
+        semantic_builds = [["--backend", "llvm", "-O0"], llvm, *natives]
         steps = [lambda work: differential(coil, ALL_SHAPES, backends, work),
                  *[(lambda work, flags=flags: build_and_run(coil, SIMD / "semantics.coil", flags, work,
                                                             f"semantics {' '.join(flags)}"))

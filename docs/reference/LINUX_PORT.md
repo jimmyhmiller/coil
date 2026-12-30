@@ -1,17 +1,13 @@
 # The Linux x86-64 port
 
-Coil self-hosts on Linux x86-64. From a clean checkout on an Ubuntu-ish box with
-LLVM 21 (apt.llvm.org) and a C compiler:
+Coil self-hosts on Linux x86-64. From a clean checkout on a box with a C compiler:
 
     python3 scripts/dev.py build full           # seed -> stage1 -> stage2, the
                                                 # fixpoint, installs build/bin/coil
-    python3 scripts/dev.py build nollvm         # the LLVM-free compiler
 
-`build/bin/coil` and `build/bin/coil-nollvm` are ignored build outputs. The seeds are
-`bootstrap/seeds/native/coil-seed-linux-x86_64` (ELF, dynamic libLLVM 21) and
-`coil-seed-nollvm-linux-x86_64` (libc only). If the first is unusable with the
-installed libLLVM, set `STAGE0` to another compiler, or build one from the IR in
-`bootstrap/seeds/native/linux-ir` (its `NOTES.md`).
+`build/bin/coil` is an ignored build output. The seed is
+`bootstrap/seeds/native/coil-seed-linux-x86_64`, which links only libc. The LLVM backend
+runs `opt` and `llc`, version 21 or later (apt.llvm.org).
 
 ## How the port went in (July 2026)
 
@@ -55,8 +51,7 @@ Linux:
 
 - CI's `linux` job builds with `dev.py build full`, then runs the runtime corpus on
   the LLVM and native backends, the coil.jit sessions, the C ABI and ELF gates (see
-  `NATIVE_BACKEND.md`), the native backend's own tests, the SIMD tests, and the
-  LLVM-free Linux bootstrap.
+  `NATIVE_BACKEND.md`), the native backend's own tests, and the SIMD tests.
 - `python3 scripts/dev.py test fast --compiler build/bin/coil` runs on Linux too;
   its Mach-O-only checks (`-g` with dsymutil and lldb, Mach-O cross-links) are
   macOS-host checks.

@@ -4,6 +4,18 @@ What changes for programs written in Coil. The newest is first.
 
 ## Unreleased
 
+### Coil links no LLVM
+
+Neither `coil` nor a program that imports `coil.jit` links libLLVM. `--release` (which has LLVM
+by default, as before), `--backend llvm`, the sanitizers and an `(Llvm)` JIT session run LLVM's own `opt` and `llc`, version 21 or
+later, which have to be installed: Coil looks beside the `llvm-config` that `LLVM_CONFIG`
+names or that is on `PATH`, then on `PATH`, then where Homebrew and Debian put them.
+`--release --backend native`, or `backend = "native"` under `[build]`, needs no LLVM.
+
+`--jit=llvm` and `jit = "llvm"` are errors, since there is nothing to choose:
+`--jit=native` and `jit = "native"` are still taken and change nothing. A package that linked libLLVM
+only for `coil.jit` (`--link-flag -lLLVM`) can stop. `(primitive/jit-implementation)` is gone.
+
 ### A macro is a type wherever a type is written
 
 A macro written as a parameter's, a field's or a variant's type is the type it expands to, as

@@ -34,7 +34,7 @@ cat > "$T/host.coil" <<'EOF'
 (const n (comptime (compiled 3)))" "(if (= inner.n 3) 0 1)")))
 EOF
 failed=0
-"$COIL" build "$T/host.coil" --jit=llvm --backend llvm -o "$T/host" > "$T/build.log" 2>&1 || { cat "$T/build.log"; exit 1; }
+"$COIL" build "$T/host.coil" -o "$T/host" > "$T/build.log" 2>&1 || { cat "$T/build.log"; exit 1; }
 cp "$T/host" "$T/stripped"
 strip "$T/stripped" 2>/dev/null || { echo "FAIL strip"; exit 1; }
 [ "$(uname)" != Darwin ] || codesign -f -s - "$T/stripped" 2>/dev/null || { echo "FAIL codesign"; exit 1; }

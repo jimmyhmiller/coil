@@ -63,18 +63,18 @@ def main() -> int:
         c_object = work / "abi_c.o"
         run(["cc", "-O1", "-c", FIXTURE / "abi.c", "-o", c_object], "compile abi.c")
         libs = {"llvm": work / "lib-llvm.o"}
-        run([coil, "emit-obj", FIXTURE / "lib.coil", "-O2", "-o", libs["llvm"]], "emit lib.coil (llvm)")
+        run([coil, "emit-obj", FIXTURE / "lib.coil", "--backend", "llvm", "-O2", "-o", libs["llvm"]], "emit lib.coil (llvm)")
         if native:
             libs[native] = work / f"lib-{native}.o"
             run([coil, "emit-obj", FIXTURE / "lib.coil", "--backend", native, "-o", libs[native]],
                 f"emit lib.coil ({native})")
 
-        variants = [("llvm -O0", ["-O0"], "llvm"),
+        variants = [("llvm -O0", ["--backend", "llvm", "-O0"], "llvm"),
                     ("llvm -O2 + ASan", ["-O2", "--sanitize=address"], "llvm")]
         if native:
             variants += [(native, ["--backend", native], native),
                          (f"{native} program + llvm lib", ["--backend", native], "llvm"),
-                         (f"llvm program + {native} lib", ["-O2"], native)]
+                         (f"llvm program + {native} lib", ["--backend", "llvm", "-O2"], native)]
         else:
             print("note: no native backend runs on this host; native and cross-backend variants skipped")
         for index, (label, flags, lib) in enumerate(variants):

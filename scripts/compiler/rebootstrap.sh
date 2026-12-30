@@ -13,8 +13,8 @@
 # Stage zero is not trusted: stage 1 (built by stage zero) builds stage 2, and
 # the objects stage 1 and stage 2 make of the compiler must be the same bytes.
 #
-# Requirements: LLVM (llvm-config on PATH; the compiler links libLLVM, as
-# Coil.toml's [native-dependencies] says) and a C toolchain (cc).
+# Requirements: a C toolchain (cc). The compiler links no LLVM, which is asked of the
+# result: its LLVM backend runs LLVM's opt and llc, and nothing here needs them.
 #
 # With --short, for CI, stage 2 is the object stage 1 makes, linked: it makes the
 # same object again, or this fails. That proves that the compiler makes itself again, but not
@@ -65,7 +65,7 @@ build_with() {
 # The package without its tools (Coil.toml's [artifacts]), which nobody runs from stage 1.
 BARE="$RUN_DIR/package"
 mkdir "$BARE" || exit 1
-for part in src dsls prelude.coil llvm-link.sh; do ln -s "$PWD/src/compiler/$part" "$BARE/$part"; done
+for part in src dsls prelude.coil; do ln -s "$PWD/src/compiler/$part" "$BARE/$part"; done
 awk '/^\[/ { tools = /^\[artifacts\./ } !tools' src/compiler/Coil.toml > "$BARE/Coil.toml"
 
 echo "=== stage1: stage0 builds the compiler ==="
@@ -103,9 +103,10 @@ if [ -n "$NO_FIXPOINT" ]; then
 elif [ -n "$SHORT" ]; then
   echo "=== stage2: the object stage1 makes of the compiler, linked ==="
   object_with "$RB1" "$RUN_DIR/stage2.o" || { echo "stage2 object emission FAILED"; exit 1; }
-  llvm=$(sh src/compiler/llvm-link.sh) || { echo "no flags to link LLVM"; exit 1; }
+  libraries=
+  [ "$(uname -s)" = Darwin ] || libraries="-lm -lpthread -ldl"
   # shellcheck disable=SC2086
-  cc -o "$RL2" "$RUN_DIR/stage2.o" $llvm || { echo "stage2 link FAILED"; exit 1; }
+  cc -o "$RL2" "$RUN_DIR/stage2.o" $libraries || { echo "stage2 link FAILED"; exit 1; }
   echo "=== FIXPOINT: the objects stage1 and stage2 make of the compiler ==="
   object_with "$RL2" "$RUN_DIR/stage3.o" || { echo "stage3 object emission FAILED"; exit 1; }
 else
@@ -125,11 +126,21 @@ if [ -z "$NO_FIXPOINT" ]; then
   echo "  fixed point: PASS ($(wc -c < "$RUN_DIR/stage2.o") bytes)"
 fi
 
+# The release build that is left at dest: stage 2, or stage 1 when --short or --no-fixpoint.
+if [ -n "$SHORT$NO_FIXPOINT" ]; then RESULT="$RB1"; else RESULT="$RL2"; fi
+
+echo "=== NO LLVM: the compiler links none ==="
+if [ "$(uname -s)" = Darwin ]; then links=$(otool -L "$RESULT"); else links=$(ldd "$RESULT"); fi \
+  || { echo "cannot say what the compiler links"; exit 3; }
+case "$links" in
+  *LLVM*) echo "  FAIL: LLVM is linked:"; printf '%s\n' "$links"; exit 3 ;;
+  *libSystem*|*libc.so*) echo "  ok" ;;
+  *) echo "  FAIL: no C library among what it links:"; printf '%s\n' "$links"; exit 3 ;;
+esac
+
 DEST="${1:-build/bin/coil}"
-# The release build whose object was reproduced: stage 2, or stage 1 when --short
-# or --no-fixpoint.
 mkdir -p "$(dirname "$DEST")"
-if [ -n "$SHORT$NO_FIXPOINT" ]; then cp "$RB1" "$DEST"; else cp "$RL2" "$DEST"; fi
+cp "$RESULT" "$DEST"
 printf '%s\n' "$TOOLCHAIN_STAMP" > "$DEST.toolchain"
 # Re-sign after copy: macOS invalidates a Mach-O's ad-hoc signature on cp, and the
 # kernel SIGKILLs a mis-signed binary. Re-sign so the installed compiler runs.
