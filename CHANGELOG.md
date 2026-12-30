@@ -4,6 +4,8 @@ What changes for programs written in Coil. The newest is first.
 
 ## Unreleased
 
+## 0.3.0 (2026-12-30)
+
 ### `--release` uses Coil's own backend; LLVM is opt-in
 
 A release build was compiled by LLVM unless told otherwise. It is compiled by the native
