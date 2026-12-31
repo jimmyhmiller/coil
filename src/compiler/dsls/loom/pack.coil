@@ -1,0 +1,311 @@
+;;; A value put away small, to be opened again where it is wanted.
+;;;
+;;; A tree of small records costs mostly what holds it together: a cell's header, a word
+;;; for each pointer, a list's body. One that is made, left for long and then gone
+;;; through once (a function's checked body) is kept as bytes instead: each cell's words,
+;;; short where they are small, and a cell it refers to said by its number.
+;;;
+;;; What is packed is what is the tree's own: cells of the types told of (inside!), and
+;;; lists, that are in the region now ending and that nothing older holds. All else it
+;;; refers to is held as it was, once, by the lists that go with the bytes: cells, nodes
+;;; of syntax and texts. So those are copied out, visited and placed as any list's
+;;; elements are, and the bytes have no address in them.
+;;;
+;;; To be packed last in a region, once what was stored in it is settled (loom.region:
+;;; settle!): a cell something older holds too was copied out by then, and is referred to
+;;; there. Opened, the value is the current region's, each cell with the identity it had.
+;;;
+;;; The bytes are this process's: they say a type by its number here (kinds).
+(module loom.pack)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.atomic" :as atomic)
+(import "coil.string" :as str)
+(import "coil.reader" :use [Sexp])
+(import "loom.region" :as region :use [Kept Headed ListBody ld st!])
+
+;;; A type whose cells are packed: its cell's evacuator, its bytes, and how many words of
+;;; it there are for each variant it has, a record's first and then by the variant's
+;;; number.
+(defstruct Kind [(evacuator i64) (bytes i64) (words (ArrayList i64))])
+;;; Told of once, by the thread that packs, before anything is packed: read by any since.
+;;; ELEMENTS: the evacuators of lists' elements, each by its number.
+(defstruct Kinds [(count i64) (kinds (array Kind 32)) (elements (ArrayList i64))])
+(defn kinds [] (-> (ptr Kinds)) (primitive/alloc-static Kinds))
+(defn kind-at [(i i64)] (-> (ptr Kind)) (primitive/index (field (kinds) kinds) i))
+;;; Type 0 is a list.
+(const A-LIST i64 0)
+
+(defn part-measured [(variant i64) (names (ptr String)) (offset i64) (ev i64) (size i64)] (-> i64)
+  (let [k (kind-at (- (.count (load (kinds))) 1)) at (+ variant 1) words (/ (+ offset (+ size 7)) 8)]
+    (while (<= (len (load (field k words))) at) (push! (field k words) 0))
+    (when (> words (get (load (field k words)) at)) (set! (field k words) at words))
+    0))
+(defn no-slot [(slot i64) (kind i64)] (-> i64) 0)
+
+;;; Cells of T are packed with what refers to them.
+(defn inside! [(T Headed)] [] (-> void)
+  (let [ks (kinds) ev (region/cell-evacuator (primitive/zeroed T)) (mut known) false]
+    (for [i (range 0 (.count (load ks)))] (when (= (.evacuator (load (kind-at i))) ev) (set! known true)))
+    (when (not known)
+      (let [n (.count (load ks))]
+        (when (= n 0) (store! (field ks elements) (ArrayList::new [i64] (malloc-allocator))))
+        (when (>= n 32) (panic "loom.pack: more than 32 types are packed"))
+        (store! (kind-at n) (Kind :evacuator ev :bytes (primitive/sizeof T) :words (ArrayList::new [i64] (malloc-allocator))))
+        (store! (field ks count) (+ n 1))
+        (region/visit-with! (primitive/fnptr-of no-slot) (primitive/fnptr-of part-measured))
+        (region/call-evacuator ev 0 (region/parts-query)))))
+  (do))
+
+;;; The number of the type the cell at P is of, or -1: not one that is packed.
+(defn type-of-cell [(p i64)] (-> i64)
+  (let [ev (region/evacuator-of p) n (.count (load (kinds))) (mut out) -1 (mut i) 0]
+    (if (= ev (region/list-evacuator))
+        A-LIST
+        (do (while (and (< i n) (< out 0))
+              (when (= (.evacuator (load (kind-at i))) ev) (set! out (+ i 1)))
+              (set! i (+ i 1)))
+            out))))
+
+;;; How many words of the cell at P, of type T, say something: a variant's own. The rest
+;;; of the cell is what a longer variant would have there.
+(defn words-of [(p i64) (t i64)] (-> i64)
+  (let [k (kind-at (- t 1)) words (field k words) record (get (load words) 0)]
+    (if (> record 0)
+        record
+        (let [at (+ (primitive/cast i64 (load (primitive/cast (ptr i32) p))) 1)]
+          ;; a variant with no fields said none: its tag alone
+          (if (< at (len (load words))) (let [w (get (load words) at)] (if (> w 0) w 1)) 1)))))
+
+;;; ---- the bytes ---------------------------------------------------------------------
+;;; A word: two bits for what it is, then its number, seven bits to a byte after the first.
+(const RAW i64 0)
+(const CELL i64 1)
+(const TEXT i64 2)
+(const NODE i64 3)
+
+;;; N moved BY bits down, nothing said of its sign.
+(defn shifted [(n i64) (by i64)] (-> i64) (primitive/cast i64 (primitive/ishr (primitive/cast u64 n) (primitive/cast u64 by))))
+(defn put-number! [(out (ptr (ArrayList u8))) (n i64)] (-> void)
+  (let [(mut left) n]
+    (while (!= (& left -128) 0)
+      (push! out (primitive/cast u8 (| (& left 127) 128)))
+      (set! left (shifted left 7)))
+    (push! out (primitive/cast u8 left)))
+  (do))
+(defn put-word! [(out (ptr (ArrayList u8))) (what i64) (n i64)] (-> void)
+  (let [rest (shifted n 5) first (| what (<< (& n 31) 2))]
+    (if (= rest 0)
+        (do (push! out (primitive/cast u8 first)) (do))
+        (do (push! out (primitive/cast u8 (| first 128))) (put-number! out rest))))
+  (do))
+;;; A number whose sign costs one bit, whichever it is.
+(defn folded [(n i64)] (-> i64) (^ (<< n 1) (>> n 63)))
+(defn unfolded [(n i64)] (-> i64) (^ (shifted n 1) (- 0 (& n 1))))
+
+(defstruct Reading [(at i64) (end i64)])
+(defn next-byte! [(r (ptr Reading))] (-> i64)
+  (let [at (.at r)]
+    (when (>= at (.end r)) (panic "loom.pack: what is packed ends within a value"))
+    (set! (.at r) (+ at 1))
+    (primitive/cast i64 (load (primitive/cast (ptr u8) at)))))
+(defn next-number! [(r (ptr Reading))] (-> i64)
+  (let [(mut out) 0 (mut shift) 0 (mut b) (next-byte! r)]
+    (while (>= b 128)
+      (set! out (| out (<< (& b 127) shift)))
+      (set! shift (+ shift 7))
+      (set! b (next-byte! r)))
+    (| out (<< b shift))))
+
+;;; ---- packing -----------------------------------------------------------------------
+(defstruct Slot [(at i64) (kind i64)])
+;;; Of the value being packed: its cells, in the order they were come to, and their types;
+;;; the slots of each that refer to something, in order, and where each cell's begin;
+;;; the number of each address referred to: a cell's here, or what holds it otherwise,
+;;; that less than 0. Used again for the next.
+(defstruct Packing [(busy i64) (ready bool)
+                    (cells (ArrayList i64)) (types (ArrayList i64))
+                    (slots (ArrayList Slot)) (firsts (ArrayList i64))
+                    (numbers (HashMap i64 i64)) (out (ArrayList u8))])
+(defn packing [] (-> (ptr Packing)) (primitive/alloc-static Packing))
+(const NUMBERS-KEPT i64 65536)
+
+(defn slot-found [(slot i64) (kind i64)] (-> i64)
+  (push! (field (packing) slots) (Slot :at slot :kind kind))
+  0)
+
+;;; Whether the cell at P is the tree's own: packed, and not held as it is.
+(defn inside? [(p i64)] (-> bool)
+  (and (= (region/depth-of p) (region/current-depth))
+       (and (= (region/forward-of p) 0) (>= (type-of-cell p) 0))))
+
+;;; The cell at P given its number, if it is to be packed and has none.
+(defn come-to! [(p i64)] (-> void)
+  (let [w (packing)]
+    (when (and (!= p 0) (and (inside? p) (not (contains? (load (field w numbers)) p))))
+      (set! (field w numbers) p (len (load (field w cells))))
+      (push! (field w cells) p)
+      (push! (field w types) (type-of-cell p))))
+  (do))
+
+;;; The number of the evacuator EV of a list's elements. What is packed is opened by other
+;;; threads once this one packs no more: none reads the list as it grows.
+(defn element-number! [(ev i64)] (-> i64)
+  (let [xs (field (kinds) elements) (mut out) -1]
+    (for [i (range 0 (len (load xs)))] (when (and (< out 0) (= (get (load xs) i) ev)) (set! out i)))
+    (when (< out 0)
+      (set! out (len (load xs)))
+      (push! xs ev))
+    out))
+
+;;; The words from AT to END, of which the slots from S on refer to something, put; the
+;;; first slot after them.
+(defn put-words! [A] [(from i64) (end i64) (s0 i64) (cells (ptr (ArrayList A))) (nodes (ptr (ArrayList (ptr Sexp)))) (texts (ptr (ArrayList String)))] (-> i64)
+  (let [w (packing) (mut at) from (mut s) s0 slots (load (field w slots)) numbers (field w numbers) out (field w out)]
+    (while (< at end)
+      (let [kind (if (and (< s (len slots)) (= (.at (get slots s)) at)) (.kind (get slots s)) 0) v (ld at)]
+        (when (!= kind 0) (set! s (+ s 1)))
+        (cond (= kind 0) (put-word! out RAW (folded v))
+              (= kind (region/slot-raw))
+                (do (when (!= (region/depth-of v) 0) (panic "loom.pack: a pointer into a region (not a record's, a list's, a map's or text) is packed"))
+                    (put-word! out RAW (folded v)))
+              (= kind (region/slot-text))
+                (let [text (load (primitive/cast (ptr String) at)) known (match (get (load numbers) v) (Some [n] (- -1 n)) (None [] -1))]
+                  (cond (= (len text) 0) (put-word! out TEXT 0)
+                        (and (>= known 0) (= (len (get (load texts) known)) (len text))) (put-word! out TEXT (+ known 1))
+                        :else (do (set! numbers v (- -1 (len (load texts))))
+                                  (push! texts text)
+                                  (put-word! out TEXT (len (load texts)))))
+                  (set! at (+ at 8)))
+              :else
+                (let [what (if (= kind (region/slot-syntax)) NODE CELL)]
+                  (if (= v 0)
+                      (put-word! out what 0)
+                      ;; a cell here: 1 + twice its number; what is held: 2 + twice its own
+                      (match (get (load numbers) v)
+                        (Some [n] (put-word! out what (if (>= n 0) (+ 1 (* 2 n)) (+ 2 (* 2 (- -1 n))))))
+                        (None []
+                          (let [n (if (= what NODE) (len (load nodes)) (len (load cells)))]
+                            (set! numbers v (- -1 n))
+                            (if (= what NODE)
+                                (push! nodes (primitive/claim (ptr Sexp) v))
+                                (push! cells (load (primitive/cast (ptr A) at))))
+                            (put-word! out what (+ 2 (* 2 n)))))))))
+        (set! at (+ at 8))))
+    s))
+
+;;; The bytes that say X, a record of a type that is packed; what it holds besides pushed
+;;; onto CELLS, NODES and TEXTS, which are the region's that is ending. An A is a pointer
+;;; to a record: any cell's is pushed as one.
+(defn pack! [T A] [(x (ptr T)) (cells (ptr (ArrayList A))) (nodes (ptr (ArrayList (ptr Sexp)))) (texts (ptr (ArrayList String)))] (-> String)
+  (let [w (packing) heap (malloc-allocator) root (primitive/cast i64 x)]
+    (when (!= (primitive/sizeof A) 8) (panic "loom.pack: what is held is not a list of records"))
+    (when (!= (atomic/cas (field w busy) 0 1) 0) (panic "loom.pack: another thread is packing"))
+    (when (not (.ready (load w)))
+      (store! (field w cells) (ArrayList::new [i64] heap)) (store! (field w types) (ArrayList::new [i64] heap))
+      (store! (field w slots) (ArrayList::new [Slot] heap)) (store! (field w firsts) (ArrayList::new [i64] heap))
+      (store! (field w numbers) (HashMap::new [i64 i64] heap)) (store! (field w out) (ArrayList::new [u8] heap))
+      (store! (field w ready) true))
+    (region/visit-with! (primitive/fnptr-of slot-found) (primitive/fnptr-of part-measured))
+    (when (not (inside? root)) (panic "loom.pack: the value to be packed is not the ending region's own, or not of a type that is packed"))
+    (come-to! root)
+    ;; every cell of it, and what each refers to
+    (let [(mut i) 0]
+      (while (< i (len (load (field w cells))))
+        (let [p (get (load (field w cells)) i) first (len (load (field w slots)))]
+          (push! (field w firsts) first)
+          (if (= (get (load (field w types)) i) A-LIST)
+              (region/body-elements-op p (region/op-visit))
+              (do (region/call-evacuator (region/evacuator-of p) p (region/op-visit)) (do)))
+          (for [k (range first (len (load (field w slots))))]
+            (let [s (get (load (field w slots)) k)] (when (= (.kind s) (region/slot-cell)) (come-to! (ld (.at s)))))))
+        (set! i (+ i 1))))
+    (let [out (field w out) n (len (load (field w cells))) (mut last) 0]
+      (push! (field w firsts) (len (load (field w slots))))
+      (put-number! out n)
+      ;; what each cell is, and which: enough to make them all
+      (for [i (range 0 n)]
+        (let [p (get (load (field w cells)) i) id (region/identity-of p)]
+          (put-number! out (get (load (field w types)) i))
+          (put-number! out (folded (- id last)))
+          (set! last id)))
+      (for [i (range 0 n)]
+        (let [p (get (load (field w cells)) i) t (get (load (field w types)) i) s (get (load (field w firsts)) i)
+              (mut done) s]
+          (if (= t A-LIST)
+              (let [b (load (primitive/cast (ptr (ListBody u8)) p)) count (.len (.items b)) data (primitive/cast i64 (.data (.items b))) bytes (* count (.size b)) whole (& bytes -8)]
+                (put-number! out count)
+                (put-number! out (.size b))
+                (put-number! out (element-number! (.element b)))
+                (set! done (put-words! data (+ data whole) s cells nodes texts))
+                (for [k (range whole bytes)] (push! out (load (primitive/cast (ptr u8) (+ data k))))))
+              (let [words (words-of p t)]
+                (put-number! out words)
+                (set! done (put-words! p (+ p (* 8 words)) s cells nodes texts))))
+          (when (!= done (get (load (field w firsts)) (+ i 1)))
+            (panic "loom.pack: a {} has something its type did not say where" (region/cell-type-name p)))))
+      (let [bytes (len (load out)) at (region/allocate (if (= bytes 0) 1 bytes) 1)
+            said (primitive/cast (ptr u8) at)]
+        (for [k (range 0 bytes)] (store! (primitive/index said k) (get (load out) k)))
+        (clear! out) (clear! (field w cells)) (clear! (field w types)) (clear! (field w slots)) (clear! (field w firsts))
+        ;; emptying a table costs its size: a large one is another's no more
+        (if (> n NUMBERS-KEPT)
+            (do (free! (field w numbers)) (store! (field w numbers) (HashMap::new [i64 i64] heap)))
+            (do (clear! (field w numbers)) (do)))
+        (atomic/store (field w busy) 0)
+        (primitive/cast String (slice::new said bytes))))))
+
+;;; ---- opening -----------------------------------------------------------------------
+;;; The words from AT to END written as R says them.
+(defn open-words! [A] [(r (ptr Reading)) (from i64) (end i64) (made (ptr (ArrayList i64))) (cells (ptr (ArrayList A))) (nodes (ptr (ArrayList (ptr Sexp)))) (texts (ptr (ArrayList String)))] (-> void)
+  (let [(mut at) from]
+    (while (< at end)
+      (let [b (next-byte! r) what (& b 3) low (& (>> b 2) 31)
+            n (if (< b 128) low (| low (<< (next-number! r) 5)))]
+        (cond (= what RAW) (st! at (unfolded n))
+              (= what TEXT)
+                (do (when (> (+ at 16) end) (panic "loom.pack: a text past the end of what has it"))
+                    (store! (primitive/cast (ptr String) at) (if (= n 0) "" (get (load texts) (- n 1))))
+                    (set! at (+ at 8)))
+              (= n 0) (st! at 0)
+              (= (& n 1) 1) (st! at (get (load made) (/ n 2)))
+              (= what NODE) (store! (primitive/cast (ptr (ptr Sexp)) at) (get (load nodes) (- (/ n 2) 1)))
+              :else (store! (primitive/cast (ptr A) at) (get (load cells) (- (/ n 2) 1))))
+        (set! at (+ at 8)))))
+  (do))
+
+;;; What pack! made SAID of, made again in the current region.
+(defn open [T A] [(said String) (cells (ptr (ArrayList A))) (nodes (ptr (ArrayList (ptr Sexp)))) (texts (ptr (ArrayList String)))] (-> (ptr T))
+  (let [start (primitive/cast i64 (data said))
+        (mut r) (Reading :at start :end (+ start (len said)))
+        n (next-number! (mut r))
+        (mut made) (ArrayList::new [i64] (malloc-allocator))
+        (mut types) (ArrayList::new [i64] (malloc-allocator))
+        (mut last) 0]
+    (when (= (region/current-depth) 0) (panic "loom.pack: a value is opened where no region has it"))
+    (for [i (range 0 n)]
+      (let [t (next-number! (mut r)) id (+ last (unfolded (next-number! (mut r))))
+            bytes (if (= t A-LIST) (region/list-body-bytes) (.bytes (load (kind-at (- t 1)))))
+            p (region/cell-again bytes (if (= t A-LIST) (region/list-evacuator) (.evacuator (load (kind-at (- t 1))))) id)]
+        (set! last id)
+        (push! (mut types) t)
+        (push! (mut made) p)))
+    (for [i (range 0 n)]
+      (let [p (get made i)]
+        (if (= (get types i) A-LIST)
+            (let [count (next-number! (mut r)) size (next-number! (mut r)) ev (get (load (field (kinds) elements)) (next-number! (mut r)))
+                  bytes (* count size) whole (& bytes -8)
+                  data (if (= bytes 0) 0 (region/allocate bytes 8))]
+              (region/list-body! p data count size ev)
+              (open-words! (mut r) data (+ data whole) (mut made) cells nodes texts)
+              (for [k (range whole bytes)] (store! (primitive/cast (ptr u8) (+ data k)) (primitive/cast u8 (next-byte! (mut r))))))
+            (let [words (next-number! (mut r))]
+              (open-words! (mut r) p (+ p (* 8 words)) (mut made) cells nodes texts)))))
+    (when (!= (.at r) (.end r)) (panic "loom.pack: what is packed goes on after its value"))
+    (let [out (get made 0)]
+      (free! (mut made))
+      (free! (mut types))
+      (primitive/claim (ptr T) out))))
