@@ -540,7 +540,11 @@ With that, an import of `src/data/people.json`, the module
   files all read some other file keeps what it made of it there, instead of
   reading it once for each: while `(meta/read-context-build (.context input))`
   is the same, it is one compile and the files are the same. Not under
-  another number, and never when it is 0.
+  another number, and never when it is 0. What it keeps lasts until the process
+  ends unless it gives it back: `(readers/when-ended! (primitive/fnptr-of f))`, asked
+  for as it begins to keep, has the compiler call `f`, a function of nothing that
+  gives nothing, once the compile's files are read. A file may still be read after
+  that, and the reader then keeps anew and asks again.
 - In a JIT session (`coil repl`, `coil.jit`) a reader stays loaded from one
   accepted submission to the next, and so do its statics. One that a refused
   submission loaded is loaded again. A static, `def` or thread-local that the

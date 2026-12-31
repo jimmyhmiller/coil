@@ -153,29 +153,40 @@ case "$rc|$out" in
 esac
 
 # A reader's statics last from file to file of a compile, which read-context-build
-# tells from any other: the second file read finds what the first one left.
+# tells from any other: the second file read finds what the first one left. Once the
+# files are read the reader is told, and may give that back (when-ended!): the first
+# time, when its code is compiled, and the next, when it is loaded from the cache.
 mkdir -p "$WORK/keeps/src"
 printf '[package]\nname = "keeps"\nentry = "src/main.coil"\nsource-roots = ["src"]\n\n[readers]\n".nth" = "keeps.nth/reader"\n' > "$WORK/keeps/Coil.toml"
 touch "$WORK/keeps/src/a.nth" "$WORK/keeps/src/b.nth"
 cat > "$WORK/keeps/src/nth.coil" <<'EOF'
 (module keeps.nth)
 (import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
 (import "coil.meta" :as meta)
 (import "coil.readers" :as readers)
 (defstruct Seen [(build i64) (files i64)])
 (defn seen [] (-> (ptr Seen)) (primitive/alloc-static Seen))
+(defn ended! [] (-> void) (eprintln "read {} files" (.files (seen))) (do))
 (defstruct Nth [])
 (impl readers/Reader Nth
   (read [(self Nth) (input readers/Input)] (-> readers/Read)
     (let [build (meta/read-context-build (.context input)) s (seen)]
-      (when (!= build (.build s)) (set! (.build s) build) (set! (.files s) 0))
+      (when (!= build (.build s))
+        (set! (.build s) build)
+        (set! (.files s) 0)
+        (readers/when-ended! (primitive/fnptr-of ended!)))
       (set! (.files s) (+ (.files s) 1))
       (let [n (if (= build 0) 100 (.files s)) name (primitive/datum->syntax (.context input) "nth")]
         (readers/read-all input `(defn ~name [] (-> i64) ~n))))))
 (const reader (Nth))
 EOF
 printf '(module keeps.main)\n(import "keeps.a.nth" :as a)\n(import "keeps.b.nth" :as b)\n(defn main [] (-> i64) (+ (* 10 (a/nth)) (b/nth)))\n' > "$WORK/keeps/src/main.coil"
-expect "project: a reader keeps what it made from file to file of a compile" 12 "" sh -c "cd '$WORK/keeps' && '$COIL' run"
+for time in first next; do
+  out=$(cd "$WORK/keeps" && "$COIL" run 2>&1); rc=$?
+  [ "$rc|$out" = "12|read 2 files" ] && ok "project: a reader keeps what it made of the files of a compile, and is told of their end ($time)" \
+    || bad "project: a reader keeps what it made of the files of a compile, and is told of their end ($time)" "exit $rc: $out"
+done
 
 # Several readers may be given precompiled in one build: with both of these given,
 # neither is compiled for it; with one, the other is.

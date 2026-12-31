@@ -4,6 +4,12 @@ What changes for programs written in Coil. The newest is first.
 
 ## Unreleased
 
+### A reader is told when a compile's files are read
+
+A reader that keeps what it made of one file for the next (`read-context-build`) had it until
+the compiler's process ended. `(readers/when-ended! f)` of `coil.readers` has the compiler call
+`f` once the files are read, to give it back.
+
 ### A syntax node is 72 bytes, not 96
 
 The fields `lo`, `hi`, `source`, `ctxt`, `hyg`, `horigin` and `hflags` of `coil.reader`'s `Sexp`
