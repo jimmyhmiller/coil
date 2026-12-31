@@ -177,8 +177,8 @@ Use this format:
   the line from it, as the `safety-traps` table in `cli.sh` and the `tests/diag`
   goldens do. A file that must stay unformatted is not named `*.coil`
   (`tests/cli/fmt/*_input.coil.in`).
-- ⚠ **`build full` peaks near 6.4 GB of memory.** Measured on 2026-12-31, macOS arm64:
-  the compiler building itself holds up to 3.7 GB with debug information, 2.9 GB without, and
+- ⚠ **`build full` peaks near 6.0 GB of memory.** Measured on 2026-12-31, macOS arm64:
+  the compiler building itself holds up to 3.3 GB with debug information, 2.7 GB without, and
   the fixpoint step in `scripts/compiler/rebootstrap.sh` emits both objects at the same
   time, with it, so two are live at once. The build by the seed holds what the seed's
   compiler does, 5.3 GB. The install step that follows (`build full`
