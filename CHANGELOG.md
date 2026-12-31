@@ -4,6 +4,13 @@ What changes for programs written in Coil. The newest is first.
 
 ## Unreleased
 
+### A syntax node is 72 bytes, not 96
+
+The fields `lo`, `hi`, `source`, `ctxt`, `hyg`, `horigin` and `hflags` of `coil.reader`'s `Sexp`
+are `i32`. Code that reads one as an `i64` casts it, `(primitive/cast i64 (.lo node))`; code that
+sets one from an `i64` writes `(reader/half n)`, which stops the program if the number does not
+fit. Shift or multiply one only after the cast. `Sexp::new` and `Diag` take `i64`s as before.
+
 ## 0.3.0 (2026-12-30)
 
 ### `--release` uses Coil's own backend; LLVM is opt-in
