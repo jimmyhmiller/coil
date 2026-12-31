@@ -4,6 +4,13 @@ What changes for programs written in Coil. The newest is first.
 
 ## Unreleased
 
+### `coil.safety`: a cast of a literal keeps its bits, and an element's access is checked once
+
+`(cast u64 0xFFFFFFFFFFFFFFFF)` and `(cast u8 -1)` stopped a program built with `coil.safety`.
+A cast of an integer literal keeps its low bits, there as without it. An element of a slice or
+an `ArrayList` read or written there is no longer checked for null and address overflow again
+after its index was: four small loops over slices take a fifth to two thirds less time in a release build.
+
 ### A compiler with no stamp beside it no longer reads itself for every file
 
 A compiler that was only built, not installed, took the digest of its own bytes for each file

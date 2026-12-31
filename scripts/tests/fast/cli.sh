@@ -3505,6 +3505,7 @@ section_safety_traps() {
   out=$("$T/safety" 2>&1)
   local want
   for want in "in range: 42 255 3" "wrapping: -9223372036854775808 44" "unchecked: -9223372036854775808" \
+              "literal bits: 18446744073709551615 255" \
               "pointers: 14" "undefined: -6148914691236517206" "niche: 6" "bits: 90"; do
     case "$out" in *"$want"*) ok "safety: no trap — $want" ;; *) bad "safety: no trap — $want" "$out" ;; esac
   done
