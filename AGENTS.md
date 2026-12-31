@@ -177,11 +177,12 @@ Use this format:
   the line from it, as the `safety-traps` table in `cli.sh` and the `tests/diag`
   goldens do. A file that must stay unformatted is not named `*.coil`
   (`tests/cli/fmt/*_input.coil.in`).
-- ⚠ **`build full` peaks near 15 GB of memory.** Measured on 2026-12-24, macOS arm64:
-  the largest process of `build candidate` holds 5.5 GB; stage 2 or stage 3 of `build
-  full` holds up to 7.6 GB, and the fixpoint step in `scripts/compiler/rebootstrap.sh`
-  emits both objects at the same time, so two are live at once (15.1 GB for the whole
-  process tree, in four and a half minutes). The install step that follows (`build full`
+- ⚠ **`build full` peaks near 8 GB of memory.** Measured on 2026-12-31, macOS arm64:
+  stage 2 or stage 3 of `build full` holds up to 4.2 GB, and the fixpoint step in
+  `scripts/compiler/rebootstrap.sh` emits both objects at the same time, so two are
+  live at once (7.7 GB for the whole process tree, in four minutes); the build by the
+  seed holds what the seed's compiler does, 5.2 GB. The compiler building itself holds
+  3.2 GB without debug information. The install step that follows (`build full`
   without `--no-install`, or `dev.py install`) builds the `coil.jit` unit from
   `src/compiler/src/jit-api.loom`, the whole compiler again in a single process. Do not
   run anything else heavy beside either, and give them a memory cap when you run them in
