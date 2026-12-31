@@ -39,8 +39,8 @@ optimized one.
 
 ## Safety checks: `coil.safety`
 
-`coil.safety` is a metaprogram that checks the operations of the whole program,
-the standard library included, as Zig's safe build modes do. Turn it on with
+A program with `coil.safety` in it has its operations checked as they run,
+the standard library's included, as Zig's safe build modes do. Turn it on with
 `--use coil.safety`, a `[metaprograms]` or `[profile.NAME]` `use` list in
 Coil.toml, or an import. A failed check names the check and where it happened,
 prints the stack trace, innermost first and starting in the report itself, then
@@ -51,8 +51,8 @@ $ coil run app.coil --use coil.safety
 panic: index out of bounds: index 5, len 3
   at app.coil:12:9
 stack trace:
-0   app   0x0000000104f2ca3c coil.panic.finish! + 124
-1   app   0x0000000104f2c9d0 coil.safety.runtime.fail-index! + 372
+0   app   0x0000000104f2ca3c coil.panic.put-trace! + 31
+1   app   0x0000000104f2c9d0 coil.panic.finish-stderr! + 115
 2   app   0x0000000104f2c7b4 app.lookup + 80
 3   app   0x0000000104f2c80c app.handle + 44
 4   app   0x0000000104f2c598 main + 80
@@ -69,7 +69,10 @@ It checks:
 - integer `+ - *` and negation for overflow (signed and unsigned), `/` and `%` for a
   zero divisor and for the minimum signed value divided by -1, and shifts by a
   negative amount or by the width or more;
-- `get`/`set!`/`subslice` on a slice or array outside its bounds;
+- `get`/`set!`/`at`/`subslice` on a slice or array outside its bounds, and `get`/`set!`/`at`
+  on an `ArrayList`, `FixedList` or `InlineList`. A collection of your own has its
+  index checked where it is called when the method says `::safety/bounds
+  (safety/Bounds::Index)` (`coil.safety.checked`);
 - an integer or float-to-integer `cast` whose value does not fit;
 - a `cast` to a pointer type whose address is not a multiple of the pointee's
   alignment. A zero address, the null pointer, passes, and so does a cast to a byte
@@ -78,7 +81,8 @@ It checks:
   pointer, including a pointer stored in a field;
 - a `load` of a `bool` whose byte is not 0 or 1, and of a sum whose tag names no
   variant, which only memory reinterpreted through a pointer cast can produce;
-- pointer arithmetic, `(index p k)`, that overflows the address space;
+- pointer arithmetic, `(index p k)`, that overflows the address space, where the
+  address is kept rather than read or written through at once (`coil.safety` only);
 - `memcpy` ranges that overlap, and `memcpy`, `memmove`, `memset` and `memcmp` given a
   null pointer or a negative count;
 - `(unreachable)` (below);
@@ -112,18 +116,19 @@ checks off in one function, give it `::safety/checked false`, from
 (defn hash-step ::safety/checked false [(h u64) (b u64)] (-> u64) (* (^ h b) 1099511628211))
 ```
 
-Arithmetic on a type parameter is checked inside the integer impls, where its call
-site is not known, so that report says "in generic code" instead of a location;
-the report names the generic operation's own location when it can, and the stack
-trace shows its caller. Naming `coil.safety` in `--use`, a `[metaprograms]`
+Generic code is checked for each type it is used at, and a report names its line.
+Naming `coil.safety` in `--use`, a `[metaprograms]`
 list or a `[profile.NAME]` list also turns on `--debug-checks`, so a library
 collection such as `ArrayList` checks its own invariants too. Importing
 `coil.safety` from source does not: that needs `--debug-checks` or a profile with
 `debug-checks = true`.
 
-Most of what `coil.safety` costs is the debug allocator. `--use coil.safety.operations`,
-in its place, has every check above and leaves the program its own heap, so a double
-free, a write past a block and a leak go unreported.
+The checks are made as the program is compiled, a compare and a branch each, so
+compiling takes no longer to speak of and running takes no more memory. What
+`coil.safety` costs beyond them is the debug allocator, which records a stack for each
+allocation, and `--debug-checks`. `--use coil.safety.operations`, in its place, has
+neither: every check above but the one of pointer arithmetic, and the program's own
+heap, so a double free, a write past a block and a leak go unreported.
 
 A host that goes on after a failed check or a panic, such as one that catches the
 SIGABRT of code it compiled with `coil.jit`, can ask `coil.panic` what it was:

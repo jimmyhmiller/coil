@@ -651,8 +651,7 @@ of the project. What remains:
 over a `%store!` primitive so transforms can rewrite it on idiomatic code. This is the
 one change that re-blesses the oracle snapshots. Unlocks write barriers on unmodified
 Coil. (Checks on operators, indexing and casts need no such change: a semantic
-transform rewrites those calls with the checker's types, which is what
-`coil.safety` does.)
+transform rewrites those calls with the checker's types.)
 
 ### Richer reflection
 Function-signature reflection, for auto-coercion at dialect boundaries.

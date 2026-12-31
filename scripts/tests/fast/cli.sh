@@ -3537,7 +3537,7 @@ unsigned|cast negative value to unsigned integer.*safety_checks.coil:@:|(cast u6
 float|integer part of floating point value out of bounds.*safety_checks.coil:@:|(* (cast f64 big) 4.0)
 slice-get|index out of bounds: index 6, len 3.*safety_checks.coil:@:|(get xs (+ n 5))
 subslice|start index 3 is larger than end index 2.*safety_checks.coil:@:|(subslice xs 3 (+ n 1))
-generic|integer overflow.*safety_checks.coil:@:.*in generic code|(+ x y)
+generic|integer overflow.*safety_checks.coil:@:|(+ x y)
 null-next|null pointer dereference.*safety_checks.coil:@:|(.v (.next lp))
 null-volatile|null pointer dereference.*safety_checks.coil:@:|(primitive/volatile-load i64 none)
 bad-tag|invalid variant tag: 9, the type has 3 variants.*safety_checks.coil:@:|(match (load (cast (ptr Shape) (mut words)))
@@ -3607,8 +3607,7 @@ EOF
     [ "$found" = 32 ] && ok "safety: bitfields beside a module with a function called field" ||
       bad "safety: bitfields beside a module with a function called field" "got exit $found"
   fi
-  # Naming it turns on the library's own checks, and so does coil.safety.operations,
-  # which checks the same operations and leaves the heap as it is.
+  # A collection's index is checked where the call is written, by both.
   cat > "$T/collection.coil" <<'EOF'
 (module collection)
 (import "coil.alloc" :use [malloc-allocator])
@@ -3624,9 +3623,16 @@ EOF
   local module
   for module in coil.safety coil.safety.operations; do
     build "$T/collection.coil" "$T/collection" --use $module || return
-    expect_crash 'ArrayList index out of bounds in get' "--use $module: a list checks its index" "$T/collection" list
+    expect_crash 'index out of bounds: index 3, len 1.*collection.coil:' "--use $module: a list checks its index" "$T/collection" list
     expect_crash 'index out of bounds: index 3, len 3.*collection.coil:10:' "--use $module: an array's index is checked" "$T/collection" array
   done
+  # So is what a session is given, once the module is part of it.
+  local said
+  said=$(printf '(import "coil.safety.operations" :as safety)\n(defn f [(x i64)] (-> i64) (+ x 9223372036854775807))\n(f 1)\n' | "$COIL" repl 2>&1)
+  case "$said" in
+    *"integer overflow"*"at <jit>:1:28"*) ok "safety: a session's operations are checked" ;;
+    *) bad "safety: a session's operations are checked" "$said" ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------

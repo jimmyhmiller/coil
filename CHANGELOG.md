@@ -4,6 +4,18 @@ What changes for programs written in Coil. The newest is first.
 
 ## Unreleased
 
+### `coil.safety` costs next to nothing to compile, and far less to run
+
+Its checks are made by the compiler where it makes each operation; the program is no longer
+rewritten and checked a second time. `--use coil.safety.operations` compiles in the time and
+memory of a build without it. It no longer turns on `--debug-checks`, and does not check
+pointer arithmetic; `coil.safety` does both as before. A bad index of an `ArrayList`,
+`FixedList` or `InlineList` is reported with the line of the call, and generic code with its
+own line. A cast to an integer of an odd width, such as `u3`, is checked as the rest are. A
+method of your own collection has its index checked at each call when it says
+`::safety/bounds (safety/Bounds::Index)`, of `coil.safety.checked`. The module
+`coil.safety.rewrite` is gone.
+
 ### `coil.safety`: a cast of a literal keeps its bits, and an element's access is checked once
 
 `(cast u64 0xFFFFFFFFFFFFFFFF)` and `(cast u8 -1)` stopped a program built with `coil.safety`.

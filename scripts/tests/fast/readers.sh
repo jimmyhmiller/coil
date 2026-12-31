@@ -313,7 +313,9 @@ cat > "$WORK/held.coil" <<'COIL'
 (module held)
 (import "coil.readers" :as readers)
 (import "coil.langkit.syntax" :as syntax)
-(import "coil.safety.operations" :as safety)
+(import "coil.meta" :as meta)
+(defn same [(modules Code)] (-> Code) `(do ~@modules))
+(meta/register-transform-once same)
 (defstruct Third [])
 (defn third [(c Code)] (-> Code) (get c 2))
 (impl readers/Reader Third
@@ -620,14 +622,16 @@ case "$rc|$out" in
   *) bad "nested: preserve a failed import's diagnostic" "exit $rc: $out" ;;
 esac
 
-# The safety transform reindexes imported modules. The imported language
+# A whole-program transform reindexes imported modules. The imported language
 # reader must still be available to read the next definition.
 nested_case '(module nested.main)
 (import "coil.language" :as lang)
-(import "coil.safety" :as safety)
+(import "coil.meta" :as meta)
+(defn same [(modules Code)] (-> Code) `(do ~@modules))
+(meta/register-transform-once same)
 (lang/language digits syntax start Digit; Digit = $([0-9]);)
 (defn main [] (-> i64) (digits 7))'
-[ "$rc" = 0 ] && ok "language: reader survives a safety transform" || bad "language: reader survives a safety transform" "$out"
+[ "$rc" = 0 ] && ok "language: reader survives a whole-program transform" || bad "language: reader survives a whole-program transform" "$out"
 
 # coil.language: a language defined in a file and used below it. The text of each
 # may hold what Coil reads otherwise (`)`, an apostrophe, `;`), and a comment
