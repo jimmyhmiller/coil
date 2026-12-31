@@ -177,7 +177,7 @@ cat > "$WORK/keeps/src/nth.coil" <<'EOF'
         (set! (.files s) 0)
         (readers/when-ended! (primitive/fnptr-of ended!)))
       (set! (.files s) (+ (.files s) 1))
-      (let [n (if (= build 0) 100 (.files s)) name (primitive/datum->syntax (.context input) "nth")]
+      (let [n (if (= build 0) 100 (/ (* 9 (.files s)) (- 9 (len (.text input))))) name (primitive/datum->syntax (.context input) "nth")]
         (readers/read-all input `(defn ~name [] (-> i64) ~n))))))
 (const reader (Nth))
 EOF
@@ -187,6 +187,15 @@ for time in first next; do
   [ "$rc|$out" = "12|read 2 files" ] && ok "project: a reader keeps what it made of the files of a compile, and is told of their end ($time)" \
     || bad "project: a reader keeps what it made of the files of a compile, and is told of their end ($time)" "exit $rc: $out"
 done
+# What a reader loaded from the cache does wrong is said where its code is: its image
+# says where that was, and has none of the code itself.
+printf '; 9 bytes' > "$WORK/keeps/src/b.nth"
+out=$(cd "$WORK/keeps" && "$COIL" run 2>&1); rc=$?
+case "$rc|$out" in
+  "1|"*"division by zero at compile time"*"nth.coil:"*"(- 9 (len (.text input)))"*"^^^"*) ok "project: a division by zero in a cached reader is said where it is" ;;
+  *) bad "project: a division by zero in a cached reader is said where it is" "exit $rc: $out" ;;
+esac
+printf '' > "$WORK/keeps/src/b.nth"
 # A mistake in a reader's module that its reading never reaches is said each time: a
 # reader with one is not cached, as a cached one is not checked again.
 echo '(defn mistaken [] (-> i64) "text")' >> "$WORK/keeps/src/nth.coil"
