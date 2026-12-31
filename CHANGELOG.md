@@ -4,6 +4,11 @@ What changes for programs written in Coil. The newest is first.
 
 ## Unreleased
 
+### A compiler with no stamp beside it no longer reads itself for every file
+
+A compiler that was only built, not installed, took the digest of its own bytes for each file
+it read with a cached reader. Building the compiler with such a one takes 20 seconds, not 45.
+
 ### A mistake in a reader's module is said every time
 
 `coil run` and `coil build` said a mistake in the modules of a reader once, and then used the
