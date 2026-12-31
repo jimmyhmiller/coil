@@ -20,12 +20,13 @@ A reader that keeps what it made of one file for the next (`read-context-build`)
 the compiler's process ended. `(readers/when-ended! f)` of `coil.readers` has the compiler call
 `f` once the files are read, to give it back.
 
-### A syntax node is 72 bytes, not 96
+### A syntax node is 64 bytes, not 96
 
 The fields `lo`, `hi`, `source`, `ctxt`, `hyg`, `horigin` and `hflags` of `coil.reader`'s `Sexp`
-are `i32`. Code that reads one as an `i64` casts it, `(primitive/cast i64 (.lo node))`; code that
-sets one from an `i64` writes `(reader/half n)`, which stops the program if the number does not
-fit. Shift or multiply one only after the cast. `Sexp::new` and `Diag` take `i64`s as before.
+are `i32`, and `node-id` is `u32`. Code that reads one as an `i64` casts it,
+`(primitive/cast i64 (.lo node))`; code that sets one from an `i64` writes `(reader/half n)`, or
+`(reader/numbered n)` for `node-id`, which stop the program if the number does not fit. Shift or
+multiply one only after the cast. `Sexp::new` and `Diag` take `i64`s as before.
 
 ## 0.3.0 (2026-12-30)
 

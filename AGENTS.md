@@ -178,7 +178,7 @@ Use this format:
   goldens do. A file that must stay unformatted is not named `*.coil`
   (`tests/cli/fmt/*_input.coil.in`).
 - ⚠ **`build full` peaks near 5.5 GB of memory.** Measured on 2026-12-31, macOS arm64:
-  the compiler building itself holds up to 3.3 GB with debug information, 2.5 GB without, and
+  the compiler building itself holds up to 3.2 GB with debug information, 2.4 GB without, and
   the fixpoint step in `scripts/compiler/rebootstrap.sh` emits both objects at the same
   time, with it, so two are live at once. The build by the seed holds what the seed's
   compiler does, 5.3 GB. The install step that follows (`build full`
