@@ -4,6 +4,11 @@ What changes for programs written in Coil. The newest is first.
 
 ## Unreleased
 
+### A mistake in a reader's module is said every time
+
+`coil run` and `coil build` said a mistake in the modules of a reader once, and then used the
+reader they had cached: the next command, with nothing changed, succeeded.
+
 ### A reader is told when a compile's files are read
 
 A reader that keeps what it made of one file for the next (`read-context-build`) had it until

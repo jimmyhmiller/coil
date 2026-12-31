@@ -187,6 +187,13 @@ for time in first next; do
   [ "$rc|$out" = "12|read 2 files" ] && ok "project: a reader keeps what it made of the files of a compile, and is told of their end ($time)" \
     || bad "project: a reader keeps what it made of the files of a compile, and is told of their end ($time)" "exit $rc: $out"
 done
+# A mistake in a reader's module that its reading never reaches is said each time: a
+# reader with one is not cached, as a cached one is not checked again.
+echo '(defn mistaken [] (-> i64) "text")' >> "$WORK/keeps/src/nth.coil"
+for time in first next; do
+  expect "project: a mistake in a reader's module is said each time ($time)" 1 \
+    "function 'keeps.nth.mistaken': body has type String" sh -c "cd '$WORK/keeps' && '$COIL' run"
+done
 
 # Several readers may be given precompiled in one build: with both of these given,
 # neither is compiled for it; with one, the other is.
