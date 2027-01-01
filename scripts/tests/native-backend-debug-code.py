@@ -63,7 +63,7 @@ def differs(job):
     made = []
     for how in ('-g', '--no-debug'):
         output = directory / f'{source.stem}{level}{how}-{target}.o'
-        result = subprocess.run([str(COMPILER), 'emit-obj', str(source), '--backend', 'native', '--no-safety', level, how,
+        result = subprocess.run([str(COMPILER), 'emit-obj', str(source), '--backend', 'native', level, how,
                                  '--target', target, '-o', str(output)],
                                 cwd=ROOT, capture_output=True, text=True, timeout=600)
         if how == '-g' and result.returncode == 0 and DWARFDUMP:

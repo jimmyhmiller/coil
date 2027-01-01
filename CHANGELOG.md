@@ -17,6 +17,15 @@ does either. Arithmetic that is meant to wrap, and a cast that is meant to drop 
 reports through it. Where several threads compile a program its strings are numbered as one
 thread numbers them, so the object is the same.
 
+### A cross build no longer leaves out a drop now and then
+
+Since 2026-12-25 several threads lower a program, and they made the keys they look names up by in
+one buffer. Building for another system or machine, which looks more names up as it lowers, one
+thread's key could be written over by another's, and a declaration that is there was not found:
+about one build in a thousand of one test program had other code than the rest, a value's `Drop`
+not called in some. Each thread has a buffer of its own. What was built for another target with
+a Coil of those days is best built again.
+
 ### A cached reader's templates mean what they meant
 
 A name in a reader's template that only the reader's own module imports (`cc/NativeCc::C`) was
