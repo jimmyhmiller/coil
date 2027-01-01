@@ -51,7 +51,8 @@ Zig's safe build modes do. What decides is the profile, not the `-O` level:
 | `coil build --no-safety` | not checked |
 | `safety = true` or `false` in a `[profile.NAME]` | what the profile says; a flag is over it |
 
-The default is for macOS and Linux. A WebAssembly module would need functions of its host to
+The default is for macOS and Linux, where a check says what it found through the C library: an
+object for either that is linked without one is built with `--no-safety`. A WebAssembly module would need functions of its host to
 report with, and a bare-metal program a handler, so those are checked only when `--safety`
 says so. A prebuilt unit (`build-unit`), a module a reader generates as a unit of its own, and a
 JIT session are not checked by default.

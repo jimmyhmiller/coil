@@ -64,7 +64,7 @@ def check(work: Path, target: str, compiler: str, backend: str, descriptions: li
     failures = 0
     for level in (0, 2):
         for src in (TESTS / "abi.coil", Path("shapes.coil")):
-            run(work, compiler, "build", src, "--target", target, "--backend", backend, f"-O{level}",
+            run(work, compiler, "build", src, "--target", target, "--backend", backend, f"-O{level}", "--no-safety",
                 "--emit", "obj", "--quiet", "-o", src.name + ".o")
         inputs = ["abi.coil.o", "shapes.coil.o", *objs]
         if target == WIN:

@@ -13,7 +13,8 @@ what `coil.safety.operations` checks, and say where. Debug runs of three command
 the checks, `--no-safety` turns them off, and `safety = true` or `false` in a `[profile.NAME]`
 does either. Arithmetic that is meant to wrap, and a cast that is meant to drop bits, are written
 `primitive/iadd`, `isub`, `imul` and `primitive/cast`, or the function is given
-`::safety/checked false`. Where several threads compile a program its strings are numbered as one
+`::safety/checked false`. An object that is linked without a C library needs `--no-safety`: a check
+reports through it. Where several threads compile a program its strings are numbered as one
 thread numbers them, so the object is the same.
 
 ### A cached reader's templates mean what they meant
