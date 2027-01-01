@@ -269,7 +269,10 @@ def target_models(coil: str, work: Path) -> None:
         own = "native" if triple == "aarch64-apple-linux-gnu" else "llvm"
         for asked, made in dict.fromkeys((("auto", own), ("llvm", "llvm"))):
             built = run([coil, "build", WASM / "abi.coil", "--emit", "obj", "--target", triple,
-                         "--backend", asked, "--print-backend", "-o", out], triple)
+                         "--backend", asked, "--print-backend", "-o", out,
+                         # LLVM has no relocation for a report's thread-locals and calls in a
+                         # Mach-O object for Linux.
+                         *(["--no-safety"] if triple == "x86_64-linux-gnu-macho" else [])], triple)
             if f"backend {made} target {triple}" not in built.stdout + built.stderr or not out.read_bytes().startswith(magic):
                 raise Failed(f"wrong ABI or generator for {triple}: {built.stdout}{built.stderr}")
 
@@ -343,7 +346,7 @@ def wide_casts(coil: str, work: Path) -> None:
                 name = f"wide casts {target} {backend} O{level}"
                 out = work / f"cast-{target}-{backend}-{level}.wasm"
                 run([coil, "build", WASM / "float-wide.coil", "--target", target,
-                     "--backend", backend, f"-O{level}", "-o", out], name)
+                     "--backend", backend, f"-O{level}", "--no-safety", "-o", out], name)
                 run(["wasm-tools", "validate", out], name)
                 run(["node", WASM / "float-wide.mjs", out], name)
     print("ok   i128/u128 and f32/f64 casts, saturation and rounding, no runtime imports")

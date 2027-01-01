@@ -235,6 +235,10 @@ section_repl() {
     bad "the REPL defines, calls and redefines a function" "exit $rc: $out"
   fi
 
+  # A pattern in a session, whose failure is coil.fail's function in place of the one it calls.
+  out=$(printf '%s\n' '(defn two [(n i64)] (-> i64) (let [(mut xs) [1 2] [a b] (slice::new [i64] (data xs) n)] (+ a b)))' '(two 1)' | "$COIL" repl 2>&1)
+  case "$out" in *"a pattern takes 2 elements, of a sequence of 1"*) ok "the REPL reports a pattern that does not fit" ;; *) bad "the REPL reports a pattern that does not fit" "$out" ;; esac
+
   # `:defs` lists the session's definitions in every module it was entered in,
   # and a type that contains itself through an accepted one is reported (the
   # check builds on the session's tables, so the cycle runs through the base).
@@ -3572,6 +3576,74 @@ nonnull-cast|a null pointer cast to \(nonnull T\).*safety_checks.coil:@:|(load (
 CASES
   out=$("$T/safety" index 2>&1)
   case "$out" in *"stack trace:"*) ok "safety: a trap prints a stack trace" ;; *) bad "safety: a trap prints a stack trace" "$out" ;; esac
+  # A program with a failure handler of its own: each failure is given to it, and the object
+  # wants nothing of the C library, in a debug build and an optimized one.
+  cat > "$T/host.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+long fails(long how, long *p, long n);
+_Noreturn void host_failed(const char *s, long used, long a, long b, long line, long tag) {
+  printf("%.*s|%ld %ld %ld|%s\n", (int)used, s, a, b, tag, line ? "placed" : "no place");
+  exit(7);
+}
+int main(int argc, char **argv) { long a[3] = {1, 2, 3}; return fails(atol(argv[1]), a, 3); }
+EOF
+  local flags how
+  for flags in "--backend native" "--backend llvm" "--release --safety"; do
+    if out=$("$COIL" emit-obj tests/cli/failure_handler.coil -o "$T/handled.o" $flags 2>&1 && cc "$T/host.c" "$T/handled.o" -o "$T/handled" 2>&1); then
+      out=$(nm -u "$T/handled.o" | awk '{print $NF}' | sed 's/^_//' | sort -u | tr '\n' ' ')
+      [ "$out" = "host_failed " ] && ok "failure handler: nothing else is undefined ($flags)" || bad "failure handler: nothing else is undefined ($flags)" "$out"
+      while IFS='|' read -r how want; do
+        out=$("$T/handled" "$how" 2>&1)
+        [ "$?" = 7 ] && [ "$out" = "$want" ] && ok "failure handler: $want ($flags)" || bad "failure handler: $want ($flags)" "$out"
+      done <<'CASES'
+0|index out of bounds: index 9, len 3|9 3 42|placed
+1|integer overflow|0 0 42|placed
+2|no 2 of these|0 0 42|placed
+3|assertion failed: (> how n)|0 0 42|placed
+4|out of memory: the pool failed to allocate 64 bytes|64 0 42|no place
+5|a pattern takes 2 elements, of a sequence of 1|0 0 42|no place
+CASES
+    else bad "failure handler: builds ($flags)" "$out"; fi
+  done
+  sed -e '/host-failed :as/d' -e '/^(defstruct Host/,/^(fail\/register-handler!/d' tests/cli/failure_handler.coil > "$T/trapping.coil"
+  echo '(fail/register-handler! fail/Trap)' >> "$T/trapping.coil"
+  local target
+  for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-none-elf; do
+    if out=$("$COIL" emit-obj "$T/trapping.coil" -o "$T/trapping.o" --target $target --backend llvm 2>&1); then
+      out=$(nm "$T/trapping.o")
+      case "$out" in
+        *" U "*) bad "failure handler: fail/Trap needs nothing ($target)" "$out" ;;
+        *fails*) ok "failure handler: fail/Trap needs nothing ($target)" ;;
+        *) bad "failure handler: fail/Trap needs nothing ($target)" "no symbols: $out" ;;
+      esac
+    else bad "failure handler: fail/Trap builds ($target)" "$out"; fi
+  done
+  # What may not register one. A prebuilt unit's failures are the program's that links it.
+  { cat tests/cli/failure_handler.coil; echo '(fail/register-handler! fail/Trap)'; } > "$T/twice.coil"
+  expect_rc_out 1 "coil.fail/handle! already has an implementation, registered at .*twice.coil" "failure handler: one program has one" "$COIL" emit-obj "$T/twice.coil" -o "$T/twice.o"
+  mkdir -p "$T/handled-app/src" "$T/handled-dep/src"
+  printf '[package]\nname = "dep"\nentry = "src/it.coil"\n' > "$T/handled-dep/Coil.toml"
+  printf '[package]\nname = "app"\nentry = "src/main.coil"\n[dependencies]\ndep = { path = "../handled-dep" }\n' > "$T/handled-app/Coil.toml"
+  printf '(module dep.it)\n(import "coil.fail" :as fail)\n(fail/register-handler! fail/Trap)\n(defn f [] (-> i64) 1)\n' > "$T/handled-dep/src/it.coil"
+  printf '(module app.main)\n(import "dep.it" :as it)\n(defn main [] (-> i64) (it/f))\n' > "$T/handled-app/src/main.coil"
+  out=$(cd "$T/handled-app" && "$COIL" build 2>&1)
+  case "$out" in *"a library does not register an implementation of coil.fail/handle!"*) ok "failure handler: not a library's" ;; *) bad "failure handler: not a library's" "$out" ;; esac
+  sed -i.bak 's|"../handled-dep"|"../handled-dep", prebuilt = true|' "$T/handled-app/Coil.toml"
+  printf '(module dep.it)\n(defn f [] (-> i64) (panic "in the unit"))\n' > "$T/handled-dep/src/it.coil"
+  cat >> "$T/handled-app/src/main.coil" <<'EOF'
+(import "coil.fail" :as fail)
+(import "coil.cc" :as cc)
+(extern quit :as "exit" :cc (cc/NativeCc::C) [i32] (-> never))
+(defstruct Own [])
+(impl fail/Handler Own
+  (failed [(self Own) (what fail/Failure) (where fail/Place)] (-> never)
+    (match what (Panic [m] (println "own: {}" m)) (_ (println "another")))
+    (quit 9)))
+(fail/register-handler! Own)
+EOF
+  out=$(cd "$T/handled-app" && "$COIL" run 2>&1)
+  case "$out" in *"own: in the unit"*) ok "failure handler: a prebuilt unit's failures are its program's" ;; *) bad "failure handler: a prebuilt unit's failures are its program's" "$out" ;; esac
   # A program's own function called `field` gives a pointer, which is checked as any other.
   cat > "$T/own-field.coil" <<'EOF'
 (module own-field)

@@ -109,22 +109,23 @@ compiler that ran out of arena died with exit 134 and no message.
 `oom` now reports before aborting, through `oom-at (site, bytes)`:
 
 ```
-out of memory: arraylist reserve! failed to allocate 2048 bytes; the allocator is exhausted
+panic: out of memory: arraylist reserve! failed to allocate 2048 bytes
 ```
 
 The three call sites (`ArrayList`'s `reserve!`, `HashMap`'s `grow!`, `str-key-copy`) each name themselves and
 pass the request size. `oom` with no site or size is still there for callers that have
-neither, but nothing in the tree uses it. Printing goes through a local `write(2)` and a
-hand-rolled decimal formatter rather than `io.coil`, so the reporting path adds no module
-dependency to `alloc.coil` and stays usable from anywhere the allocator is.
+neither, but nothing in the tree uses it. The report is `coil.fail`'s, the one a panic
+writes, with a stack trace. It uses a local `write(2)` and a hand-rolled decimal formatter
+rather than `io.coil`, so it stays usable from anywhere the allocator is.
 
 It costs ~23 KB of binary in every program that imports `alloc.coil`, and no measurable
 wall time — see [What it cost](#what-it-cost).
 
 On a target with no operating system (a `*-none` triple) there is no `write` and no
-`abort`. There `oom-at`, `capacity-exceeded-at` and `debug-fail-at` call the handler the
-program installed with `coil.fail/set-handler!`, with `out of memory` and the site, and
-then trap; the hosted report above is not compiled in. See
+`abort`. There `oom-at`, `capacity-exceeded-at` and `debug-fail-at` stop at a trap
+instruction. On every target a program can say what they do with a handler of its own
+(`coil.fail/register-handler!`, [DEBUGGING.md](DEBUGGING.md#your-own-failure-handler)), which
+is given the site and the size; the report above is then not compiled in. See
 `src/examples/freestanding/fail.coil`.
 
 The bug that motivated this — a silent exit-134 wasm64 build — turned out not to

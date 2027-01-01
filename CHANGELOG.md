@@ -4,6 +4,26 @@ What changes for programs written in Coil. The newest is first.
 
 ## Unreleased
 
+### A program says what its failures do
+
+`coil.fail` has a trait, `Handler`: `(failed [(self H) (what fail/Failure) (where fail/Place)] (->
+never))`. `(fail/register-handler! H)` in one of the program's own modules makes that what a failed
+check, a panic, a failed assertion, an allocation that could not be made and every other failure of
+the library does. `Failure` is a sum with each kind's values. The choice is made while compiling: a
+program with its own handler has nothing of the stock report in it, nor of the C library it uses.
+`fail/Trap` stops at a trap instruction. This replaces `coil.fail/set-handler!`, which was for bare
+metal only and is gone.
+
+- Debug builds are checked on every target, not macOS and Linux alone: on WebAssembly, Windows, bare
+  metal and under `stdlib = "hermetic"` a failed check traps unless the program has a handler.
+- An object linked without a C library no longer needs `--no-safety`: register `fail/Trap`.
+- Every failure of the library is reported as a panic is, `panic: …` with a stack trace: out of
+  memory, misuse of an allocator and a failed assertion outside `coil test` had formats of their own
+  and most had no trace. A pattern that takes more elements than its slice has said nothing at all.
+- A panic's message is made whole before the handler is given it, in 4 KB (512 bytes on bare metal,
+  64 KB under `coil test`); a longer one is cut and says so.
+- `coil.panic`'s `(last-place)` is a `fail/Place` (`file`, `line`, `column`), not a string.
+
 ### A debug build checks its arithmetic, casts, indices and pointers
 
 On macOS and Linux, `coil build`, `run` and `test` without `--release` stop a program at an

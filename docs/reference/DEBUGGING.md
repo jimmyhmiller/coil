@@ -51,11 +51,12 @@ Zig's safe build modes do. What decides is the profile, not the `-O` level:
 | `coil build --no-safety` | not checked |
 | `safety = true` or `false` in a `[profile.NAME]` | what the profile says; a flag is over it |
 
-The default is for macOS and Linux, where a check says what it found through the C library: an
-object for either that is linked without one is built with `--no-safety`. A WebAssembly module would need functions of its host to
-report with, and a bare-metal program a handler, so those are checked only when `--safety`
-says so. A prebuilt unit (`build-unit`), a module a reader generates as a unit of its own, and a
-JIT session are not checked by default.
+That is so for every target. What a failed check does is the program's to say ([Your own
+failure handler](#your-own-failure-handler)); unless it does, on macOS and Linux the check is
+reported as below, and on WebAssembly, Windows, bare metal and under `stdlib = "hermetic"`
+it stops the program at a trap instruction, which needs nothing outside the program. A prebuilt
+unit (`build-unit`), a module a reader generates as a unit of its own, and a JIT session are
+not checked by default.
 
 In an optimized build an ordinary program is a few percent slower for it; a tight loop over
 numbers may take two to four times as long.
@@ -71,8 +72,8 @@ $ coil run app.coil
 panic: index out of bounds: index 5, len 3
   at app.coil:12:9
 stack trace:
-0   app   0x0000000104f2ca3c coil.panic.put-trace! + 31
-1   app   0x0000000104f2c9d0 coil.panic.finish-stderr! + 115
+0   app   0x0000000104f2ca3c coil.fail.put-trace! + 31
+1   app   0x0000000104f2c9d0 coil.fail.report! + 115
 2   app   0x0000000104f2c7b4 app.lookup + 80
 3   app   0x0000000104f2c80c app.handle + 44
 4   app   0x0000000104f2c598 main + 80
@@ -152,8 +153,58 @@ heap, so a double free, a write past a block and a leak go unreported.
 
 A host that goes on after a failed check or a panic, such as one that catches the
 SIGABRT of code it compiled with `coil.jit`, can ask `coil.panic` what it was:
-`(last-message)` and `(last-place)`. They are the session's own, so a function compiled
-in the session reads them.
+`(last-message)`, its first 1024 bytes, and `(last-place)`, a `fail/Place`. They are the
+session's own, so a function compiled in the session reads them.
+
+## Your own failure handler
+
+Everything a program cannot go on from ends in one call: a failed check, `panic`, an
+`assert` outside a test, an allocation that could not be made, a pattern that does not fit. A
+program says what that does by implementing `coil.fail`'s `Handler` and registering it:
+
+```coil
+(module example.board)
+(import "coil.fail" :as fail)
+
+(defstruct Board [])
+
+(impl fail/Handler Board
+  (failed [(self Board) (what fail/Failure) (where fail/Place)] (-> never)
+    (match what
+      (Index [index len] (println "index {} of {}, line {}" index len (.line where)))
+      (Panic [message] (println "panic: {}" message))
+      (_ (println "failed")))
+    (fail/trap!)))
+
+(fail/register-handler! Board)
+
+(defn main [] (-> i64) 0)
+```
+
+- `what` is a `fail/Failure`, a sum with a variant for each kind, which carries its
+  values. `(fail/describe what out)` says it as the stock report does, to anything that
+  implements `fail/Out`, and needs no C library; `fail/describe-place` says `where`.
+- A panic's or assertion's message is made before the handler is called, with no heap. It is cut
+  at 4 KB, 512 bytes on bare metal.
+- `where` has the `file`, `line` and `column`; they are `""` and 0 when the place is not known
+  (`fail/known?`).
+- `failed` is `(-> never)`: a handler that could return is a compile error.
+- `(register-handler! (Board :port 3))` takes an expression, evaluated at each failure.
+- The choice is made as the program is compiled. Each failure calls the handler directly, and
+  nothing of the stock report, nor of the C library it uses, is in the program.
+- Only the program registers one, once. A second registration, or one in a library, a prebuilt
+  unit or a JIT session, is a compile error. A prebuilt unit's failures go to the handler of
+  the program that links it.
+
+`coil.fail` has two: `Report`, the stock report, and `Trap`, which stops at a trap
+instruction. An object for macOS or Linux that is linked without a C library is made with
+`(fail/register-handler! fail/Trap)`, and is still checked.
+
+A handler runs in a program that is already broken. One that fails itself is called again:
+give what it runs `::safety/checked false`, and do not allocate. The reports of
+`coil.debug-allocator`, `--sanitize` and of a memory fault are not failures in this sense and
+are written by themselves. Code that runs while the program is compiled always has the stock
+report.
 
 ## Runtime checks: `--debug-checks`
 

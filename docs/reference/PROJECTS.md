@@ -887,8 +887,8 @@ library namespace may run in the program: a call into one from code that `main`,
 export or a test reaches is an error, said at the call. Code that runs only while
 compiling (a macro, a checker or transform under `[metaprograms]`, and what only they
 reach) may import and use the whole library. Native dependencies and `[link]` inputs
-are errors too. A failed assertion prints nothing: it calls the handler the program
-installed with `coil.fail/set-handler!`, if any, and traps. `stdlib = "full"`
+are errors too. A failed assertion or check prints nothing: it goes to the handler the
+program registers with `coil.fail/register-handler!`, and with none it traps. `stdlib = "full"`
 is the default, spelled out.
 
 ### Supplying your own ambient names

@@ -36,10 +36,10 @@ itself. What the toolchain guarantees:
   a byte loop into `strlen` or a `printf` into `puts`.
 - **Failures need no OS.** Out of memory, a full fixed-capacity container, a
   failed `--debug-checks` or `coil.safety` check, `panic` and `assert` would
-  write to stderr and abort. On `*-none` they call the handler installed with
-  `coil.fail/set-handler!` and then trap (`brk`, `unimp`). `fail.coil` installs
-  one that prints `fatal: out of memory at box!`; without a handler the program
-  stops at the trap instruction. `--debug-runtime` and `--sanitize=undefined`
+  write to stderr and abort. On `*-none` they stop at a trap instruction (`brk`,
+  `unimp`), or go to the handler the program registers with
+  `coil.fail/register-handler!`. `fail.coil` and `panic.coil` register one that
+  says what failed over the UART. `--debug-runtime` and `--sanitize=undefined`
   checks trap the same way.
 - **Compile-time code runs on the build machine.** Macros and transforms run
   while the image is built, with the build machine's OS, so they can use `coil.fs` and friends; what only they use is never compiled for
@@ -88,7 +88,7 @@ the program reaches.
   stores; dot access decodes a saved snapshot.
 - `arena.coil` imports `coil.alloc` and allocates with `box!` from
   `arena-over-buffer`, the stdlib arena over a caller-provided static buffer.
-- `fail.coil` installs a `coil.fail` handler and exhausts a 64-byte arena.
+- `fail.coil` registers a `coil.fail` handler and exhausts a 64-byte arena.
 - `build_time.coil` prints `build_time.txt`, which its `baked-text` macro read
   with `coil.fs` while the image was compiled.
 

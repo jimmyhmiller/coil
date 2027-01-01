@@ -87,8 +87,8 @@ def aarch64(coil: str, tools: dict[str, str], work: Path) -> int:
         "hello": "from coil (bare metal)",
         "uart": "PL011 via typed registers",
         "arena": "stdlib arena on bare metal: 42",
-        "fail": "fatal: out of memory at box!",
-        "panic": "fatal: too many: {} at ",
+        "fail": "fatal: out of memory: box! failed to allocate 128 bytes",
+        "panic": "fatal: too many: 9 at ",
         "build_time": "baked at build time",
     }
     failures = 0

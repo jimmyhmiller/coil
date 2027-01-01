@@ -354,7 +354,8 @@ gives `never` when its last statements never end.
 ### Panics and never
 
 `(panic "fmt" args…)` formats its message like `println`, writes it to stderr with
-where the panic was written and a stack trace, and aborts. `(unreachable)` is a
+where the panic was written and a stack trace, and aborts; a program can have a handler of
+its own do something else (`coil guide debugging`, "Your own failure handler"). `(unreachable)` is a
 panic saying control reached code the program's logic rules out, and takes an
 optional message the same way:
 
