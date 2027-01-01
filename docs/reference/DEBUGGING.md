@@ -1,14 +1,15 @@
 # Debugging Coil programs
 
-Coil compiles in no checks unless you ask for them. This guide covers the
-build flags that turn them on, the debugging allocators, and what to do when
+A debug build checks arithmetic, casts, indices and pointers as it runs; a
+`--release` build does not unless you ask (`--safety`). This guide covers those checks,
+the build flags that turn on the others, the debugging allocators, and what to do when
 the sanitizer runtime won't link.
 
 | You suspect | Reach for |
 |---|---|
-| Overflow, a bad cast, division by zero, or an index out of bounds, anywhere | `--use coil.safety` |
-| An index, slice or collection going out of bounds | `--debug-checks` |
-| A leak, double free or bad free | `coil.debug-allocator` (or `--debug-checks` plus `(debug-allocator …)`) |
+| Overflow, a bad cast, division by zero, or an index out of bounds, anywhere | nothing: a debug build says where. `--safety` for a `--release` one |
+| A collection or its allocator misused | `--debug-checks` |
+| A leak, double free or bad free | `--use coil.safety`, or `coil.debug-allocator` (or `--debug-checks` plus `(debug-allocator …)`) |
 | Use-after-free or overrun that faults late | `--sanitize=address`, or `coil.guardalloc` |
 | A data race | `--sanitize=thread` |
 | A read of uninitialized memory (Linux) | `--sanitize=memory` |
@@ -37,17 +38,35 @@ optimized one.
     coil build app.coil -o app
     lldb ./app -o "breakpoint set --file app.coil --line 12" -o run -o "frame variable"
 
-## Safety checks: `coil.safety`
+## Safety checks
 
-A program with `coil.safety` in it has its operations checked as they run,
-the standard library's included, as Zig's safe build modes do. Turn it on with
-`--use coil.safety`, a `[metaprograms]` or `[profile.NAME]` `use` list in
-Coil.toml, or an import. A failed check names the check and where it happened,
+A debug build has its operations checked as they run, the standard library's included, as
+Zig's safe build modes do. What decides is the profile, not the `-O` level:
+
+| | |
+|---|---|
+| `coil build`, `run`, `test` | checked |
+| `coil build --release` | not checked |
+| `coil build --release --safety` | optimized and checked |
+| `coil build --no-safety` | not checked |
+| `safety = true` or `false` in a `[profile.NAME]` | what the profile says; a flag is over it |
+
+The default is for macOS and Linux. A WebAssembly module would need functions of its host to
+report with, and a bare-metal program a handler, so those are checked only when `--safety`
+says so. A prebuilt unit (`build-unit`), a module a reader generates as a unit of its own, and a
+JIT session are not checked by default.
+
+In an optimized build an ordinary program is a few percent slower for it; a tight loop over
+numbers may take two to four times as long.
+
+`--use coil.safety` (or a `use` list in Coil.toml, or an import) has the same checks and
+watches the heap too, below; `--use coil.safety.operations` is what `--safety` turns on.
+A failed check names the check and where it happened,
 prints the stack trace, innermost first and starting in the report itself, then
 aborts:
 
 ```text
-$ coil run app.coil --use coil.safety
+$ coil run app.coil
 panic: index out of bounds: index 5, len 3
   at app.coil:12:9
 stack trace:
@@ -86,7 +105,7 @@ It checks:
 - `memcpy` ranges that overlap, and `memcpy`, `memmove`, `memset` and `memcmp` given a
   null pointer or a negative count;
 - `(unreachable)` (below);
-- the heap and unwritten storage (below).
+- with `coil.safety`, the heap (below).
 
 `(unreachable)` marks a branch the program's own logic rules out. It is a hard
 failure, never an optimizer hint: a panic (`coil.panic`) that reports
@@ -94,7 +113,7 @@ failure, never an optimizer hint: a panic (`coil.panic`) that reports
 `coil.safety`. Its type is `never`, so it stands in any position;
 `(unreachable "fmt" args…)` adds a formatted message.
 
-`malloc-allocator` is the process-wide `coil.debug-allocator`, so a double free, an
+With `coil.safety`, `malloc-allocator` is the process-wide `coil.debug-allocator`, so a double free, an
 invalid or interior free, a buffer overrun and a size or type mismatch are reported
 with the stack of the allocation (and, for a double free, of the first free), a leak
 is reported when the program exits, and a freed block of a page or more is made

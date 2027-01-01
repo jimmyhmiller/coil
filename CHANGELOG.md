@@ -4,6 +4,23 @@ What changes for programs written in Coil. The newest is first.
 
 ## Unreleased
 
+### A debug build checks its arithmetic, casts, indices and pointers
+
+On macOS and Linux, `coil build`, `run` and `test` without `--release` stop a program at an
+integer overflow, a cast that loses bits, an index out of bounds, a null pointer and the rest of
+what `coil.safety.operations` checks, and say where. Debug runs of three command-line tools take
+5 to 7% longer. A `--release` build is as it was; `--release --safety` is an optimized build with
+the checks, `--no-safety` turns them off, and `safety = true` or `false` in a `[profile.NAME]`
+does either. Arithmetic that is meant to wrap, and a cast that is meant to drop bits, are written
+`primitive/iadd`, `isub`, `imul` and `primitive/cast`, or the function is given
+`::safety/checked false`. Where several threads compile a program its strings are numbered as one
+thread numbers them, so the object is the same.
+
+### A cached reader's templates mean what they meant
+
+A name in a reader's template that only the reader's own module imports (`cc/NativeCc::C`) was
+unknown once the reader had been compiled and cached, if the program did not load that module.
+
 ### `coil.safety` costs next to nothing to compile, and far less to run
 
 Its checks are made by the compiler where it makes each operation; the program is no longer

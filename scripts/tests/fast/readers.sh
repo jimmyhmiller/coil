@@ -65,6 +65,14 @@ out=$("$COIL" run $R/hello.bf --use rd.brainfuck/reader 2>&1); rc=$?
 out=$(printf 'reader metaprogram\n' | "$COIL" run $R/echo_underflow.bf --use rd.brainfuck/reader 2>&1); rc=$?
 [ "$rc|$out" = "3|reader metaprogram" ] && ok "brainfuck: the program reads stdin and exits with its own status" \
   || bad "brainfuck: the program reads stdin and exits with its own status" "exit $rc (want 3): $out"
+# The reader's template names coil.cc as its own module does. A program whose metaprograms
+# declare what the reader's modules would is one whose reader is cached, and a cached one's
+# names mean the same.
+for turn in built cached; do
+  out=$("$COIL" run $R/hello.bf --use coil.safety --use rd.brainfuck/reader 2>&1); rc=$?
+  [ "$rc|$out" = "0|Hello World!" ] && ok "brainfuck: a template's names are its module's ($turn)" \
+    || bad "brainfuck: a template's names are its module's ($turn)" "exit $rc: $out"
+done
 expect "brainfuck: a reader error is located in the input" 1 \
   "brainfuck reader: unmatched '[' in tests/readers/unmatched_open.bf at byte 1" \
   "$COIL" check $R/unmatched_open.bf --use rd.brainfuck/reader

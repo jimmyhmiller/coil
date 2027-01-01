@@ -723,7 +723,7 @@ def built(args: argparse.Namespace, work: Path, backend: str | None, level: str,
     label = f"{backend or 'default'} {level}, {against}"
     exe = work / "shapes"
     exe.unlink(missing_ok=True)
-    build = subprocess.run([args.compiler, "build", "shapes.coil", *level.split(), *(["--backend", backend] if backend else []),
+    build = subprocess.run([args.compiler, "build", "shapes.coil", "--no-safety", *level.split(), *(["--backend", backend] if backend else []),
                             *(["--target", args.target] if args.target else []),
                             "--link-flag", str(work / "shapes.o"), "-o", str(exe)], cwd=work, capture_output=True, text=True)
     if build.returncode != 0 or not exe.exists():

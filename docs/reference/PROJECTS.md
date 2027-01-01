@@ -63,7 +63,7 @@ inputs and metaprograms as a bare `coil build`, and writes
 | `[project]` | `path` | Point this directory at a package or workspace in another one (the only section) |
 | `[dependencies]` | `NAME = { path … }` or `{ git … }` | Other Coil packages |
 | `[build]` | `out`, `optimization`, `target`, `backend`, `wasm-features`, `wasm-stack-size`, `debug`, `jit` | Defaults for the package executable |
-| `[profile.NAME]` | `inherits`, `optimization`, `debug`, `debug-checks`, `single-module`, `align-functions`, `align-loops`, `jit`, `use` | A named build configuration (`--profile NAME`) |
+| `[profile.NAME]` | `inherits`, `optimization`, `debug`, `debug-checks`, `safety`, `single-module`, `align-functions`, `align-loops`, `jit`, `use` | A named build configuration (`--profile NAME`) |
 | `[run]` | `args` | Arguments `coil run` passes to the program |
 | `[artifacts.NAME]` | `kind`, `entry`, `out`, `optimization`, link keys | Extra objects and executables |
 | `[link]` | `libs`, `frameworks`, `search-paths`, `objects`, `flags` | Native link inputs |
@@ -367,14 +367,14 @@ manifest and must all differ.
 ## Build profiles
 
 A profile is a named build configuration. As with Cargo, `debug` is the default
-(`-O0` with DWARF, by the native backend where it compiles for the target) and
-`release` is what `--release` selects (`-O3`, no DWARF); a `[profile.NAME]`
+(`-O0` with DWARF and [safety checks](DEBUGGING.md#safety-checks), by the native backend where it compiles for the target) and
+`release` is what `--release` selects (`-O3`, no DWARF, no safety checks); a `[profile.NAME]`
 section defines another, or adds to one of those two.
 
 ```toml
 [profile.safe]
 inherits = "release"          # start from release or debug (the default)
-use = ["coil.safety"]         # metaprograms added to [metaprograms] use
+safety = true                 # its operations are checked as it runs
 
 [profile.checked]
 inherits = "debug"            # DWARF symbols
@@ -416,7 +416,7 @@ align-loops = 64
 
 ```sh
 coil build --profile safe   # build/safe/<package-name>
-coil test --profile safe    # the tests, built under coil.safety
+coil test --profile safe    # the tests, optimized and checked
 ```
 
 - `--profile NAME` selects one for `build`, `run`, `check`, `test`, `lint` and

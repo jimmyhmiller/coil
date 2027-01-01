@@ -1373,7 +1373,7 @@ There are two ways to make one:
 
 - `(nonnull-of p)` from `coil.nonnull` tests P and gives an `(Option (nonnull T))`;
 - `(cast (nonnull T) p)` of a `(ptr T)`, or `(claim (nonnull T) p)` of anything, is
-  the writer's promise. `coil.safety` checks it.
+  the writer's promise. A debug build checks it.
 
 A `(mut x)` place passed to a `(nonnull T)` parameter is its address, which is
 never null.
@@ -1383,7 +1383,7 @@ A sum of exactly two variants, one with no fields and one holding a `(nonnull T)
 pointer's word is its empty variant. Such a sum is the size of its payload, so
 `(Option (nonnull T))` is one pointer and `List` below is 16 bytes, not 24.
 Every backend lays it out the same way. `match`, `(primitive/variant-index p)`
-(the index of the variant the sum P points at) and `coil.safety`'s tag check
+(the index of the variant the sum P points at) and a debug build's tag check
 all read it as they read a tag.
 
 ```coil
@@ -2854,8 +2854,8 @@ which share its userland), `Windows` (COFF object generation), `Wasm`
 - `if` needs both branches, of the same type, when its value is used.
 - `cast` between floats and integers converts the value, not the bits.
 - `primitive/…` names require `(import "coil.primitive" :as primitive)`.
-- `primitive/iadd`/`isub`/`imul` wrap and `primitive/cast` keeps the low bits; under
-  `coil.safety` (DEBUGGING.md) `+ - *` and `cast` are checked instead. Use the
+- `primitive/iadd`/`isub`/`imul` wrap and `primitive/cast` keeps the low bits; in
+  a debug build (or with `--safety`; DEBUGGING.md) `+ - *` and `cast` are checked instead. Use the
   primitive when wrapping or truncating is the point.
 - You can't implement a trait for `(mut T)`; implement it for `T`.
 - `(dyn Trait)` accepts a `(mut local)` or a `(ptr T)`, not an immutable borrow.

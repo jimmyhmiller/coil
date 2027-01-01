@@ -2173,9 +2173,9 @@ section_native() {
   if [ "$HOST_OS-$HOST_ARCH" = Darwin-arm64 ] || [ "$HOST_OS-$HOST_ARCH" = Linux-x86_64 ]; then
     for backend in llvm native; do
       expect_rc 42 "native ABI, control flow, memory and atomics ($backend)" \
-        "$COIL" run "$ROOT/tests/cli/native-backends.coil" --backend "$backend" -O3 --no-debug
+        "$COIL" run "$ROOT/tests/cli/native-backends.coil" --backend "$backend" -O3 --no-debug --no-safety
       expect_rc 42 "native graph-call results, loops and observations ($backend)" \
-        "$COIL" run "$ROOT/tests/cli/stogir-register-results.coil" --backend "$backend" -O3 --no-debug
+        "$COIL" run "$ROOT/tests/cli/stogir-register-results.coil" --backend "$backend" -O3 --no-debug --no-safety
       expect_rc 0 "bounded aggregate and wide-helper capture loops ($backend)" \
         "$COIL" run "$ROOT/tests/cli/stogir-capture-loop.coil" --backend "$backend" -O3 --no-debug
       if "$COIL" emit-obj "$T/lib.coil" --backend "$backend" --no-debug -o "$T/native-$backend.o" > "$T/native-$backend.log" 2>&1 \
@@ -2185,7 +2185,7 @@ section_native() {
         bad "native exported aggregate C ABI ($backend)" "$(cat "$T/native-$backend.log")"
       fi
       expect_rc 42 "IR timing preserves native program behavior ($backend)" \
-        env COIL_CODEGEN_TIMINGS=1 "$COIL" run "$ROOT/tests/cli/native-backends.coil" --backend "$backend" -O3 --no-debug
+        env COIL_CODEGEN_TIMINGS=1 "$COIL" run "$ROOT/tests/cli/native-backends.coil" --backend "$backend" -O3 --no-debug --no-safety
       if env COIL_NATIVE_SERIAL=1 COIL_CODEGEN_TIMINGS=0 "$COIL" emit-obj "$T/lib.coil" --backend "$backend" --no-debug -o "$T/serial-$backend.o" > "$T/serial-$backend.log" 2>&1 \
          && env COIL_NATIVE_SERIAL=1 COIL_CODEGEN_TIMINGS=1 "$COIL" emit-obj "$T/lib.coil" --backend "$backend" --no-debug -o "$T/measured-$backend.o" > "$T/measured-$backend.out" 2> "$T/measured-$backend.err" \
          && cmp -s "$T/serial-$backend.o" "$T/measured-$backend.o"; then
@@ -2201,10 +2201,12 @@ section_native() {
     done
     expect_rc 0 "post-inline Stogir emission preserves native symbol roots" \
       python3 "$ROOT/scripts/tests/stogir-live-emission.py" "$COIL"
+    # What these look at is the code the backend makes of an operation by itself, and some
+    # of their arithmetic wraps: --no-safety.
     expect_rc 0 "scalar def reads fold to their initializer bytes (native -O3)" \
-      "$COIL" run "$ROOT/tests/backend/static-literal-reads.coil" --backend native -O3 --no-debug --debug-checks
+      "$COIL" run "$ROOT/tests/backend/static-literal-reads.coil" --backend native -O3 --no-debug --no-safety --debug-checks
     expect_rc 0 "scalar def reads fold to their initializer bytes (native -O1)" \
-      "$COIL" run "$ROOT/tests/backend/static-literal-reads.coil" --backend native --no-debug --debug-checks
+      "$COIL" run "$ROOT/tests/backend/static-literal-reads.coil" --backend native --no-debug --no-safety --debug-checks
     expect_rc 0 "Stogir aggregate snapshots and zero-fill boundaries" \
       python3 "$ROOT/scripts/tests/stogir-runtime-bulk.py" "$COIL"
     expect_rc 0 "a cached unit is keyed on the native backend's settings" \
@@ -2214,19 +2216,19 @@ section_native() {
     expect_rc 0 "a debugger shows optimized code's functions, lines and variables as they are" \
       python3 "$ROOT/scripts/tests/native-backend-debug-values.py" "$COIL"
     expect_rc 0 "loops calling memcmp reload only what a store can change (Stogir O3)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-readonly-library-calls.coil" --backend native -O3 --no-debug --debug-checks
+      "$COIL" run "$ROOT/tests/backend/stogir-readonly-library-calls.coil" --backend native -O3 --no-debug --no-safety --debug-checks
     expect_rc 0 "a returned aggregate piece used on one path only is computed on every path (Stogir O3)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-return-piece-placement.coil" --backend native -O3 --no-debug
+      "$COIL" run "$ROOT/tests/backend/stogir-return-piece-placement.coil" --backend native -O3 --no-debug --no-safety
     expect_rc 0 "a returned aggregate piece used by a debug check only (Stogir O1, debug checks)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-return-piece-placement.coil" --backend native -O1 --no-debug --debug-checks
+      "$COIL" run "$ROOT/tests/backend/stogir-return-piece-placement.coil" --backend native -O1 --no-debug --no-safety --debug-checks
     expect_rc 0 "calls in tail position run in constant stack (Stogir O3)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-tail-calls.coil" --backend native -O3 --no-debug
+      "$COIL" run "$ROOT/tests/backend/stogir-tail-calls.coil" --backend native -O3 --no-debug --no-safety
     expect_rc 0 "calls in tail position run in constant stack (Stogir O1, debug checks)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-tail-calls.coil" --backend native -O1 --no-debug --debug-checks
+      "$COIL" run "$ROOT/tests/backend/stogir-tail-calls.coil" --backend native -O1 --no-debug --no-safety --debug-checks
     expect_rc 0 "128-bit arithmetic by literal powers of two (Stogir O3)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-wide-powers.coil" --backend native -O3 --no-debug
+      "$COIL" run "$ROOT/tests/backend/stogir-wide-powers.coil" --backend native -O3 --no-debug --no-safety
     expect_rc 0 "128-bit arithmetic by literal powers of two (Stogir O1)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-wide-powers.coil" --backend native -O1 --no-debug
+      "$COIL" run "$ROOT/tests/backend/stogir-wide-powers.coil" --backend native -O1 --no-debug --no-safety
   fi
   if [ "$HOST_OS" = Darwin ] && [ "$HOST_ARCH" = arm64 ]; then
     expect_rc 0 "every backend's program records the same platform, minos and sdk" \
@@ -2234,7 +2236,7 @@ section_native() {
     expect_rc 0 "volatile accesses reach Stogir machine code one for one" \
       python3 "$ROOT/scripts/tests/stogir-volatile.py" "$COIL"
     expect_rc 0 "random conditional call crossings keep their values (Stogir O3)" \
-      "$COIL" run "$ROOT/tests/backend/stogir-frame-split.coil" --backend native -O3 --no-debug
+      "$COIL" run "$ROOT/tests/backend/stogir-frame-split.coil" --backend native -O3 --no-debug --no-safety
   fi
 }
 
@@ -3655,7 +3657,8 @@ section_debug_checks() {
   (args/init! argc argv)
   (exercise (args/nth 1) [10 20 30]))
 EOF
-  build "$T/dbg.coil" "$T/dbg-on" --debug-checks || return
+  # The library's own guards, which the checks of a debug build would come before.
+  build "$T/dbg.coil" "$T/dbg-on" --debug-checks --no-safety || return
   expect_crash 'slice index out of bounds in get' "--debug-checks catches a slice index out of bounds" "$T/dbg-on" slice
   expect_crash 'subslice out of range or lo>hi' "--debug-checks rejects a subslice with lo > hi" "$T/dbg-on" subslice
   expect_crash 'ArrayList index out of bounds in get' "--debug-checks catches an ArrayList index out of bounds" "$T/dbg-on" list
@@ -3703,7 +3706,7 @@ EOF
   build "$T/ring.coil" "$T/ring" --debug-checks \
     && expect_crash 'deep-copy: a pointer reaches itself' "--debug-checks stops a deep copy at a cycle" "$T/ring"
   # Off, the checks are not compiled in: the subslice keeps its (wrong) length.
-  if build "$T/dbg.coil" "$T/dbg-off"; then
+  if build "$T/dbg.coil" "$T/dbg-off" --no-safety; then
     "$T/dbg-off" subslice >/dev/null 2>&1
     [ $? = 255 ] && ok "without --debug-checks no check is emitted (subslice length -1)" \
                  || bad "without --debug-checks no check is emitted" "want exit 255"

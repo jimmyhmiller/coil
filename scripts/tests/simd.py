@@ -79,20 +79,20 @@ def differential_check(lane: str, width: int) -> str:
     bits = int(lane[1:])
     unsigned, signed = f"u{bits}", f"i{bits}"
     pairs = {
-        "vadd": f"(cast {lane} (p/iadd (cast u64 x) (cast u64 y)))",
-        "vsub": f"(cast {lane} (p/isub (cast u64 x) (cast u64 y)))",
-        "vmul": f"(cast {lane} (p/imul (cast u64 x) (cast u64 y)))",
+        "vadd": f"(p/cast {lane} (p/iadd (p/cast u64 x) (p/cast u64 y)))",
+        "vsub": f"(p/cast {lane} (p/isub (p/cast u64 x) (p/cast u64 y)))",
+        "vmul": f"(p/cast {lane} (p/imul (p/cast u64 x) (p/cast u64 y)))",
         "vand": "(p/iand x y)", "vor": "(p/ior x y)", "vxor": "(p/ixor x y)",
         "vmin": "(if (< x y) x y)", "vmax": "(if (> x y) x y)",
-        "vshl": f"(cast {lane} (p/ishl (cast u64 x) count))",
-        "vshr-logical": f"(cast {lane} (p/ishr (cast u64 (cast {unsigned} x)) count))",
-        "vshr-arithmetic": f"(cast {lane} (p/ishr (cast i64 (cast {signed} x)) (cast i64 count)))",
+        "vshl": f"(p/cast {lane} (p/ishl (p/cast u64 x) count))",
+        "vshr-logical": f"(p/cast {lane} (p/ishr (p/cast u64 (p/cast {unsigned} x)) count))",
+        "vshr-arithmetic": f"(p/cast {lane} (p/ishr (p/cast i64 (p/cast {signed} x)) (p/cast i64 count)))",
     }
     checks = "\n".join(
         f"      (let [got (v/{op} a b)]\n"
         f"        (for [i (range 0 {width})]\n"
         f"          (let [x (load (p/index ap i)) y (load (p/index bp i))\n"
-        f"                count (p/iand (cast u64 y) (cast u64 {bits - 1}))]\n"
+        f"                count (p/iand (p/cast u64 y) (p/cast u64 {bits - 1}))]\n"
         f"            (assert-eq (v/vextract got i) {expected}))))"
         for op, expected in pairs.items())
     return f'''
@@ -102,14 +102,14 @@ def differential_check(lane: str, width: int) -> str:
         ap (cast (ptr {lane}) aa) bp (cast (ptr {lane}) bb)]
     (for [round (range 0 128)]
       (for [i (range 0 {width})]
-        (store! (p/index ap i) (cast {lane} (next state)))
-        (store! (p/index bp i) (cast {lane} (next state))))
+        (store! (p/index ap i) (p/cast {lane} (next state)))
+        (store! (p/index bp i) (p/cast {lane} (next state))))
       (let [a (v/vloadu [{lane} {width}] ap) b (v/vloadu [{lane} {width}] bp)]
 {checks}
-        (store! expected-mask (cast u64 0))
+        (store! expected-mask (p/cast u64 0))
         (for [i (range 0 {width})]
           (when (< (load (p/index ap i)) (load (p/index bp i)))
-            (store! expected-mask (p/ior (load expected-mask) (p/ishl (cast u64 1) (cast u64 i))))))
+            (store! expected-mask (p/ior (load expected-mask) (p/ishl (p/cast u64 1) (p/cast u64 i))))))
         (assert-eq (v/mask->bits (v/v< a b)) (load expected-mask))
         (let [selected (v/vselect (v/v< a b) a b)]
           (assert (v/mask-all? (v/v= selected (v/vmin a b)))))

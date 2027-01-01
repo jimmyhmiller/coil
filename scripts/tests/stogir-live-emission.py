@@ -50,7 +50,7 @@ def emit(directory, name, settings):
     environment = dict(ENV, **settings)
     obj = directory / f'{name}.o'
     command = [str(COMPILER), 'emit-obj', str(SOURCE),
-               '--backend', 'native', '-O3', '--no-debug', '-o']
+               '--backend', 'native', '-O3', '--no-debug', '--no-safety', '-o']
     plain = subprocess.run(command + [str(obj)], cwd=ROOT, env=environment,
                            capture_output=True, text=True, timeout=120)
     assert plain.returncode == 0, plain.stdout + plain.stderr
@@ -111,5 +111,5 @@ with tempfile.TemporaryDirectory(prefix='stogir-emission-') as temporary:
                         '(import "emission.unit" :as lib)\n'
                         '(defn main [] (-> i64) '
                         '(if (= (+ (lib/first 5) (lib/second 9)) 39) 0 1))\n')
-    run(COMPILER, 'run', consumer, '--unit', unit, '--backend', 'native', '-O3', '--no-debug')
+    run(COMPILER, 'run', consumer, '--unit', unit, '--backend', 'native', '-O3', '--no-debug', '--no-safety')
 print('post-inline symbols, native roots, recursion and prebuilt-unit retention: PASS')

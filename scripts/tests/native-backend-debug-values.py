@@ -197,7 +197,7 @@ def shown(compiler, debugger, directory, source, level, backend='native'):
     program, out = directory / f'program{level}', directory / f'shown{level}.json'
     out.unlink(missing_ok=True)
     built = subprocess.run([str(compiler), 'build', str(source), '--backend', backend,
-                            level, '-g', '-o', str(program)], cwd=HERE.parents[2], capture_output=True, text=True, timeout=600)
+                            level, '-g', '--no-safety', '-o', str(program)], cwd=HERE.parents[2], capture_output=True, text=True, timeout=600)
     assert built.returncode == 0, built.stdout + built.stderr
     # lldb could read the object itself; what is looked at is what dsymutil makes of it.
     assert sys.platform != 'darwin' or Path(f'{program}.dSYM').is_dir(), f'{level}: no dSYM: {built.stdout}{built.stderr}'
